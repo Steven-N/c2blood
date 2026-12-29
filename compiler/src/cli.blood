@@ -276,12 +276,43 @@ pub fn run_consumer(
     json_obj(fields)
 }
 
+priv fn run_oracle_cmd(
+    ws: Workspace,
+    argv: Vec<str>,
+    run_cwd: str,
+    harness_main: Option<str>
+) -> Vec<(str, std.json.Value)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let oracle_env: Vec<str> = [
+        "C2BLOOD_BLOOD=${ws.blood_bin}",
+        "C2BLOOD_CLANG=${ws.clang_bin}",
+        "C2BLOOD_ORACLE_STATE=${ws.state}"
+    ]
+    if harness_main is .Some(hm) {
+        oracle_env.push("C2BLOOD_HARNESS_MAIN=$hm")
+    }
+    if std.sys.Env.var("C2BLOOD_UBSAN") is .Some(ub) && !ub.is_empty() {
+        oracle_env.push("C2BLOOD_UBSAN=$ub")
+    }
+    let raw = run_cmd(ws, argv, run_cwd, oracle_env, 600u64, .None)?
+    let parsed = parse_json_strict(raw, "oracle")?
+    let .Object { keys: ek, values: ev } = parsed else { fail CliError { msg: "invalid oracle output" } }
+    let en = std.num.min<u64>(ek.len(), ev.len())
+    require(en > 0u64, "oracle returned empty result")?
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0u64..en {
+        let k = ek.get(i)
+        require(k != "package" && k != "blood_tests", "oracle must not overwrite reserved key '$k'")?
+        out.push((k.clone(), ev.get(i).clone()))
+    }
+    out
+}
+
 pub fn check_package(
     ws: Workspace,
     recipe: Recipe,
     pkg_override: Option<str>,
     full: bool
-) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
     let pkg = match pkg_override {
         .Some(p) => p.clone()
         .None => match ws.packages {
@@ -295,8 +326,41 @@ pub fn check_package(
         ("package", std.json.Value.Str { value: recipe.package.clone() }),
         ("blood_tests", std.json.Value.Str { value: tests })
     ]
+    if recipe.oracle is .Some(oracle_rel) {
+        let oracle_script = checked_in(recipe.path, oracle_rel)?
+        require(path_ext(oracle_rel) == ".py" && is_file_nofollow(oracle_script),
+                "missing oracle script $oracle_rel")?
+        let (harness_dir, harness_main, run_cwd) = match ws.root {
+            .Some(root) => (
+                checked(root, root, "tools")?,
+                checked(root, root, "tests/harness/main.blood")?,
+                root.clone()
+            )
+            .None => {
+                let hdir = extract_oracle_harness(ws)?
+                (hdir.clone(), checked_in(hdir, "harness_main.blood")?, ws.build.clone())
+            }
+        }
+        let argv: Vec<str> = [
+            "python3", "-B", path_join(harness_dir, "checks.py"),
+            "--oracle", recipe.package.clone(),
+            "--recipe", recipe.file.clone(),
+            "--oracle-script", oracle_script,
+            "--state", ws.state.clone(),
+            pkg.clone()
+        ]
+        if recipe.source_name is .Some(pin) {
+            argv.push("--source")
+            argv.push(pin.clone())
+        }
+        if full { argv.push("--full") }
+        for (k, v) in run_oracle_cmd(ws, argv, run_cwd, .Some(harness_main))? {
+            fields.push((k.clone(), v.clone()))
+        }
+        return json_obj(fields)
+    }
     if recipe.external {
-        fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
+        fields.push(("oracle", std.json.Value.Str { value: "not configured (external recipe)" }))
         return json_obj(fields)
     }
     let .Some(root) = ws.root else {
@@ -309,17 +373,20 @@ pub fn check_package(
         return json_obj(fields)
     }
     // Built-in catalog packages use Python ctypes to dlopen native C reference dylibs.
-    let argv: Vec<str> = ["python3", "-B", path_join(root, "tools/checks.py"), "--oracle", recipe.package.clone(), pkg.clone()]
+    let argv: Vec<str> = [
+        "python3", "-B", path_join(root, "tools/checks.py"),
+        "--oracle", recipe.package.clone(),
+        "--state", ws.state.clone(),
+        pkg.clone()
+    ]
     if recipe.source_name is .Some(pin) {
         argv.push("--source")
         argv.push(pin.clone())
     }
     if full { argv.push("--full") }
-    let raw = run_cmd(ws, argv, root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
-    let parsed = parse_json_strict(raw, "oracle")?
-    let .Object { keys: ek, values: ev } = parsed else { fail CliError { msg: "invalid oracle output" } }
-    let en = std.num.min<u64>(ek.len(), ev.len())
-    for i in 0u64..en { fields.push((ek.get(i).clone(), ev.get(i).clone())) }
+    for (k, v) in run_oracle_cmd(ws, argv, root, .None)? {
+        fields.push((k.clone(), v.clone()))
+    }
     json_obj(fields)
 }
 
@@ -331,7 +398,7 @@ priv fn wrapper_hashes(pkg: str) -> Vec<(str, str)> needs { std.sys.Fs } fails {
     out
 }
 
-pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let r = load_recipe_at(ws, key, .Some(pin.clone()), .None)?
     let original = load_recipe_at(ws, key, .None, .None)?
     require(r.source_name != original.source_name, "select a different source pin")?
@@ -420,7 +487,11 @@ priv fn median_phases(
 pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let root = ws.require_checkout("bench build")?
     require(trials >= 1u64 && trials <= 20u64, "expected 1 to 20 trials")?
-    let exp_root = checked(root, ws.state, "exports")?
+    let exp_root = if relative_under(root, ws.state).is_some() {
+        checked(root, ws.state, "exports")?
+    } else {
+        checked_in(ws.state, "exports")?
+    }
     std.sys.Fs.make_dir_all(exp_root) catch { e => { fail io_err(e, "cannot create exports dir") } }
     let folder = make_temp_dir(exp_root, "measure ")?
     defer { let _ = try std.sys.Fs.remove_tree(folder) }

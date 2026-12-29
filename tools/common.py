@@ -10,15 +10,39 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE = ROOT / ".local"
-INPUTS = STATE / "inputs"
-BUILD = STATE / "build"
-CACHE = STATE / "cache"
 PACKAGES = ROOT / "catalog" / "packages"
 
 
 class Problem(Exception):
     pass
+
+
+def _resolve_external_state(raw):
+    if not isinstance(raw, str) or not raw or "\0" in raw or "\\" in raw:
+        raise Problem(f"unsafe state path {raw!r}")
+    sys_links = {"/tmp", "/var", "/etc"} if sys.platform == "darwin" else set()
+    p = Path(raw)
+    if p.is_absolute():
+        cur = Path(p.anchor)
+        parts = p.parts[1:]
+    else:
+        cur = Path.cwd().resolve()
+        parts = p.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if str(cur) not in sys_links and cur.is_symlink():
+                raise Problem(f"unsafe symlink at {cur}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if str(cur) not in sys_links and cur.is_symlink():
+            raise Problem(f"unsafe symlink at {cur}")
+    return cur.resolve()
+
+
+_CUSTOM_STATE = os.getenv("C2BLOOD_ORACLE_STATE", "").strip()
 
 
 def checked_in(base, name):
@@ -54,6 +78,27 @@ def checked(base, name):
     return checked_in(cur, name)
 
 
+def checked_state(base, name):
+    """Resolve an existing or future child under STATE without following symlinks."""
+    if not _CUSTOM_STATE:
+        return checked(base, name)
+    base_path = Path(base)
+    try:
+        parent = base_path.relative_to(STATE)
+    except ValueError as e:
+        raise Problem(f"unsafe state directory {base}") from e
+    if ".." in parent.parts:
+        raise Problem(f"unsafe state directory {base}")
+    if STATE.is_symlink():
+        raise Problem(f"unsafe symlink at {STATE}")
+    cur = STATE
+    for part in parent.parts:
+        cur /= part
+        if cur.is_symlink():
+            raise Problem(f"unsafe symlink at {cur}")
+    return checked_in(cur, name)
+
+
 def linked_libraries(binary):
     """Verify a compiled Blood binary links only standard host runtime libraries."""
     if sys.platform == "darwin":
@@ -78,10 +123,23 @@ def linked_libraries(binary):
     raise Problem(f"linkage inspection unsupported on {sys.platform}")
 
 
+def _init_state():
+    if _CUSTOM_STATE:
+        return _resolve_external_state(_CUSTOM_STATE)
+    return ROOT / ".local"
+
+
 def setup():
-    for name in (".local/tmp", ".local/cache", ".local/home", ".local/config",
-                 ".local/data", ".local/inputs", ".local/build", ".local/logs"):
-        checked(ROOT, name).mkdir(parents=True, exist_ok=True)
+    subdirs = ("tmp", "cache", "home", "config", "data", "inputs", "build", "logs")
+    if _CUSTOM_STATE:
+        if STATE.is_symlink():
+            raise Problem(f"unsafe symlink at {STATE}")
+        STATE.mkdir(parents=True, exist_ok=True)
+        for sub in subdirs:
+            checked_in(STATE, sub).mkdir(parents=True, exist_ok=True)
+    else:
+        for sub in subdirs:
+            checked(ROOT, f".local/{sub}").mkdir(parents=True, exist_ok=True)
     tmp = str(STATE / "tmp")
     tempfile.tempdir = tmp
     # Preserve explicit tool overrides only. In particular, CPATH, build flags,
@@ -102,6 +160,10 @@ def setup():
 
 
 try:
+    STATE = _init_state()
+    INPUTS = STATE / "inputs"
+    BUILD = STATE / "build"
+    CACHE = STATE / "cache"
     ENV, TOOLS = setup()
 except (Problem, OSError) as error:
     raise SystemExit(f"c2blood: cannot initialize private workspace: {error}") from error

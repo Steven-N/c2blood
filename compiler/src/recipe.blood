@@ -132,6 +132,7 @@ pub fn runtime_module_files(name: str) -> Option<Vec<str>> {
         "os_random" => .Some(["os_random"])
         "os_env" => .Some(["os_env"])
         "os_fs" => .Some(["os_fd", "os_fs"])
+        "os_net" => .Some(["os_fd", "os_net"])
         "os_stdio" => .Some(["os_fd", "os_fs", "os_stdio"])
         _ => .None
     }
@@ -141,20 +142,27 @@ pub fn runtime_module_files(name: str) -> Option<Vec<str>> {
 pub fn recipe_world_services(runtime: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     if runtime.contains("os_clock") { out.push("std.sys.Clock") }
+    if runtime.contains("os_net") { out.push("std.sys.Dns") }
     if runtime.contains("os_env") { out.push("std.sys.Env") }
     if runtime.contains("os_fs") || runtime.contains("os_stdio") { out.push("std.sys.Fs") }
+    if runtime.contains("os_net") {
+        out.push("std.sys.Net")
+        out.push("std.sys.Poll")
+    }
     if runtime.contains("os_random") { out.push("std.sys.Random") }
     if runtime.contains("os_stdio") { out.push("std.sys.Stdio") }
+    if runtime.contains("os_net") { out.push("std.sys.Unix") }
     out
 }
 
-/// Deterministic list of Blood package capability tokens (`.Clock`, `.Env`, `.Fs`, `.Random`, `.Stdio`)
+/// Deterministic list of Blood package capability tokens (`.Clock`, `.Env`, `.Fs`, `.Net`, `.Random`, `.Stdio`)
 /// required by the selected runtime modules for `package.blood` generation.
 pub fn recipe_package_caps(runtime: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     if runtime.contains("os_clock") { out.push(".Clock") }
     if runtime.contains("os_env") { out.push(".Env") }
     if runtime.contains("os_fs") || runtime.contains("os_stdio") { out.push(".Fs") }
+    if runtime.contains("os_net") { out.push(".Net") }
     if runtime.contains("os_random") { out.push(".Random") }
     if runtime.contains("os_stdio") { out.push(".Stdio") }
     out
@@ -289,8 +297,8 @@ pub fn SourcePin.load(ws: Workspace, key: str, lock_file: Option<str>) -> Source
     }
     validate_https_url(url)?
     let archive = match ws.root {
-        .Some(r) => checked(r, ws.inputs, "$key.tar.gz")?
-        .None => checked_in(ws.inputs, "$key.tar.gz")?
+        .Some(r) if relative_under(r, ws.inputs).is_some() => checked(r, ws.inputs, "$key.tar.gz")?
+        _ => checked_in(ws.inputs, "$key.tar.gz")?
     }
     SourcePin { key: key.clone(), url, root, sha256: digest, verification, archive, raw: lock }
 }
@@ -343,6 +351,7 @@ pub struct Recipe {
     pub support: Vec<str>
     pub patches: Vec<str>
     pub layouts: Vec<str>
+    pub oracle: Option<str>
     pub single_threaded_atomics: bool
     pub compact_memory: bool
     pub prune_unexported: bool
@@ -401,7 +410,7 @@ pub fn load_recipe_at(
     check_fields(m, [
         "package", "namespace", "source", "files", "units", "includes", "defines",
         "flags", "exports", "runtime", "patches", "notices", "extra", "support", "layouts",
-        "single_threaded_atomics", "compact_memory", "prune_unexported",
+        "oracle", "single_threaded_atomics", "compact_memory", "prune_unexported",
         "step_budget", "debug_safety"
     ], label)?
     let package = check_ident(json_get(m, "package"), "name")?
@@ -427,6 +436,17 @@ pub fn load_recipe_at(
     let support = str_list_relative(m, "support", false, false)?
     let patches = str_list_relative(m, "patches", false, false)?
     let layouts = str_list_relative(m, "layouts", false, false)?
+    let oracle: Option<str> = match json_get(m, "oracle") {
+        .None => .None
+        .Some(.Str { value: s }) => {
+            let rel = relative_path(s, false)?
+            require(path_ext(rel) == ".py", "oracle must be a .py file: $rel")?
+            let resolved = checked_in(rpath, rel)?
+            require(is_file_nofollow(resolved), "missing oracle script $rel")?
+            .Some(rel)
+        }
+        .Some(_) => { fail CliError { msg: "oracle must be a relative .py path" } }
+    }
     let single_threaded_atomics = match json_get(m, "single_threaded_atomics") {
         .None => false
         .Some(.Bool { value: b }) => b
@@ -515,7 +535,7 @@ pub fn load_recipe_at(
     Recipe {
         external, path: rpath, file: rfile, data: m, package, ns,
         source_name: effective_source, pin, files, units, exports, modules,
-        notices, extra, support, patches, layouts, single_threaded_atomics,
+        notices, extra, support, patches, layouts, oracle, single_threaded_atomics,
         compact_memory, prune_unexported, step_budget, debug_safety
     }
 }

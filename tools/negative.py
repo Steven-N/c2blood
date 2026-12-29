@@ -35,7 +35,7 @@ CASES = [
     ("atomic", "int answer(int i){return __atomic_load_n(&i,__ATOMIC_RELAXED);}", "atomic operations"),
     ("unsequenced", "int answer(int i){return i++ + i++;}", "unsequenced"),
     ("sync", "int answer(int i){__sync_synchronize();return i;}", "unsupported builtin"),
-    ("constant-p", "int answer(int i){return i+__builtin_constant_p(1);}", "unsupported builtin"),
+    ("dynamic-object-size", "int answer(int i){char buf[16];return __builtin_dynamic_object_size(buf,0)+i;}", "unsupported builtin"),
     ("object-size", "int answer(int i){char buf[16];return __builtin_object_size(buf,0)+i;}", "unsupported builtin"),
     ("checked-copy", "int answer(int i){char b[4];__builtin___memcpy_chk(b,&i,4,3);return b[0];}", "unsupported builtin"),
     ("priority", "static void f(void) __attribute__((constructor(200)));static void f(void){} int answer(int i){return i;}", "constructor priorities"),
@@ -52,8 +52,8 @@ CASES = [
 def check():
     with tempfile.TemporaryDirectory(prefix="strict with spaces ", dir=BUILD) as temp:
         p = Path(temp)
-        for name in ("compiler", "runtime", "include", "tools", "notices", "recipes/answer",
-                     "recipes/lz4", "catalog/packages/answer"):
+        for name in ("compiler", "runtime", "include", "tools", "notices", "tests/harness",
+                     "recipes/answer", "recipes/lz4", "catalog/packages/answer"):
             shutil.copytree(ROOT / name, p / name)
         for f in ["c2blood", "sources.lock.json"]:
             shutil.copy2(ROOT / f, p)

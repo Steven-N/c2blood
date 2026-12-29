@@ -1,0 +1,82 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace netprobe
+
+test "deterministic SimNet + SimPoll + Dns.Memory covers TCP, UDP, DNS, select/poll, and options" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimClock,
+        std.sys.SimFs,
+        std.sim.SimNet,
+        std.sim.SimPoll,
+        std.sys.Dns.Memory,
+        std.sys.Unix.Live,
+        netprobe.code.call.All
+    } {
+        std.sys.DnsTable.set("service.test", ["127.0.0.1"])
+
+        let vm = machine()
+        assert vm.check_addr_helpers()? == 0i32
+        assert vm.check_fail_closed()? == 0i32
+        assert vm.check_tcp_loopback()? == 0i32
+        assert vm.check_tcp_nonblocking_connect()? == 0i32
+        assert vm.check_udp_loopback()? == 0i32
+        assert vm.check_select_and_poll()? == 0i32
+        assert vm.check_fcntl_ioctl_opts()? == 0i32
+
+        let .Some(host_p) = netprobe.mem.alloc_str(mut vm, "service.test") else { assert false; return }
+        defer vm.free(host_p)
+        assert vm.check_dns_lookup(host_p)? == 0i32
+
+        assert !vm.fault && vm.sp == netprobe.mem.STACK_LO
+    }
+}
+
+test "live OS loopback covers TCP, nonblocking connect (ok + ECONNREFUSED), UDP, DNS, select/poll, AF_UNIX, and mixed fs+net" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        netprobe.code.call.All
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("c2blood-netprobe")
+        let tmp_dir = "/tmp/c2blood-netprobe-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer {
+            let rm = try { std.sys.Fs.remove_tree(tmp_dir)? }
+            let _ = rm
+        }
+
+        let vm = machine()
+        assert vm.check_addr_helpers()? == 0i32
+        assert vm.check_fail_closed()? == 0i32
+        assert vm.check_tcp_loopback()? == 0i32
+        assert vm.check_tcp_nonblocking_connect()? == 0i32
+        assert vm.check_udp_loopback()? == 0i32
+        assert vm.check_select_and_poll()? == 0i32
+        assert vm.check_fcntl_ioctl_opts()? == 0i32
+        assert vm.check_unix_socketpair()? == 0i32
+
+        let .Some(lh_p) = netprobe.mem.alloc_str(mut vm, "localhost") else { assert false; return }
+        defer vm.free(lh_p)
+        assert vm.check_dns_lookup(lh_p)? == 0i32
+
+        let sock_path = std.path.join(tmp_dir, "echo.sock")
+        let .Some(sp) = netprobe.mem.alloc_str(mut vm, sock_path) else { assert false; return }
+        defer vm.free(sp)
+        assert vm.check_unix_stream(sp)? == 0i32
+
+        let file_path = std.path.join(tmp_dir, "mixed.txt")
+        let .Some(fp) = netprobe.mem.alloc_str(mut vm, file_path) else { assert false; return }
+        defer vm.free(fp)
+        assert vm.check_mixed_fs_and_net(fp)? == 0i32
+
+        assert !vm.fault && vm.sp == netprobe.mem.STACK_LO
+    }
+}

@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Project-local offline verification. Exit nonzero on the first failure."""
+import os
 import sys
+import tempfile
 sys.dont_write_bytecode = True
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 
 import argparse
-from build import Builder, exclusive
+from build import Builder, exclusive, fingerprint, output_for
 from checks import CATALOG, check
-from common import PACKAGES, ROOT, STATE, Problem, checked, run, save_json
+from common import BUILD, PACKAGES, ROOT, STATE, Problem, checked, hashes, run, save_json
 from inputs import Recipe
+import check_sqlite
 import isolate
 import conformance
 import negative
@@ -27,9 +30,98 @@ def compiler_suite(builder, out):
     out["generated_c"] = conformance.generated(builder)
 
 
+def sqlite_disk_check(full=False, ubsan=False):
+    recipe = Recipe("sqlite_fs")
+    pkg = PACKAGES / "sqlite_fs"
+    run(["blood", "check"], cwd=pkg)
+    tests = run(["blood", "test", "."], cwd=pkg, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="ci-sqlite-disk-") as tmp:
+        src = recipe.stage(Path(tmp) / "ref", translated=False)
+        res = check_sqlite.suite_disk(src, pkg, full=full, ubsan=ubsan)
+    res["blood_tests"] = tests
+    return res
+
+
+def sqlite_upgrade_trial(builder, pin="sqlite-3.54.1", full=False):
+    r = Recipe("sqlite", pin)
+    original = Recipe("sqlite")
+    if r.source == original.source:
+        raise Problem("select a different sqlite source pin")
+    current = output_for(r)
+    before = hashes(current)
+    trial_name = f"trial-sqlite-{pin}-{fingerprint(isolate.wrappers(current))[:12]}"
+    trial = output_for(r, trial_name)
+    if trial.exists() and isolate.wrappers(current) != isolate.wrappers(trial):
+        raise Problem("previous sqlite trial wrappers differ from current package")
+    generated = builder.translate(r, out=trial_name)
+    if isolate.wrappers(current) != isolate.wrappers(trial):
+        raise Problem("sqlite trial changed wrappers")
+    run(["blood", "check"], cwd=trial)
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="ci-sqlite-trial-") as tmp:
+        src = r.stage(Path(tmp) / "ref", translated=False)
+        oracle = check_sqlite.suite(src, trial, full=full)
+    expected_ver = pin[len("sqlite-"):] if pin.startswith("sqlite-") else ""
+    if expected_ver and oracle.get("sqlite_version") != expected_ver:
+        raise Problem(f"sqlite trial version mismatch: expected {expected_ver}, got {oracle.get('sqlite_version')}")
+    example = isolate.consumer("sql", {"sqlite": trial})
+    if expected_ver and f"SQLite {expected_ver}:" not in example["output"]:
+        raise Problem(f"sqlite trial consumer version mismatch: {example['output']!r}")
+    api_test = (trial / "api_test.blood").read_text()
+    if 'version() == "3.55.0"' not in api_test:
+        oracle["blood_tests"] = run(["blood", "test", "."], cwd=trial,
+                                    env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+    else:
+        oracle["blood_tests"] = "skipped (api_test.blood asserts default 3.55.0)"
+    if hashes(current) != before:
+        raise Problem("sqlite trial modified the installed package")
+    return dict(previous=original.source, candidate=pin, wrappers_unchanged=True,
+                patches=r.data.get("patches", []), generation=generated,
+                tests=dict(oracle, example=example))
+
+
+def sanitized_suite():
+    out = {}
+    prev = os.environ.get("C2BLOOD_UBSAN")
+    os.environ["C2BLOOD_UBSAN"] = "1"
+    try:
+        for name in CATALOG:
+            if name == "answer":
+                continue
+            recipe = Recipe(name)
+            print(f"Checking {name} with UBSan/ASan native oracle", flush=True)
+            result = check(recipe, full=False)
+            if result.get("oracle") == "not configured":
+                raise Problem(f"missing native comparison for {name}")
+            out[name] = result
+        print("Checking sqlite_fs with ASan+UBSan disk native oracle", flush=True)
+        out["sqlite_fs"] = sqlite_disk_check(full=False, ubsan=True)
+    finally:
+        if prev is None:
+            os.environ.pop("C2BLOOD_UBSAN", None)
+        else:
+            os.environ["C2BLOOD_UBSAN"] = prev
+    return out
+
+
+def slt_suite():
+    recipe = Recipe("sqlite")
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="ci-slt-") as tmp:
+        src = recipe.stage(Path(tmp) / "ref", translated=False)
+        res = check_sqlite.suite_slt(src, PACKAGES / "sqlite", pin=check_sqlite.DEFAULT_SLT_PIN)
+    return {k: v for k, v in res.items() if k != "per_file"}
+
+
 def verify(suite):
     if suite == "stress":
         return stress.check()
+    if suite == "sanitized":
+        return sanitized_suite()
+    if suite == "slt":
+        return slt_suite()
+    if suite == "disk":
+        return sqlite_disk_check(full=False)
+    if suite == "sqlite-upgrade":
+        return sqlite_upgrade_trial(Builder(), "sqlite-3.54.1", full=False)
     full = suite == "full"
     out = {}
     builder = Builder()
@@ -60,14 +152,22 @@ def verify(suite):
         compiler_suite(builder, out)
         print("Measuring recovery and resident memory across five packages", flush=True)
         out["stress"] = stress.check()
+        print("Checking sqlite_fs disk differential oracle", flush=True)
+        out["sqlite_fs"] = sqlite_disk_check(full=True)
         out["upgrades"] = [isolate.update("lz4", "lz4-1.9.4", full=True),
-                           isolate.update("cjson", "cjson-1.7.18", full=True)]
+                           isolate.update("cjson", "cjson-1.7.18", full=True),
+                           sqlite_upgrade_trial(builder, "sqlite-3.54.1", full=False)]
     return out
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["smoke", "full", "negative", "conformance", "stress"], default="smoke", nargs="?")
+    parser.add_argument(
+        "suite",
+        choices=["smoke", "full", "negative", "conformance", "stress", "sanitized", "slt", "disk", "sqlite-upgrade"],
+        default="smoke",
+        nargs="?",
+    )
     suite = parser.parse_args().suite
     try:
         with exclusive():

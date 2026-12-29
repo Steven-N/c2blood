@@ -426,6 +426,57 @@ priv fn G.is_test(g: G, n: u32) -> bool {
     }
 }
 
+/// Iteratively flattens consecutive same-operator `&&` or `||` chains in exact left-to-right order.
+priv fn G.collect_logic_terms(mut g: G, n: u32, op_bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [n]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => { break } }
+        let k = cur
+        while true {
+            let x = g.t.at(k)
+            if x.kind == .Paren {
+                k = x.child
+                continue
+            }
+            if x.kind == .Const {
+                if x.val.len == 0u32 && g.constant(k) is .None {
+                    k = x.child
+                    continue
+                }
+            }
+            if x.kind == .Unary && g.t.raw(x.val) == b"__extension__" {
+                k = x.child
+                continue
+            }
+            break
+        }
+        let x = g.t.at(k)
+        if x.kind == .Binary && g.t.raw(x.val) == op_bytes {
+            let l = x.child
+            let r = g.t.at(l).next
+            stack.push(r)
+            stack.push(l)
+        } else {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// Emits a balanced parenthesized binary tree of associative short-circuit `&&` / `||` terms
+/// so AST nesting depth stays O(log2 N) while preserving exact left-to-right evaluation order.
+priv fn join_balanced_logic(exprs: Vec<E>, lo: u64, hi: u64, op: str, rank: u8) -> E {
+    if lo + 1u64 >= hi {
+        let e = exprs[lo]
+        return E { s: e.s.clone(), rank: e.rank, lit: e.lit, ty: e.ty, cv: e.cv }
+    }
+    let mid = lo + (hi - lo) / 2u64
+    let a = join_balanced_logic(exprs, lo, mid, op, rank)
+    let b = join_balanced_logic(exprs, mid, hi, op, rank)
+    ranked("${a.within(8u8)} $op ${b.within(8u8)}", rank, T_BOOL)
+}
+
 /// An expression used as a condition.
 pub fn G.cond(mut g: G, n: u32) -> E {
     let x = g.t.at(n)
@@ -442,9 +493,15 @@ pub fn G.cond(mut g: G, n: u32) -> E {
         let l = x.child
         let r = g.t.at(l).next
         if op == "&&" || op == "||" {
+            let rank: u8 = if op == "&&" { 9u8 } else { 10u8 }
+            let terms = g.collect_logic_terms(n, if op == "&&" { b"&&" } else { b"||" })
+            if terms.len() > 16u64 {
+                let exprs: Vec<E> = []
+                for t in terms { exprs.push(g.cond(t)) }
+                return join_balanced_logic(exprs, 0u64, exprs.len(), op, rank)
+            }
             let a = g.cond(l)
             let b = g.cond(r)
-            let rank: u8 = if op == "&&" { 9u8 } else { 10u8 }
             // `&&` inside `||` keeps its parentheses, as people write it
             let keep: u8 = if op == "&&" { 9u8 } else { 8u8 }
             let left = if a.rank == rank { a.s.clone() } else { a.within(keep) }
@@ -1693,6 +1750,7 @@ pub fn G.effect(mut g: G, n: u32) -> str {
             "if ${q.s} { $a } else { $b }"
         }
         .Call => {
+            if g.callee(n) == "__builtin_constant_p" { return "" }
             if g.try_reg_memcpy_stmt(n) is .Some(stmt) { return move stmt }
             let ty = g.type_of(n)
             let e = g.call(n, ty)
@@ -2171,11 +2229,31 @@ priv fn G.real(mut g: G, n: u32) -> E { let e = g.value(n); g.convert(e, T_F64) 
 /// What such a built-in gives back: a truth value or a number, or for `..f` a `float`.
 priv fn G.given(mut g: G, move s: str, of: u32, ty: u32) -> Option<E> { .Some(g.convert(ranked(move s, if of == T_BOOL { 8u8 } else { 0u8 }, of), ty)) }
 
+/// Checks whether `n` is a pure compile-time integer constant without evaluating side effects
+/// or polluting compiler diagnostics.
+pub fn G.is_compile_time_constant(mut g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let troubles_before = g.troubles.len()
+    let odd_before = g.y.odd.len()
+    let res = g.constant(n).is_some()
+    while g.troubles.len() > troubles_before {
+        let _ = g.troubles.pop() catch { NotFound => { break } }
+    }
+    while g.y.odd.len() > odd_before {
+        let _ = g.y.odd.pop() catch { NotFound => { break } }
+    }
+    res
+}
+
 priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
     if name.starts_with("__atomic_") || name.starts_with("__c11_atomic_") || name.starts_with("__sync_") {
         return g.atomic_call(n, name, args, ty)
     }
     match name {
+        "__builtin_constant_p" => {
+            let is_const = args.len() == 1u64 && g.is_compile_time_constant(args[0])
+            return .Some(g.lit(if is_const { 1i64 } else { 0i64 }, ty))
+        }
         "__builtin_va_start" => { let p = g.place(g.past_decay(args[0])); return .Some(atom(g.store(p, atom("va", T_U32)), ty)) }
         "__builtin_va_end" | "__builtin_prefetch" => return .Some(atom(g.effect_line(args[0]), ty))
         "__builtin_va_copy" => { let p = g.place(g.past_decay(args[0])); let e = g.value(args[1]); return .Some(atom(g.store(p, e), ty)) }

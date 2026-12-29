@@ -8,7 +8,7 @@ namespace port
 // ============================================================================
 
 pub const C2BLOOD_VERSION: str = "0.1.0-rc.2"
-pub const TESTED_BLOOD_VERSION: str = "0.0.24"
+pub const TESTED_BLOOD_VERSION: str = "0.0.26"
 priv const NOTICE_MIT: str = "MIT.txt"
 priv const NOTICE_BSD: str = "BSD-3-Clause-UCB.txt"
 
@@ -355,15 +355,18 @@ pub fn embed_image_with_needs(image: [u8], ns: str, constructors: bool, world_se
     }
     out.push_str("    let data = Vec.zeroed_u8(${image.len()}u64)\n")
     let hex = "0123456789abcdef"
+    let chunk_size = 4096u64
     let i = 0u64
     let n = image.len()
     while i < n {
-        let end = if i + 256u64 < n { i + 256u64 } else { n }
-        while end > i && image[end - 1u64] == 0u8 { end -= 1u64 }
-        if end > i {
-            let chunk_len = end - i
-            out.push_str("    data.copy_from_slice(${i}u64, b\"")
-            for k in i..end {
+        let end = if i + chunk_size < n { i + chunk_size } else { n }
+        let start = i
+        while start < end && image[start] == 0u8 { start += 1u64 }
+        while end > start && image[end - 1u64] == 0u8 { end -= 1u64 }
+        if end > start {
+            let chunk_len = end - start
+            out.push_str("    data.copy_from_slice(${start}u64, b\"")
+            for k in start..end {
                 let v = image[k]
                 out.push_str("\\x")
                 out.push_byte(hex.byte((v >> 4u8).to_u64()))
@@ -371,7 +374,7 @@ pub fn embed_image_with_needs(image: [u8], ns: str, constructors: bool, world_se
             }
             out.push_str("\", 0u64, ${chunk_len}u64)\n")
         }
-        i += 256u64
+        i += chunk_size
     }
     if constructors {
         out.push_str("    let c = $ns.mem.Cx.new_machine(data)\n")
@@ -479,13 +482,20 @@ priv fn stage_runtime(ws: Workspace, recipe: Recipe, base: str) -> str needs { s
             }
         }
     }
+    let has_fs = staged.contains("os_fs")
+    let has_net = staged.contains("os_net")
+    if has_fs && !has_net {
+        write_runtime_asset(ws, "os_net_stub.blood", path_join(base, "os_net_stub.blood"))?
+    } else if has_net && !has_fs {
+        write_runtime_asset(ws, "os_fs_stub.blood", path_join(base, "os_fs_stub.blood"))?
+    }
     let world_svcs = recipe_world_services(recipe.modules)
     if !world_svcs.is_empty() {
         let items: Vec<str> = ["Calls"]
         for s in world_svcs { items.push(s.clone()) }
         let wb = "namespace rt\n\npub bundle World = { ${std.text.join(items, ", ")} }\n\npub fn Cx.world_init(mut c: Cx) { let _ = c }\n"
         write_scratch_text(path_join(base, "world.blood"), wb) catch { e => { fail io_err(e, "cannot write world.blood") } }
-        if world_svcs.contains("std.sys.Env") {
+        if world_svcs.contains("std.sys.Env") || world_svcs.contains("std.sys.Unix") {
             let calls_path = path_join(base, "calls.blood")
             let calls_text = std.sys.Fs.read_text(calls_path) catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => { fail CliError { msg: "cannot read staged calls.blood" } }
@@ -735,6 +745,20 @@ pub fn run_doctor(ws: Workspace) -> (bool, std.json.Value, str) needs { std.sys.
         warnings.push("linkage inspector '$link_tool' not found on PATH (needed for c2blood consumer)")
     }
 
+    // Probe optional python3 (advisory only: needed only for native comparison oracles)
+    let python_path = find_host_tool("python3")
+    let python_ok = false
+    let python_ver = ""
+    if python_path is .Some(py_bin) {
+        try {
+            let out = run_cmd(ws, [py_bin.clone(), "--version"], ws.build, [], 15u64, .None)?
+            python_ver = out.trim()
+            python_ok = !python_ver.is_empty()
+        } catch {
+            CliError { .. } => { python_ok = false }
+        }
+    }
+
     // Check embedded runtime/header/notice assets
     let rt_count = embedded_runtime_names().len()
     let inc_count = embedded_include_names().len()
@@ -794,6 +818,13 @@ pub fn run_doctor(ws: Workspace) -> (bool, std.json.Value, str) needs { std.sys.
             ("path", opt_str_json(link_path)),
             ("available", std.json.Value.Bool { value: link_ok })
         ])),
+        ("python3", json_obj([
+            ("path", opt_str_json(python_path)),
+            ("available", std.json.Value.Bool { value: python_ok }),
+            ("optional", std.json.Value.Bool { value: true }),
+            ("version", if python_ver.is_empty() { std.json.Value.Null } else { std.json.Value.Str { value: python_ver.clone() } }),
+            ("note", std.json.Value.Str { value: "optional: needed only for native comparison oracles" })
+        ])),
         ("assets", json_obj([
             ("status", std.json.Value.Str { value: assets_status.clone() }),
             ("runtime_count", std.json.Value.from_i64(rt_count.to_i64())),
@@ -831,6 +862,12 @@ pub fn run_doctor(ws: Workspace) -> (bool, std.json.Value, str) needs { std.sys.
         out.push_str("  linkage tool: WARN unsupported on this platform\n")
     } else {
         out.push_str("  linkage tool: WARN $link_tool not found\n")
+    }
+    if python_ok {
+        let pp = python_path ?? "python3"
+        out.push_str("  python3:      OK   $pp ($python_ver) [optional]\n")
+    } else {
+        out.push_str("  python3:      INFO not found (optional: needed only for native comparison oracles)\n")
     }
     if assets_ok {
         let desc = if assets_status == "ok" { "in sync with checkout" } else { "embedded in binary" }
@@ -1031,6 +1068,155 @@ priv struct CompiledUnits {
     cache_misses: u64
 }
 
+priv struct LinkDeps {
+    avails: Set<str>
+    def_fns: Set<str>
+    def_vars: Set<str>
+    need_fns: Set<str>
+    need_vars: Set<str>
+}
+
+pub fn parse_link_deps(text: str) -> LinkDeps {
+    let avails = Set.new<str>()
+    let def_fns = Set.new<str>()
+    let def_vars = Set.new<str>()
+    let need_fns = Set.new<str>()
+    let need_vars = Set.new<str>()
+    for l in text.lines() {
+        let w = l.split(" ")
+        if w.is_empty() { continue }
+        match w[0] {
+            "avail" => { if w.len() >= 2u64 { avails.insert(w[1].clone()) } }
+            "fn" => { if w.len() >= 2u64 { def_fns.insert(w[1].clone()) } }
+            "var" => { if w.len() >= 2u64 { def_vars.insert(w[1].clone()) } }
+            "want" => {
+                if w.len() >= 3u64 {
+                    if w[1] == "var" { need_vars.insert(w[2].clone()) }
+                    else { need_fns.insert(w[2].clone()) }
+                }
+            }
+            "take" => {
+                if w.len() >= 3u64 { need_fns.insert(w[2].clone()) }
+            }
+            "reloc" => {
+                if w.len() >= 6u64 {
+                    if w[3] == "4" { need_fns.insert(w[5].clone()) }
+                    else if w[3] == "3" { need_vars.insert(w[5].clone()) }
+                }
+            }
+            "start" => {
+                if w.len() >= 2u64 && !w[1].is_empty() {
+                    let b0 = w[1].byte(0u64)
+                    if !(b0 >= '0' && b0 <= '9') { need_fns.insert(w[1].clone()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    LinkDeps { avails, def_fns, def_vars, need_fns, need_vars }
+}
+
+priv fn sorted_roots_csv(roots: Set<str>) -> str {
+    let list: Vec<str> = []
+    for r in roots.items_view() { list.push(r.clone()) }
+    list.sort()
+    std.text.join(list, ",")
+}
+
+priv fn make_unit_env(base_rt_env: Vec<str>, roots_csv: Option<str>) -> Vec<str> {
+    let out = base_rt_env.clone()
+    if roots_csv is .Some(csv) {
+        out.push("C2BLOOD_ROOTS=$csv")
+    }
+    out
+}
+
+priv fn scan_rt_own_roots(rt_dir: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let texts = native_texts(rt_dir) catch { e => { fail io_err(e, "cannot read staged runtime sources") } }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for text in texts {
+        for l in text.lines() {
+            if l.trim().starts_with("//") { continue }
+            for w in words_after(l, "c2gen.f.") {
+                if seen.insert(w.clone()) { out.push(w.clone()) }
+            }
+            for w in words_after(l, "c2gen.g.") {
+                if seen.insert(w.clone()) { out.push(w.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn run_unit_batch(
+    ws: Workspace,
+    recipe: Recipe,
+    src: str,
+    objects: str,
+    unit_env: Vec<str>,
+    indices: Vec<u64>
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if indices.is_empty() { return 0u64 }
+    if indices.len() == 1u64 {
+        let u = recipe.units[indices[0]]
+        let tree = path_join(objects, "${u.name}.json")
+        let obj_prefix = path_join(objects, u.name)
+        let t1 = std.perf.now_ns()
+        let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), obj_prefix]
+        if u.isolate { unit_argv.push("alone") }
+        if recipe.single_threaded_atomics { unit_argv.push("--single-threaded-atomics") }
+        if recipe.step_budget { unit_argv.push("--step-budget") }
+        let _ = run_cmd(ws, unit_argv, src, unit_env, 180u64, .None)?
+        return std.perf.now_ns() - t1
+    }
+    let sizes: Vec<u64> = []
+    for idx in indices {
+        let sz = try { std.sys.Fs.lstat(path_join(src, recipe.units[idx].path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+        sizes.push(sz)
+    }
+    let rank: Vec<u64> = []
+    for k in 0u64..indices.len() { rank.push(k) }
+    rank.sort_by { a, b =>
+        if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
+    }
+    let order: Vec<u64> = []
+    for k in rank { order.push(indices[k]) }
+    let pos_of = Map.new<u64, u64>()
+    for k in 0u64..order.len() { pos_of.insert(order[k], k) }
+
+    let width = if order.len() < 4u64 { order.len() } else { 4u64 }
+    let unit_cmds: Vec<std.sys.Command> = []
+    let unit_progs: Vec<str> = []
+    let unit_arg_lists: Vec<Vec<str>> = []
+    for idx in order {
+        let u = recipe.units[idx]
+        let tree = path_join(objects, "${u.name}.json")
+        let argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), path_join(objects, u.name)]
+        if u.isolate { argv.push("alone") }
+        if recipe.single_threaded_atomics { argv.push("--single-threaded-atomics") }
+        if recipe.step_budget { argv.push("--step-budget") }
+        let cmd = build_command(ws, argv, src, unit_env, 180u64, .None)?
+        unit_progs.push(cmd.program.clone())
+        unit_arg_lists.push(cmd.args.clone())
+        unit_cmds.push(move cmd)
+    }
+    let unit_outs = std.sys.run_batch(unit_cmds, width) catch {
+        e => { fail io_err(e, "failed to launch translator worker") }
+    }
+    let elapsed_ns = 0u64
+    for idx in indices {
+        let k = pos_of.lookup(idx) ?? 0u64
+        let out_k = unit_outs[k]
+        elapsed_ns += out_k.elapsed_ms * 1_000_000u64
+        if out_k.timed_out { fail CliError { msg: "translator exceeded 180s" } }
+        if !(out_k.status is .Code { code: 0u8 }) {
+            fail format_cmd_failure(unit_progs[k], unit_arg_lists[k], out_k)
+        }
+    }
+    elapsed_ns
+}
+
 priv fn compile_recipe_units(
     ws: Workspace,
     recipe: Recipe,
@@ -1062,8 +1248,12 @@ priv fn compile_recipe_units(
     if !world_svcs.is_empty() {
         rt_env.push("C2BLOOD_NEEDS=${std.text.join(world_svcs, ",")}")
     }
+    let active_roots = Set.new<str>()
+    let unit_env = rt_env.clone()
     if recipe.prune_unexported {
-        rt_env.push("C2BLOOD_ROOTS=${std.text.join(recipe.exports, ",")}")
+        for sym in recipe.exports { active_roots.insert(sym.clone()) }
+        for sym in scan_rt_own_roots(rt)? { active_roots.insert(sym.clone()) }
+        unit_env = make_unit_env(rt_env, .Some(sorted_roots_csv(active_roots)))
     }
     let eff_cache: CacheMode = if recipe.prune_unexported || recipe.step_budget { .Disabled } else { cache_mode }
     stage_includes(ws, path_join(src, "__c2include"))?
@@ -1122,52 +1312,20 @@ priv fn compile_recipe_units(
         }
     }
 
-    // Schedule largest missed C files first, then check results in manifest order.
-    let order = misses.clone()
-    if order.len() > 1u64 {
-        let sizes: Vec<u64> = []
-        for idx in order {
-            let sz = try { std.sys.Fs.lstat(path_join(src, recipe.units[idx].path))?.len } catch { std.sys.IoError { .. } => 0u64 }
-            sizes.push(sz)
-        }
-        let rank: Vec<u64> = []
-        for k in 0u64..order.len() { rank.push(k) }
-        rank.sort_by { a, b =>
-            if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
-        }
-        let sorted_order: Vec<u64> = []
-        for k in rank { sorted_order.push(order[k]) }
-        order = sorted_order
-    }
-
+    // Phase A: C frontend AST dumps (once per missed unit; kept until any prune fixpoint finishes).
     if misses.len() == 1u64 {
-        let idx = misses[0]
-        let u = recipe.units[idx]
+        let u = recipe.units[misses[0]]
         let tree = path_join(objects, "${u.name}.json")
         let depfile = path_join(objects, "${u.name}.d")
         let fe_unit = FrontendUnit {
             name: u.name.clone(),
             path: u.path.clone(),
             flags: u.flags.clone(),
-            ast_out: tree.clone(),
-            depfile: if eff_cache != .Disabled { .Some(depfile.clone()) } else { .None }
+            ast_out: tree,
+            depfile: if eff_cache != .Disabled { .Some(depfile) } else { .None }
         }
         clang_ns = frontend_dump_unit(ws, src, overlay, fe_unit)?
-        let t1 = std.perf.now_ns()
-        let obj_prefix = path_join(objects, u.name)
-        let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree.clone(), u.name.clone(), u.path.clone(), obj_prefix.clone()]
-        if u.isolate { unit_argv.push("alone") }
-        if recipe.single_threaded_atomics { unit_argv.push("--single-threaded-atomics") }
-        if recipe.step_budget { unit_argv.push("--step-budget") }
-        let _ = run_cmd(ws, unit_argv, src, rt_env, 180u64, .None)?
-        unit_ns = std.perf.now_ns() - t1
-        std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
-        if eff_cache != .Disabled {
-            let _ = unit_cache_store(ws, unit_keys[idx], depfile, src, src_hash_map, obj_prefix)
-            std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
-        }
     } else if misses.len() > 1u64 {
-        // Phase A: parallel C frontend AST dumps (up to 4 workers, largest first).
         let fe_units: Vec<FrontendUnit> = []
         for idx in misses {
             let u = recipe.units[idx]
@@ -1184,46 +1342,67 @@ priv fn compile_recipe_units(
         let width = if misses.len() < 4u64 { misses.len() } else { 4u64 }
         let dump_times = frontend_dump_batch(ws, src, overlay, fe_units, width)?
         for dt in dump_times { clang_ns += dt }
+    }
 
-        // Map back to manifest order for deterministic diagnostics.
-        let pos_of = Map.new<u64, u64>()
-        for k in 0u64..order.len() { pos_of.insert(order[k], k) }
+    // Phase B: Blood unit lowering (plus bounded cross-unit reachability fixpoint when pruning).
+    unit_ns += run_unit_batch(ws, recipe, src, objects, unit_env, misses)?
 
-        // Phase B: parallel Blood unit lowering (up to 4 workers, largest first).
-        let unit_cmds: Vec<std.sys.Command> = []
-        let unit_progs: Vec<str> = []
-        let unit_arg_lists: Vec<Vec<str>> = []
-        for idx in order {
-            let u = recipe.units[idx]
-            let tree = path_join(objects, "${u.name}.json")
-            let argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), path_join(objects, u.name)]
-            if u.isolate { argv.push("alone") }
-            if recipe.single_threaded_atomics { argv.push("--single-threaded-atomics") }
-            if recipe.step_budget { argv.push("--step-budget") }
-            let cmd = build_command(ws, argv, src, rt_env, 180u64, .None)?
-            unit_progs.push(cmd.program.clone())
-            unit_arg_lists.push(cmd.args.clone())
-            unit_cmds.push(move cmd)
-        }
-        let unit_outs = std.sys.run_batch(unit_cmds, width) catch {
-            e => { fail io_err(e, "failed to launch translator worker") }
-        }
-        for idx in misses {
-            let k = pos_of.lookup(idx) ?? 0u64
-            let out_k = unit_outs[k]
-            unit_ns += out_k.elapsed_ms * 1_000_000u64
-            if out_k.timed_out { fail CliError { msg: "translator exceeded 180s" } }
-            if !(out_k.status is .Code { code: 0u8 }) {
-                fail format_cmd_failure(unit_progs[k], unit_arg_lists[k], out_k)
+    if recipe.prune_unexported && recipe.units.len() > 1u64 {
+        let natives = read_natives(rt) catch { e => { fail io_err(e, "cannot read staged runtime natives") } }
+        let native_vars = read_native_vars(rt) catch { e => { fail io_err(e, "cannot read staged runtime globals") } }
+        let max_iters = recipe.units.len() + 4u64
+        for _iter in 0u64..max_iters {
+            let unit_avails: Vec<Set<str>> = []
+            let all_def_fns = Set.new<str>()
+            let all_def_vars = Set.new<str>()
+            let all_need_fns = Set.new<str>()
+            let all_need_vars = Set.new<str>()
+            for u in recipe.units {
+                let link_text = std.sys.Fs.read_text(path_join(objects, "${u.name}.link")) catch {
+                    std.sys.IoError { .. } => { fail CliError { msg: "missing link file for ${u.name}" } }
+                    std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in link file for ${u.name}" } }
+                }
+                let deps = parse_link_deps(link_text)
+                for s in deps.def_fns.items_view() { all_def_fns.insert(s.clone()) }
+                for s in deps.def_vars.items_view() { all_def_vars.insert(s.clone()) }
+                for s in deps.need_fns.items_view() { all_need_fns.insert(s.clone()) }
+                for s in deps.need_vars.items_view() { all_need_vars.insert(s.clone()) }
+                unit_avails.push(move deps.avails)
             }
-            let u = recipe.units[idx]
-            let tree = path_join(objects, "${u.name}.json")
-            std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
-            if eff_cache != .Disabled {
-                let depfile = path_join(objects, "${u.name}.d")
-                let _ = unit_cache_store(ws, unit_keys[idx], depfile, src, src_hash_map, path_join(objects, u.name))
-                std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
+            let newly_needed = Set.new<str>()
+            for sym in all_need_fns.items_view() {
+                if !all_def_fns.contains(sym) && !natives.contains(sym) && !active_roots.contains(sym) {
+                    newly_needed.insert(sym.clone())
+                }
             }
+            for sym in all_need_vars.items_view() {
+                if !all_def_vars.contains(sym) && !native_vars.contains(sym) && !active_roots.contains(sym) {
+                    newly_needed.insert(sym.clone())
+                }
+            }
+            if newly_needed.is_empty() { break }
+            for sym in newly_needed.items_view() { active_roots.insert(sym.clone()) }
+            let to_recompile: Vec<u64> = []
+            for i in 0u64..recipe.units.len() {
+                let affected = for sym in newly_needed.items_view() {
+                    if unit_avails[i].contains(sym) { break true }
+                } else { false }
+                if affected { to_recompile.push(i) }
+            }
+            if to_recompile.is_empty() { break }
+            unit_env = make_unit_env(rt_env, .Some(sorted_roots_csv(active_roots)))
+            unit_ns += run_unit_batch(ws, recipe, src, objects, unit_env, to_recompile)?
+        }
+    }
+
+    for idx in misses {
+        let u = recipe.units[idx]
+        let tree = path_join(objects, "${u.name}.json")
+        std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
+        if eff_cache != .Disabled {
+            let depfile = path_join(objects, "${u.name}.d")
+            let _ = unit_cache_store(ws, unit_keys[idx], depfile, src, src_hash_map, path_join(objects, u.name))
+            std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
         }
     }
     let units_wall_ns = std.perf.now_ns() - units_start

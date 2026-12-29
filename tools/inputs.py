@@ -9,7 +9,7 @@ import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
-from common import INPUTS, ROOT, Problem, checked, checked_in, run, sha
+from common import INPUTS, ROOT, Problem, checked, checked_in, checked_state, run, sha
 
 LOCK = ROOT / "sources.lock.json"
 SYSTEM_LINKS = {"/tmp", "/var", "/etc"} if sys.platform == "darwin" else set()
@@ -25,7 +25,8 @@ MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "marshal", "ops", 
            "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"],
            "st_pthread": ["st_pthread"],
            "os_clock": ["os_clock"], "os_random": ["os_random"], "os_env": ["os_env"],
-           "os_fs": ["os_fd", "os_fs"], "os_stdio": ["os_fd", "os_fs", "os_stdio"]}
+           "os_fs": ["os_fd", "os_fs"], "os_net": ["os_fd", "os_net"],
+           "os_stdio": ["os_fd", "os_fs", "os_stdio"]}
 
 
 def require(ok, message):
@@ -47,7 +48,15 @@ def obj(path):
 
 
 def pins(lock_file=None):
-    target = lock_file or checked(ROOT, LOCK.name)
+    if lock_file is not None:
+        target = lock_file
+    elif (ROOT / LOCK.name).exists():
+        target = checked(ROOT, LOCK.name)
+    else:
+        cwd_lock = external_path("sources.lock.json")
+        require(cwd_lock.is_file() and not cwd_lock.is_symlink(),
+                "missing sources.lock.json (place sources.lock.json beside the recipe or in the current directory)")
+        target = cwd_lock
     result = obj(target)
     require(isinstance(result, dict) and result, f"{target.name} must be a nonempty object")
     return result
@@ -142,7 +151,7 @@ class Source:
             parsed = urlsplit(url)
             require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
                     and parsed.password is None, "require HTTPS URL without credentials")
-            self.archive = checked(INPUTS, self.source + ".tar.gz")
+            self.archive = checked_state(INPUTS, self.source + ".tar.gz")
 
     def verify(self):
         if not self.lock:
@@ -166,7 +175,10 @@ class Source:
 
 
 class Recipe(Source):
-    def __init__(self, key, source=None, *, recipes=ROOT / "recipes", path=None):
+    def __init__(self, key, source=None, manifest_path=None, *, recipes=ROOT / "recipes", path=None):
+        if manifest_path is not None:
+            require(path is None, "cannot specify both manifest_path and path")
+            path = external_path(str(manifest_path))
         self.external = path is not None
         if path is not None:
             target = Path(path)
@@ -189,7 +201,7 @@ class Recipe(Source):
             label = key
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support layouts single_threaded_atomics compact_memory "
+               "patches notices extra support layouts oracle single_threaded_atomics compact_memory "
                "prune_unexported step_budget debug_safety", label)
         require(type(m.get("single_threaded_atomics", False)) is bool,
                 "single_threaded_atomics must be boolean")
@@ -206,6 +218,16 @@ class Recipe(Source):
         self.prune_unexported = m.get("prune_unexported", False)
         self.step_budget = m.get("step_budget", False)
         self.debug_safety = m.get("debug_safety", False)
+        self.oracle = None
+        if "oracle" in m:
+            raw_oracle = m["oracle"]
+            require(isinstance(raw_oracle, str), "oracle must be a relative .py path")
+            rel_oracle = relative(raw_oracle)
+            require(Path(rel_oracle).suffix == ".py", f"oracle must be a .py file: {rel_oracle}")
+            oracle_path = checked_in(self.path, rel_oracle)
+            require(oracle_path.is_file() and not oracle_path.is_symlink(),
+                    f"missing oracle script {rel_oracle}")
+            self.oracle = rel_oracle
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:

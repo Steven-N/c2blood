@@ -1,0 +1,146 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+/// Generic compiler regression tests for cross-unit pruning (B1), balanced logical chains (B2),
+/// `__builtin_constant_p` (B3), and 4 KiB static image chunking (B5).
+namespace port
+
+test "parse_link_deps extracts avail, defined, want, take, reloc, and extern start symbols" {
+    let text = "unit u1\nsize 16 8 1\navail helper\navail g_tbl\nfn entry c.entry()\nvar g_pub ro 0 g_pub\n"
+    text.push("want fn ext_fn\nwant var ext_var\ntake fn cb_fn\n")
+    text.push("reloc ro 0 3 0 reloc_var\nreloc rw 4 4 0 reloc_cb\nreloc ro 8 1 0 \n")
+    text.push("start 0\nstart ext_ctor\n")
+    let d = parse_link_deps(text)
+    assert d.avails.contains("helper") && d.avails.contains("g_tbl") && d.avails.len() == 2u64
+    assert d.def_fns.contains("entry") && d.def_fns.len() == 1u64
+    assert d.def_vars.contains("g_pub") && d.def_vars.len() == 1u64
+    assert d.need_fns.contains("ext_fn")
+    assert d.need_fns.contains("cb_fn")
+    assert d.need_fns.contains("reloc_cb")
+    assert d.need_fns.contains("ext_ctor")
+    assert !d.need_fns.contains("0")
+    assert d.need_vars.contains("ext_var") && d.need_vars.contains("reloc_var")
+}
+
+test "run_unit_with_roots emits avail inventory and always seeds non-static constructors" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    // Non-static constructor not listed in roots
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"init_unit\",\"type\":{\"qualType\":\"void (void)\"},\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"ConstructorAttr\"},")
+    json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[]}")
+    json.push("]},")
+    // Exported helper not listed in roots (should appear in `avail`, NOT emitted)
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"helper_b\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x22\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"}]}]}")
+    json.push("]},")
+    // Exported global not listed in roots (should appear in `avail`, NOT emitted)
+    json.push("{\"id\":\"0x30\",\"kind\":\"VarDecl\",\"name\":\"shared_val\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x31\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"9\"}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", parse_roots("unrelated_root"))
+    assert done.troubles.is_empty()
+    // Constructor is emitted and recorded in `start`, even though it is not in `roots`.
+    assert done.code.contains("pub fn rt.Cx.init_unit")
+    assert done.link.contains("start init_unit\n")
+    // Unrequested symbols are pruned from codegen, yet advertised in `avail` for cross-unit fixpoint.
+    assert !done.code.contains("helper_b")
+    assert done.link.contains("avail helper_b\n")
+    assert done.link.contains("avail shared_val\n")
+}
+
+test "deep logical || and && chains emit balanced parenthesized binary trees" {
+    // Build a 40-term left-associative `||` chain: (x == 0 || x == 1 || ... || x == 39)
+    let expr = "{\"id\":\"0x100\",\"kind\":\"BinaryOperator\",\"opcode\":\"==\",\"type\":{\"qualType\":\"int\"},\"inner\":["
+    expr.push("{\"id\":\"0x101\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x102\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]},")
+    expr.push("{\"id\":\"0x103\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}")
+    expr.push("]}")
+    for i in 1u64..40u64 {
+        let base = 0x200u64 + i * 16u64
+        let rhs = "{\"id\":\"0x${base + 1u64}\",\"kind\":\"BinaryOperator\",\"opcode\":\"==\",\"type\":{\"qualType\":\"int\"},\"inner\":["
+        rhs.push("{\"id\":\"0x${base + 2u64}\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x${base + 3u64}\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]},")
+        rhs.push("{\"id\":\"0x${base + 4u64}\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"$i\"}")
+        rhs.push("]}")
+        expr = "{\"id\":\"0x$base\",\"kind\":\"BinaryOperator\",\"opcode\":\"||\",\"type\":{\"qualType\":\"int\"},\"inner\":[$expr,$rhs]}"
+    }
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"is_match\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"ReturnStmt\",\"inner\":[$expr]}]}")
+    json.push("]}]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    // Balanced binary tree wraps internal `||` halves in parens, capping paren nesting to O(log2 N).
+    let max_depth = 0u64
+    let cur_depth = 0u64
+    for b in std.bytes.of_str(done.code) {
+        if b == '(' {
+            cur_depth += 1u64
+            if cur_depth > max_depth { max_depth = cur_depth }
+        } else if b == ')' && cur_depth > 0u64 {
+            cur_depth -= 1u64
+        }
+    }
+    assert done.code.contains("x == 0") && done.code.contains("x == 39")
+    // 40 terms -> ceil(log2(40)) = 6, plus outer `rt.int(...)` => max paren depth <= 8 (vs flat 40).
+    assert max_depth >= 4u64 && max_depth <= 8u64
+}
+
+test "__builtin_constant_p folds integer constants and suppresses side effects" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"boom\",\"type\":{\"qualType\":\"int (void)\"}},")
+    json.push("{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_constant_p\",\"type\":{\"qualType\":\"int ()\"}},")
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"check_const\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    // return __builtin_constant_p(42) + __builtin_constant_p(x) * 2 + __builtin_constant_p(boom()) * 4;
+    let c42 = "{\"id\":\"0x30\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":["
+    c42.push("{\"id\":\"0x31\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"BuiltinFnToFnPtr\",\"type\":{\"qualType\":\"int (*)()\"},\"inner\":[{\"id\":\"0x32\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int ()\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_constant_p\",\"type\":{\"qualType\":\"int ()\"}}}]},")
+    c42.push("{\"id\":\"0x33\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"42\"}")
+    c42.push("]}" )
+    let cx = "{\"id\":\"0x40\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":["
+    cx.push("{\"id\":\"0x41\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"BuiltinFnToFnPtr\",\"type\":{\"qualType\":\"int (*)()\"},\"inner\":[{\"id\":\"0x42\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int ()\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_constant_p\",\"type\":{\"qualType\":\"int ()\"}}}]},")
+    cx.push("{\"id\":\"0x43\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x44\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}")
+    cx.push("]}")
+    let cboom = "{\"id\":\"0x50\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":["
+    cboom.push("{\"id\":\"0x51\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"BuiltinFnToFnPtr\",\"type\":{\"qualType\":\"int (*)()\"},\"inner\":[{\"id\":\"0x52\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int ()\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_constant_p\",\"type\":{\"qualType\":\"int ()\"}}}]},")
+    cboom.push("{\"id\":\"0x53\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x54\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"int (*)(void)\"},\"inner\":[{\"id\":\"0x55\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (void)\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"boom\",\"type\":{\"qualType\":\"int (void)\"}}}]}]}")
+    cboom.push("]}")
+    let sum1 = "{\"id\":\"0x60\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"int\"},\"inner\":[$c42,$cx]}"
+    let sum2 = "{\"id\":\"0x61\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"int\"},\"inner\":[$sum1,$cboom]}"
+    json.push("{\"id\":\"0x62\",\"kind\":\"ReturnStmt\",\"inner\":[$sum2]}")
+    json.push("]}]}]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    // `boom()` must NEVER be emitted or required in `.link`!
+    assert !done.code.contains("boom")
+    assert !done.link.contains("want fn boom")
+    // 1 + 0 + 0 emitted cleanly (first literal typed as `1i32`).
+    assert done.code.contains("return 1i32 + 0 + 0")
+}
+
+test "embed_image_with_needs chunks static data at 4 KiB boundaries and trims zero spans" {
+    let img = Vec.filled<u8>(10000u64, 0xabu8)
+    let code = embed_image_with_needs(img.view_of(), "demo", false, [])
+    let calls = 0u64
+    for l in code.lines() {
+        if l.contains("data.copy_from_slice(") { calls += 1u64 }
+    }
+    // 10000 bytes / 4096 = 3 chunks (4096 + 4096 + 1808), vs 40 chunks at 256 B.
+    assert calls == 3u64
+    assert code.contains("data.copy_from_slice(0u64, b\"")
+    assert code.contains("data.copy_from_slice(4096u64, b\"")
+    assert code.contains("data.copy_from_slice(8192u64, b\"")
+
+    // Sparse image trims leading and trailing zeros within each 4 KiB chunk.
+    let sparse = Vec.filled<u8>(5000u64, 0u8)
+    sparse[100u64] = 0x5au8
+    sparse[4500u64] = 0x7fu8
+    let scode = embed_image_with_needs(sparse.view_of(), "demo", false, [])
+    assert scode.contains("data.copy_from_slice(100u64, b\"\\x5a\", 0u64, 1u64)")
+    assert scode.contains("data.copy_from_slice(4500u64, b\"\\x7f\", 0u64, 1u64)")
+}

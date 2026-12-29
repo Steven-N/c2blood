@@ -10,7 +10,7 @@ namespace sqlite_fs.mem
 // RT_LO 0xba00..0xc3ff:
 //   0xba00..0xba03  lazy init flag (registers stdin/stdout/stderr in slots 0..2)
 //   0xba10..0xc20f  64 x 32-byte fd table entries:
-//                     +0  kind: u32    (0=unused, 1=file, 2=stdin, 3=stdout, 4=stderr)
+//                     +0  kind: u32    (0=unused, 1=file, 2=stdin, 3=stdout, 4=stderr, 5=socket)
 //                     +4  raw_fd: i32  (host descriptor via std.os.into_raw / from_raw)
 //                     +8  offset: u64  (logical byte offset for sequential read/write/lseek)
 //                     +16 flags: u32   (guest open flags + OS_FD_HOST_APPEND)
@@ -24,6 +24,7 @@ pub const OS_FD_FILE: u32 = 1u32
 pub const OS_FD_STDIN: u32 = 2u32
 pub const OS_FD_STDOUT: u32 = 3u32
 pub const OS_FD_STDERR: u32 = 4u32
+pub const OS_FD_SOCKET: u32 = 5u32
 
 // Open flags matching include/fcntl.h (macOS values).
 pub const OS_O_RDONLY: u32 = 0x0000u32
@@ -37,6 +38,13 @@ pub const OS_O_CREAT: u32 = 0x0200u32
 pub const OS_O_TRUNC: u32 = 0x0400u32
 pub const OS_O_EXCL: u32 = 0x0800u32
 pub const OS_O_CLOEXEC: u32 = 0x1000000u32
+
+// fcntl commands matching include/fcntl.h (macOS values).
+priv const OS_F_GETFD: i32 = 1i32
+priv const OS_F_SETFD: i32 = 2i32
+priv const OS_F_GETFL: i32 = 3i32
+priv const OS_F_SETFL: i32 = 4i32
+priv const OS_FD_CLOEXEC: i32 = 1i32
 
 /// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
 pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
@@ -99,6 +107,13 @@ pub fn os_fd_raw(mut c: Cx, fd: i32) -> i32 {
     c.i32(slot + FD_OFF_RAW)
 }
 
+pub fn os_fd_set_raw(mut c: Cx, fd: i32, raw_fd: i32) {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return }
+    c.set_i32(slot + FD_OFF_RAW, raw_fd)
+}
+
 pub fn os_fd_offset(mut c: Cx, fd: i32) -> u64 {
     os_fd_ensure(mut c)
     let slot = os_fd_slot_addr(fd)
@@ -120,6 +135,13 @@ pub fn os_fd_flags(mut c: Cx, fd: i32) -> u32 {
     c.u32(slot + FD_OFF_FLAGS)
 }
 
+pub fn os_fd_set_flags(mut c: Cx, fd: i32, flags: u32) {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return }
+    c.set_u32(slot + FD_OFF_FLAGS, flags)
+}
+
 pub fn os_fd_clear(mut c: Cx, fd: i32) {
     os_fd_ensure(mut c)
     let slot = os_fd_slot_addr(fd)
@@ -128,8 +150,127 @@ pub fn os_fd_clear(mut c: Cx, fd: i32) {
 }
 
 /// Borrows a host `std.os.Fd` from a raw descriptor stored in the guest fd table.
-/// Caller MUST return it via `os_fd_release` (or close it via `std.sys.Fs.close`).
+/// Caller MUST return it via `os_fd_release` (or close it via `std.sys.Fs.close` / `std.sys.Net.close_quiet`).
 @inline pub fn os_fd_borrow(raw: i32) -> std.os.Fd { std.os.from_raw(raw) }
 
 /// Releases a borrowed `std.os.Fd` back to its raw descriptor without closing it.
 @inline pub fn os_fd_release(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+// ============================================================================
+// Unified POSIX descriptor dispatch (`os_fs` <-> `os_net` seam)
+// ============================================================================
+
+pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind == OS_FD_SOCKET {
+        return os_sock_close(mut c, fd)
+    }
+    if kind == OS_FD_FILE {
+        return os_fs_close_fd(mut c, fd)
+    }
+    os_fd_clear(mut c, fd)
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps, SockCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind == OS_FD_SOCKET {
+        return os_sock_read(mut c, fd, buf, count)
+    }
+    os_fs_read_fd(mut c, fd, buf, count)
+}
+
+@overflow(wrap) pub fn Cx.write(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps, SockCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE || kind == OS_FD_STDIN {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind == OS_FD_SOCKET {
+        return os_sock_write(mut c, fd, buf, count)
+    }
+    os_fs_write_fd(mut c, fd, buf, count)
+}
+
+@overflow(wrap) pub fn Cx.fstat(mut c: Cx, fd: i32, out: u32) -> i32 needs { FsCaps, SockCaps } {
+    if out < RT_LO || !fits(c, out, 96u32) {
+        c.set_errno(EFAULT)
+        return -1i32
+    }
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind == OS_FD_SOCKET {
+        return os_sock_fstat(mut c, fd, out)
+    }
+    os_fs_fstat_fd(mut c, fd, out)
+}
+
+@overflow(wrap) pub fn Cx.fcntl(mut c: Cx, fd: i32, cmd: i32, va: u32) -> i32 needs { FsCaps, SockCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    let flags = os_fd_flags(mut c, fd)
+    if cmd == OS_F_GETFD {
+        return if (flags & OS_O_CLOEXEC) != 0u32 { OS_FD_CLOEXEC } else { 0i32 }
+    }
+    if cmd == OS_F_SETFD {
+        let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
+        let on = (arg & OS_FD_CLOEXEC) != 0i32
+        let next = if on { flags | OS_O_CLOEXEC } else { flags & ~OS_O_CLOEXEC }
+        os_fd_set_flags(mut c, fd, next)
+        if kind == OS_FD_SOCKET { os_sock_set_cloexec(mut c, fd, on) }
+        return 0i32
+    }
+    if cmd == OS_F_GETFL {
+        if kind == OS_FD_SOCKET {
+            return (OS_O_RDWR | (flags & OS_O_NONBLOCK)).to_i32()
+        }
+        return (flags & (OS_O_ACCMODE | OS_O_NONBLOCK | OS_O_APPEND)).to_i32()
+    }
+    if cmd == OS_F_SETFL {
+        let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
+        let uarg = arg.to_u32()
+        let nb = (uarg & OS_O_NONBLOCK) != 0u32
+        if kind == OS_FD_SOCKET {
+            return os_sock_set_nonblocking(mut c, fd, nb)
+        }
+        let keep = flags & ~(OS_O_NONBLOCK | OS_O_APPEND)
+        let set_bits = uarg & (OS_O_NONBLOCK | OS_O_APPEND)
+        os_fd_set_flags(mut c, fd, keep | set_bits)
+        return 0i32
+    }
+    c.set_errno(EINVAL)
+    -1i32
+}
+
+pub fn Cx.dup(mut c: Cx, fd: i32) -> i32 {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind == OS_FD_STDIN || kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
+        let flags = os_fd_flags(mut c, fd) & ~OS_O_CLOEXEC
+        let nfd = os_fd_alloc(mut c, kind, os_fd_raw(mut c, fd), flags)
+        if nfd < 0i32 {
+            c.set_errno(EMFILE)
+            return -1i32
+        }
+        return nfd
+    }
+    c.set_errno(ENOSYS)
+    -1i32
+}

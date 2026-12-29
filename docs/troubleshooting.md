@@ -4,7 +4,7 @@ Start with `./c2blood --help` and `./c2blood analyze answer`. All paths below ar
 
 | Diagnostic or symptom | What to check |
 | --- | --- |
-| `missing tool or input` | Inspect the executable named in the error. Use Blood 0.0.24 and Apple Clang 17. Set `C2BLOOD_BLOOD` or `C2BLOOD_CLANG` to the full executable path when discovery picks the wrong one. |
+| `missing tool or input` | Inspect the executable named in the error. Use Blood 0.0.26 and Apple Clang 17. Set `C2BLOOD_BLOOD` or `C2BLOOD_CLANG` to the full executable path when discovery picks the wrong one. |
 | `input missing` | Stage the archive at `.local/inputs/KEY.tar.gz` using the exact key from [the lock](../sources.lock.json). `./c2blood fetch --all` downloads missing archives when online. |
 | `SHA-256 mismatch` | Keep the suspect file for inspection outside the inputs directory. Obtain the exact original release again, verify its origin and run fetch. An existing bad file is never silently replaced. |
 | `unknown recipe`, `duplicate key` or `unknown keys` | Check the spelling of the recipe directory and its JSON fields. Repeated keys are errors even if the values agree. |

@@ -404,3 +404,22 @@ test "reachability-scoped validation skips dead static inline helpers and honors
     assert d3.code.contains("pub fn rt.Cx.answer")
     assert !d3.code.contains("other_asm")
 }
+
+test "Linker.read_own registers both rt.Cx.cb_* and Cx.cb_* callbacks with accurate signatures" {
+    let host_src = "// pub fn Cx.cb_ignored(c: Cx)\n"
+    host_src.push("pub fn rt.Cx.cb_log(mut c: rt.Cx, tag: u32, msg: u32) {\n}\n")
+    host_src.push("pub fn Cx.cb_short(c: Cx, a: i32, b: i32) -> i32 {\n}\n")
+    host_src.push("@inline pub fn Cx.cb_tight(c:Cx, x:f32, y:bool) -> f64{\n}\n")
+    host_src.push("pub fn Cx.cb_multi\n(mut c: Cx, p: u32) -> i64 needs { rt.World } fails { rt.Thrown } {\n}\n")
+    let k = Linker.new()
+    k.read_own(host_src)
+    assert !k.take_seen.contains("cb_ignored")
+    assert k.take_seen.contains("cb_log")
+    assert k.take_seen.contains("cb_short")
+    assert k.take_seen.contains("cb_tight")
+    assert k.take_seen.contains("cb_multi")
+    assert k.signatures.lookup("cb_log") == .Some("(),u32,u32")
+    assert k.signatures.lookup("cb_short") == .Some("i32,i32,i32")
+    assert k.signatures.lookup("cb_tight") == .Some("f64,f32,bool")
+    assert k.signatures.lookup("cb_multi") == .Some("i64,u32")
+}

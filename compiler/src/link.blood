@@ -705,17 +705,28 @@ pub fn compute_non_throwing(
 }
 
 /// What a file written by hand needs of the linker: a number for each of its own functions that C calls through a
-/// pointer (`pub fn rt.Cx.cb_NAME`), and the numbers and variables it names as `c2gen.f.NAME` and `c2gen.g.NAME`.
+/// pointer (`pub fn Cx.cb_NAME` or `pub fn rt.Cx.cb_NAME`), and the numbers and variables it names as `c2gen.f.NAME` and `c2gen.g.NAME`.
 fn Linker.read_own(mut k: Linker, text: str) {
-    for l in text.lines() {
-        if l.starts_with("pub fn rt.Cx.cb_") {
-            let open = l.find("(") catch { NotFound => { continue } }
-            let name = l[13u64..open].clone()
-            k.signatures.insert(name.clone(), signature_in(l))
-            k.take(name)
-        }
+    for l in text.replace("\n(", "(").lines() {
+        let trimmed = l.trim()
         // What a comment says is no use of a function.
-        if l.trim().starts_with("//") { continue }
+        if trimmed.starts_with("//") { continue }
+        if trimmed.contains("pub fn ") {
+            let at = trimmed.find("fn Cx.cb_") catch {
+                NotFound => { trimmed.find("fn rt.Cx.cb_") catch { NotFound => trimmed.len() } }
+            }
+            if at < trimmed.len() {
+                let dot = trimmed.find_from("Cx.", at) catch { NotFound => trimmed.len() }
+                let open = trimmed.find_from("(", dot) catch { NotFound => trimmed.len() }
+                if dot < open && open < trimmed.len() {
+                    let name = trimmed[dot + 3u64..open].trim()
+                    if name.starts_with("cb_") && !name.contains(" ") {
+                        k.signatures.insert(name.clone(), signature_in(trimmed))
+                        k.take(name)
+                    }
+                }
+            }
+        }
         for w in words_after(l, "c2gen.f.") { k.take(w) }
         for w in words_after(l, "c2gen.g.") { k.want_var.insert(w.clone()) }
         for w in failing_method_calls_in(l) {
@@ -768,19 +779,32 @@ pub fn failing_method_calls_in(l: str) -> Vec<str> {
     out
 }
 
-/// `pub fn rt.Cx.cb_x(mut c: rt.Cx, a: u32, b: bool) -> i32 needs ...` gives `i32,u32,bool`.
+/// `pub fn Cx.cb_x(mut c: Cx, a: u32, b: bool) -> i32 needs ...` gives `i32,u32,bool`.
 fn signature_in(l: str) -> str {
     let open = l.find("(") catch { NotFound => { return "()" } }
     let close = l.find_from(")", open) catch { NotFound => { return "()" } }
     let o = "()"
-    if l[close..l.len()].starts_with(") -> ") {
-        let rest = l[close + 5u64..l.len()].clone()
-        let end = rest.find(" ") catch { NotFound => { rest.len() } }
-        o = rest[0u64..end].clone()
+    let after = l[close + 1u64..l.len()].trim()
+    if after.starts_with("->") {
+        let rest = after[2u64..after.len()].trim()
+        let end = 0u64
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b == ' ' || b == '\t' || b == '{' || b == '\r' || b == '\n' { break }
+            end += 1u64
+        }
+        if end > 0u64 { o = rest[0u64..end].clone() }
     }
     let i: u64 = 0u64
     for p in l[open + 1u64..close].clone().split(",") {
-        if i > 0u64 { let at = p.find(": ") catch { NotFound => { continue } }; o.push(","); o.push(p[at + 2u64..p.len()].trim()) }
+        if i > 0u64 {
+            let at = p.find(":") catch { NotFound => { i += 1u64; continue } }
+            let pty = p[at + 1u64..p.len()].trim()
+            if !pty.is_empty() {
+                o.push(",")
+                o.push(pty)
+            }
+        }
         i += 1u64
     }
     o

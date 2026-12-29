@@ -1,0 +1,263 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, verify, and package release assets without publishing a GitHub Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            target: macos-arm64
+            blood_asset: blood-0.0.26-macos-arm64.tar.gz
+            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - name: Linux x86_64
+            os: ubuntu-latest
+            target: linux-x86_64
+            blood_asset: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_asset: blood-0.0.26-linux-arm64.tar.gz
+            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang time
+
+      - name: Install pinned Blood 0.0.26
+        env:
+          BLOOD_ASSET: ${{ matrix.blood_asset }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/blood"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/$BLOOD_ASSET"
+          curl --disable --fail --silent --show-error --location \
+            --proto =https --proto-redir =https --retry 3 \
+            -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.26/$BLOOD_ASSET"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "$BLOOD_SHA256  $archive" | sha256sum -c -
+          else
+            echo "$BLOOD_SHA256  $archive" | shasum -a 256 -c -
+          fi
+          tar -xzf "$archive" -C "$dest"
+          blood_bin="$(find "$dest" -maxdepth 2 -name blood -type f | head -n 1)"
+          test -x "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          echo "C2BLOOD_BLOOD=$blood_bin" >> "$GITHUB_ENV"
+          "$blood_bin" --version
+          clang --version
+          python3 --version
+
+      - name: Determine and validate release version
+        run: |
+          set -euo pipefail
+          python3 -B tools/release.py --self-test
+          code_ver="$(python3 -B -c "import sys; sys.path.insert(0, 'tools'); import build; print(build.VERSION)")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [ "$tag_ver" != "$code_ver" ]; then
+              echo "Tag version ($tag_ver) does not match compiler version ($code_ver)" >&2
+              exit 1
+            fi
+            rel_ver="$tag_ver"
+          else
+            rel_ver="$code_ver"
+          fi
+          echo "RELEASE_VERSION=$rel_ver" >> "$GITHUB_ENV"
+          echo "Building c2blood release version: $rel_ver (${{ matrix.target }})"
+
+      - name: Build standalone c2blood binary (--opt 3)
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage-bin"
+          mkdir -p "$stage"
+          ./c2blood install --dir "$stage"
+          bin="$stage/c2blood"
+          test -x "$bin"
+          got_ver="$("$bin" --version)"
+          if [ "$got_ver" != "$RELEASE_VERSION" ]; then
+            echo "Binary --version ($got_ver) != expected ($RELEASE_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Smoke-test standalone binary outside checkout
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/stage-bin/c2blood"
+          ext="$RUNNER_TEMP/smoke workspace"
+          state="$RUNNER_TEMP/smoke-state"
+          mkdir -p "$ext"
+          (
+            cd "$ext"
+            export C2BLOOD_STATE="$state"
+            "$bin" doctor --json > "$RUNNER_TEMP/doctor.json"
+            python3 -B - "$RUNNER_TEMP/doctor.json" "$RELEASE_VERSION" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["ok"] is True, doc
+          assert doc["mode"] == "standalone", doc
+          assert doc["version"] == sys.argv[2], doc
+          assert doc["assets"]["status"] == "embedded", doc
+          PY
+            "$bin" init greet
+            "$bin" analyze ./ports/greet
+            "$bin" build ./ports/greet --dest ./packages/greet
+            "$bin" verify ./ports/greet --dest ./packages/greet
+            "$bin" test ./ports/greet --dest ./packages/greet
+          )
+
+      - name: Package tarball and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg_name="c2blood-${RELEASE_VERSION}-${TARGET}"
+          out_dir="$RUNNER_TEMP/release-out"
+          bundle_root="$RUNNER_TEMP/bundle"
+          mkdir -p "$out_dir" "$bundle_root/$pkg_name"
+          cp "$RUNNER_TEMP/stage-bin/c2blood" "$bundle_root/$pkg_name/c2blood"
+          chmod 755 "$bundle_root/$pkg_name/c2blood"
+          cp README.md LICENSE "$bundle_root/$pkg_name/"
+          archive="${pkg_name}.tar.gz"
+          tar -czf "$out_dir/$archive" -C "$bundle_root" "$pkg_name"
+          (
+            cd "$out_dir"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive" > "${archive}.sha256"
+            else
+              shasum -a 256 "$archive" > "${archive}.sha256"
+            fi
+            cp "${archive}.sha256" SHA256SUMS
+          )
+          cat "$out_dir/${archive}.sha256"
+
+      - name: Verify install.sh against built tarball
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          inst_dir="$RUNNER_TEMP/installed-via-script"
+          C2BLOOD_STATE="$RUNNER_TEMP/install-smoke-state" \
+            C2BLOOD_INSTALL="$inst_dir" \
+            ./install.sh --from-dir "$RUNNER_TEMP/release-out"
+          test -x "$inst_dir/c2blood"
+          got="$("$inst_dir/c2blood" --version)"
+          if [ "$got" != "$RELEASE_VERSION" ]; then
+            echo "install.sh binary --version ($got) != expected ($RELEASE_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: c2blood-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/release-out/c2blood-*.tar.gz
+            ${{ runner.temp }}/release-out/c2blood-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Assemble & Publish Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: c2blood-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Assemble source archive and unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          python3 -B tools/release.py
+          ver="$(python3 -B -c "import sys; sys.path.insert(0, 'tools'); import build; print(build.VERSION)")"
+          echo "RELEASE_VERSION=$ver" >> "$GITHUB_ENV"
+          src_archive="c2blood-${ver}.tar.gz"
+          assets="$RUNNER_TEMP/release-assets"
+          cp "dist/$src_archive" "$assets/$src_archive"
+          (
+            cd "$assets"
+            sha256sum "$src_archive" > "${src_archive}.sha256"
+            rm -f SHA256SUMS
+            LC_ALL=C ls -1 c2blood-*.tar.gz | xargs sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          ls -la "$assets"
+          cat "$assets/SHA256SUMS"
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: c2blood-release-bundle
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/c2blood-*.tar.gz
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected_tag="v${RELEASE_VERSION}"
+          if [ "$tag" != "$expected_tag" ]; then
+            echo "Tag ($tag) != expected ($expected_tag)" >&2
+            exit 1
+          fi
+          flags="--generate-notes --verify-tag"
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            flags="$flags --prerelease"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$RUNNER_TEMP/release-assets/"* --clobber
+          else
+            # shellcheck disable=SC2086
+            gh release create "$tag" "$RUNNER_TEMP/release-assets/"* --title "c2blood $tag" $flags
+          fi

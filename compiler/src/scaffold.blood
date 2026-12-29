@@ -132,37 +132,143 @@ pub fn parse_layout_consts(text: str) -> Vec<LayoutConst> {
     out
 }
 
-/// Splits a `.link` ABI descriptor `fn(ret,arg0,arg1,...)` into `(ret, args, variadic)`.
+priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0i64
+    let start = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '(' || b == '[' { depth += 1i64 }
+        else if b == ')' || b == ']' { depth -= 1i64 }
+        else if b == sep && depth == 0i64 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start <= s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// Splits a `.link` ABI descriptor `fn(ret;arg0,arg1,...)` (or legacy `fn(ret,arg0,...)`)
+/// into `(ret, args, variadic)`.
 pub fn parse_abi_fn_parts(abi_sig: str) -> Option<(str, Vec<str>, bool)> {
     if !abi_sig.starts_with("fn(") || !abi_sig.ends_with(")") { return .None }
     let inner = abi_sig[3u64..abi_sig.len() - 1u64]
-    let parts: Vec<str> = []
+    let semi_idx = inner.len()
     let depth = 0i64
-    let start = 0u64
     for i in 0u64..inner.len() {
         let b = inner.byte(i)
         if b == '(' || b == '[' { depth += 1i64 }
         else if b == ')' || b == ']' { depth -= 1i64 }
-        else if b == ',' && depth == 0i64 {
-            parts.push(inner[start..i].clone())
-            start = i + 1u64
+        else if b == ';' && depth == 0i64 {
+            semi_idx = i
+            break
         }
     }
-    if start <= inner.len() {
-        parts.push(inner[start..inner.len()].clone())
+    let ret = ""
+    let raw_args: Vec<str> = []
+    if semi_idx < inner.len() {
+        ret = inner[0u64..semi_idx].clone()
+        let arg_str = inner[semi_idx + 1u64..inner.len()]
+        if !arg_str.is_empty() {
+            raw_args = split_top_level(arg_str, ',')
+        }
+    } else {
+        let parts = split_top_level(inner, ',')
+        if parts.is_empty() { return .None }
+        ret = parts[0].clone()
+        for i in 1u64..parts.len() { raw_args.push(parts[i].clone()) }
     }
-    if parts.is_empty() { return .None }
-    let ret = parts[0].clone()
     let args: Vec<str> = []
     let variadic = false
-    for i in 1u64..parts.len() {
-        if parts[i] == "..." { variadic = true }
-        else { args.push(parts[i].clone()) }
+    for a in raw_args {
+        if a == "..." { variadic = true }
+        else if !a.is_empty() { args.push(a.clone()) }
     }
     .Some((ret, args, variadic))
 }
 
-priv fn extract_record_tag(abi_ty: str) -> Option<str> {
+/// Scans a structural `.link` type descriptor to map each `def(id,kind,tag,...)` ID to its record tag.
+priv fn collect_def_tags(sig: str, mut tags: Map<str, str>) {
+    let i = 0u64
+    let n = sig.len()
+    while i + 4u64 < n {
+        if sig[i..i + 4u64] == "def(" && (i == 0u64 || !std.text.is_ascii_alnum(sig.byte(i - 1u64))) {
+            let p = i + 4u64
+            let id_start = p
+            while p < n && std.text.is_ascii_digit(sig.byte(p)) { p += 1u64 }
+            if p > id_start && p + 2u64 < n && sig.byte(p) == ',' {
+                let id_s = sig[id_start..p].clone()
+                let kind_ch = sig.byte(p + 1u64)
+                if (kind_ch == 's' || kind_ch == 'u') && sig.byte(p + 2u64) == ',' {
+                    let tag_start = p + 3u64
+                    let tag_end = tag_start
+                    while tag_end < n && sig.byte(tag_end) != ',' && sig.byte(tag_end) != ')' { tag_end += 1u64 }
+                    let tag = sig[tag_start..tag_end].clone()
+                    let label = if !tag.is_empty() { tag } else if kind_ch == 'u' { "union" } else { "struct" }
+                    tags.insert(id_s, label)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Summarizes a verbose structural `.link` ABI type (collapsing inline `def(...)` trees and
+/// resolving `ref(id)` back to its record name) into a concise human-readable form.
+pub fn summarize_abi_type(abi_ty: str, tags: Map<str, str>, depth: u32) -> str {
+    if depth > 16u32 { return "..." }
+    if abi_ty.starts_with("ptr(") && abi_ty.ends_with(")") {
+        let inner = summarize_abi_type(abi_ty[4u64..abi_ty.len() - 1u64].clone(), tags, depth + 1u32)
+        return "ptr($inner)"
+    }
+    if abi_ty.starts_with("arr(") && abi_ty.ends_with(")") {
+        let inner = abi_ty[4u64..abi_ty.len() - 1u64].clone()
+        let parts = split_top_level(inner, ',')
+        if parts.len() == 2u64 {
+            let elem = summarize_abi_type(parts[1].clone(), tags, depth + 1u32)
+            return "arr(${parts[0]},$elem)"
+        }
+    }
+    if abi_ty.starts_with("fn(") && abi_ty.ends_with(")") {
+        if parse_abi_fn_parts(abi_ty) is .Some((ret, args, variadic)) {
+            let r_s = summarize_abi_type(ret, tags, depth + 1u32)
+            let a_s: Vec<str> = []
+            for a in args { a_s.push(summarize_abi_type(a, tags, depth + 1u32)) }
+            if variadic { a_s.push("...") }
+            return "fn($r_s;${std.text.join(a_s, ",")})"
+        }
+    }
+    if abi_ty.starts_with("def(") && abi_ty.ends_with(")") {
+        let inner = abi_ty[4u64..abi_ty.len() - 1u64].clone()
+        let head_end = inner.find(";") catch { NotFound => inner.len() }
+        let meta = inner[0u64..head_end].clone().split(",")
+        if meta.len() >= 3u64 {
+            let tag = meta[2].clone()
+            if !tag.is_empty() { return "record:$tag" }
+            return if meta[1] == "u" { "union" } else { "struct" }
+        }
+        return "struct"
+    }
+    if abi_ty.starts_with("opaque(") && abi_ty.ends_with(")") {
+        let tag = abi_ty[7u64..abi_ty.len() - 1u64].clone()
+        if !tag.is_empty() { return "record:$tag" }
+        return "opaque"
+    }
+    if abi_ty.starts_with("ref(") && abi_ty.ends_with(")") {
+        let id = abi_ty[4u64..abi_ty.len() - 1u64]
+        if tags.get_view(id) is .Some(label) {
+            if label == "struct" || label == "union" { return label.to_owned() }
+            return "record:${label.to_owned()}"
+        }
+        return "struct"
+    }
+    abi_ty.clone()
+}
+
+priv fn extract_ptr_record_tag(abi_ty: str) -> Option<str> {
     if abi_ty.starts_with("ptr(record:") && abi_ty.ends_with(")") {
         let tag = abi_ty[11u64..abi_ty.len() - 1u64].clone()
         if !tag.is_empty() { return .Some(tag) }
@@ -170,19 +276,38 @@ priv fn extract_record_tag(abi_ty: str) -> Option<str> {
     .None
 }
 
+priv fn extract_val_record_tag(abi_ty: str) -> Option<str> {
+    if abi_ty.starts_with("record:") {
+        let tag = abi_ty[7u64..abi_ty.len()].clone()
+        if !tag.is_empty() { return .Some(tag) }
+    }
+    .None
+}
+
+priv fn is_by_value_record(abi_ty: str) -> bool {
+    abi_ty.starts_with("record:") || abi_ty == "struct" || abi_ty == "union" || abi_ty == "opaque"
+}
+
 priv fn abi_param_todo(ns: str, pname: str, abi_ty: str, layout_names: Set<str>) -> Option<str> {
     if abi_ty == "ptr(i8)" {
         return .Some("TODO(marshal): `$pname` is `ptr(i8)` (C string/char buffer) — copy `str`/`[u8]` with NUL terminator via `marshal` helpers (or `vm.malloc` + `defer vm.free`).")
     }
-    if abi_ty == "ptr(u8)" || abi_ty == "ptr(())" {
+    if abi_ty == "ptr(u8)" || abi_ty == "ptr(void)" || abi_ty == "ptr(())" {
         return .Some("TODO(marshal): `$pname` is `$abi_ty` (byte buffer/opaque pointer) — marshal `[u8]` via `marshal` helpers and bound buffer lengths.")
     }
-    if extract_record_tag(abi_ty) is .Some(tag) {
+    if extract_ptr_record_tag(abi_ty) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
             return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate `$ns.code.layout.$size_const` bytes, populate via layout offsets / `marshal` helpers, and document ownership.")
         }
         return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate/populate guest struct (add header to `layouts` for offsets) and document pointer ownership.")
+    }
+    if extract_val_record_tag(abi_ty) is .Some(tag) {
+        let size_const = safe("size_$tag")
+        if layout_names.contains(size_const) {
+            return .Some("TODO(marshal): `$pname` is by-value `record:$tag` — pass guest pointer to `$ns.code.layout.$size_const`-byte struct.")
+        }
+        return .Some("TODO(marshal): `$pname` is by-value `record:$tag` — pass guest pointer to populated struct (add header to `layouts` for size/offsets).")
     }
     if abi_ty.starts_with("ptr(fn(") {
         return .Some("TODO(callback): `$pname` is function pointer `$abi_ty` — wire a `cb_*` callback or pass `0u32` if optional.")
@@ -197,15 +322,22 @@ priv fn abi_return_todo(ns: str, abi_ret: str, layout_names: Set<str>) -> Option
     if abi_ret == "ptr(i8)" {
         return .Some("TODO(ownership): returns `ptr(i8)` (C string) — check for `0u32` (NULL), bound against `vm.brk`, decode UTF-8 via `marshal` helpers, and free if caller-owned.")
     }
-    if abi_ret == "ptr(u8)" || abi_ret == "ptr(())" {
+    if abi_ret == "ptr(u8)" || abi_ret == "ptr(void)" || abi_ret == "ptr(())" {
         return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate range against `vm.brk`, copy owned bytes out, and free if caller-owned.")
     }
-    if extract_record_tag(abi_ret) is .Some(tag) {
+    if extract_ptr_record_tag(abi_ret) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
             return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate `p + $ns.code.layout.$size_const <= vm.brk`, read fields or wrap handle, and free/destroy cleanly.")
         }
         return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate bounds against `vm.brk`, and define lifetime/cleanup ownership.")
+    }
+    if extract_val_record_tag(abi_ret) is .Some(tag) {
+        let size_const = safe("size_$tag")
+        if layout_names.contains(size_const) {
+            return .Some("TODO(sret): returns `record:$tag` by value via first sret buffer parameter (`$ns.code.layout.$size_const` bytes).")
+        }
+        return .Some("TODO(sret): returns `record:$tag` by value via first sret buffer parameter (add header to `layouts` for struct size).")
     }
     if abi_ret.starts_with("ptr(") {
         return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate bounds against `vm.brk`, and clarify caller vs library ownership.")
@@ -278,10 +410,15 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("// - Save `vm.sp` with `defer vm.leave(sp)` so shadow-stack frames unwind on early errors.\n\n")
 
     for f in fns {
+        let def_tags = Map.new<str, str>()
+        if !f.abi_sig.is_empty() {
+            collect_def_tags(f.abi_sig, mut def_tags)
+        }
         let abi_parts = parse_abi_fn_parts(f.abi_sig)
         out.push_str("/// C symbol: `${f.c_name}`\n")
         if !f.abi_sig.is_empty() {
-            out.push_str("/// C ABI: `${f.abi_sig}`\n")
+            let short_sig = summarize_abi_type(f.abi_sig, def_tags, 0u32)
+            out.push_str("/// C ABI: `$short_sig`\n")
         }
         for d in f.docs {
             out.push_str("/// $d\n")
@@ -304,10 +441,19 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
         }
 
         let wrote_todo = false
-        if abi_parts is .Some((abi_ret, abi_args, variadic)) {
-            let arg_lim = std.num.min<u64>(safe_params.len(), abi_args.len())
+        if abi_parts is .Some((raw_ret, raw_args, variadic)) {
+            let abi_ret = summarize_abi_type(raw_ret, def_tags, 0u32)
+            let abi_args: Vec<str> = []
+            for a in raw_args { abi_args.push(summarize_abi_type(a, def_tags, 0u32)) }
+            let param_offset = if is_by_value_record(abi_ret) && safe_params.len() == abi_args.len() + 1u64 {
+                1u64
+            } else {
+                0u64
+            }
+            let avail_params = if safe_params.len() >= param_offset { safe_params.len() - param_offset } else { 0u64 }
+            let arg_lim = std.num.min<u64>(avail_params, abi_args.len())
             for i in 0u64..arg_lim {
-                if abi_param_todo(ns, safe_params[i].0, abi_args[i], layout_names) is .Some(todo) {
+                if abi_param_todo(ns, safe_params[i + param_offset].0, abi_args[i], layout_names) is .Some(todo) {
                     out.push_str("// $todo\n")
                     wrote_todo = true
                 }
@@ -480,7 +626,7 @@ test "parse_linked_unit_sigs parses parameters, return types, docs, and fails cl
     assert !sigs[1].fails
 }
 
-test "parse_abi_fn_parts splits nested pointer and callback types" {
+test "parse_abi_fn_parts splits semicolon structural and legacy comma ABI signatures" {
     let .Some((ret, args, va)) = parse_abi_fn_parts("fn(ptr(record:cJSON),ptr(i8),ptr(fn(i32,u32)),...)") else {
         assert false
         return
@@ -490,6 +636,32 @@ test "parse_abi_fn_parts splits nested pointer and callback types" {
     assert args[0] == "ptr(i8)"
     assert args[1] == "ptr(fn(i32,u32))"
     assert va
+
+    // Real `.link` structural format: `fn(ret;arg0,arg1,...)` including nested `;` inside `def(...)`
+    let .Some((r2, a2, va2)) = parse_abi_fn_parts("fn(ptr(i8);ptr(i8),u32,i32)") else {
+        assert false
+        return
+    }
+    assert r2 == "ptr(i8)" && a2.len() == 3u64 && a2[0] == "ptr(i8)" && a2[1] == "u32" && a2[2] == "i32" && !va2
+
+    let .Some((r3, a3, va3)) = parse_abi_fn_parts("fn(ptr(i8);)") else {
+        assert false
+        return
+    }
+    assert r3 == "ptr(i8)" && a3.is_empty() && !va3
+
+    let struct_sig = "fn(def(0,s,TSNode,24,4;0:arr(4,u32),20:ptr(def(1,s,TSTree,20,4;0:u32)));ptr(ref(1)),ptr(opaque(__sFILE)))"
+    let .Some((r4, a4, _)) = parse_abi_fn_parts(struct_sig) else {
+        assert false
+        return
+    }
+    let tags = Map.new<str, str>()
+    collect_def_tags(struct_sig, mut tags)
+    assert summarize_abi_type(r4, tags, 0u32) == "record:TSNode"
+    assert a4.len() == 2u64
+    assert summarize_abi_type(a4[0], tags, 0u32) == "ptr(record:TSTree)"
+    assert summarize_abi_type(a4[1], tags, 0u32) == "ptr(record:__sFILE)"
+    assert summarize_abi_type(struct_sig, tags, 0u32) == "fn(record:TSNode;ptr(record:TSTree),ptr(record:__sFILE))"
 }
 
 test "parse_layout_consts classifies records, fields, and enums" {

@@ -8,6 +8,7 @@
 #define O_RDWR      0x0002
 #define O_ACCMODE   0x0003
 #define O_NONBLOCK  0x0004
+#define O_NDELAY    O_NONBLOCK
 #define O_APPEND    0x0008
 #define O_SHLOCK    0x0010
 #define O_EXLOCK    0x0020
@@ -28,6 +29,7 @@
 #define F_GETLK   7
 #define F_SETLK   8
 #define F_SETLKW  9
+#define F_DUPFD_CLOEXEC 67
 
 #define FD_CLOEXEC 1
 

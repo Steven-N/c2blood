@@ -19,11 +19,11 @@ from inputs import require
 
 NAME = "c2blood-" + VERSION
 ARCHIVE = NAME + ".tar.gz"
-AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "recipes",
-         "runtime", "tests", "tools"}
-TOP = {"c2blood", "ci", "LICENSE", "README.md", "REPORT.md", "STATUS.md", "PROVENANCE.md",
-       "sources.lock.json", ".gitignore"}
-TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml"}
+AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "packaging",
+         "recipes", "runtime", "tests", "tools"}
+TOP = {"c2blood", "ci", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
+       "PROVENANCE.md", "sources.lock.json", ".gitignore"}
+TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml", ".sh", ".rb"}
 FIXTURE = "tests/fixtures/independent.lz4"
 FIXTURE_SHA = "18ea71b94828c6e4a873ac048fcfbac9993116ba7039345cca330d2ae372e06f"
 FORBIDDEN = re.compile(
@@ -55,7 +55,7 @@ def member_path(entry):
                     for p in relative.parts), f"private path in archive {entry.name}")
     if not entry.isdir():
         require(entry.size <= 16 * 1024 * 1024 and entry.size >= 0, f"oversize file {entry.name}")
-        require((relative.as_posix() in ("ci", "c2blood")) == bool(entry.mode & 0o111),
+        require((relative.as_posix() in ("ci", "c2blood", "install.sh")) == bool(entry.mode & 0o111),
                 f"unexpected executable bit {entry.name}")
     return relative
 
@@ -109,12 +109,36 @@ def inspect(archive, dest=None):
     return manifest
 
 
+def check_version_sync():
+    """Require tools/build.py VERSION to match C2BLOOD_VERSION in compiler/src/driver.blood."""
+    driver = checked(ROOT, "compiler/src/driver.blood")
+    m = re.search(r'(?m)^pub const C2BLOOD_VERSION:\s*str\s*=\s*"([^"]+)"\s*$', driver.read_text())
+    require(m is not None, "missing C2BLOOD_VERSION constant in compiler/src/driver.blood")
+    require(m.group(1) == VERSION,
+            f"version drift: tools/build.py has {VERSION!r} but compiler/src/driver.blood has {m.group(1)!r}")
+    formula = checked(ROOT, "packaging/homebrew/c2blood.rb")
+    if formula.is_file():
+        fm = re.search(r'(?m)^\s*version\s+"([^"]+)"\s*$', formula.read_text())
+        require(fm is not None and fm.group(1) == VERSION,
+                f"version drift: packaging/homebrew/c2blood.rb does not match {VERSION!r}")
+    return VERSION
+
+
 def self_test():
     """Exercise refusals using synthetic paths, without opening those locations."""
+    check_version_sync()
     cases = 0
     wf = tarfile.TarInfo(NAME + "/.github/workflows/ci.yml")
     wf.type = tarfile.REGTYPE
     require(member_path(wf).as_posix() == ".github/workflows/ci.yml", "workflow path was rejected")
+    inst = tarfile.TarInfo(NAME + "/install.sh")
+    inst.type = tarfile.REGTYPE
+    inst.mode = 0o755
+    require(member_path(inst).as_posix() == "install.sh", "install.sh path was rejected")
+    brew = tarfile.TarInfo(NAME + "/packaging/homebrew/c2blood.rb")
+    brew.type = tarfile.REGTYPE
+    brew.mode = 0o644
+    require(member_path(brew).as_posix() == "packaging/homebrew/c2blood.rb", "formula path was rejected")
     for path, kind in (("../escape", tarfile.REGTYPE), ("/outside", tarfile.REGTYPE),
                        (NAME + "/recipes/../../x", tarfile.REGTYPE),
                        (NAME + "/catalog/link", tarfile.SYMTYPE),
@@ -232,6 +256,7 @@ def test_publish():
 
 
 def release(rehearse):
+    check_version_sync()
     require((ROOT / ".git").is_dir() and not (ROOT / ".git").is_symlink(),
             "assemble a release in the independent Git checkout")
     require(Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() == ROOT,

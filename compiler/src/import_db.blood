@@ -557,6 +557,14 @@ priv fn record_include(
     }
 }
 
+priv fn is_host_os_define(key: str) -> bool {
+    match key {
+        "OS_MACOSX" | "OS_FREEBSD" | "OS_OPENBSD" | "OS_NETBSD" | "OS_WIN" |
+        "WIN32" | "_WIN32" | "_WIN64" | "__APPLE__" | "__MACH__" => true
+        _ => false
+    }
+}
+
 priv fn record_define(
     spec: str,
     mut defines: Map<str, str>,
@@ -574,6 +582,10 @@ priv fn record_define(
     if !import_valid_define_val(val) {
         add_note_unique(mut notes, mut note_seen, "skipped define with unsupported characters: -D$key=$val")
         return
+    }
+    if is_host_os_define(key) {
+        add_note_unique(mut notes, mut note_seen,
+            "host-OS define '-D$key' was imported from compile_commands.json; remove it from recipe.json if it triggers missing host headers under c2blood's synthetic 32-bit target")
     }
     defines.insert(key, val)
 }
@@ -914,10 +926,36 @@ pub fn import_compile_commands(
         discover_headers_walk(src_root, "", skip_walk, keep_dirs, mut header_set)
     }
     let unit_rel_set = Set.new<str>()
-    for u in units { unit_rel_set.insert(u.rel_path.clone()) }
+    let all_inc_dirs: Vec<str> = []
+    let all_inc_seen = Set.new<str>()
+    for u in units {
+        unit_rel_set.insert(u.rel_path.clone())
+        for inc in u.includes {
+            if all_inc_seen.insert(inc.clone()) { all_inc_dirs.push(inc.clone()) }
+        }
+    }
     for u in units {
         if is_file_nofollow(u.abs_path) {
             collect_local_includes(u.abs_path, u.rel_path, src_root, u.includes, mut header_set)
+        }
+    }
+    // Also scan discovered headers transitively so `.h` -> `.inc`/`.def` local includes are staged.
+    let scanned_hdrs = Set.new<str>()
+    let queue_hdrs: Vec<str> = []
+    for h in header_set.items_view() { queue_hdrs.push(h.clone()) }
+    let qh = 0u64
+    while qh < queue_hdrs.len() && qh < 4096u64 {
+        let hrel = queue_hdrs[qh].clone()
+        qh += 1u64
+        if !scanned_hdrs.insert(hrel.clone()) { continue }
+        let habs = path_join(src_root, hrel)
+        if !is_file_nofollow(habs) { continue }
+        let found_local = Set.new<str>()
+        collect_local_includes(habs, hrel, src_root, all_inc_dirs, mut found_local)
+        for nh in found_local.items_view() {
+            if header_set.insert(nh.clone()) && !scanned_hdrs.contains(nh) {
+                queue_hdrs.push(nh.clone())
+            }
         }
     }
     let headers: Vec<str> = []
@@ -1066,4 +1104,16 @@ test "build_files_patterns groups multi-header dirs cleanly" {
     assert pats.contains("src/a.c")
     assert pats.contains("src/b.c")
     assert !pats.contains("include/a.h")
+}
+
+test "record_define warns on host-OS platform defines imported from compile_commands" {
+    let defs = Map.new<str, str>()
+    let notes: Vec<str> = []
+    let seen = Set.new<str>()
+    record_define("OS_MACOSX", mut defs, mut notes, mut seen)
+    record_define("BROTLI_HAVE_LOG2=1", mut defs, mut notes, mut seen)
+    assert defs.get_view("OS_MACOSX") == .Some("1")
+    assert defs.get_view("BROTLI_HAVE_LOG2") == .Some("1")
+    assert notes.len() == 1u64
+    assert notes[0].contains("OS_MACOSX")
 }

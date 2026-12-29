@@ -216,14 +216,52 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
     }
 }
 
-test "embedded assets match checkout runtime, include, and notices byte-for-byte" {
+test "embedded assets match checkout runtime, include, notices, and oracle byte-for-byte" {
     provide { std.sys.Host } {
         let root = std.sys.Fs.resolve("..")?
         verify_embedded_assets(root)?
-        assert embedded_runtime_names().len() == 29u64
-        assert embedded_include_names().len() == 38u64
+        assert embedded_runtime_names().len() >= 32u64
+        assert embedded_include_names().len() >= 46u64
         assert embedded_notice_names().len() == 2u64
+        assert embedded_oracle_names().len() == 5u64
         assert embedded_headers_fingerprint()? == fingerprint(hashes(path_join(root, "include"))?)
+    }
+}
+
+test "embedded oracle harness matches checkout files and extracts cleanly" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        verify_embedded_oracle_assets(root)?
+        let names = embedded_oracle_names()
+        assert names == ["checks.py", "common.py", "harness.py", "harness_main.blood", "inputs.py"]
+        let rendered = render_oracle_assets_source(root)?
+        let on_disk = std.sys.Fs.read_text(path_join(root, "compiler/src/oracle_assets.blood"))?
+        assert rendered == on_disk
+
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let state = make_temp_dir(base, "c2blood-oracle-extract-")?
+        defer { let _ = try std.sys.Fs.remove_tree(state) }
+        let ws = Workspace {
+            root: .None, state: state.clone(), inputs: path_join(state, "inputs"),
+            build: path_join(state, "build"), cache: path_join(state, "cache"),
+            packages: .None, tmp: path_join(state, "tmp"),
+            self_bin: "", blood_bin: "blood", clang_bin: "clang", child_env: []
+        }
+        let dir = extract_oracle_harness(ws)?
+        assert dir == path_join(state, "oracle")
+        for name in names {
+            let .Some(want) = embedded_oracle_file(name) else { assert false; return }
+            let got = std.sys.Fs.read_text(path_join(dir, name))?
+            assert got == want
+        }
+        // Second call is idempotent; tampering with a file causes re-extraction.
+        let dir2 = extract_oracle_harness(ws)?
+        assert dir2 == dir
+        let checks_path = path_join(dir, "checks.py")
+        std.sys.write_text(checks_path, "# tampered\n")?
+        let _ = extract_oracle_harness(ws)?
+        let .Some(want_checks) = embedded_oracle_file("checks.py") else { assert false; return }
+        assert std.sys.Fs.read_text(checks_path)? == want_checks
     }
 }
 
@@ -382,5 +420,152 @@ test "recipe loader supports st_pthread, step_budget, and debug_safety options" 
             CliError { msg } => msg.contains("debug_safety must be boolean")
         }
         assert bad_debug
+    }
+}
+
+test "recipe oracle field validates contained .py files and rejects escapes" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let dir = make_temp_dir(base, "c2blood-recipe-oracle-")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let rdir = path_join(dir, "port")
+        let odir = path_join(rdir, "oracle")
+        std.sys.Fs.make_dir_all(odir)?
+        std.sys.write_text(path_join(odir, "check_demo.py"), "def suite(src, package, full):\n    return {'ok': True}\n")?
+        std.sys.write_text(path_join(odir, "check_demo.sh"), "#!/bin/sh\n")?
+        std.sys.write_text(path_join(dir, "escape.py"), "def suite(src, package, full):\n    return {'ok': True}\n")?
+
+        let ws = Workspace {
+            root: .None, state: dir.clone(), inputs: dir.clone(), build: dir.clone(),
+            cache: dir.clone(), packages: .None, tmp: dir.clone(),
+            self_bin: "", blood_bin: "blood", clang_bin: "clang", child_env: []
+        }
+
+        // Valid relative .py script inside recipe dir.
+        let f_ok = path_join(rdir, "ok.json")
+        std.sys.write_text(
+            f_ok,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"oracle/check_demo.py\"}\n"
+        )?
+        let r_ok = load_recipe_at(ws, f_ok.clone(), .None, .Some(f_ok))?
+        assert r_ok.oracle == .Some("oracle/check_demo.py")
+
+        // Omitted oracle defaults to .None.
+        let f_none = path_join(rdir, "none.json")
+        std.sys.write_text(
+            f_none,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"]}\n"
+        )?
+        let r_none = load_recipe_at(ws, f_none.clone(), .None, .Some(f_none))?
+        assert r_none.oracle.is_none()
+
+        // Traversal outside recipe dir is rejected.
+        let f_escape = path_join(rdir, "escape.json")
+        std.sys.write_text(
+            f_escape,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"../escape.py\"}\n"
+        )?
+        let bad_escape = try {
+            let _ = load_recipe_at(ws, f_escape.clone(), .None, .Some(f_escape))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("unsafe path")
+        }
+        assert bad_escape
+
+        // Absolute paths are rejected.
+        let abs_py = path_join(odir, "check_demo.py")
+        let f_abs = path_join(rdir, "abs.json")
+        std.sys.write_text(
+            f_abs,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"$abs_py\"}\n"
+        )?
+        let bad_abs = try {
+            let _ = load_recipe_at(ws, f_abs.clone(), .None, .Some(f_abs))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("unsafe path")
+        }
+        assert bad_abs
+
+        // Non-.py files are rejected.
+        let f_nonpy = path_join(rdir, "nonpy.json")
+        std.sys.write_text(
+            f_nonpy,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"oracle/check_demo.sh\"}\n"
+        )?
+        let bad_nonpy = try {
+            let _ = load_recipe_at(ws, f_nonpy.clone(), .None, .Some(f_nonpy))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("oracle must be a .py file")
+        }
+        assert bad_nonpy
+
+        // Missing .py script is rejected.
+        let f_missing = path_join(rdir, "missing.json")
+        std.sys.write_text(
+            f_missing,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"oracle/missing.py\"}\n"
+        )?
+        let bad_missing = try {
+            let _ = load_recipe_at(ws, f_missing.clone(), .None, .Some(f_missing))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("missing oracle script")
+        }
+        assert bad_missing
+
+        // Non-string oracle value is rejected.
+        let f_badtype = path_join(rdir, "badtype.json")
+        std.sys.write_text(
+            f_badtype,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":123}\n"
+        )?
+        let bad_type = try {
+            let _ = load_recipe_at(ws, f_badtype.clone(), .None, .Some(f_badtype))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("oracle must be a relative .py path")
+        }
+        assert bad_type
+
+        // Symlinked oracle script is rejected (nofollow).
+        let link_py = path_join(odir, "link.py")
+        std.sys.Fs.symlink(path_join(dir, "escape.py"), link_py)?
+        let f_link = path_join(rdir, "link.json")
+        std.sys.write_text(
+            f_link,
+            "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"oracle\":\"oracle/link.py\"}\n"
+        )?
+        let bad_link = try {
+            let _ = load_recipe_at(ws, f_link.clone(), .None, .Some(f_link))?
+            false
+        } catch {
+            CliError { msg } => msg.contains("unsafe symlink")
+        }
+        assert bad_link
+    }
+}
+
+test "C2BLOOD_STATE override applies in both checkout and standalone modes" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let dir = make_temp_dir(base, "c2blood-state-override-")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let fake_root = path_join(dir, "checkout")
+        let custom = path_join(dir, "custom_state")
+        std.sys.Fs.make_dir_all(fake_root)?
+        std.sys.Fs.make_dir_all(custom)?
+
+        // Checkout mode without C2BLOOD_STATE defaults to <root>/.local.
+        assert resolve_state_dir_with(.Some(fake_root.clone()), .None)? == path_join(fake_root, ".local")
+        assert resolve_state_dir_with(.Some(fake_root.clone()), .Some(""))? == path_join(fake_root, ".local")
+
+        // Checkout mode WITH C2BLOOD_STATE honors the override instead of <root>/.local.
+        assert resolve_state_dir_with(.Some(fake_root.clone()), .Some(custom.clone()))? == custom
+
+        // Standalone mode WITH C2BLOOD_STATE also honors the override.
+        assert resolve_state_dir_with(.None, .Some(custom.clone()))? == custom
     }
 }

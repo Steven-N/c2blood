@@ -1,0 +1,53 @@
+class C2blood < Formula
+  desc "Compile C libraries into pure Blood packages with no FFI"
+  homepage "https://github.com/Steven-N/c2blood"
+  version "0.1.0-rc.2"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-macos-arm64.tar.gz"
+      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_MACOS_ARM64"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-linux-arm64.tar.gz"
+      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_LINUX_ARM64"
+    end
+
+    on_intel do
+      url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-linux-x86_64.tar.gz"
+      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_LINUX_X86_64"
+    end
+  end
+
+  def install
+    bin.install "c2blood"
+  end
+
+  def caveats
+    <<~EOS
+      c2blood requires Blood 0.0.26 and Clang at runtime:
+        - Blood 0.0.26: https://github.com/anomalyco/blood/releases/tag/v0.0.26
+        - Clang: Xcode Command Line Tools on macOS (`xcode-select --install`),
+          or `clang` from your system package manager on Linux.
+
+      Run `c2blood doctor` to verify your toolchain setup.
+    EOS
+  end
+
+  test do
+    require "json"
+    assert_equal version.to_s, shell_output("#{bin}/c2blood --version").strip
+
+    # `c2blood doctor --json` exits 1 when Blood is absent in Homebrew's clean
+    # test sandbox, while still emitting a complete JSON diagnostic report.
+    output = Utils.popen_read(bin/"c2blood", "doctor", "--json")
+    report = JSON.parse(output)
+    assert_equal version.to_s, report["version"]
+    assert_equal "standalone", report["mode"]
+    assert_equal "embedded", report.dig("assets", "status")
+  end
+end

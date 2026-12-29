@@ -1,4 +1,4 @@
-"""Native SQLite 3.55.0 differential & official sqllogictest oracle for catalog/packages/sqlite."""
+"""Native SQLite differential, disk-VFS, and official sqllogictest oracle for catalog/packages/sqlite{,_fs}."""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import random
 import re
 import shutil
@@ -15,6 +15,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -22,9 +23,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import BUILD, ENV, PACKAGES, ROOT, Problem, run
 from inputs import Recipe, require
 
+DEFAULT_SLT_PIN = "sqllogictest-742def296e9f18091a675bff78ee3b18b6e831df"
 
-def sqlite_defines() -> list[str]:
-    defs = Recipe("sqlite").data.get("defines", {})
+
+def ubsan_enabled(flag: bool = False) -> bool:
+    return bool(flag) or os.getenv("C2BLOOD_UBSAN", "").strip().lower() in ("1", "true", "yes")
+
+
+def sanitizer_env(ubsan: bool) -> dict[str, str] | None:
+    if not ubsan:
+        return None
+    return {
+        "ASAN_OPTIONS": "detect_leaks=0",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+    }
+
+
+def sqlite_defines(*, disk_native: bool = False) -> list[str]:
+    defs = dict(Recipe("sqlite").data.get("defines", {}))
+    if disk_native:
+        # Use SQLite's built-in POSIX OS VFS for the native on-disk reference oracle.
+        defs.pop("SQLITE_OS_OTHER", None)
+        defs.pop("SQLITE_DISABLE_LFS", None)
     return [f"-D{k}={v}" for k, v in sorted(defs.items())]
 
 
@@ -449,6 +469,15 @@ class SqlProcess:
     def deserialize_db(self, data: bytes) -> tuple[int, bytes]:
         return self.rpc(4, data)
 
+    def open_file(self, path: str) -> tuple[int, bytes]:
+        return self.rpc(0, path.encode("utf-8"))
+
+    def open_readonly(self, path: str) -> tuple[int, bytes]:
+        return self.rpc(5, path.encode("utf-8"))
+
+    def close_db(self) -> tuple[int, bytes]:
+        return self.rpc(6)
+
     def close(self) -> None:
         try:
             if self.proc.stdin:
@@ -491,7 +520,7 @@ def decode_rows(payload: bytes) -> tuple[int, list[list[tuple[int, object]]]]:
     return ncols, rows
 
 
-def build_runners(src: Path, package: Path, work: Path, *, opt: int = 3) -> tuple[Path, Path]:
+def build_runners(src: Path, package: Path, work: Path, *, opt: int = 3, ubsan: bool = False) -> tuple[Path, Path]:
     ws = work / "ws"
     app = ws / "app"
     app.mkdir(parents=True)
@@ -511,8 +540,408 @@ def build_runners(src: Path, package: Path, work: Path, *, opt: int = 3) -> tupl
     native_exe = work / "native_sql"
     vfs = ROOT / "recipes/sqlite/src/vfs.c"
     libm = ["-lm"] if sys.platform.startswith("linux") else []
-    run(["clang", "-O3", *sqlite_defines(), f"-I{src}", native_src, src / "sqlite3.c", vfs,
+    if ubsan:
+        cc_flags = [
+            "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        ]
+    else:
+        cc_flags = ["-O3"]
+    run(["clang", *cc_flags, *sqlite_defines(), f"-I{src}", native_src, src / "sqlite3.c", vfs,
          *libm, "-o", native_exe], timeout=180)
+    return native_exe, blood_exe
+
+
+BLOOD_DISK_DRIVER = r'''namespace sqldiskdiff
+
+struct Rx {
+    buf: std.bytes.Bytes,
+    pos: u64,
+}
+
+priv fn Rx.read_exact(mut rx: Rx, n: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    while rx.buf.len() - rx.pos < n {
+        if rx.pos > 0u64 && rx.pos == rx.buf.len() {
+            rx.buf = std.bytes.Bytes.new()
+            rx.pos = 0u64
+        }
+        let got = std.sys.Stdio.read_in(mut rx.buf) catch { std.sys.IoError { .. } => { return .None } }
+        if got == 0u64 { return .None }
+    }
+    let out: Vec<u8> = []
+    let v = rx.buf.view_of()
+    for i in 0u64..n { out.push(v[rx.pos + i]) }
+    rx.pos += n
+    if rx.pos == rx.buf.len() && rx.pos > 65536u64 {
+        rx.buf = std.bytes.Bytes.new()
+        rx.pos = 0u64
+    }
+    .Some(out)
+}
+
+priv fn write_reply(rc: i32, payload: [u8]) needs { std.sys.Stdio } {
+    let hdr = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    hdr.push_u32_le(rc.to_u32())
+    hdr.push_u32_le(payload.len().to_u32())
+    hdr.push_bytes(payload)
+    let _ = try std.sys.Stdio.write_out(hdr.view_of())
+}
+
+priv fn encode_error(e: sqlite_fs.Error) -> (i32, Vec<u8>) {
+    match e {
+        .Sql { code, message } => (code, std.bytes.of_str(message))
+        .NoMemory => (7i32, b"out of memory".to_vec())
+        .Closed => (-97i32, b"closed".to_vec())
+        .TooLarge => (-96i32, b"too large".to_vec())
+        .Runtime => (-98i32, b"runtime fault".to_vec())
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let rx = Rx { buf: std.bytes.Bytes.new(), pos: 0u64 }
+    let cur: Option<sqlite_fs.Database> = .None
+    while true {
+        let .Some(hdr) = rx.read_exact(8u64) else { break }
+        let op = std.bytes.load_u32_le(hdr.view_of(), 0u64)
+        let len = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+        let body = if len > 0u64 {
+            let .Some(b) = rx.read_exact(len) else { break }
+            move b
+        } else { [] }
+        if op == 0u32 || op == 5u32 {
+            match move cur {
+                .Some(d) => { let _ = try d.close() }
+                .None => {}
+            }
+            cur = .None
+            let path = std.text.from_utf8_lossy(body.view_of())
+            let opened = if op == 5u32 {
+                try sqlite_fs.Database.open_readonly(path)
+            } else {
+                try sqlite_fs.Database.open_file(path)
+            }
+            match opened {
+                .Ok(d) => {
+                    cur = .Some(move d)
+                    write_reply(0i32, b"")
+                }
+                .Err(e) => {
+                    let (code, msg) = encode_error(e)
+                    write_reply(code, msg.view_of())
+                }
+            }
+        } else if op == 6u32 {
+            match move cur {
+                .Some(d) => {
+                    let r = try d.close()
+                    cur = .None
+                    match r {
+                        .Ok(_) => write_reply(0i32, b"")
+                        .Err(e) => {
+                            let (code, msg) = encode_error(e)
+                            write_reply(code, msg.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    cur = .None
+                    write_reply(0i32, b"")
+                }
+            }
+        } else if op == 1u32 {
+            let sql = std.text.from_utf8_lossy(body.view_of())
+            match move cur {
+                .Some(d) => {
+                    let r = try d.exec(sql)
+                    cur = .Some(move d)
+                    match r {
+                        .Ok(_) => write_reply(0i32, b"")
+                        .Err(e) => {
+                            let (code, msg) = encode_error(e)
+                            write_reply(code, msg.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    cur = .None
+                    write_reply(-97i32, b"no database")
+                }
+            }
+        } else if op == 2u32 {
+            let sql = std.text.from_utf8_lossy(body.view_of())
+            match move cur {
+                .Some(d) => {
+                    let r = try d.query(sql)
+                    cur = .Some(move d)
+                    match r {
+                        .Ok(res) => {
+                            let out = std.bytes.Bytes.new()
+                            out.push_u32_le(res.columns.len().to_u32())
+                            for row in res.rows {
+                                for val in row.values {
+                                    match val {
+                                        .Integer(v) => {
+                                            out.push_byte(1u8)
+                                            out.push_u64_le(v.to_u64())
+                                        }
+                                        .Real(v) => {
+                                            out.push_byte(2u8)
+                                            out.push_u64_le(std.f64.to_bits(v))
+                                        }
+                                        .Text(s) => {
+                                            let bs = std.bytes.of_str(s)
+                                            out.push_byte(3u8)
+                                            out.push_u32_le(bs.len().to_u32())
+                                            out.push_bytes(bs)
+                                        }
+                                        .Blob(bs) => {
+                                            out.push_byte(4u8)
+                                            out.push_u32_le(bs.len().to_u32())
+                                            out.push_bytes(bs.view_of())
+                                        }
+                                        .Null => out.push_byte(5u8)
+                                    }
+                                }
+                            }
+                            write_reply(0i32, out.view_of())
+                        }
+                        .Err(e) => {
+                            let (code, msg) = encode_error(e)
+                            write_reply(code, msg.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    cur = .None
+                    write_reply(-97i32, b"no database")
+                }
+            }
+        } else if op == 3u32 {
+            match move cur {
+                .Some(d) => {
+                    let r = try d.serialize()
+                    cur = .Some(move d)
+                    match r {
+                        .Ok(bs) => write_reply(0i32, bs.view_of())
+                        .Err(e) => {
+                            let (code, msg) = encode_error(e)
+                            write_reply(code, msg.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    cur = .None
+                    write_reply(-97i32, b"no database")
+                }
+            }
+        }
+    }
+    match move cur {
+        .Some(d) => { let _ = try d.close() }
+        .None => {}
+    }
+    0u8
+}
+'''
+
+NATIVE_DISK_DRIVER_C = r'''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "sqlite3.h"
+
+static int read_exact(void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        size_t r = fread(p + got, 1, n - got, stdin);
+        if (r == 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+    p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+typedef struct { uint8_t *data; size_t len; size_t cap; } Buf;
+
+static void buf_push(Buf *b, const void *src, size_t n) {
+    if (n == 0) return;
+    if (b->len + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        while (nc < b->len + n) nc *= 2;
+        b->data = (uint8_t *)realloc(b->data, nc);
+        b->cap = nc;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static void buf_u8(Buf *b, uint8_t v) { buf_push(b, &v, 1); }
+static void buf_u32(Buf *b, uint32_t v) { uint8_t t[4]; write_u32_le(t, v); buf_push(b, t, 4); }
+static void buf_u64(Buf *b, uint64_t v) {
+    uint8_t t[8];
+    for (int i = 0; i < 8; i++) t[i] = (uint8_t)((v >> (8 * i)) & 0xff);
+    buf_push(b, t, 8);
+}
+
+static void write_reply(int32_t rc, const uint8_t *payload, size_t len) {
+    uint8_t hdr[8];
+    write_u32_le(hdr, (uint32_t)rc);
+    write_u32_le(hdr + 4, (uint32_t)len);
+    fwrite(hdr, 1, 8, stdout);
+    if (len > 0) fwrite(payload, 1, len, stdout);
+    fflush(stdout);
+}
+
+int main(void) {
+    sqlite3 *db = NULL;
+    Buf out = {NULL, 0, 0};
+    uint8_t hdr[8];
+    while (read_exact(hdr, 8)) {
+        uint32_t op = read_u32_le(hdr);
+        uint32_t len = read_u32_le(hdr + 4);
+        char *body = (char *)malloc((size_t)len + 1);
+        if (len > 0 && !read_exact(body, len)) { free(body); break; }
+        body[len] = '\0';
+        out.len = 0;
+        if (op == 0 || op == 5) {
+            if (db) { sqlite3_close(db); db = NULL; }
+            int flags = (op == 5) ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+            int rc = sqlite3_open_v2(body, &db, flags, NULL);
+            if (rc != 0 && db) {
+                const char *err = sqlite3_errmsg(db);
+                if (err) buf_push(&out, err, strlen(err));
+                sqlite3_close(db);
+                db = NULL;
+            }
+            write_reply(rc, out.data, out.len);
+        } else if (op == 6) {
+            int rc = 0;
+            if (db) {
+                rc = sqlite3_close(db);
+                db = NULL;
+            }
+            write_reply(rc, NULL, 0);
+        } else if (op == 1) {
+            int rc = sqlite3_exec(db, body, NULL, NULL, NULL);
+            if (rc != 0 && db) {
+                const char *err = sqlite3_errmsg(db);
+                if (err) buf_push(&out, err, strlen(err));
+            }
+            write_reply(rc, out.data, out.len);
+        } else if (op == 2) {
+            sqlite3_stmt *stmt = NULL;
+            int rc = sqlite3_prepare_v2(db, body, (int)len, &stmt, NULL);
+            if (rc != 0) {
+                const char *err = db ? sqlite3_errmsg(db) : "";
+                if (err) buf_push(&out, err, strlen(err));
+                write_reply(rc, out.data, out.len);
+                free(body);
+                continue;
+            }
+            if (!stmt) {
+                buf_u32(&out, 0);
+                write_reply(0, out.data, out.len);
+                free(body);
+                continue;
+            }
+            int ncols = sqlite3_column_count(stmt);
+            buf_u32(&out, (uint32_t)ncols);
+            int step_rc = 0;
+            while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+                for (int col = 0; col < ncols; col++) {
+                    int ctype = sqlite3_column_type(stmt, col);
+                    buf_u8(&out, (uint8_t)ctype);
+                    if (ctype == SQLITE_INTEGER) {
+                        buf_u64(&out, (uint64_t)sqlite3_column_int64(stmt, col));
+                    } else if (ctype == SQLITE_FLOAT) {
+                        double v = sqlite3_column_double(stmt, col);
+                        uint64_t bits = 0;
+                        memcpy(&bits, &v, 8);
+                        buf_u64(&out, bits);
+                    } else if (ctype == SQLITE_TEXT) {
+                        const unsigned char *tp = sqlite3_column_text(stmt, col);
+                        int nb = sqlite3_column_bytes(stmt, col);
+                        uint32_t n = nb < 0 ? 0 : (uint32_t)nb;
+                        buf_u32(&out, n);
+                        if (n > 0 && tp) buf_push(&out, tp, n);
+                    } else if (ctype == SQLITE_BLOB) {
+                        const void *tp = sqlite3_column_blob(stmt, col);
+                        int nb = sqlite3_column_bytes(stmt, col);
+                        uint32_t n = nb < 0 ? 0 : (uint32_t)nb;
+                        buf_u32(&out, n);
+                        if (n > 0 && tp) buf_push(&out, tp, n);
+                    }
+                }
+            }
+            int fin_rc = sqlite3_finalize(stmt);
+            int final_rc = (step_rc != SQLITE_DONE) ? step_rc : fin_rc;
+            if (final_rc != 0 && db) {
+                out.len = 0;
+                const char *err = sqlite3_errmsg(db);
+                if (err) buf_push(&out, err, strlen(err));
+            }
+            write_reply(final_rc, out.data, out.len);
+        } else if (op == 3) {
+            sqlite3_int64 sz = 0;
+            unsigned char *raw = sqlite3_serialize(db, "main", &sz, 0);
+            if (!raw && sz != 0) {
+                const char *err = db ? sqlite3_errmsg(db) : "serialize failed";
+                if (err) buf_push(&out, err, strlen(err));
+                write_reply(1, out.data, out.len);
+            } else {
+                write_reply(0, raw, (size_t)(sz > 0 ? sz : 0));
+                if (raw) sqlite3_free(raw);
+            }
+        }
+        free(body);
+    }
+    if (db) sqlite3_close(db);
+    free(out.data);
+    return 0;
+}
+'''
+
+
+def build_disk_runners(src: Path, package: Path, work: Path, *, opt: int = 3, ubsan: bool = False) -> tuple[Path, Path]:
+    ws = work / "ws-disk"
+    app = ws / "app"
+    app.mkdir(parents=True)
+    shutil.copytree(package, ws / "sqlite_fs")
+    (ws / "workspace.blood").write_text('Workspace { members: ["app", "sqlite_fs"] }\n')
+    (app / "package.blood").write_text(
+        'Package { name: "sqldiskdiff", entry: "sqldiskdiff.main", '
+        'caps: [.Clock, .Fs, .Random, .Stdio], '
+        'deps: [Dep { name: "sqlite_fs", caps: [.Clock, .Fs, .Random] }] }\n'
+    )
+    (app / "main.blood").write_text(BLOOD_DISK_DRIVER)
+    blood_exe = work / "blood_sql_disk"
+    run(["blood", "--db", work / "db-disk", "build", "sqldiskdiff.main", "--opt", str(opt), "-o", blood_exe],
+        cwd=ws, timeout=240)
+
+    native_src = work / "native_sql_disk.c"
+    native_src.write_text(NATIVE_DISK_DRIVER_C)
+    native_exe = work / "native_sql_disk"
+    libm = ["-lm"] if sys.platform.startswith("linux") else []
+    if ubsan:
+        cc_flags = [
+            "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        ]
+    else:
+        cc_flags = ["-O3"]
+    run(["clang", *cc_flags, *sqlite_defines(disk_native=True), f"-I{src}",
+         native_src, src / "sqlite3.c", *libm, "-o", native_exe], timeout=180)
     return native_exe, blood_exe
 
 
@@ -745,11 +1174,13 @@ def check_binary_compat(native: SqlProcess, blood: SqlProcess, work: Path) -> No
     require(rn == 0 and rb == 0 and pn == pb, "binary_compat mutated round-trip rows mismatch")
 
 
-def suite(src: Path, package: Path, full: bool = False) -> dict:
+def suite(src: Path, package: Path, full: bool = False, *, ubsan: bool = False) -> dict:
+    use_ubsan = ubsan_enabled(ubsan)
     n_gen = 1200 if full else 200
+    detected_version = ""
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-oracle-") as tmp:
-        native_exe, blood_exe = build_runners(src, package, Path(tmp))
-        native = SqlProcess(native_exe)
+        native_exe, blood_exe = build_runners(src, package, Path(tmp), ubsan=use_ubsan)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
         blood = SqlProcess(blood_exe)
         try:
             require(native.open_db() == 0 and blood.open_db() == 0, "sqlite open failed")
@@ -775,6 +1206,8 @@ def suite(src: Path, package: Path, full: bool = False) -> dict:
                     require(rn == 0 and rb == 0 and pn == pb,
                             f"modern query #{idx} diff: rc native={rn} blood={rb}")
                     ncols, rows = decode_rows(pb)
+                    if idx == 1 and rows and rows[0] and rows[0][0][0] == 3:
+                        detected_version = rows[0][0][1].decode("utf-8")
                     rows_checked += len(rows)
                     cells_checked += len(rows) * ncols
 
@@ -797,8 +1230,9 @@ def suite(src: Path, package: Path, full: bool = False) -> dict:
             native.close()
             blood.close()
 
-    return {
-        "sqlite_version": "3.55.0",
+    require(bool(detected_version), "failed to detect sqlite_version()")
+    result = {
+        "sqlite_version": detected_version,
         "statements": stmts,
         "queries": queries,
         "rows_verified": rows_checked,
@@ -809,6 +1243,217 @@ def suite(src: Path, package: Path, full: bool = False) -> dict:
         "native_seconds": round(native_s, 4),
         "blood_seconds": round(blood_s, 4),
     }
+    if use_ubsan:
+        result["native_sanitizer"] = "asan+ubsan"
+    return result
+
+
+def suite_disk(src: Path, package: Path | None = None, full: bool = False, *, ubsan: bool = False) -> dict:
+    """Differential on-disk SQLite oracle: native POSIX SQLite vs catalog/packages/sqlite_fs."""
+    use_ubsan = ubsan_enabled(ubsan)
+    pkg = package or (PACKAGES / "sqlite_fs")
+    n_gen = 600 if full else 150
+    detected_version = ""
+    cross_setup_sql = """
+        CREATE TABLE ledger(id INTEGER PRIMARY KEY, acct TEXT NOT NULL, delta REAL, payload BLOB) STRICT;
+        CREATE INDEX idx_ledger_acct ON ledger(acct);
+        BEGIN;
+        INSERT INTO ledger VALUES (1, 'alice', 125.5, X'DEADBEEF'), (2, 'bob', -19.25, X''), (3, 'carol', 0.0, NULL);
+        SAVEPOINT sp_drop;
+        INSERT INTO ledger VALUES (99, 'rolled_back', 999.0, X'00');
+        ROLLBACK TO sp_drop;
+        RELEASE sp_drop;
+        COMMIT;
+        CREATE VIRTUAL TABLE docs USING fts5(title, body);
+        INSERT INTO docs VALUES
+            ('Blood Disk', 'Pure Blood sqlite_fs persists real SQLite files'),
+            ('Cross Read', 'Native SQLite and Blood sqlite_fs share identical pages');
+        CREATE VIRTUAL TABLE boxes USING rtree(id, minX, maxX, minY, maxY);
+        INSERT INTO boxes VALUES (1, 0.0, 10.0, 0.0, 10.0), (2, 8.0, 20.0, 8.0, 20.0);
+        ANALYZE;
+    """
+    cross_queries = [
+        "PRAGMA integrity_check",
+        "SELECT id, acct, delta, payload FROM ledger ORDER BY id",
+        "SELECT title FROM docs WHERE docs MATCH 'Blood OR pages' ORDER BY rank, title",
+        "SELECT id FROM boxes WHERE maxX >= 9.0 AND minX <= 12.0 ORDER BY id",
+    ]
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-disk-oracle-") as tmp:
+        work = Path(tmp)
+        native_exe, blood_exe = build_disk_runners(src, pkg, work, ubsan=use_ubsan)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
+        blood = SqlProcess(blood_exe)
+        try:
+            native_db = work / "native_modern.db"
+            blood_db = work / "blood_modern.db"
+            rn, en = native.open_file(str(native_db))
+            rb, eb = blood.open_file(str(blood_db))
+            require(rn == 0 and rb == 0, f"disk open failed: native=({rn},{en!r}) blood=({rb},{eb!r})")
+
+            stmts = 0
+            queries = 0
+            rows_checked = 0
+            cells_checked = 0
+            for idx, (kind, sql) in enumerate(MODERN_CASES, 1):
+                if kind in ("S", "E"):
+                    rn, en = native.exec_sql(sql)
+                    rb, eb = blood.exec_sql(sql)
+                    stmts += 1
+                    require(rn == rb and en == eb,
+                            f"disk modern stmt #{idx} diff: native=({rn},{en!r}) blood=({rb},{eb!r})")
+                    if kind == "S":
+                        require(rn == 0, f"disk modern stmt #{idx} failed: {en!r}")
+                    else:
+                        require(rn != 0, f"disk modern stmt #{idx} unexpectedly succeeded")
+                else:
+                    rn, pn = native.query_sql(sql)
+                    rb, pb = blood.query_sql(sql)
+                    queries += 1
+                    require(rn == 0 and rb == 0 and pn == pb,
+                            f"disk modern query #{idx} diff: rc native={rn} blood={rb}")
+                    ncols, rows = decode_rows(pb)
+                    if idx == 1 and rows and rows[0] and rows[0][0][0] == 3:
+                        detected_version = rows[0][0][1].decode("utf-8")
+                    rows_checked += len(rows)
+                    cells_checked += len(rows) * ncols
+
+            for idx, sql in enumerate(generate_queries(n_gen), 1):
+                rn, pn = native.query_sql(sql)
+                rb, pb = blood.query_sql(sql)
+                queries += 1
+                require(rn == rb and pn == pb,
+                        f"disk generated query #{idx} diff: rc native={rn} blood={rb} sql={sql!r}")
+                if rb == 0:
+                    ncols, rows = decode_rows(pb)
+                    rows_checked += len(rows)
+                    cells_checked += len(rows) * ncols
+
+            # Close and reopen both DBs to verify persistence on disk.
+            require(native.close_db()[0] == 0 and blood.close_db()[0] == 0, "disk close failed")
+            require(native_db.read_bytes()[:16] == b"SQLite format 3\x00", "native.db invalid header")
+            require(blood_db.read_bytes()[:16] == b"SQLite format 3\x00", "blood.db invalid header")
+            require(native.open_readonly(str(native_db))[0] == 0 and blood.open_readonly(str(blood_db))[0] == 0,
+                    "disk reopen readonly failed")
+            rn, pn = native.query_sql("SELECT COUNT(*), ROUND(SUM(c), 4) FROM t1")
+            rb, pb = blood.query_sql("SELECT COUNT(*), ROUND(SUM(c), 4) FROM t1")
+            require(rn == 0 and rb == 0 and pn == pb, "disk reopen query mismatch")
+            rn_ro, _ = native.exec_sql("INSERT INTO kv(k, v) VALUES ('ro', 1)")
+            rb_ro, _ = blood.exec_sql("INSERT INTO kv(k, v) VALUES ('ro', 1)")
+            require(rn_ro == 8 and rb_ro == 8, f"readonly write rc mismatch: native={rn_ro} blood={rb_ro}")
+            require(native.close_db()[0] == 0 and blood.close_db()[0] == 0, "disk close after ro failed")
+
+            # Cross-readability Direction 1: Blood sqlite_fs creates file -> Native & host sqlite3 read & mutate -> Blood reads back.
+            blood_created = work / "blood_created.db"
+            require(blood.open_file(str(blood_created))[0] == 0, "blood_created open failed")
+            rc, err = blood.exec_sql(cross_setup_sql)
+            require(rc == 0, f"blood_created setup failed: {rc} {err!r}")
+            blood_baseline = {}
+            for q in cross_queries:
+                rb, pb = blood.query_sql(q)
+                require(rb == 0, f"blood_created query failed: {q!r}")
+                blood_baseline[q] = pb
+            rc, blood_ser = blood.serialize_db()
+            require(rc == 0, "blood_created serialize failed")
+            require(blood.close_db()[0] == 0, "blood_created close failed")
+            blood_disk_bytes = blood_created.read_bytes()
+            require(blood_disk_bytes == blood_ser, "blood_created disk bytes differ from sqlite3_serialize")
+
+            conn = sqlite3.connect(str(blood_created))
+            try:
+                require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                        "host sqlite3 integrity_check failed on sqlite_fs .db file")
+                host_rows = conn.execute("SELECT id, acct, delta, payload FROM ledger ORDER BY id").fetchall()
+                require(host_rows == [(1, "alice", 125.5, b"\xde\xad\xbe\xef"), (2, "bob", -19.25, b""), (3, "carol", 0.0, None)],
+                        f"host sqlite3 rows mismatch on sqlite_fs .db: {host_rows!r}")
+            finally:
+                conn.close()
+
+            require(native.open_readonly(str(blood_created))[0] == 0, "native ro open of blood_created.db failed")
+            for q in cross_queries:
+                rn, pn = native.query_sql(q)
+                require(rn == 0 and pn == blood_baseline[q], f"Blood->Native cross-read diff on {q!r}")
+            rc, native_ser_of_blood = native.serialize_db()
+            require(rc == 0 and native_ser_of_blood == blood_disk_bytes,
+                    "native serialize of blood_created.db differs byte-for-byte from file on disk")
+            require(native.close_db()[0] == 0, "native close blood_created.db failed")
+
+            require(native.open_file(str(blood_created))[0] == 0, "native rw open of blood_created.db failed")
+            rc, err = native.exec_sql("INSERT INTO ledger VALUES (4, 'dave', 512.75, X'CAFE'); UPDATE ledger SET delta = delta + 1.0 WHERE id = 1; VACUUM;")
+            require(rc == 0, f"native mutation of blood_created.db failed: {rc} {err!r}")
+            rn, native_mut_rows = native.query_sql("SELECT id, acct, delta, payload FROM ledger ORDER BY id")
+            require(rn == 0, "native query after mutation failed")
+            require(native.close_db()[0] == 0, "native close after mutation failed")
+
+            require(blood.open_readonly(str(blood_created))[0] == 0, "blood ro reopen of native-mutated blood_created.db failed")
+            rb, pb_ic = blood.query_sql("PRAGMA integrity_check")
+            require(rb == 0 and decode_rows(pb_ic)[1] == [[(3, b"ok")]], "blood integrity_check after native mutation failed")
+            rb, blood_mut_rows = blood.query_sql("SELECT id, acct, delta, payload FROM ledger ORDER BY id")
+            require(rb == 0 and blood_mut_rows == native_mut_rows, "blood rows mismatch after native mutation")
+            require(blood.close_db()[0] == 0, "blood close after native mutation failed")
+
+            # Cross-readability Direction 2: Native creates file -> Blood sqlite_fs reads & mutates -> Native & host sqlite3 read back.
+            native_created = work / "native_created.db"
+            require(native.open_file(str(native_created))[0] == 0, "native_created open failed")
+            rc, err = native.exec_sql(cross_setup_sql)
+            require(rc == 0, f"native_created setup failed: {rc} {err!r}")
+            native_baseline = {}
+            for q in cross_queries:
+                rn, pn = native.query_sql(q)
+                require(rn == 0, f"native_created query failed: {q!r}")
+                native_baseline[q] = pn
+            require(native.close_db()[0] == 0, "native_created close failed")
+            native_disk_bytes = native_created.read_bytes()
+
+            require(blood.open_readonly(str(native_created))[0] == 0, "blood ro open of native_created.db failed")
+            for q in cross_queries:
+                rb, pb = blood.query_sql(q)
+                require(rb == 0 and pb == native_baseline[q], f"Native->Blood cross-read diff on {q!r}")
+            rc, blood_ser_of_native = blood.serialize_db()
+            require(rc == 0 and blood_ser_of_native == native_disk_bytes,
+                    "blood serialize of native_created.db differs byte-for-byte from file on disk")
+            require(blood.close_db()[0] == 0, "blood close native_created.db failed")
+
+            require(blood.open_file(str(native_created))[0] == 0, "blood rw open of native_created.db failed")
+            rc, err = blood.exec_sql("INSERT INTO ledger VALUES (4, 'eve', 256.25, X'BEEF'); DELETE FROM ledger WHERE id = 2; VACUUM;")
+            require(rc == 0, f"blood mutation of native_created.db failed: {rc} {err!r}")
+            rb, blood_post_rows = blood.query_sql("SELECT id, acct, delta, payload FROM ledger ORDER BY id")
+            require(rb == 0, "blood query after mutation failed")
+            rc, blood_post_ser = blood.serialize_db()
+            require(rc == 0, "blood serialize after mutation failed")
+            require(blood.close_db()[0] == 0, "blood close after mutation failed")
+            require(native_created.read_bytes() == blood_post_ser,
+                    "blood-mutated native_created.db bytes differ from serialize")
+
+            require(native.open_readonly(str(native_created))[0] == 0, "native reopen of blood-mutated native_created.db failed")
+            rn, pn_ic = native.query_sql("PRAGMA integrity_check")
+            require(rn == 0 and decode_rows(pn_ic)[1] == [[(3, b"ok")]], "native integrity_check after blood mutation failed")
+            rn, native_post_rows = native.query_sql("SELECT id, acct, delta, payload FROM ledger ORDER BY id")
+            require(rn == 0 and native_post_rows == blood_post_rows, "native rows mismatch after blood mutation")
+            require(native.close_db()[0] == 0, "native final close failed")
+
+            native_s = native.elapsed
+            blood_s = blood.elapsed
+        finally:
+            native.close()
+            blood.close()
+
+    require(bool(detected_version), "failed to detect sqlite_version() on disk")
+    result = {
+        "package": "sqlite_fs",
+        "sqlite_version": detected_version,
+        "statements": stmts,
+        "queries": queries,
+        "rows_verified": rows_checked,
+        "cells_verified": cells_checked,
+        "mismatches": 0,
+        "disk_persistence": "verified",
+        "cross_readability": "verified_bidirectional_byte_exact",
+        "native_seconds": round(native_s, 4),
+        "blood_seconds": round(blood_s, 4),
+    }
+    if use_ubsan:
+        result["native_sanitizer"] = "asan+ubsan"
+    return result
 
 
 def _format_cell_slt(tag: int, val: object, col_spec: str) -> str:
@@ -889,11 +1534,57 @@ def _parse_slt(path: Path) -> list[dict]:
     return recs
 
 
-def run_slt_files(src: Path, package: Path, files: list[Path]) -> dict:
+def extract_slt_pin(pin_name: str, dest: Path) -> list[Path]:
+    """Verify and safely extract .test files from a pinned sqllogictest tarball in .local/inputs/."""
+    lock_path = ROOT / "sources.lock.json"
+    locks = json.loads(lock_path.read_text(encoding="utf-8"))
+    entry = locks.get(pin_name)
+    require(isinstance(entry, dict), f"unknown sqllogictest pin {pin_name!r} in sources.lock.json")
+    root = entry.get("root")
+    expected_sha = entry.get("sha256")
+    require(isinstance(root, str) and root and isinstance(expected_sha, str) and len(expected_sha) == 64,
+            f"invalid lock entry for {pin_name!r}")
+    archive = ROOT / ".local/inputs" / f"{pin_name}.tar.gz"
+    require(archive.is_file() and not archive.is_symlink(),
+            f"input missing: {archive.name}. Run ./c2blood fetch --all")
+    h = hashlib.sha256()
+    with archive.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    require(h.hexdigest() == expected_sha, f"SHA-256 mismatch for {archive.name}")
+
+    dest.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    total_bytes = 0
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf.getmembers():
+            p = PurePosixPath(member.name)
+            require(not p.is_absolute() and ".." not in p.parts and p.parts and p.parts[0] == root,
+                    f"unsafe archive path {member.name!r}")
+            if member.isdir():
+                continue
+            rel_parts = p.parts[1:]
+            if not rel_parts or not rel_parts[-1].endswith(".test"):
+                continue
+            require(member.isfile(), f"unsafe non-regular test entry {member.name!r}")
+            total_bytes += member.size
+            require(total_bytes <= 64 * 1024 * 1024, f"sqllogictest archive exceeds extraction cap")
+            out_path = dest.joinpath(*rel_parts)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(member) as inp, out_path.open("wb") as out:
+                shutil.copyfileobj(inp, out)
+            extracted.append(out_path)
+    extracted.sort()
+    require(bool(extracted), f"no .test files found in pinned archive {pin_name!r}")
+    return extracted
+
+
+def run_slt_files(src: Path, package: Path, files: list[Path], *, ubsan: bool = False) -> dict:
+    use_ubsan = ubsan_enabled(ubsan)
     files = [f for f in files if f.is_file() and f.stat().st_size > 0]
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-slt-") as tmp:
-        native_exe, blood_exe = build_runners(src, package, Path(tmp))
-        native = SqlProcess(native_exe)
+        native_exe, blood_exe = build_runners(src, package, Path(tmp), ubsan=use_ubsan)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
         blood = SqlProcess(blood_exe)
         totals = dict(files=0, stmts_ok=0, stmts_err=0, queries=0, rows=0, cells=0,
                       bit_exact_diffs=0, slt_hash_checks=0, slt_notes=0, native_s=0.0, blood_s=0.0)
@@ -991,8 +1682,19 @@ def run_slt_files(src: Path, package: Path, files: list[Path]) -> dict:
     totals["native_s"] = round(totals["native_s"], 4)
     totals["blood_s"] = round(totals["blood_s"], 4)
     totals["ratio"] = round(totals["blood_s"] / totals["native_s"], 2) if totals["native_s"] > 0 else 0.0
+    if use_ubsan:
+        totals["native_sanitizer"] = "asan+ubsan"
     totals["per_file"] = per_file
     return totals
+
+
+def suite_slt(src: Path, package: Path | None = None, pin: str = DEFAULT_SLT_PIN, *, ubsan: bool = False) -> dict:
+    pkg = package or (PACKAGES / "sqlite")
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-slt-pin-") as tmp:
+        files = extract_slt_pin(pin, Path(tmp) / "corpus")
+        res = run_slt_files(src, pkg, files, ubsan=ubsan)
+    res["pin"] = pin
+    return res
 
 
 def run_benchmark(src: Path, package: Path, trials: int = 9) -> dict:
@@ -1089,29 +1791,41 @@ def run_benchmark(src: Path, package: Path, trials: int = 9) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--package", default=str(PACKAGES / "sqlite"))
+    ap.add_argument("--package", default=None, help="Path to translated sqlite or sqlite_fs package")
+    ap.add_argument("--source", default=None, help="Override SQLite source pin from sources.lock.json")
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--ubsan", action="store_true", help="Build native SQLite oracle with ASan+UBSan")
+    ap.add_argument("--disk", action="store_true", help="Run native POSIX disk SQLite vs catalog/packages/sqlite_fs")
+    ap.add_argument("--slt-pin", nargs="?", const=DEFAULT_SLT_PIN, default=None,
+                    help=f"Run locked sqllogictest pin from sources.lock.json (default: {DEFAULT_SLT_PIN})")
     ap.add_argument("--slt-dir", help="Run all .test files recursively under this sqllogictest directory")
     ap.add_argument("--slt", nargs="*", help="Explicit .test files to run")
     ap.add_argument("--bench", action="store_true", help="Run paired compute-heavy SQLite benchmark")
     ap.add_argument("--trials", type=int, default=9)
     ns = ap.parse_args()
-    recipe = Recipe("sqlite")
+    use_ubsan = ubsan_enabled(ns.ubsan)
+    recipe = Recipe("sqlite_fs" if ns.disk else "sqlite", ns.source)
+    pkg = Path(ns.package) if ns.package else (PACKAGES / ("sqlite_fs" if ns.disk else "sqlite"))
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-src-") as tmp:
         src = recipe.stage(Path(tmp) / "ref", translated=False)
-        pkg = Path(ns.package)
-        if ns.slt_dir or ns.slt:
+        if ns.disk:
+            res = suite_disk(src, pkg, full=ns.full, ubsan=use_ubsan)
+            print(json.dumps(res, indent=2, sort_keys=True))
+        elif ns.slt_pin:
+            res = suite_slt(src, pkg, pin=ns.slt_pin, ubsan=use_ubsan)
+            print(json.dumps({k: v for k, v in res.items() if k != "per_file"}, indent=2, sort_keys=True))
+        elif ns.slt_dir or ns.slt:
             files = []
             if ns.slt_dir:
                 files.extend(sorted(Path(ns.slt_dir).rglob("*.test")))
             if ns.slt:
                 files.extend(Path(p) for p in ns.slt)
-            res = run_slt_files(src, pkg, files)
+            res = run_slt_files(src, pkg, files, ubsan=use_ubsan)
             print(json.dumps({k: v for k, v in res.items() if k != "per_file"}, indent=2, sort_keys=True))
         elif ns.bench:
             print(json.dumps(run_benchmark(src, pkg, trials=ns.trials), indent=2, sort_keys=True))
         else:
-            print(json.dumps(suite(src, pkg, full=ns.full), indent=2, sort_keys=True))
+            print(json.dumps(suite(src, pkg, full=ns.full, ubsan=use_ubsan), indent=2, sort_keys=True))
     return 0
 
 

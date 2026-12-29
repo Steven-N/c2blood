@@ -11,6 +11,8 @@ namespace rt
 // RT_LO 0xc400..0xcfff is reserved for `os_fs` (dynamic `DIR*` streams live
 // on the guest heap so multiple concurrent directory scans never collide).
 
+pub bundle FsCaps = { std.sys.Fs }
+
 priv const OS_PATH_MAX: u32 = 1024u32
 priv const OS_RW_CHUNK: u64 = 65536u64
 
@@ -242,16 +244,7 @@ pub fn Cx.creat(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
     os_open_mode(mut c, path, (OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC).to_i32(), mode.to_u32())
 }
 
-pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
-        c.set_errno(EBADF)
-        return -1i32
-    }
-    if kind != OS_FD_FILE {
-        os_fd_clear(mut c, fd)
-        return 0i32
-    }
+pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     let raw = os_fd_raw(mut c, fd)
     os_fd_clear(mut c, fd)
     let h = os_fd_borrow(raw)
@@ -312,7 +305,7 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
     total.to_i32()
 }
 
-@overflow(wrap) pub fn Cx.read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { std.sys.Fs } {
+@overflow(wrap) pub fn os_fs_read_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_FILE {
@@ -373,7 +366,7 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
     }
 }
 
-@overflow(wrap) pub fn Cx.write(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { std.sys.Fs } {
+@overflow(wrap) pub fn os_fs_write_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
@@ -602,7 +595,7 @@ pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
     }
 }
 
-@overflow(wrap) pub fn Cx.fstat(mut c: Cx, fd: i32, out: u32) -> i32 needs { std.sys.Fs } {
+@overflow(wrap) pub fn os_fs_fstat_fd(mut c: Cx, fd: i32, out: u32) -> i32 needs { FsCaps } {
     if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }

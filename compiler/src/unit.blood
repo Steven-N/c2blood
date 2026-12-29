@@ -488,6 +488,12 @@ fn G.fill_in(mut g: G, ro: bool, at: u32, ty: u32, init: u32) -> bool {
             }
             let c = g.constant(k)
             if c is .Some(v) { g.put(ro, at, q.size, v); return true }
+            if x.kind == .Call && g.callee(k) == "__builtin_constant_p" {
+                let arg = if x.child != 0u32 { g.t.at(x.child).next } else { 0u32 }
+                let ok = arg != 0u32 && g.t.at(arg).next == 0u32 && g.is_compile_time_constant(arg)
+                g.put(ro, at, q.size, if ok { 1i64 } else { 0i64 })
+                return true
+            }
             if g.difference(k) is .Some(v) { g.put(ro, at, q.size, v); return true }
             // Every relocation writes exactly one target pointer. A conversion
             // to a smaller object must have produced its scalar value above.
@@ -802,7 +808,7 @@ fn note_lines(s: str) -> Vec<str> {
 
 /// Writes the comments that stand before a statement.
 pub fn G.flush_notes(mut g: G, x: Node) {
-    if x.file != g.main_file || x.at < g.note_from { return }
+    if g.main_file == 0u16 || x.file != g.main_file || x.at < g.note_from { return }
     while g.note < g.notes.len() && g.notes[g.note].at < x.at {
         let k = g.note
         g.note += 1u64
@@ -1919,7 +1925,7 @@ priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
                 g.trouble(n, "$owner: unsupported builtin $callee")
             }
         } else if callee.starts_with("__builtin___") ||
-            callee == "__builtin_constant_p" || callee == "__builtin_object_size" ||
+            callee == "__builtin_object_size" ||
             callee == "__builtin_dynamic_object_size" {
             g.trouble(n, "$owner: unsupported builtin $callee")
         }
@@ -2191,6 +2197,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         let k = g.func_named.lookup(name) ?? { g.trouble(n, "unknown constructor $name"); continue }
         if g.funcs[k.to_u64()].node == 0u32 { g.trouble(n, "undefined constructor $name"); continue }
         if starts.contains(name) { continue }
+        g.use_function(k)
         let _ = g.take_function(name)
         starts.push(name)
     }
@@ -2235,7 +2242,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             if shared { o.push_str("\x05${g.funcs[i].name}\n") }
             o.push_byte('\n')
             let at = g.t.at(g.funcs[i].node)
-            if at.file == g.main_file { for l in g.leading(at.line) { o.push_str(if l.is_empty() { "///\n" } else { "/// $l\n" }) } }
+            if g.main_file != 0u16 && at.file == g.main_file { for l in g.leading(at.line) { o.push_str(if l.is_empty() { "///\n" } else { "/// $l\n" }) } }
             o.push_str(body)
             if shared { o.push_str("\x06\n") }
         }
@@ -2299,6 +2306,31 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     // what the linker has to know
     let l = std.bytes.Bytes.new()
     l.push_str("unit ${g.unit}\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()}\n")
+    if !roots.is_empty() {
+        let avail_seen = Set.new<str>()
+        for i in 0u64..g.funcs.len() {
+            if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
+            if avail_seen.insert(g.funcs[i].name.clone()) {
+                l.push_str("avail ${g.funcs[i].name}\n")
+            }
+        }
+        for i in 0u64..g.globals.len() {
+            if !g.globals[i].defined || g.globals[i].is_static { continue }
+            if avail_seen.insert(g.globals[i].name.clone()) {
+                l.push_str("avail ${g.globals[i].name}\n")
+            }
+        }
+        for n in g.children(1u32) {
+            let x = g.t.at(n)
+            if x.kind == .Function && !x.has(F_STATIC) && (g.has_attr_named(n, b"AliasAttr") || g.has_attr_named(n, b"IFuncAttr")) {
+                let name = g.t.text(x.name)
+                if !name.is_empty() && avail_seen.insert(name.clone()) { l.push_str("avail $name\n") }
+            } else if x.kind == .Var && !x.has(F_STATIC) && g.has_attr_named(n, b"AliasAttr") {
+                let name = g.t.text(x.name)
+                if !name.is_empty() && avail_seen.insert(name.clone()) { l.push_str("avail $name\n") }
+            }
+        }
+    }
     g.emit_external_data_types(mut l)
     for i in 0u64..g.globals.len() { if g.globals[i].placed && !g.globals[i].is_static { l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())}\n") } }
     let bad_ext_types = false
