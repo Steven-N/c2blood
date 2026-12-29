@@ -134,13 +134,13 @@ pub fn lz4.mem.Cx.LZ4_loadDictHC(mut c: lz4.mem.Cx, LZ4_streamHCPtr: u32, dictio
     LZ4HC_init_internal(mut c, ctxPtr, dictionary)
     c.set_u32(ctxPtr + 262144, dictionary + dictSize.to_u32())
     if c.u32(cp) == 0 {
-        LZ4MID_fillHTable(mut c, ctxPtr, dictionary, dictSize.to_u32())?
+        LZ4MID_fillHTable(mut c, ctxPtr, dictionary, dictSize.to_u32())
     } else {
         if dictSize >= 4 {
             LZ4HC_Insert(mut c, ctxPtr, c.u32(ctxPtr + 262144) - 3)
         }
     }
-    c.leave(fp)
+    c.sp = fp
     return dictSize
 }
 
@@ -151,14 +151,14 @@ pub fn lz4.mem.Cx.LZ4_compress_HC_continue(mut c: lz4.mem.Cx, LZ4_streamHCPtr: u
     c.set_i32(srcSize_at, srcSize)
     if dstCapacity < c.LZ4_compressBound(c.i32(srcSize_at)) {
         let _r: i32 = LZ4_compressHC_continue_generic(mut c, LZ4_streamHCPtr, src, dst, srcSize_at, dstCapacity, 1)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     } else {
         let _r: i32 = LZ4_compressHC_continue_generic(mut c, LZ4_streamHCPtr, src, dst, srcSize_at, dstCapacity, 0)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -315,7 +315,7 @@ pub fn lz4.mem.Cx.LZ4_compressHC2_continue(mut c: lz4.mem.Cx, LZ4HC_Data: u32, s
     let srcSize_at = fp
     c.set_i32(srcSize_at, srcSize)
     let _r: i32 = LZ4HC_compress_generic(mut c, LZ4HC_Data, src, dst, srcSize_at, 0, cLevel, 0)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -325,7 +325,7 @@ pub fn lz4.mem.Cx.LZ4_compressHC2_limitedOutput_continue(mut c: lz4.mem.Cx, LZ4H
     let srcSize_at = fp
     c.set_i32(srcSize_at, srcSize)
     let _r: i32 = LZ4HC_compress_generic(mut c, LZ4HC_Data, src, dst, srcSize_at, dstCapacity, cLevel, 1)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -381,21 +381,21 @@ pub fn lz4.mem.Cx.LZ4_compress_HC_extStateHC_fastReset(mut c: lz4.mem.Cx, state:
     c.set_i32(srcSize_at, srcSize)
     let ctx: u32 = state
     if LZ4_isAligned(mut c, state, LZ4_streamHC_t_alignment(mut c)) == 0 {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
     c.LZ4_resetStreamHC_fast(state, compressionLevel)
     LZ4HC_init_internal(mut c, ctx, src)
     if dstCapacity < c.LZ4_compressBound(c.i32(srcSize_at)) {
         let _r: i32 = LZ4HC_compress_generic(mut c, ctx, src, dst, srcSize_at, dstCapacity, compressionLevel, 1)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     } else {
         let _r: i32 = LZ4HC_compress_generic(mut c, ctx, src, dst, srcSize_at, dstCapacity, compressionLevel, 0)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -404,14 +404,11 @@ fn LZ4_isAligned(mut c: lz4.mem.Cx, ptr: u32, alignment: u32) -> i32 needs { lz4
     return lz4.mem.int((ptr & (alignment - 1)) == 0)
 }
 
-@overflow(wrap)
-fn LZ4_isLittleEndian(mut c: lz4.mem.Cx) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.enter(4)?
-    let one = fp
-    c.copy_to(one, S + 156, 4)
-    let _r: u32 = c.u8(one).to_u32()
-    c.leave(fp)
-    return _r
+@inline(always) @overflow(wrap)
+fn LZ4_isLittleEndian(mut c: lz4.mem.Cx) -> u32 needs { lz4.mem.World } {
+    let one: u32 = 0
+    one = 1
+    return one.to_u8().to_u32()
 }
 
 @inline(always) @overflow(wrap)
@@ -435,8 +432,8 @@ fn LZ4_write16(mut c: lz4.mem.Cx, memPtr: u32, value: u16) needs { lz4.mem.World
 }
 
 @inline(always) @overflow(wrap)
-fn LZ4_writeLE16(mut c: lz4.mem.Cx, memPtr: u32, value: u16) needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    if LZ4_isLittleEndian(mut c)? != 0 {
+fn LZ4_writeLE16(mut c: lz4.mem.Cx, memPtr: u32, value: u16) needs { lz4.mem.World } {
+    if LZ4_isLittleEndian(mut c) != 0 {
         LZ4_write16(mut c, memPtr, value)
     } else {
         let p: u32 = memPtr
@@ -450,17 +447,20 @@ fn LZ4_wildCopy8(mut c: lz4.mem.Cx, dstPtr: u32, srcPtr: u32, dstEnd: u32) needs
     let d: u32 = dstPtr
     let s: u32 = srcPtr
     let e: u32 = dstEnd
-    while true {
-        c.memcpy(d, s, 8)
-        d += 8
-        s += 8
-        if !(d < e) { break }
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while true {
+            lz4.mem.m_copy8(d, s, mut _1, mut c.fault)
+            d += 8
+            s += 8
+            if !(d < e) { break }
+        }
     }
 }
 
 @inline(always) @overflow(wrap)
-fn LZ4_NbCommonBytes(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    if LZ4_isLittleEndian(mut c)? != 0 {
+fn LZ4_NbCommonBytes(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.World } {
+    if LZ4_isLittleEndian(mut c) != 0 {
         return lz4.mem.ctz32(val).to_u32() >> 3
     } else {
         return lz4.mem.clz32(val).to_u32() >> 3
@@ -469,7 +469,7 @@ fn LZ4_NbCommonBytes(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.World }
 }
 
 @inline(always) @overflow(wrap)
-fn LZ4_count(mut c: lz4.mem.Cx, pIn: u32, pMatch: u32, pInLimit: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+fn LZ4_count(mut c: lz4.mem.Cx, pIn: u32, pMatch: u32, pInLimit: u32) -> u32 needs { lz4.mem.World } {
     let pIn = pIn
     let pMatch = pMatch
     let pStart: u32 = pIn
@@ -479,7 +479,7 @@ fn LZ4_count(mut c: lz4.mem.Cx, pIn: u32, pMatch: u32, pInLimit: u32) -> u32 nee
             pIn += 4
             pMatch += 4
         } else {
-            return LZ4_NbCommonBytes(mut c, diff)?
+            return LZ4_NbCommonBytes(mut c, diff)
         }
     }
     while lz4.mem.int(pIn < pInLimit - 3) != 0 {
@@ -489,7 +489,7 @@ fn LZ4_count(mut c: lz4.mem.Cx, pIn: u32, pMatch: u32, pInLimit: u32) -> u32 nee
             pMatch += 4
             continue
         }
-        pIn += LZ4_NbCommonBytes(mut c, diff_2)?
+        pIn += LZ4_NbCommonBytes(mut c, diff_2)
         return (pIn - pStart).to_i32().to_u32()
     }
     if pIn < pInLimit - 1 && LZ4_read16(mut c, pMatch).to_i32() == LZ4_read16(mut c, pIn).to_i32() {
@@ -545,8 +545,8 @@ fn LZ4MID_hash7(mut c: lz4.mem.Cx, v: u64) -> u32 needs { lz4.mem.World } {
 }
 
 @overflow(wrap)
-fn LZ4_readLE64(mut c: lz4.mem.Cx, memPtr: u32) -> u64 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    if LZ4_isLittleEndian(mut c)? != 0 {
+fn LZ4_readLE64(mut c: lz4.mem.Cx, memPtr: u32) -> u64 needs { lz4.mem.World } {
+    if LZ4_isLittleEndian(mut c) != 0 {
         return LZ4_read64(mut c, memPtr)
     } else {
         let p: u32 = memPtr
@@ -559,14 +559,14 @@ fn LZ4_readLE64(mut c: lz4.mem.Cx, memPtr: u32) -> u64 needs { lz4.mem.World } f
 /// note: hash7 hashes the lower 56-bits.
 /// It presumes input was read using little endian.
 @inline(always) @overflow(wrap)
-fn LZ4MID_hash8Ptr(mut c: lz4.mem.Cx, ptr: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    return LZ4MID_hash7(mut c, LZ4_readLE64(mut c, ptr)?)
+fn LZ4MID_hash8Ptr(mut c: lz4.mem.Cx, ptr: u32) -> u32 needs { lz4.mem.World } {
+    return LZ4MID_hash7(mut c, LZ4_readLE64(mut c, ptr))
 }
 
 /// Count match length
 @inline(always) @overflow(wrap)
-fn LZ4HC_NbCommonBytes32(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    if LZ4_isLittleEndian(mut c)? != 0 {
+fn LZ4HC_NbCommonBytes32(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.World } {
+    if LZ4_isLittleEndian(mut c) != 0 {
         return lz4.mem.clz32(val).to_u32() >> 3
     } else {
         return lz4.mem.ctz32(val).to_u32() >> 3
@@ -577,21 +577,24 @@ fn LZ4HC_NbCommonBytes32(mut c: lz4.mem.Cx, val: u32) -> u32 needs { lz4.mem.Wor
 /// LZ4HC_countBack() :
 /// @return : negative value, nb of common bytes before ip/match
 @inline(always) @overflow(wrap)
-fn LZ4HC_countBack(mut c: lz4.mem.Cx, ip: u32, match_: u32, iMin: u32, mMin: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+fn LZ4HC_countBack(mut c: lz4.mem.Cx, ip: u32, match_: u32, iMin: u32, mMin: u32) -> i32 needs { lz4.mem.World } {
     let back: i32 = 0
     let min: i32 = if (iMin - ip).to_i32() > (mMin - match_).to_i32() { (iMin - ip).to_i32() } else { (mMin - match_).to_i32() }
     while back - min > 3 {
         let v: u32 = LZ4_read32(mut c, ip + back.to_u32() - 4) ^ LZ4_read32(mut c, match_ + back.to_u32() - 4)
         if v != 0 {
-            return back - LZ4HC_NbCommonBytes32(mut c, v)?.to_i32()
+            return back - LZ4HC_NbCommonBytes32(mut c, v).to_i32()
         } else {
             back -= 4
         }
     }
     // 4-byte step
     // check remainder if any
-    while back > min && c.u8(ip + (back - 1).to_u32()).to_i32() == c.u8(match_ + (back - 1).to_u32()).to_i32() {
-        back -= 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while back > min && lz4.mem.m_u8(ip + (back - 1).to_u32(), _1).to_i32() == lz4.mem.m_u8(match_ + (back - 1).to_u32(), _1).to_i32() {
+            back -= 1
+        }
     }
     return back
 }
@@ -625,7 +628,7 @@ fn LZ4HC_init_internal(mut c: lz4.mem.Cx, hc4: u32, start: u32) needs { lz4.mem.
 /// @return : 0 if ok,
 /// 1 if buffer issue detected
 @overflow(wrap)
-fn LZ4HC_encodeSequence(mut c: lz4.mem.Cx, _ip: u32, _op: u32, _anchor: u32, matchLength: i32, offset: i32, limit: u32, oend: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+fn LZ4HC_encodeSequence(mut c: lz4.mem.Cx, _ip: u32, _op: u32, _anchor: u32, matchLength: i32, offset: i32, limit: u32, oend: u32) -> i32 needs { lz4.mem.World } {
     let length: u32 = 0
     let token: u32 = { let _1 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _1 }
     // only works for single segment
@@ -639,11 +642,14 @@ fn LZ4HC_encodeSequence(mut c: lz4.mem.Cx, _ip: u32, _op: u32, _anchor: u32, mat
     if length >= 15 {
         let len: u32 = length - 15
         c.set_u8(token, 240)
-        while len >= 255 {
-            c.set_u8({ let _2 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _2 }, 255)
-            len -= 255
+        {
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            while len >= 255 {
+                lz4.mem.m_set_u8({ let _3 = lz4.mem.m_u32(_op, _2); lz4.mem.m_set_u32(_op, lz4.mem.m_u32(_op, _2) + 1, mut _2, mut c.fault); _3 }, 255, mut _2, mut c.fault)
+                len -= 255
+            }
         }
-        c.set_u8({ let _3 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _3 }, len.to_u8())
+        c.set_u8({ let _4 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _4 }, len.to_u8())
     } else {
         c.set_u8(token, (length << 4).to_u8())
     }
@@ -651,7 +657,7 @@ fn LZ4HC_encodeSequence(mut c: lz4.mem.Cx, _ip: u32, _op: u32, _anchor: u32, mat
     LZ4_wildCopy8(mut c, c.u32(_op), c.u32(_anchor), c.u32(_op) + length)
     c.set_u32(_op, c.u32(_op) + length)
     // Encode Offset
-    LZ4_writeLE16(mut c, c.u32(_op), offset.to_u16())?
+    LZ4_writeLE16(mut c, c.u32(_op), offset.to_u16())
     c.set_u32(_op, c.u32(_op) + 2)
     // Encode MatchLength
     length = matchLength.to_u32() - 4
@@ -662,16 +668,19 @@ fn LZ4HC_encodeSequence(mut c: lz4.mem.Cx, _ip: u32, _op: u32, _anchor: u32, mat
     if length >= 15 {
         c.set_u8(token, c.u8(token) + 15)
         length -= 15
-        while length >= 510 {
-            c.set_u8({ let _4 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _4 }, 255)
-            c.set_u8({ let _5 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _5 }, 255)
-            length -= 510
+        {
+            let _5 = c.m.slice_mut(0u64, c.mem_len())
+            while length >= 510 {
+                lz4.mem.m_set_u8({ let _6 = lz4.mem.m_u32(_op, _5); lz4.mem.m_set_u32(_op, lz4.mem.m_u32(_op, _5) + 1, mut _5, mut c.fault); _6 }, 255, mut _5, mut c.fault)
+                lz4.mem.m_set_u8({ let _7 = lz4.mem.m_u32(_op, _5); lz4.mem.m_set_u32(_op, lz4.mem.m_u32(_op, _5) + 1, mut _5, mut c.fault); _7 }, 255, mut _5, mut c.fault)
+                length -= 510
+            }
         }
         if length >= 255 {
             length -= 255
-            c.set_u8({ let _6 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _6 }, 255)
+            c.set_u8({ let _8 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _8 }, 255)
         }
-        c.set_u8({ let _7 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _7 }, length.to_u8())
+        c.set_u8({ let _9 = c.u32(_op); c.set_u32(_op, c.u32(_op) + 1); _9 }, length.to_u8())
     } else {
         c.set_u8(token, c.u8(token) + length.to_u8().to_i32().to_u8())
     }
@@ -702,8 +711,8 @@ pub fn lz4.mem.Cx.LZ4HC_searchExtDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIn
             if vLimit > iHighLimit {
                 vLimit = iHighLimit
             }
-            mlt = LZ4_count(mut c, ip + 4, matchPtr + 4, vLimit)?.to_i32() + 4
-            back = if ip > iLowLimit { LZ4HC_countBack(mut c, ip, matchPtr, iLowLimit, c.u32(dictCtx + 262148))? } else { 0 }
+            mlt = LZ4_count(mut c, ip + 4, matchPtr + 4, vLimit).to_i32() + 4
+            back = if ip > iLowLimit { LZ4HC_countBack(mut c, ip, matchPtr, iLowLimit, c.u32(dictCtx + 262148)) } else { 0 }
             mlt -= back
             if mlt > currentBestML {
                 currentBestML = mlt
@@ -719,7 +728,7 @@ pub fn lz4.mem.Cx.LZ4HC_searchExtDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIn
     c.set_i32(md, offset)
     c.set_i32(md + 8, sBack)
     c.copy_to(ret, md, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 
@@ -727,7 +736,7 @@ pub fn lz4.mem.Cx.LZ4HC_searchExtDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIn
 fn LZ4MID_searchHCDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIndex: u32, iHighLimit: u32, dictCtx: u32, gDictEndIndex: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let fp = c.enter(12)?
     c.copy_to(ret, c.LZ4HC_searchExtDict(fp, ip, ipIndex, ip, iHighLimit, dictCtx, gDictEndIndex, 3, 2)?, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 
@@ -741,18 +750,18 @@ fn LZ4MID_searchExtDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIndex: u32, iHig
     let hash4Table: u32 = dictCtx
     let hash8Table: u32 = hash4Table + 65536
     // search long match first
-    let l8DictMatchIndex: u32 = c.u32(hash8Table + LZ4MID_hash8Ptr(mut c, ip)? * 4)
+    let l8DictMatchIndex: u32 = c.u32(hash8Table + LZ4MID_hash8Ptr(mut c, ip) * 4)
     let m8Index: u32 = l8DictMatchIndex + gDictEndIndex - lDictEndIndex
     if ipIndex - m8Index <= 65535 {
         let matchPtr: u32 = c.u32(dictCtx + 262148) - c.u32(dictCtx + 262156) + l8DictMatchIndex
         let safeLen: u32 = if lDictEndIndex - l8DictMatchIndex < (iHighLimit - ip).to_i32().to_u32() { lDictEndIndex - l8DictMatchIndex } else { (iHighLimit - ip).to_i32().to_u32() }
-        let mlt: i32 = LZ4_count(mut c, ip, matchPtr, ip + safeLen)?.to_i32()
+        let mlt: i32 = LZ4_count(mut c, ip, matchPtr, ip + safeLen).to_i32()
         if mlt >= 4 {
             c.set_i32(md + 4, mlt)
             c.set_i32(md, (ipIndex - m8Index).to_i32())
             c.set_i32(md + 8, 0)
             c.copy_to(ret, md, 12)
-            c.leave(fp)
+            c.sp = fp
             return ret
         }
     }
@@ -762,20 +771,20 @@ fn LZ4MID_searchExtDict(mut c: lz4.mem.Cx, ret: u32, ip: u32, ipIndex: u32, iHig
     if ipIndex - m4Index <= 65535 {
         let matchPtr_2: u32 = c.u32(dictCtx + 262148) - c.u32(dictCtx + 262156) + l4DictMatchIndex
         let safeLen_2: u32 = if lDictEndIndex - l4DictMatchIndex < (iHighLimit - ip).to_i32().to_u32() { lDictEndIndex - l4DictMatchIndex } else { (iHighLimit - ip).to_i32().to_u32() }
-        let mlt_2: i32 = LZ4_count(mut c, ip, matchPtr_2, ip + safeLen_2)?.to_i32()
+        let mlt_2: i32 = LZ4_count(mut c, ip, matchPtr_2, ip + safeLen_2).to_i32()
         if mlt_2 >= 4 {
             c.set_i32(md_2 + 4, mlt_2)
             c.set_i32(md_2, (ipIndex - m4Index).to_i32())
             c.set_i32(md_2 + 8, 0)
             c.copy_to(ret, md_2, 12)
-            c.leave(fp)
+            c.sp = fp
             return ret
         }
     }
     // nothing found
     c.zero(md_3, 12)
     c.copy_to(ret, md_3, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 
@@ -788,7 +797,7 @@ fn LZ4MID_addPosition(mut c: lz4.mem.Cx, hTable: u32, hValue: u32, index: u32) n
 /// Fill hash tables with references into dictionary.
 /// The resulting table is only exploitable by LZ4MID (level 2)
 @overflow(wrap)
-fn LZ4MID_fillHTable(mut c: lz4.mem.Cx, cctx: u32, dict: u32, size: u32) needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+fn LZ4MID_fillHTable(mut c: lz4.mem.Cx, cctx: u32, dict: u32, size: u32) needs { lz4.mem.World } {
     let hash4Table: u32 = cctx
     let hash8Table: u32 = hash4Table + 65536
     let prefixPtr: u32 = dict
@@ -800,12 +809,12 @@ fn LZ4MID_fillHTable(mut c: lz4.mem.Cx, cctx: u32, dict: u32, size: u32) needs {
     }
     while idx < target {
         LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, prefixPtr + idx - prefixIdx), idx)
-        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, prefixPtr + idx + 1 - prefixIdx)?, idx + 1)
+        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, prefixPtr + idx + 1 - prefixIdx), idx + 1)
         idx += 3
     }
     idx = if size > 32776 { target - 32768 } else { c.u32(cctx + 262164) }
     while idx < target {
-        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, prefixPtr + idx - prefixIdx)?, idx)
+        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, prefixPtr + idx - prefixIdx), idx)
         idx += 1
     }
     c.set_u32(cctx + 262164, target)
@@ -815,34 +824,31 @@ fn LZ4MID_fillHTable(mut c: lz4.mem.Cx, cctx: u32, dict: u32, size: u32) needs {
 fn select_searchDict_function(mut c: lz4.mem.Cx, dictCtx: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let fp = c.enter(12)?
     if dictCtx == 0 {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
     if c.u32(LZ4HC_getCLevelParams(mut c, fp, c.i16(dictCtx + 262168).to_i32())) == 0 {
-        c.leave(fp)
+        c.sp = fp
         return F
     }
-    c.leave(fp)
+    c.sp = fp
     return F + 1
 }
 
 @overflow(wrap)
 fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: u32, maxOutputSize: i32, limit: u32, dict: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let fp = c.enter(36)?
-    let ip = fp
-    let anchor = fp + 4
-    let op = fp + 8
-    let dMatch = fp + 12
+    let dMatch = fp
     let hash4Table: u32 = ctx
     let hash8Table: u32 = hash4Table + 65536
-    c.set_u32(ip, src)
-    c.set_u32(anchor, c.u32(ip))
-    let iend: u32 = c.u32(ip) + c.i32(srcSizePtr).to_u32()
+    let ip: u32 = src
+    let anchor: u32 = ip
+    let iend: u32 = ip + c.i32(srcSizePtr).to_u32()
     let mflimit: u32 = iend - 12
     let matchlimit: u32 = iend - 5
     let ilimit: u32 = iend - 8
-    c.set_u32(op, dst)
-    let oend: u32 = c.u32(op) + maxOutputSize.to_u32()
+    let op: u32 = dst
+    let oend: u32 = op + maxOutputSize.to_u32()
     let prefixPtr: u32 = c.u32(ctx + 262148)
     let prefixIdx: u32 = c.u32(ctx + 262156)
     let ilimitIdx: u32 = (ilimit - prefixPtr).to_i32().to_u32() + prefixIdx
@@ -853,18 +859,8 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
     let matchLength: u32 = 0
     let matchDistance: u32 = 0
     let ipIndex: u32 = 0
-    let h8: u32 = 0
-    let pos8: u32 = 0
-    let h4: u32 = 0
-    let pos4: u32 = 0
-    let saved_op: u32 = 0
-    let endMatchIdx: u32 = 0
-    let pos_m2: u32 = 0
-    let lastRunSize: u32 = 0
-    let llAdd: u32 = 0
-    let totalSize: u32 = 0
     let _1: u32 = 0
-    let _4: u32 = 0
+    let _6: u32 = 0
     while true {
         if _1 <= 0 {
             // input sanitization
@@ -872,45 +868,45 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
             let _ = c.i32(srcSizePtr) != 0
             let _ = maxOutputSize != 0
             if c.i32(srcSizePtr) < 0 {
-                c.leave(fp)
+                c.sp = fp
                 return 0
             }
             // invalid
             if maxOutputSize < 0 {
-                c.leave(fp)
+                c.sp = fp
                 return 0
             }
             // invalid
             if c.i32(srcSizePtr) > 2113929216 {
                 // forbidden: no input is allowed to be that large
-                c.leave(fp)
+                c.sp = fp
                 return 0
             }
             if limit == 2 {
                 oend -= 5
             }
             // Hack for support LZ4 format restriction
-            if c.i32(srcSizePtr) < c.i32(S + 160) {
+            if c.i32(srcSizePtr) < 13 {
                 _1 = 1
                 continue
             }
             // Input too small, no compression (all literals)
             // main loop
             let _3: u32 = 0
-            while c.u32(ip) <= mflimit {
-                ipIndex = (c.u32(ip) - prefixPtr).to_i32().to_u32() + prefixIdx
+            while ip <= mflimit {
+                ipIndex = (ip - prefixPtr).to_i32().to_u32() + prefixIdx
                 let _2: u32 = 0
                 while true {
                     if _2 <= 0 {
                         // search long match
-                        h8 = LZ4MID_hash8Ptr(mut c, c.u32(ip))?
-                        pos8 = c.u32(hash8Table + h8 * 4)
+                        let h8: u32 = LZ4MID_hash8Ptr(mut c, ip)
+                        let pos8: u32 = c.u32(hash8Table + h8 * 4)
                         LZ4MID_addPosition(mut c, hash8Table, h8, ipIndex)
                         if ipIndex - pos8 <= 65535 {
                             // match candidate found
                             if pos8 >= prefixIdx {
                                 let matchPtr: u32 = prefixPtr + pos8 - prefixIdx
-                                matchLength = LZ4_count(mut c, c.u32(ip), matchPtr, matchlimit)?
+                                matchLength = LZ4_count(mut c, ip, matchPtr, matchlimit)
                                 if matchLength >= 4 {
                                     matchDistance = ipIndex - pos8
                                     _2 = 1
@@ -920,8 +916,8 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
                                 if pos8 >= dictIdx {
                                     // extDict match candidate
                                     let matchPtr_2: u32 = dictStart + (pos8 - dictIdx)
-                                    let safeLen: u32 = if prefixIdx - pos8 < (matchlimit - c.u32(ip)).to_i32().to_u32() { prefixIdx - pos8 } else { (matchlimit - c.u32(ip)).to_i32().to_u32() }
-                                    matchLength = LZ4_count(mut c, c.u32(ip), matchPtr_2, c.u32(ip) + safeLen)?
+                                    let safeLen: u32 = if prefixIdx - pos8 < (matchlimit - ip).to_i32().to_u32() { prefixIdx - pos8 } else { (matchlimit - ip).to_i32().to_u32() }
+                                    matchLength = LZ4_count(mut c, ip, matchPtr_2, ip + safeLen)
                                     if matchLength >= 4 {
                                         matchDistance = ipIndex - pos8
                                         _2 = 1
@@ -931,28 +927,28 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
                             }
                         }
                         // search short match
-                        h4 = LZ4MID_hash4Ptr(mut c, c.u32(ip))
-                        pos4 = c.u32(hash4Table + h4 * 4)
+                        let h4: u32 = LZ4MID_hash4Ptr(mut c, ip)
+                        let pos4: u32 = c.u32(hash4Table + h4 * 4)
                         LZ4MID_addPosition(mut c, hash4Table, h4, ipIndex)
                         if ipIndex - pos4 <= 65535 {
                             // match candidate found
                             if pos4 >= prefixIdx {
                                 // only search within prefix
                                 let matchPtr_3: u32 = prefixPtr + (pos4 - prefixIdx)
-                                matchLength = LZ4_count(mut c, c.u32(ip), matchPtr_3, matchlimit)?
+                                matchLength = LZ4_count(mut c, ip, matchPtr_3, matchlimit)
                                 if matchLength >= 4 {
                                     // short match found, let's just check ip+1 for longer
-                                    let h8_2: u32 = LZ4MID_hash8Ptr(mut c, c.u32(ip) + 1)?
+                                    let h8_2: u32 = LZ4MID_hash8Ptr(mut c, ip + 1)
                                     let pos8_2: u32 = c.u32(hash8Table + h8_2 * 4)
                                     let m2Distance: u32 = ipIndex + 1 - pos8_2
                                     matchDistance = ipIndex - pos4
-                                    if m2Distance <= 65535 && pos8_2 >= prefixIdx && lz4.mem.int(c.u32(ip) < mflimit) != 0 {
+                                    if m2Distance <= 65535 && pos8_2 >= prefixIdx && lz4.mem.int(ip < mflimit) != 0 {
                                         // only search within prefix
                                         let m2Ptr: u32 = prefixPtr + (pos8_2 - prefixIdx)
-                                        let ml2: u32 = LZ4_count(mut c, c.u32(ip) + 1, m2Ptr, matchlimit)?
+                                        let ml2: u32 = LZ4_count(mut c, ip + 1, m2Ptr, matchlimit)
                                         if ml2 > matchLength {
                                             LZ4MID_addPosition(mut c, hash8Table, h8_2, ipIndex + 1)
-                                            c.set_u32(ip, c.u32(ip) + 1)
+                                            ip += 1
                                             matchLength = ml2
                                             matchDistance = m2Distance
                                         }
@@ -964,8 +960,8 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
                                 if pos4 >= dictIdx {
                                     // extDict match candidate
                                     let matchPtr_4: u32 = dictStart + (pos4 - dictIdx)
-                                    let safeLen_2: u32 = if prefixIdx - pos4 < (matchlimit - c.u32(ip)).to_i32().to_u32() { prefixIdx - pos4 } else { (matchlimit - c.u32(ip)).to_i32().to_u32() }
-                                    matchLength = LZ4_count(mut c, c.u32(ip), matchPtr_4, c.u32(ip) + safeLen_2)?
+                                    let safeLen_2: u32 = if prefixIdx - pos4 < (matchlimit - ip).to_i32().to_u32() { prefixIdx - pos4 } else { (matchlimit - ip).to_i32().to_u32() }
+                                    matchLength = LZ4_count(mut c, ip, matchPtr_4, ip + safeLen_2)
                                     if matchLength >= 4 {
                                         matchDistance = ipIndex - pos4
                                         _2 = 1
@@ -977,7 +973,7 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
                         // no match found in prefix
                         if dict == 1 && ipIndex - gDictEndIndex < 65527 {
                             // search a match into external dictionary
-                            c.copy_to(dMatch, c.call(searchIntoDict, [(fp + 24).to_u64(), c.u32(ip).to_u64(), ipIndex.to_u64(), matchlimit.to_u64(), c.u32(ctx + 262172).to_u64(), gDictEndIndex.to_u64()])?.to_u32(), 12)
+                            c.copy_to(dMatch, c.call(searchIntoDict, [(fp + 12).to_u64(), ip.to_u64(), ipIndex.to_u64(), matchlimit.to_u64(), c.u32(ctx + 262172).to_u64(), gDictEndIndex.to_u64()])?.to_u32(), 12)
                             if c.i32(dMatch + 4) >= 4 {
                                 matchLength = c.i32(dMatch + 4).to_u32()
                                 matchDistance = c.i32(dMatch).to_u32()
@@ -986,120 +982,126 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
                             }
                         }
                         // no match found
-                        c.set_u32(ip, c.u32(ip) + (1 + ((c.u32(ip) - c.u32(anchor)).to_i32() >> 9)).to_u32())
+                        ip += (1 + ((ip - anchor).to_i32() >> 9)).to_u32()
                         // skip faster over incompressible data
                         _3 = 2
                         break
                     }
                     // catch back
-                    while lz4.mem.int(c.u32(ip) > c.u32(anchor)) & lz4.mem.int((c.u32(ip) - prefixPtr).to_i32().to_u32() > matchDistance) != 0 && lz4.mem.int(c.u8(c.u32(ip) - 1).to_i32() == c.u8(c.u32(ip) + (-matchDistance.to_i32() - 1).to_u32()).to_i32()) != 0 {
-                        c.set_u32(ip, c.u32(ip) - 1)
-                        matchLength += 1
+                    {
+                        let _4 = c.m.slice_mut(0u64, c.mem_len())
+                        while lz4.mem.int(ip > anchor) & lz4.mem.int((ip - prefixPtr).to_i32().to_u32() > matchDistance) != 0 && lz4.mem.int(lz4.mem.m_u8(ip - 1, _4).to_i32() == lz4.mem.m_u8(ip + (-matchDistance.to_i32() - 1).to_u32(), _4).to_i32()) != 0 {
+                            ip -= 1
+                            matchLength += 1
+                        }
                     }
                     // fill table with beginning of match
-                    LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, c.u32(ip) + 1)?, ipIndex + 1)
-                    LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, c.u32(ip) + 2)?, ipIndex + 2)
-                    LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, c.u32(ip) + 1), ipIndex + 1)
+                    LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, ip + 1), ipIndex + 1)
+                    LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, ip + 2), ipIndex + 2)
+                    LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, ip + 1), ipIndex + 1)
                     // encode
-                    saved_op = c.u32(op)
+                    let saved_op: u32 = op
                     // LZ4HC_encodeSequence always updates @op; on success, it updates @ip and @anchor
-                    if LZ4HC_encodeSequence(mut c, ip, op, anchor, matchLength.to_i32(), matchDistance.to_i32(), limit, oend)? != 0 {
-                        c.set_u32(op, saved_op)
+                    if ({ c.set_u32((fp + 24), ip); c.set_u32((fp + 28), op); c.set_u32((fp + 32), anchor); let _5 = LZ4HC_encodeSequence(mut c, (fp + 24), (fp + 28), (fp + 32), matchLength.to_i32(), matchDistance.to_i32(), limit, oend); ip = c.u32((fp + 24)); op = c.u32((fp + 28)); anchor = c.u32((fp + 32)); _5 } != 0) {
+                        op = saved_op
                         // restore @op value before failed LZ4HC_encodeSequence
                         _1 = 2
-                        _4 = 2
+                        _6 = 2
                         break
                     }
                     // fill table with end of match
-                    endMatchIdx = (c.u32(ip) - prefixPtr).to_i32().to_u32() + prefixIdx
-                    pos_m2 = endMatchIdx - 2
+                    let endMatchIdx: u32 = (ip - prefixPtr).to_i32().to_u32() + prefixIdx
+                    let pos_m2: u32 = endMatchIdx - 2
                     if pos_m2 < ilimitIdx {
-                        if lz4.mem.int((c.u32(ip) - prefixPtr).to_i32() > 5) != 0 {
-                            LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, c.u32(ip) - 5)?, endMatchIdx - 5)
+                        if lz4.mem.int((ip - prefixPtr).to_i32() > 5) != 0 {
+                            LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, ip - 5), endMatchIdx - 5)
                         }
-                        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, c.u32(ip) - 3)?, endMatchIdx - 3)
-                        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, c.u32(ip) - 2)?, endMatchIdx - 2)
-                        LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, c.u32(ip) - 2), endMatchIdx - 2)
-                        LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, c.u32(ip) - 1), endMatchIdx - 1)
+                        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, ip - 3), endMatchIdx - 3)
+                        LZ4MID_addPosition(mut c, hash8Table, LZ4MID_hash8Ptr(mut c, ip - 2), endMatchIdx - 2)
+                        LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, ip - 2), endMatchIdx - 2)
+                        LZ4MID_addPosition(mut c, hash4Table, LZ4MID_hash4Ptr(mut c, ip - 1), endMatchIdx - 1)
                     }
                     break
                 }
                 if _3 == 1 { break }
                 if _3 == 2 { _3 = 0; continue }
-                if _4 != 0 { break }
+                if _6 != 0 { break }
             }
-            if _4 == 1 { break }
-            if _4 == 2 { _4 = 0; continue }
+            if _6 == 1 { break }
+            if _6 == 2 { _6 = 0; continue }
         }
         if _1 <= 1 {
             // Encode Last Literals
-            lastRunSize = (iend - c.u32(anchor)).to_i32().to_u32()
+            let lastRunSize: u32 = (iend - anchor).to_i32().to_u32()
             // literals
-            llAdd = (lastRunSize + 255 - 15) / 255
-            totalSize = 1 + llAdd + lastRunSize
+            let llAdd: u32 = (lastRunSize + 255 - 15) / 255
+            let totalSize: u32 = 1 + llAdd + lastRunSize
             if limit == 2 {
                 oend += 5
             }
             // restore correct value
-            if limit != 0 && c.u32(op) + totalSize > oend {
+            if limit != 0 && op + totalSize > oend {
                 if limit == 1 {
-                    c.leave(fp)
+                    c.sp = fp
                     return 0
                 }
                 // not enough space in @dst
                 // adapt lastRunSize to fill 'dest'
-                lastRunSize = (oend - c.u32(op)).to_i32().to_u32() - 1
+                lastRunSize = (oend - op).to_i32().to_u32() - 1
                 // token
                 llAdd = (lastRunSize + 256 - 15) / 256
                 lastRunSize -= llAdd
             }
-            c.set_u32(ip, c.u32(anchor) + lastRunSize)
+            ip = anchor + lastRunSize
             // can be != iend if limit==fillOutput
             if lastRunSize >= 15 {
                 let accumulator: u32 = lastRunSize - 15
-                c.set_u8({ let _5 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _5 }, 240)
-                while accumulator >= 255 {
-                    c.set_u8({ let _6 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _6 }, 255)
-                    accumulator -= 255
+                c.set_u8({ let _7 = op; op += 1; _7 }, 240)
+                {
+                    let _8 = c.m.slice_mut(0u64, c.mem_len())
+                    while accumulator >= 255 {
+                        lz4.mem.m_set_u8({ let _9 = op; op += 1; _9 }, 255, mut _8, mut c.fault)
+                        accumulator -= 255
+                    }
                 }
-                c.set_u8({ let _7 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _7 }, accumulator.to_u8())
+                c.set_u8({ let _10 = op; op += 1; _10 }, accumulator.to_u8())
             } else {
-                c.set_u8({ let _8 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _8 }, (lastRunSize << 4).to_u8())
+                c.set_u8({ let _11 = op; op += 1; _11 }, (lastRunSize << 4).to_u8())
             }
-            c.memcpy(c.u32(op), c.u32(anchor), lastRunSize)
-            c.set_u32(op, c.u32(op) + lastRunSize)
+            c.memcpy(op, anchor, lastRunSize)
+            op += lastRunSize
             // End
-            c.set_i32(srcSizePtr, (c.u32(ip) - src).to_i32())
-            let _r: i32 = (c.u32(op) - dst).to_i32()
-            c.leave(fp)
+            c.set_i32(srcSizePtr, (ip - src).to_i32())
+            let _r: i32 = (op - dst).to_i32()
+            c.sp = fp
             return _r
         }
         if limit == 2 {
             // Assumption : @ip, @anchor, @optr and @matchLength must be set correctly
-            let ll: u32 = (c.u32(ip) - c.u32(anchor)).to_i32().to_u32()
+            let ll: u32 = (ip - anchor).to_i32().to_u32()
             let ll_addbytes: u32 = (ll + 240) / 255
             let ll_totalCost: u32 = 1 + ll_addbytes + ll
             let maxLitPos: u32 = oend - 3
             // 2 for offset, 1 for token
-            if c.u32(op) + ll_totalCost <= maxLitPos {
+            if op + ll_totalCost <= maxLitPos {
                 // ll validated; now adjust match length
-                let bytesLeftForMl: u32 = (maxLitPos - (c.u32(op) + ll_totalCost)).to_i32().to_u32()
+                let bytesLeftForMl: u32 = (maxLitPos - (op + ll_totalCost)).to_i32().to_u32()
                 let maxMlSize: u32 = 18 + bytesLeftForMl * 255
                 if matchLength > maxMlSize {
                     matchLength = maxMlSize
                 }
-                if ((oend + 5 - (c.u32(op) + ll_totalCost + 2)).to_i32() - 1).to_u32() + matchLength >= 12 {
-                    let _ = LZ4HC_encodeSequence(mut c, ip, op, anchor, matchLength.to_i32(), matchDistance.to_i32(), 0, oend)?
+                if ((oend + 5 - (op + ll_totalCost + 2)).to_i32() - 1).to_u32() + matchLength >= 12 {
+                    let _ = { c.set_u32((fp + 24), ip); c.set_u32((fp + 28), op); c.set_u32((fp + 32), anchor); let _12 = LZ4HC_encodeSequence(mut c, (fp + 24), (fp + 28), (fp + 32), matchLength.to_i32(), matchDistance.to_i32(), 0, oend); ip = c.u32((fp + 24)); op = c.u32((fp + 28)); anchor = c.u32((fp + 32)); _12 }
                 }
             }
             _1 = 1
             continue
         }
         // compression failed
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -1137,7 +1139,7 @@ fn LZ4HC_rotatePattern(mut c: lz4.mem.Cx, rotate: u32, pattern: u32) -> u32 need
 /// LZ4HC_countPattern() :
 /// pattern32 must be a sample of repetitive pattern of length 1, 2 or 4 (but not 3!)
 @overflow(wrap)
-fn LZ4HC_countPattern(mut c: lz4.mem.Cx, ip: u32, iEnd: u32, pattern32: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+fn LZ4HC_countPattern(mut c: lz4.mem.Cx, ip: u32, iEnd: u32, pattern32: u32) -> u32 needs { lz4.mem.World } {
     let ip = ip
     let iStart: u32 = ip
     let pattern: u32 = pattern32
@@ -1147,25 +1149,31 @@ fn LZ4HC_countPattern(mut c: lz4.mem.Cx, ip: u32, iEnd: u32, pattern32: u32) -> 
             ip += 4
             continue
         }
-        ip += LZ4_NbCommonBytes(mut c, diff)?
+        ip += LZ4_NbCommonBytes(mut c, diff)
         return (ip - iStart).to_i32().to_u32()
     }
-    if LZ4_isLittleEndian(mut c)? != 0 {
+    if LZ4_isLittleEndian(mut c) != 0 {
         let patternByte: u32 = pattern
-        while ip < iEnd && c.u8(ip).to_i32() == patternByte.to_u8().to_i32() {
-            ip += 1
-            patternByte >>= 8
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            while ip < iEnd && lz4.mem.m_u8(ip, _1).to_i32() == patternByte.to_u8().to_i32() {
+                ip += 1
+                patternByte >>= 8
+            }
         }
     } else {
         // big endian
         let bitOffset: u32 = 24
-        while ip < iEnd {
-            let byte: u8 = (pattern >> bitOffset).to_u8()
-            if c.u8(ip).to_i32() != byte.to_i32() {
-                break
+        {
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            while ip < iEnd {
+                let byte: u8 = (pattern >> bitOffset).to_u8()
+                if lz4.mem.m_u8(ip, _2).to_i32() != byte.to_i32() {
+                    break
+                }
+                ip += 1
+                bitOffset -= 8
             }
-            ip += 1
-            bitOffset -= 8
         }
     }
     return (ip - iStart).to_i32().to_u32()
@@ -1189,15 +1197,18 @@ fn LZ4HC_reverseCountPattern(mut c: lz4.mem.Cx, ip: u32, iLow: u32, pattern: u32
     }
     let bytePtr: u32 = pattern_at + 3
     // works for any endianness
-    while lz4.mem.int(ip > iLow) != 0 {
-        if c.u8(ip - 1).to_i32() != c.u8(bytePtr).to_i32() {
-            break
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while lz4.mem.int(ip > iLow) != 0 {
+            if lz4.mem.m_u8(ip - 1, _1).to_i32() != lz4.mem.m_u8(bytePtr, _1).to_i32() {
+                break
+            }
+            ip -= 1
+            bytePtr -= 1
         }
-        ip -= 1
-        bytePtr -= 1
     }
     let _r: u32 = (iStart - ip).to_i32().to_u32()
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1250,8 +1261,8 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
                 let matchPtr: u32 = prefixPtr + (matchIndex - prefixIdx)
                 if LZ4_read16(mut c, iLowLimit + longest.to_u32() - 1).to_i32() == LZ4_read16(mut c, matchPtr - lookBackLength.to_u32() + longest.to_u32() - 1).to_i32() {
                     if LZ4_read32(mut c, matchPtr) == pattern {
-                        let back: i32 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr, iLowLimit, prefixPtr)? } else { 0 }
-                        matchLength = 4 + LZ4_count(mut c, ip + 4, matchPtr + 4, iHighLimit)?.to_i32()
+                        let back: i32 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr, iLowLimit, prefixPtr) } else { 0 }
+                        matchLength = 4 + LZ4_count(mut c, ip + 4, matchPtr + 4, iHighLimit).to_i32()
                         matchLength -= back
                         if matchLength > longest {
                             longest = matchLength
@@ -1269,11 +1280,11 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
                     if vLimit > iHighLimit {
                         vLimit = iHighLimit
                     }
-                    matchLength = LZ4_count(mut c, ip + 4, matchPtr_2 + 4, vLimit)?.to_i32() + 4
+                    matchLength = LZ4_count(mut c, ip + 4, matchPtr_2 + 4, vLimit).to_i32() + 4
                     if ip + matchLength.to_u32() == vLimit && vLimit < iHighLimit {
-                        matchLength += LZ4_count(mut c, ip + matchLength.to_u32(), prefixPtr, iHighLimit)?.to_i32()
+                        matchLength += LZ4_count(mut c, ip + matchLength.to_u32(), prefixPtr, iHighLimit).to_i32()
                     }
-                    back_2 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr_2, iLowLimit, dictStart)? } else { 0 }
+                    back_2 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr_2, iLowLimit, dictStart) } else { 0 }
                     matchLength -= back_2
                     if matchLength > longest {
                         longest = matchLength
@@ -1293,15 +1304,19 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
                 let step: i32 = 1
                 let accel: i32 = 1i32 << kTrigger
                 let pos: i32 = 0
-                while pos < end {
-                    let candidateDist: u32 = c.u16(chainTable + (matchIndex + pos.to_u32()).to_u16().to_u32() * 2).to_u32()
-                    step = { let _1 = accel; accel += 1; _1 } >> kTrigger
-                    if candidateDist > distanceToNextMatch {
-                        distanceToNextMatch = candidateDist
-                        matchChainPos = pos.to_u32()
-                        accel = 1i32 << kTrigger
+                {
+                    let _1 = c.m.slice_mut(0u64, c.mem_len())
+                    pos = 0
+                    while pos < end {
+                        let candidateDist: u32 = lz4.mem.m_u16(chainTable + (matchIndex + pos.to_u32()).to_u16().to_u32() * 2, _1).to_u32()
+                        step = { let _2 = accel; accel += 1; _2 } >> kTrigger
+                        if candidateDist > distanceToNextMatch {
+                            distanceToNextMatch = candidateDist
+                            matchChainPos = pos.to_u32()
+                            accel = 1i32 << kTrigger
+                        }
+                        pos += step
                     }
-                    pos += step
                 }
                 if distanceToNextMatch > 1 {
                     if distanceToNextMatch > matchIndex {
@@ -1320,7 +1335,7 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
             if repeat == 0 {
                 if lz4.mem.int((pattern & 65535) == (pattern >> 16)) & lz4.mem.int((pattern & 255) == (pattern >> 24)) != 0 {
                     repeat = 2
-                    srcPatternLength = LZ4HC_countPattern(mut c, ip + 4, iHighLimit, pattern)? + 4
+                    srcPatternLength = LZ4HC_countPattern(mut c, ip + 4, iHighLimit, pattern) + 4
                 } else {
                     repeat = 1
                 }
@@ -1331,10 +1346,10 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
                 if LZ4_read32(mut c, matchPtr_3) == pattern {
                     // good candidate
                     let iLimit: u32 = if extDict != 0 { dictEnd } else { iHighLimit }
-                    let forwardPatternLength: u32 = LZ4HC_countPattern(mut c, matchPtr_3 + 4, iLimit, pattern)? + 4
+                    let forwardPatternLength: u32 = LZ4HC_countPattern(mut c, matchPtr_3 + 4, iLimit, pattern) + 4
                     if extDict != 0 && matchPtr_3 + forwardPatternLength == iLimit {
                         let rotatedPattern: u32 = LZ4HC_rotatePattern(mut c, forwardPatternLength, pattern)
-                        forwardPatternLength += LZ4HC_countPattern(mut c, prefixPtr, iHighLimit, rotatedPattern)?
+                        forwardPatternLength += LZ4HC_countPattern(mut c, prefixPtr, iHighLimit, rotatedPattern)
                     }
                     let lowestMatchPtr: u32 = if extDict != 0 { dictStart } else { prefixPtr }
                     let backLength: u32 = LZ4HC_reverseCountPattern(mut c, matchPtr_3, lowestMatchPtr, pattern)?
@@ -1398,7 +1413,7 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
         let dictMatchIndex: u32 = c.u32(dictCtx + LZ4HC_hashPtr(mut c, ip) * 4)
         matchIndex = dictMatchIndex + lowestMatchIndex - dictEndOffset
         let _ = dictMatchIndex > 0
-        while (ipIndex - matchIndex <= 65535 && { let _2 = nbAttempts; nbAttempts -= 1; _2 } != 0) {
+        while (ipIndex - matchIndex <= 65535 && { let _3 = nbAttempts; nbAttempts -= 1; _3 } != 0) {
             let matchPtr_4: u32 = c.u32(dictCtx + 262148) - c.u32(dictCtx + 262156) + dictMatchIndex
             if LZ4_read32(mut c, matchPtr_4) == pattern {
                 let mlt: i32 = 0
@@ -1407,8 +1422,8 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
                 if vLimit_2 > iHighLimit {
                     vLimit_2 = iHighLimit
                 }
-                mlt = LZ4_count(mut c, ip + 4, matchPtr_4 + 4, vLimit_2)?.to_i32() + 4
-                back_3 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr_4, iLowLimit, c.u32(dictCtx + 262148))? } else { 0 }
+                mlt = LZ4_count(mut c, ip + 4, matchPtr_4 + 4, vLimit_2).to_i32() + 4
+                back_3 = if lookBackLength != 0 { LZ4HC_countBack(mut c, ip, matchPtr_4, iLowLimit, c.u32(dictCtx + 262148)) } else { 0 }
                 mlt -= back_3
                 if mlt > longest {
                     longest = mlt
@@ -1425,7 +1440,7 @@ fn LZ4HC_InsertAndGetWiderMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
     c.set_i32(md, offset)
     c.set_i32(md + 8, sBack)
     c.copy_to(ret, md, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 
@@ -1436,41 +1451,35 @@ fn LZ4HC_InsertAndFindBestMatch(mut c: lz4.mem.Cx, ret: u32, hc4: u32, ip: u32, 
     // but this won't be the case here, as we define iLowLimit==ip,
     // so LZ4HC_InsertAndGetWiderMatch() won't be allowed to search past ip
     c.copy_to(ret, LZ4HC_InsertAndGetWiderMatch(mut c, fp, hc4, ip, ip, iLimit, 3, maxNbAttempts, patternAnalysis, 0, dict, 0)?, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 
 @overflow(wrap)
 fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32, srcSizePtr: u32, maxOutputSize: i32, maxNbAttempts: i32, limit: u32, dict: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let fp = c.enter(108)?
-    let ip = fp
-    let anchor = fp + 4
-    let op = fp + 8
-    let m0 = fp + 12
-    let m1 = fp + 24
-    let m2 = fp + 36
-    let m3 = fp + 48
-    let nomatch = fp + 60
+    let m0 = fp
+    let m1 = fp + 12
+    let m2 = fp + 24
+    let m3 = fp + 36
+    let nomatch = fp + 48
     let inputSize: i32 = c.i32(srcSizePtr)
     let patternAnalysis: i32 = lz4.mem.int(maxNbAttempts > 128)
     // levels 9+
-    c.set_u32(ip, source)
-    c.set_u32(anchor, c.u32(ip))
-    let iend: u32 = c.u32(ip) + inputSize.to_u32()
+    let ip: u32 = source
+    let anchor: u32 = ip
+    let iend: u32 = ip + inputSize.to_u32()
     let mflimit: u32 = iend - 12
     let matchlimit: u32 = iend - 5
     let optr: u32 = dest
-    c.set_u32(op, dest)
-    let oend: u32 = c.u32(op) + maxOutputSize.to_u32()
+    let op: u32 = dest
+    let oend: u32 = op + maxOutputSize.to_u32()
     let start0: u32 = 0
     let start2: u32 = 0
     let start3: u32 = 0
     c.zero(nomatch, 12)
-    let lastRunSize: u32 = 0
-    let llAdd: u32 = 0
-    let totalSize: u32 = 0
     let _1: u32 = 0
-    let _4: u32 = 0
+    let _5: u32 = 0
     while true {
         if _1 <= 0 {
             // init
@@ -1479,31 +1488,31 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                 oend -= 5
             }
             // Hack for support LZ4 format restriction
-            if inputSize < c.i32(S + 160) {
+            if inputSize < 13 {
                 _1 = 1
                 continue
             }
             // Input too small, no compression (all literals)
             // Main Loop
             let _3: u32 = 0
-            while c.u32(ip) <= mflimit {
+            while ip <= mflimit {
                 let _2: u32 = 0
                 while true {
                     if _2 <= 0 {
-                        c.copy_to(m1, LZ4HC_InsertAndFindBestMatch(mut c, (fp + 72), ctx, c.u32(ip), matchlimit, maxNbAttempts, patternAnalysis, dict)?, 12)
+                        c.copy_to(m1, LZ4HC_InsertAndFindBestMatch(mut c, (fp + 60), ctx, ip, matchlimit, maxNbAttempts, patternAnalysis, dict)?, 12)
                         if c.i32(m1 + 4) < 4 {
-                            c.set_u32(ip, c.u32(ip) + 1)
+                            ip += 1
                             _3 = 2
                             break
                         }
                         // saved, in case we would skip too much
-                        start0 = c.u32(ip)
+                        start0 = ip
                         c.copy_to(m0, m1, 12)
                     }
                     if _2 <= 1 {
-                        if c.u32(ip) + c.i32(m1 + 4).to_u32() <= mflimit {
-                            start2 = c.u32(ip) + c.i32(m1 + 4).to_u32() - 2
-                            c.copy_to(m2, LZ4HC_InsertAndGetWiderMatch(mut c, (fp + 84), ctx, start2, c.u32(ip), matchlimit, c.i32(m1 + 4), maxNbAttempts, patternAnalysis, 0, dict, 0)?, 12)
+                        if ip + c.i32(m1 + 4).to_u32() <= mflimit {
+                            start2 = ip + c.i32(m1 + 4).to_u32() - 2
+                            c.copy_to(m2, LZ4HC_InsertAndGetWiderMatch(mut c, (fp + 72), ctx, start2, ip, matchlimit, c.i32(m1 + 4), maxNbAttempts, patternAnalysis, 0, dict, 0)?, 12)
                             start2 += c.i32(m2 + 8).to_u32()
                         } else {
                             c.copy_to(m2, nomatch, 12)
@@ -1511,43 +1520,43 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                         // do not search further
                         if c.i32(m2 + 4) <= c.i32(m1 + 4) {
                             // No better match => encode ML1 immediately
-                            optr = c.u32(op)
-                            if LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m1 + 4), c.i32(m1), limit, oend)? != 0 {
+                            optr = op
+                            if ({ c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _4 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m1 + 4), c.i32(m1), limit, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _4 } != 0) {
                                 _1 = 2
-                                _4 = 2
+                                _5 = 2
                                 break
                             }
                             _3 = 2
                             break
                         }
-                        if start0 < c.u32(ip) {
+                        if start0 < ip {
                             // first match was skipped at least once
-                            if start2 < c.u32(ip) + c.i32(m0 + 4).to_u32() {
+                            if start2 < ip + c.i32(m0 + 4).to_u32() {
                                 // squeezing ML1 between ML0(original ML1) and ML2
-                                c.set_u32(ip, start0)
+                                ip = start0
                                 c.copy_to(m1, m0, 12)
                             }
                         }
                         // restore initial Match1
                         // Here, start0==ip
-                        if (start2 - c.u32(ip)).to_i32() < 3 {
+                        if (start2 - ip).to_i32() < 3 {
                             // First Match too small : removed
-                            c.set_u32(ip, start2)
+                            ip = start2
                             c.copy_to(m1, m2, 12)
                             _2 = 1
                             continue
                         }
                     }
-                    if (start2 - c.u32(ip)).to_i32() < 18 {
+                    if (start2 - ip).to_i32() < 18 {
                         let correction: i32 = 0
                         let new_ml: i32 = c.i32(m1 + 4)
                         if new_ml > 18 {
                             new_ml = 18
                         }
-                        if c.u32(ip) + new_ml.to_u32() > start2 + c.i32(m2 + 4).to_u32() - 4 {
-                            new_ml = (start2 - c.u32(ip)).to_i32() + c.i32(m2 + 4) - 4
+                        if ip + new_ml.to_u32() > start2 + c.i32(m2 + 4).to_u32() - 4 {
+                            new_ml = (start2 - ip).to_i32() + c.i32(m2 + 4) - 4
                         }
-                        correction = new_ml - (start2 - c.u32(ip)).to_i32()
+                        correction = new_ml - (start2 - ip).to_i32()
                         if correction > 0 {
                             start2 += correction.to_u32()
                             c.set_i32(m2 + 4, c.i32(m2 + 4) - correction)
@@ -1564,33 +1573,33 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                     if c.i32(m3 + 4) <= c.i32(m2 + 4) {
                         // No better match => encode ML1 and ML2
                         // ip & ref are known; Now for ml
-                        if start2 < c.u32(ip) + c.i32(m1 + 4).to_u32() {
-                            c.set_i32(m1 + 4, (start2 - c.u32(ip)).to_i32())
+                        if start2 < ip + c.i32(m1 + 4).to_u32() {
+                            c.set_i32(m1 + 4, (start2 - ip).to_i32())
                         }
                         // Now, encode 2 sequences
-                        optr = c.u32(op)
-                        if LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m1 + 4), c.i32(m1), limit, oend)? != 0 {
+                        optr = op
+                        if ({ c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _6 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m1 + 4), c.i32(m1), limit, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _6 } != 0) {
                             _1 = 2
-                            _4 = 2
+                            _5 = 2
                             break
                         }
-                        c.set_u32(ip, start2)
-                        optr = c.u32(op)
-                        if LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m2 + 4), c.i32(m2), limit, oend)? != 0 {
+                        ip = start2
+                        optr = op
+                        if ({ c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _7 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m2 + 4), c.i32(m2), limit, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _7 } != 0) {
                             c.copy_to(m1, m2, 12)
                             _1 = 2
-                            _4 = 2
+                            _5 = 2
                             break
                         }
                         _3 = 2
                         break
                     }
-                    if start3 < c.u32(ip) + c.i32(m1 + 4).to_u32() + 3 {
+                    if start3 < ip + c.i32(m1 + 4).to_u32() + 3 {
                         // Not enough space for match 2 : remove it
-                        if start3 >= c.u32(ip) + c.i32(m1 + 4).to_u32() {
+                        if start3 >= ip + c.i32(m1 + 4).to_u32() {
                             // can write Seq1 immediately ==> Seq2 is removed, so Seq3 becomes Seq1
-                            if start2 < c.u32(ip) + c.i32(m1 + 4).to_u32() {
-                                let correction_2: i32 = (c.u32(ip) + c.i32(m1 + 4).to_u32() - start2).to_i32()
+                            if start2 < ip + c.i32(m1 + 4).to_u32() {
+                                let correction_2: i32 = (ip + c.i32(m1 + 4).to_u32() - start2).to_i32()
                                 start2 += correction_2.to_u32()
                                 c.set_i32(m2 + 4, c.i32(m2 + 4) - correction_2)
                                 if c.i32(m2 + 4) < 4 {
@@ -1598,13 +1607,13 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                                     c.copy_to(m2, m3, 12)
                                 }
                             }
-                            optr = c.u32(op)
-                            if LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m1 + 4), c.i32(m1), limit, oend)? != 0 {
+                            optr = op
+                            if ({ c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _8 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m1 + 4), c.i32(m1), limit, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _8 } != 0) {
                                 _1 = 2
-                                _4 = 2
+                                _5 = 2
                                 break
                             }
-                            c.set_u32(ip, start3)
+                            ip = start3
                             c.copy_to(m1, m3, 12)
                             start0 = start2
                             c.copy_to(m0, m2, 12)
@@ -1619,32 +1628,32 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                     // OK, now we have 3 ascending matches;
                     // let's write the first one ML1.
                     // ip & ref are known; Now decide ml.
-                    if start2 < c.u32(ip) + c.i32(m1 + 4).to_u32() {
-                        if (start2 - c.u32(ip)).to_i32() < 18 {
+                    if start2 < ip + c.i32(m1 + 4).to_u32() {
+                        if (start2 - ip).to_i32() < 18 {
                             let correction_3: i32 = 0
                             if c.i32(m1 + 4) > 18 {
                                 c.set_i32(m1 + 4, 18)
                             }
-                            if c.u32(ip) + c.i32(m1 + 4).to_u32() > start2 + c.i32(m2 + 4).to_u32() - 4 {
-                                c.set_i32(m1 + 4, (start2 - c.u32(ip)).to_i32() + c.i32(m2 + 4) - 4)
+                            if ip + c.i32(m1 + 4).to_u32() > start2 + c.i32(m2 + 4).to_u32() - 4 {
+                                c.set_i32(m1 + 4, (start2 - ip).to_i32() + c.i32(m2 + 4) - 4)
                             }
-                            correction_3 = c.i32(m1 + 4) - (start2 - c.u32(ip)).to_i32()
+                            correction_3 = c.i32(m1 + 4) - (start2 - ip).to_i32()
                             if correction_3 > 0 {
                                 start2 += correction_3.to_u32()
                                 c.set_i32(m2 + 4, c.i32(m2 + 4) - correction_3)
                             }
                         } else {
-                            c.set_i32(m1 + 4, (start2 - c.u32(ip)).to_i32())
+                            c.set_i32(m1 + 4, (start2 - ip).to_i32())
                         }
                     }
-                    optr = c.u32(op)
-                    if LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m1 + 4), c.i32(m1), limit, oend)? != 0 {
+                    optr = op
+                    if ({ c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _9 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m1 + 4), c.i32(m1), limit, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _9 } != 0) {
                         _1 = 2
-                        _4 = 2
+                        _5 = 2
                         break
                     }
                     // ML2 becomes ML1
-                    c.set_u32(ip, start2)
+                    ip = start2
                     c.copy_to(m1, m2, 12)
                     // ML3 becomes ML2
                     start2 = start3
@@ -1655,104 +1664,104 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
                 }
                 if _3 == 1 { break }
                 if _3 == 2 { _3 = 0; continue }
-                if _4 != 0 { break }
+                if _5 != 0 { break }
             }
-            if _4 == 1 { break }
-            if _4 == 2 { _4 = 0; continue }
+            if _5 == 1 { break }
+            if _5 == 2 { _5 = 0; continue }
         }
         if _1 <= 1 {
             // Encode Last Literals
-            lastRunSize = (iend - c.u32(anchor)).to_i32().to_u32()
+            let lastRunSize: u32 = (iend - anchor).to_i32().to_u32()
             // literals
-            llAdd = (lastRunSize + 255 - 15) / 255
-            totalSize = 1 + llAdd + lastRunSize
+            let llAdd: u32 = (lastRunSize + 255 - 15) / 255
+            let totalSize: u32 = 1 + llAdd + lastRunSize
             if limit == 2 {
                 oend += 5
             }
             // restore correct value
-            if limit != 0 && c.u32(op) + totalSize > oend {
+            if limit != 0 && op + totalSize > oend {
                 if limit == 1 {
-                    c.leave(fp)
+                    c.sp = fp
                     return 0
                 }
                 // adapt lastRunSize to fill 'dest'
-                lastRunSize = (oend - c.u32(op)).to_i32().to_u32() - 1
+                lastRunSize = (oend - op).to_i32().to_u32() - 1
                 // token
                 llAdd = (lastRunSize + 256 - 15) / 256
                 lastRunSize -= llAdd
             }
-            c.set_u32(ip, c.u32(anchor) + lastRunSize)
+            ip = anchor + lastRunSize
             // can be != iend if limit==fillOutput
             if lastRunSize >= 15 {
                 let accumulator: u32 = lastRunSize - 15
-                c.set_u8({ let _5 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _5 }, 240)
-                while accumulator >= 255 {
-                    c.set_u8({ let _6 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _6 }, 255)
-                    accumulator -= 255
+                c.set_u8({ let _10 = op; op += 1; _10 }, 240)
+                {
+                    let _11 = c.m.slice_mut(0u64, c.mem_len())
+                    while accumulator >= 255 {
+                        lz4.mem.m_set_u8({ let _12 = op; op += 1; _12 }, 255, mut _11, mut c.fault)
+                        accumulator -= 255
+                    }
                 }
-                c.set_u8({ let _7 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _7 }, accumulator.to_u8())
+                c.set_u8({ let _13 = op; op += 1; _13 }, accumulator.to_u8())
             } else {
-                c.set_u8({ let _8 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _8 }, (lastRunSize << 4).to_u8())
+                c.set_u8({ let _14 = op; op += 1; _14 }, (lastRunSize << 4).to_u8())
             }
-            c.memcpy(c.u32(op), c.u32(anchor), lastRunSize)
-            c.set_u32(op, c.u32(op) + lastRunSize)
+            c.memcpy(op, anchor, lastRunSize)
+            op += lastRunSize
             // End
-            c.set_i32(srcSizePtr, (c.u32(ip) - source).to_i32())
-            let _r: i32 = (c.u32(op) - dest).to_i32()
-            c.leave(fp)
+            c.set_i32(srcSizePtr, (ip - source).to_i32())
+            let _r: i32 = (op - dest).to_i32()
+            c.sp = fp
             return _r
         }
         if limit == 2 {
             // Assumption : @ip, @anchor, @optr and @m1 must be set correctly
-            let ll: u32 = (c.u32(ip) - c.u32(anchor)).to_i32().to_u32()
+            let ll: u32 = (ip - anchor).to_i32().to_u32()
             let ll_addbytes: u32 = (ll + 240) / 255
             let ll_totalCost: u32 = 1 + ll_addbytes + ll
             let maxLitPos: u32 = oend - 3
             // 2 for offset, 1 for token
-            c.set_u32(op, optr)
+            op = optr
             // restore correct out pointer
-            if c.u32(op) + ll_totalCost <= maxLitPos {
+            if op + ll_totalCost <= maxLitPos {
                 // ll validated; now adjust match length
-                let bytesLeftForMl: u32 = (maxLitPos - (c.u32(op) + ll_totalCost)).to_i32().to_u32()
+                let bytesLeftForMl: u32 = (maxLitPos - (op + ll_totalCost)).to_i32().to_u32()
                 let maxMlSize: u32 = 18 + bytesLeftForMl * 255
                 if c.i32(m1 + 4).to_u32() > maxMlSize {
                     c.set_i32(m1 + 4, maxMlSize.to_i32())
                 }
-                if (oend + 5 - (c.u32(op) + ll_totalCost + 2)).to_i32() - 1 + c.i32(m1 + 4) >= 12 {
-                    let _ = LZ4HC_encodeSequence(mut c, ip, op, anchor, c.i32(m1 + 4), c.i32(m1), 0, oend)?
+                if (oend + 5 - (op + ll_totalCost + 2)).to_i32() - 1 + c.i32(m1 + 4) >= 12 {
+                    let _ = { c.set_u32((fp + 84), ip); c.set_u32((fp + 88), op); c.set_u32((fp + 92), anchor); let _15 = LZ4HC_encodeSequence(mut c, (fp + 84), (fp + 88), (fp + 92), c.i32(m1 + 4), c.i32(m1), 0, oend); ip = c.u32((fp + 84)); op = c.u32((fp + 88)); anchor = c.u32((fp + 92)); _15 }
                 }
             }
             _1 = 1
             continue
         }
         // compression failed
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
 @overflow(wrap)
 fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, srcSizePtr: u32, dstCapacity: i32, nbSearches: i32, sufficient_len: u32, limit: u32, fullUpdate: i32, dict: u32, favorDecSpeed: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let fp = c.enter(72)?
-    let ip = fp
-    let anchor = fp + 4
-    let op = fp + 8
-    let firstMatch = fp + 12
+    let firstMatch = fp
     let newMatch = fp + 36
     let sufficient_len = sufficient_len
     let retval: i32 = 0
     let opt: u32 = c.malloc(65584)
     // ~64 KB, which is a bit large for stack...
-    c.set_u32(ip, source)
-    c.set_u32(anchor, c.u32(ip))
-    let iend: u32 = c.u32(ip) + c.i32(srcSizePtr).to_u32()
+    let ip: u32 = source
+    let anchor: u32 = ip
+    let iend: u32 = ip + c.i32(srcSizePtr).to_u32()
     let mflimit: u32 = iend - 12
     let matchlimit: u32 = iend - 5
-    c.set_u32(op, dst)
+    let op: u32 = dst
     let opSaved: u32 = dst
-    let oend: u32 = c.u32(op) + dstCapacity.to_u32()
+    let oend: u32 = op + dstCapacity.to_u32()
     let ovml: i32 = 4
     // overflow - last sequence
     let ovoff: i32 = 0
@@ -1761,20 +1770,8 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
     let best_off: i32 = 0
     let cur: i32 = 0
     let last_match_pos: i32 = 0
-    let rPos: i32 = 0
-    let matchML: i32 = 0
-    let offset: i32 = 0
-    let mlen: i32 = 0
-    let addLit: i32 = 0
-    let candidate_pos: i32 = 0
-    let selected_matchLength: i32 = 0
-    let selected_offset: i32 = 0
-    let rPos_2: i32 = 0
-    let lastRunSize: u32 = 0
-    let llAdd: u32 = 0
-    let totalSize: u32 = 0
     let _1: u32 = 0
-    let _4: u32 = 0
+    let _5: u32 = 0
     while true {
         if _1 <= 0 {
             // init
@@ -1792,36 +1789,36 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
             }
             // Main Loop
             let _3: u32 = 0
-            while c.u32(ip) <= mflimit {
-                llen = (c.u32(ip) - c.u32(anchor)).to_i32()
+            while ip <= mflimit {
+                llen = (ip - anchor).to_i32()
                 last_match_pos = 0
-                c.copy_to(firstMatch, LZ4HC_FindLongerMatch(mut c, (fp + 24), ctx, c.u32(ip), matchlimit, 3, nbSearches, dict, favorDecSpeed)?, 12)
+                c.copy_to(firstMatch, LZ4HC_FindLongerMatch(mut c, (fp + 12), ctx, ip, matchlimit, 3, nbSearches, dict, favorDecSpeed)?, 12)
                 let _2: u32 = 0
-                let _5: u32 = 0
+                let _6: u32 = 0
                 while true {
                     if _2 <= 0 {
                         if c.i32(firstMatch + 4) == 0 {
-                            c.set_u32(ip, c.u32(ip) + 1)
+                            ip += 1
                             _3 = 2
                             break
                         }
                         if c.i32(firstMatch + 4).to_u32() > sufficient_len {
                             // good enough solution : immediate encoding
                             let firstML: i32 = c.i32(firstMatch + 4)
-                            opSaved = c.u32(op)
-                            if LZ4HC_encodeSequence(mut c, ip, op, anchor, firstML, c.i32(firstMatch), limit, oend)? != 0 {
+                            opSaved = op
+                            if ({ c.set_u32((fp + 24), ip); c.set_u32((fp + 28), op); c.set_u32((fp + 32), anchor); let _4 = LZ4HC_encodeSequence(mut c, (fp + 24), (fp + 28), (fp + 32), firstML, c.i32(firstMatch), limit, oend); ip = c.u32((fp + 24)); op = c.u32((fp + 28)); anchor = c.u32((fp + 32)); _4 } != 0) {
                                 // updates ip, op and anchor
                                 ovml = firstML
                                 ovoff = c.i32(firstMatch)
                                 _1 = 2
-                                _4 = 2
+                                _5 = 2
                                 break
                             }
                             _3 = 2
                             break
                         }
                         // set prices for first positions (literals)
-                        rPos = 0
+                        let rPos: i32 = 0
                         while rPos < 4 {
                             let cost: i32 = LZ4HC_literalsPrice(mut c, llen + rPos)
                             c.set_i32(opt + rPos.to_u32() * 16 + 8, 1)
@@ -1831,10 +1828,10 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                             rPos += 1
                         }
                         // set prices using initial match
-                        matchML = c.i32(firstMatch + 4)
+                        let matchML: i32 = c.i32(firstMatch + 4)
                         // necessarily < sufficient_len < LZ4_OPT_NUM
-                        offset = c.i32(firstMatch)
-                        mlen = 4
+                        let offset: i32 = c.i32(firstMatch)
+                        let mlen: i32 = 4
                         while mlen <= matchML {
                             let cost_2: i32 = LZ4HC_sequencePrice(mut c, llen, mlen)
                             c.set_i32(opt + mlen.to_u32() * 16 + 8, mlen)
@@ -1844,7 +1841,7 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                             mlen += 1
                         }
                         last_match_pos = c.i32(firstMatch + 4)
-                        addLit = 1
+                        let addLit: i32 = 1
                         while addLit <= 3 {
                             c.set_i32(opt + (last_match_pos + addLit).to_u32() * 16 + 8, 1)
                             // literal
@@ -1856,7 +1853,7 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                         // check further positions
                         cur = 1
                         while cur < last_match_pos {
-                            let curPtr: u32 = c.u32(ip) + cur.to_u32()
+                            let curPtr: u32 = ip + cur.to_u32()
                             if curPtr > mflimit {
                                 break
                             }
@@ -1891,7 +1888,7 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                                 best_off = c.i32(newMatch)
                                 last_match_pos = cur + 1
                                 _2 = 1
-                                _5 = 2
+                                _6 = 2
                                 break
                             }
                             // before match : set price with literals at beginning
@@ -1948,8 +1945,8 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                             }
                             cur += 1
                         }
-                        if _5 == 1 { break }
-                        if _5 == 2 { _5 = 0; continue }
+                        if _6 == 1 { break }
+                        if _6 == 2 { _6 = 0; continue }
                         // for (cur = 1; cur <= last_match_pos; cur++)
                         best_mlen = c.i32(opt + last_match_pos.to_u32() * 16 + 8)
                         best_off = c.i32(opt + last_match_pos.to_u32() * 16 + 4)
@@ -1957,70 +1954,73 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                     }
                     // cur, last_match_pos, best_mlen, best_off must be set
                     // 1 when only one candidate
-                    candidate_pos = cur
-                    selected_matchLength = best_mlen
-                    selected_offset = best_off
-                    while true {
-                        // from end to beginning
-                        let next_matchLength: i32 = c.i32(opt + candidate_pos.to_u32() * 16 + 8)
-                        // can be 1, means literal
-                        let next_offset: i32 = c.i32(opt + candidate_pos.to_u32() * 16 + 4)
-                        c.set_i32(opt + candidate_pos.to_u32() * 16 + 8, selected_matchLength)
-                        c.set_i32(opt + candidate_pos.to_u32() * 16 + 4, selected_offset)
-                        selected_matchLength = next_matchLength
-                        selected_offset = next_offset
-                        if next_matchLength > candidate_pos {
-                            break
+                    let candidate_pos: i32 = cur
+                    let selected_matchLength: i32 = best_mlen
+                    let selected_offset: i32 = best_off
+                    {
+                        let _7 = c.m.slice_mut(0u64, c.mem_len())
+                        while true {
+                            // from end to beginning
+                            let next_matchLength: i32 = lz4.mem.m_i32(opt + candidate_pos.to_u32() * 16 + 8, _7)
+                            // can be 1, means literal
+                            let next_offset: i32 = lz4.mem.m_i32(opt + candidate_pos.to_u32() * 16 + 4, _7)
+                            lz4.mem.m_set_i32(opt + candidate_pos.to_u32() * 16 + 8, selected_matchLength, mut _7, mut c.fault)
+                            lz4.mem.m_set_i32(opt + candidate_pos.to_u32() * 16 + 4, selected_offset, mut _7, mut c.fault)
+                            selected_matchLength = next_matchLength
+                            selected_offset = next_offset
+                            if next_matchLength > candidate_pos {
+                                break
+                            }
+                            // last match elected, first match to encode
+                            // can be 1, means literal
+                            candidate_pos -= next_matchLength
                         }
-                        // last match elected, first match to encode
-                        // can be 1, means literal
-                        candidate_pos -= next_matchLength
                     }
                     // encode all recorded sequences in order
-                    rPos_2 = 0
+                    let rPos_2: i32 = 0
                     // relative position (to ip)
                     while rPos_2 < last_match_pos {
                         let ml_2: i32 = c.i32(opt + rPos_2.to_u32() * 16 + 8)
                         let offset_3: i32 = c.i32(opt + rPos_2.to_u32() * 16 + 4)
                         if ml_2 == 1 {
-                            c.set_u32(ip, c.u32(ip) + 1)
+                            ip += 1
                             rPos_2 += 1
                             continue
                         }
                         // literal; note: can end up with several literals, in which case, skip them
                         rPos_2 += ml_2
-                        opSaved = c.u32(op)
-                        if LZ4HC_encodeSequence(mut c, ip, op, anchor, ml_2, offset_3, limit, oend)? != 0 {
+                        opSaved = op
+                        if ({ c.set_u32((fp + 24), ip); c.set_u32((fp + 28), op); c.set_u32((fp + 32), anchor); let _8 = LZ4HC_encodeSequence(mut c, (fp + 24), (fp + 28), (fp + 32), ml_2, offset_3, limit, oend); ip = c.u32((fp + 24)); op = c.u32((fp + 28)); anchor = c.u32((fp + 32)); _8 } != 0) {
                             // updates ip, op and anchor
                             ovml = ml_2
                             ovoff = offset_3
                             _1 = 2
-                            _4 = 2
+                            _5 = 2
                             break
                         }
                     }
-                    if _4 != 0 { break }
+                    if _5 != 0 { break }
                     break
                 }
                 if _3 == 1 { break }
                 if _3 == 2 { _3 = 0; continue }
-                if _4 != 0 { break }
+                if _5 != 0 { break }
             }
-            if _4 == 1 { break }
-            if _4 == 2 { _4 = 0; continue }
+            if _5 == 1 { break }
+            if _5 == 2 { _5 = 0; continue }
         }
         if _1 <= 1 {
             // while (ip <= mflimit)
             // Encode Last Literals
-            lastRunSize = (iend - c.u32(anchor)).to_i32().to_u32()
+            let lastRunSize: u32 = (iend - anchor).to_i32().to_u32()
             // literals
-            llAdd = (lastRunSize + 255 - 15) / 255
-            totalSize = 1 + llAdd + lastRunSize
+            let llAdd: u32 = (lastRunSize + 255 - 15) / 255
+            let totalSize: u32 = 1 + llAdd + lastRunSize
             if limit == 2 {
                 oend += 5
             }
             // restore correct value
-            if limit != 0 && c.u32(op) + totalSize > oend {
+            if limit != 0 && op + totalSize > oend {
                 if limit == 1 {
                     // Check output limit
                     retval = 0
@@ -2028,51 +2028,54 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
                     continue
                 }
                 // adapt lastRunSize to fill 'dst'
-                lastRunSize = (oend - c.u32(op)).to_i32().to_u32() - 1
+                lastRunSize = (oend - op).to_i32().to_u32() - 1
                 // token
                 llAdd = (lastRunSize + 256 - 15) / 256
                 lastRunSize -= llAdd
             }
-            c.set_u32(ip, c.u32(anchor) + lastRunSize)
+            ip = anchor + lastRunSize
             // can be != iend if limit==fillOutput
             if lastRunSize >= 15 {
                 let accumulator: u32 = lastRunSize - 15
-                c.set_u8({ let _6 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _6 }, 240)
-                while accumulator >= 255 {
-                    c.set_u8({ let _7 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _7 }, 255)
-                    accumulator -= 255
+                c.set_u8({ let _9 = op; op += 1; _9 }, 240)
+                {
+                    let _10 = c.m.slice_mut(0u64, c.mem_len())
+                    while accumulator >= 255 {
+                        lz4.mem.m_set_u8({ let _11 = op; op += 1; _11 }, 255, mut _10, mut c.fault)
+                        accumulator -= 255
+                    }
                 }
-                c.set_u8({ let _8 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _8 }, accumulator.to_u8())
+                c.set_u8({ let _12 = op; op += 1; _12 }, accumulator.to_u8())
             } else {
-                c.set_u8({ let _9 = c.u32(op); c.set_u32(op, c.u32(op) + 1); _9 }, (lastRunSize << 4).to_u8())
+                c.set_u8({ let _13 = op; op += 1; _13 }, (lastRunSize << 4).to_u8())
             }
-            c.memcpy(c.u32(op), c.u32(anchor), lastRunSize)
-            c.set_u32(op, c.u32(op) + lastRunSize)
+            c.memcpy(op, anchor, lastRunSize)
+            op += lastRunSize
             // End
-            c.set_i32(srcSizePtr, (c.u32(ip) - source).to_i32())
-            retval = (c.u32(op) - dst).to_i32()
+            c.set_i32(srcSizePtr, (ip - source).to_i32())
+            retval = (op - dst).to_i32()
             _1 = 3
             continue
         }
         if _1 <= 2 {
             if limit == 2 {
                 // Assumption : ip, anchor, ovml and ovref must be set correctly
-                let ll_2: u32 = (c.u32(ip) - c.u32(anchor)).to_i32().to_u32()
+                let ll_2: u32 = (ip - anchor).to_i32().to_u32()
                 let ll_addbytes: u32 = (ll_2 + 240) / 255
                 let ll_totalCost: u32 = 1 + ll_addbytes + ll_2
                 let maxLitPos: u32 = oend - 3
                 // 2 for offset, 1 for token
-                c.set_u32(op, opSaved)
+                op = opSaved
                 // restore correct out pointer
-                if c.u32(op) + ll_totalCost <= maxLitPos {
+                if op + ll_totalCost <= maxLitPos {
                     // ll validated; now adjust match length
-                    let bytesLeftForMl: u32 = (maxLitPos - (c.u32(op) + ll_totalCost)).to_i32().to_u32()
+                    let bytesLeftForMl: u32 = (maxLitPos - (op + ll_totalCost)).to_i32().to_u32()
                     let maxMlSize: u32 = 18 + bytesLeftForMl * 255
                     if ovml.to_u32() > maxMlSize {
                         ovml = maxMlSize.to_i32()
                     }
-                    if (oend + 5 - (c.u32(op) + ll_totalCost + 2)).to_i32() - 1 + ovml >= 12 {
-                        let _ = LZ4HC_encodeSequence(mut c, ip, op, anchor, ovml, ovoff, 0, oend)?
+                    if (oend + 5 - (op + ll_totalCost + 2)).to_i32() - 1 + ovml >= 12 {
+                        let _ = { c.set_u32((fp + 24), ip); c.set_u32((fp + 28), op); c.set_u32((fp + 32), anchor); let _14 = LZ4HC_encodeSequence(mut c, (fp + 24), (fp + 28), (fp + 32), ovml, ovoff, 0, oend); ip = c.u32((fp + 24)); op = c.u32((fp + 28)); anchor = c.u32((fp + 32)); _14 }
                     }
                 }
                 _1 = 1
@@ -2082,10 +2085,10 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
         if opt != 0 {
             c.free(opt)
         }
-        c.leave(fp)
+        c.sp = fp
         return retval
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -2094,12 +2097,12 @@ fn LZ4HC_compress_generic_internal(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u
     let fp = c.enter(24)?
     let cParam = fp
     if limit == 2 && dstCapacity < 1 {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
     // Impossible to store anything
     if c.i32(srcSizePtr).to_u32() > 2113929216 {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
     // Unsupported input size (too large or negative)
@@ -2120,7 +2123,7 @@ fn LZ4HC_compress_generic_internal(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u
     if result <= 0 {
         c.set_i8(ctx + 262171, 1)
     }
-    c.leave(fp)
+    c.sp = fp
     return result
 }
 
@@ -2142,7 +2145,7 @@ fn LZ4HC_setExternalDict(mut c: lz4.mem.Cx, ctxPtr: u32, newBlock: u32) needs { 
     // match referencing will resume from there
     // cannot reference an extDict and a dictCtx at the same time
     c.set_u32(ctxPtr + 262172, 0)
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -2156,7 +2159,7 @@ fn isStateCompatible(mut c: lz4.mem.Cx, ctx1: u32, ctx2: u32) -> i32 needs { lz4
     let isMid1: i32 = lz4.mem.int(c.u32(LZ4HC_getCLevelParams(mut c, fp, c.i16(ctx1 + 262168).to_i32())) == 0)
     let isMid2: i32 = lz4.mem.int(c.u32(LZ4HC_getCLevelParams(mut c, (fp + 12), c.i16(ctx2 + 262168).to_i32())) == 0)
     let _r: i32 = lz4.mem.int(isMid1 ^ isMid2 == 0)
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -2268,7 +2271,7 @@ fn LZ4HC_FindLongerMatch(mut c: lz4.mem.Cx, ret: u32, ctx: u32, ip: u32, iHighLi
     // chainSwap
     if c.i32(md + 4) <= minLen {
         c.copy_to(ret, match0, 12)
-        c.leave(fp)
+        c.sp = fp
         return ret
     }
     if favorDecSpeed != 0 {
@@ -2278,7 +2281,7 @@ fn LZ4HC_FindLongerMatch(mut c: lz4.mem.Cx, ret: u32, ctx: u32, ip: u32, iHighLi
     }
     // favor dec.speed (shortcut)
     c.copy_to(ret, md, 12)
-    c.leave(fp)
+    c.sp = fp
     return ret
 }
 

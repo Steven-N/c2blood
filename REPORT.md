@@ -25,7 +25,7 @@ All measurements and verifications were executed on a single host configuration;
 | **M3 — New library (QOI)** | **Passed** | Pinned QOI (`ffb2d2c`) with `QOI_IMPLEMENTATION=1`, `QOI_NO_STDIO=1`, `-std=c99`, zero patches; ~1 min from recipe to round-trip; 2,200 valid + 1,650 malformed + 550 truncated cases, 0 mismatches; combined `image` consumer (QOI + LZ4). |
 | **M4 — Evidence & repeatability** | **Passed** | 20 standalone C fixtures (1 excluded); LZ4 1.10.0→1.9.4 and cJSON 1.7.19→1.7.18 update trials with unchanged wrappers; paired native/Blood benchmarks; clean-room offline README rehearsal in an unrelated directory with spaces. |
 | **M5 — Breadth & composition** | **Passed** | Five independent upstream libraries (`lz4` blocks+frames, `qoi`, `cjson`, `lua`, `atlas`); four composed simultaneously in `job` (wrong callback layer rejected at compile time); fifth port (`stb_rect_pack` 1.02) completed from frozen `four-ports` (`b056412`) in 2m07s with zero patches and zero tool changes. |
-| **M6 — Local RC verification** | **Passed** | 2,048 generated C programs (6,144 comparisons) + 201/220 public `c-testsuite` + 20 standalone + 8 ABI + 9 compiler tests; 45,039 library differential cases (0 mismatches); 16,384-cycle five-library stress test; profiled translation (-35.6%), emitted-constant inlining (`1,336` → `540` catalog `const`s), and app (-13.0%) optimizations; 13 maintainer review findings closed; reproducible MIT-licensed archive rehearsed offline. |
+| **M6 — Local RC verification** | **Passed** | 2,048 generated C programs (6,144 comparisons) + 201/220 public `c-testsuite` + 20 standalone + 11 ABI/regression + 21 compiler tests + 500-record (2,508-check) cross-opt ABI layout fuzzer (`tools/abi_fuzz.py`); 45,039 library differential cases (0 mismatches); 16,384-cycle five-library stress test; compiler & runtime performance suite (LZ4 decode up to +183%, QOI decode -65.4% / encode -42.2%, Lua VM -50.5%, incremental single-unit build 437 ms / no-op check 1.7 ms); 19 compiler/runtime safety & semantics bugs closed; reproducible MIT-licensed archive rehearsed offline. |
 
 ## Exact commands and outcomes
 
@@ -40,9 +40,10 @@ Run all commands from the unpacked repository root. `fetch` is the only command 
 | `./c2blood build answer lz4 qoi cjson lua atlas` | Regenerate and type-check all six catalog packages | Deterministic `image_sha256` and `tree_sha256`; atomic `generated/` swap |
 | `./c2blood verify answer lz4 qoi cjson lua atlas` | Confirm installed `generated/` trees match fresh generation | Exit 0; byte-identical across fresh output trees |
 | `./ci smoke` | Quick offline verification of compiler, ABI, catalog, consumers | Writes `.local/smoke.json`; exit 0 |
-| `./ci full` | Full offline verification (adds conformance, 91 negative checks, full differential corpora, stress, both upgrades) | Writes `.local/full.json` matching [evidence/full.json](evidence/full.json); exit 0 |
+| `./ci full` | Full offline verification (adds conformance, 93 negative checks, full differential corpora, stress, both upgrades) | Writes `.local/full.json` matching [evidence/full.json](evidence/full.json); exit 0 |
 | `./ci conformance` | Compiler unit tests, ABI, 20 standalone, 201 public C, 2,048 generated C | Writes `.local/conformance.json`; exit 0 |
-| `./ci negative` | 91 strict CLI failure checks + external init/dest, recovery, patch, and wildcard checks | Writes `.local/negative.json`; exit 0 |
+| `./ci negative` | 93 strict CLI failure checks + external init/dest, standalone binary, unit cache, recovery, patch, and wildcard checks | Writes `.local/negative.json`; exit 0 |
+| `PYTHONPATH=tools python3 -B tools/abi_fuzz.py` | Offline seeded ABI layout fuzzer vs Clang `wasm32` across `--opt 0` and `--opt 3` | 500 random records, 2,508 layout checks, 0 mismatches |
 | `./ci stress` | 3-trial memory & recovery check at 128 / 4,096 / 16,384 cycles | Writes `.local/stress.json`; exit 0 |
 | `./c2blood update lz4 lz4-1.9.4 --full` | Isolated upgrade/downgrade trial on LZ4 1.9.4 | 0 patches, wrappers unchanged, 3-way version `1.9.4`, 0 mismatches |
 | `./c2blood update cjson cjson-1.7.18 --full` | Isolated upgrade/downgrade trial on cJSON 1.7.18 | 0 patches, wrappers unchanged, 3-way version `1.7.18`, 0 mismatches |
@@ -61,14 +62,15 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 
 | Suite | Passed | Failed | Skipped / Excluded | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Compiler unit tests (`compiler/`) | 9 | 0 | 0 | `blood test` with verdict cache disabled (includes `failing_method_calls_in` non-throwing pinning check) |
-| Target ABI probe (`recipes/abi`) | 8 | 0 | 0 | Cross-unit layout, constructors, varargs, stack sentinel, disjoint 5 MiB VLAs, packed/wide enums, opaque forward declarations, and generated `<ns>.code.layout` sizes/alignments/offsets/keyword-safe enums |
+| Compiler unit tests (`compiler/`) | 21 | 0 | 0 | `blood test` with verdict cache disabled (includes CLI, assets, cache, and `failing_method_calls_in` checks) |
+| Target ABI & regression probe (`recipes/abi`) | 11 | 0 | 0 | Cross-unit layout, constructors, varargs, stack sentinel, disjoint 5 MiB VLAs, packed/wide enums, opaque forward declarations, generated `<ns>.code.layout` (incl. bitfield `*_bit`/`*_width`/`*_mask`), C99 inline identity, `setjmp` rest-extent/re-arming/`else`/`volatile`, slab double-free & interior-free detection, `Cx.limit` cap & OOM `qsort`, wide `sscanf`, signed-zero `fmin`/`fmax`, `libm`, packed 1-byte bitfields |
+| Offline ABI layout fuzzer (`tools/abi_fuzz.py`) | 500 | 0 | 0 | 2,508 `sizeof`/`_Alignof`/`offsetof` checks across random structs, unions, bitfields, packed/aligned/typedef records vs `clang -target wasm32-unknown-unknown`, verified at `--opt 0` and `--opt 3` |
 | Catalog package Blood tests (`answer` 1, `lz4` 8, `qoi` 3, `cjson` 5, `lua` 7, `atlas` 3) | 27 | 0 | 0 | Plus 2 tests in `catalog/examples/job` (29/29 across `catalog/` workspace) |
 | Isolated consumer builds (`blocks`, `image`, `tree`, `script`, `sprites`, `job`) | 6 | 0 | 0 | 59 total test executions across isolated builds; every binary links only `/usr/lib/libSystem.B.dylib`; wrong callback layer rejected in `job` |
 | Standalone C fixtures (`recipes/standalone`) | 20 | 0 | 1 | Compared against both `-O1 -fsanitize=undefined` and `-O3` native Clang; `except` skipped (requires app-specific exception macros) |
 | Public `c-testsuite` (`ctests-5c727565...`) | 201 | 0 | 19 | Compared to published expected output + zero exit + sanitized native; all 19 exclusions classified in [evidence/full.json](evidence/full.json) and [tools/conformance.py](tools/conformance.py) |
 | Generated defined-behavior C corpus (`tools/programs.py`) | 2,048 | 0 | 0 | 32 families × 64 unique programs × 3 input salts = 6,144 comparisons (seed `12759296`); native `-O1` UBSan and `-O3` agree on every case |
-| Strict CLI failure checks (`tools/negative.py`) | 91 | 0 | 0 | Includes external `init`/`--dest` guards (`external-no-dest`, `dest-*`, `init-existing`), `unsafe-layouts`, `missing-layout`, plus external init round-trip, post-failure preservation, isolated patch staging, and nested wildcard tests |
+| Strict CLI failure checks (`tools/negative.py`) | 93 | 0 | 0 | Includes external `init`/`--dest` guards, standalone binary & asset checks, unit cache check, `unsafe-layouts`, `missing-layout`, plus external init round-trip, post-failure preservation, isolated patch staging, and nested wildcard tests |
 | Archive scanner & atomic publication (`tools/release.py --self-test`) | 21 | 0 | 0 | 14 synthetic bad-input rejections (allowing `.github/workflows/*.yml`, rejecting hidden/private paths) + 7 staged publication/corruption/retention tests |
 
 ### Library-level native differential corpus
@@ -90,10 +92,10 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 
 Three independent process trials each execute 128, 4,096, and 16,384 interleaved create/call/failure/recovery/close cycles across all five packages (`atlas`, `cjson`, `lua`, `qoi`, `lz4`), asserting 0 mismatches and a maximum RSS delta of 2 MiB between 4,096 and 16,384 cycles. In [evidence/full.json](evidence/full.json):
 
-- 128 cycles: median peak RSS `4,145,152` bytes (3.95 MiB)
-- 4,096 cycles: median peak RSS `7,684,096` bytes (7.33 MiB)
-- 16,384 cycles: median peak RSS `7,766,016` bytes (7.41 MiB)
-- Delta (4,096 → 16,384 cycles): `+81,920` bytes (+80 KiB; well below the 2 MiB limit)
+- 128 cycles: median peak RSS `4,177,920` bytes (3.98 MiB)
+- 4,096 cycles: median peak RSS `7,716,864` bytes (7.36 MiB)
+- 16,384 cycles: median peak RSS `7,880,704` bytes (7.52 MiB)
+- Delta (4,096 → 16,384 cycles): `+163,840` bytes (+160 KiB; well below the 2 MiB limit)
 
 ## Catalog effort, footprint, and upstream changes
 
@@ -116,35 +118,38 @@ All benchmarks verify decoded output correctness during timing, use warm-ups and
 
 ### LZ4 block throughput (`./c2blood bench blocks`, [evidence/blocks-rc.json](evidence/blocks-rc.json))
 
-256 loops per trial, 2 warm-ups, 7 measured trials; native `clang -O3` vs translated `blood --opt 3`. Native build: `0.60 s`, `105,336 B` binary, `85.3 MiB` build peak RSS. Translated build: `0.73 s`, `219,575 B` binary, `286.6 MiB` build peak RSS.
+256 loops per trial, 2 warm-ups, 7 measured trials; native `clang -O3` vs translated `blood --opt 3`. Native build: `0.64 s`, `105,336 B` binary, `81.6 MiB` build peak RSS. Translated build: `0.76 s`, `219,559 B` binary, `272.1 MiB` build peak RSS.
 
 | Workload | Size | Native enc / dec (MiB/s) | Blood guest enc / dec (MiB/s) | Blood public API enc / dec (MiB/s) | Native / Blood peak RSS | Cold setup native / Blood |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pattern64k` | 64 KiB | 17,742 / 18,930 | 11,616 / 14,933 | 9,134 / 13,332 | 1.45 / 2.13 MiB | 0.46 µs / 107.6 µs |
-| `records64k` | 64 KiB | 2,142 / 8,972 | 1,128 / 2,444 | 1,094 / 2,304 | 1.47 / 2.98 MiB | 0.38 µs / 79.5 µs |
-| `random64k` | 64 KiB | 36,813 / 68,867 | 18,678 / 72,893 | 11,664 / 16,376 | 1.52 / 2.52 MiB | 0.21 µs / 56.2 µs |
-| `mixed256k` | 256 KiB | 29,448 / 55,375 | 14,714 / 26,156 | 11,917 / 18,252 | 2.05 / 3.47 MiB | 0.25 µs / 68.9 µs |
+| `pattern64k` | 64 KiB | 17,884 / 19,588 | 13,761 / 28,281 | 11,032 / 20,917 | 1.45 / 3.00 MiB | 0.50 µs / 127.8 µs |
+| `records64k` | 64 KiB | 2,169 / 8,135 | 1,463 / 6,926 | 1,449 / 6,425 | 1.53 / 2.63 MiB | 7.29 µs / 76.4 µs |
+| `random64k` | 64 KiB | 33,138 / 59,332 | 14,864 / 92,642 | 9,756 / 16,628 | 1.52 / 2.58 MiB | 0.17 µs / 80.2 µs |
+| `mixed256k` | 256 KiB | 26,758 / 50,505 | 12,866 / 29,311 | 11,501 / 20,148 | 2.11 / 4.02 MiB | 6.33 µs / 75.9 µs |
 
-*Scope note:* Throughput ratios vary sharply with workload compressibility and copy overhead (roughly 0.27×–1.06× of native in preallocated guest calls, lower through the copying public API on incompressible buffers). Do not extrapolate one codec benchmark to general C workloads.
+*Scope note:* Throughput ratios vary sharply with workload compressibility and copy overhead (roughly 0.45×–1.56× of native in preallocated guest calls, lower through the copying public API on incompressible buffers). Do not extrapolate one codec benchmark to general C workloads.
 
-### Four-package composed job (`./c2blood bench job`, [evidence/job-rc.json](evidence/job-rc.json))
+### Four-package composed job (`./c2blood bench job`, [evidence/job-rc.json](evidence/job-rc.json) & [evidence/pairs-final.json](evidence/pairs-final.json))
 
 320×192 RGBA (`245,760` raw bytes → `92,886` QOI bytes → `34,336` LZ4 frame bytes), `--opt 3`, 2 warm-ups, 7 measured trials:
 
-- Build: `0.95 s`, binary `768,324 B`, build peak RSS `522.7 MiB`
+- Build: `1.05 s`, binary `801,108 B`, build peak RSS `482.0 MiB`
 - Runtime peak RSS: `4,980,736 B` (**4.75 MiB**) across five simultaneous guests (cJSON, Lua, QOI, LZ4 frame encoder, LZ4 frame decoder), vs **`21,474,836,560 B` (~20.0 GiB)** of demand-backed virtual address space reservation (`5 × 0x100000010` bytes).
-- First (cold) iteration: `3,115.5 µs` total (`752.8 µs` setup)
-- Steady-state medians: `1,194.1 µs` total (`72.0 µs` setup, `38.3 µs` parse+eval, `66.0 µs` paint, `264.0 µs` QOI encode, `194.3 µs` frame encode, `149.4 µs` frame decode, `402.2 µs` compare+QOI decode)
+- 20-round warm steady-state medians ([evidence/pairs-final.json](evidence/pairs-final.json)): **`690.7 µs`** total (`63.0 µs` setup, `37.9 µs` parse+eval, `64.4 µs` paint, `169.1 µs` QOI encode, `130.0 µs` frame encode, `64.8 µs` frame decode, `145.5 µs` compare+QOI decode). Single cold-start process ([evidence/job-rc.json](evidence/job-rc.json)): `1,043.7 µs` median (`1,937.4 µs` first iteration).
 
 ### Profiled optimizations (retained and rejected)
 
-1. **Translation speed & Blood compile scalability (retained — [evidence/build-before.json](evidence/build-before.json) vs [evidence/build-rc.json](evidence/build-rc.json)):**
-   - Profiled 21-unit Lua regeneration (5 trials, 1 warm-up). Sequential baseline: `3,085.8 ms` median wall (`1,180.7 ms` Clang + `1,066.0 ms` lowering + `250.2 ms` link + `50.7 ms` emit + `481.3 ms` Blood check); single-unit edit of `embed.c`: `3,109.7 ms`.
-   - Retained 4-worker parallel unit parsing/lowering scheduled largest-file-first, reduced and linked deterministically in manifest order, plus inlining private C constants, static global addresses (`S/D + off`), and static callback slots (`F + slot`) directly at use sites (cutting catalog `const` declarations from `1,336` to `540` and avoiding Blood's per-`const` type-check overhead on large C codebases). Median wall fell to **`1,988.4 ms` (-35.6%)** (`emit` `50.7 ms` → `30.1 ms`); single-unit edit: **`2,116.0 ms`**. All 5 worker/order variants in [evidence/profile-trials.json](evidence/profile-trials.json) produced identical generated code and image hashes. Single-unit edits still rebuild all 21 units because per-unit caching was intentionally deferred.
-2. **Application speed — trial 1 (rejected — [evidence/pairs-rejected.json](evidence/pairs-rejected.json)):**
-   - Tested a 4-byte fast path in `Cx.copy_to` over 20 alternating AB/BA process pairs on the composed job (only generated QOI differed). Result: 10/20 pairs faster, median total `-0.27%` (`1,445.9 µs` → `1,449.8 µs`, noise). Discarded.
-3. **Application speed — trial 2 (retained — [evidence/pairs-final.json](evidence/pairs-final.json)):**
-   - Promoted non-escaping unsigned 4-byte local records (e.g. `qoi_rgba_t`) to local `u32` words. Result over 20 alternating AB/BA pairs: **20/20 pairs faster** on `qoi_encode`, `compare_and_qoi_decode`, and `total`; median `qoi_encode` fell **36.22%** (`417.0 µs` → `266.0 µs`), `compare_and_qoi_decode` fell **8.70%**, and total job time fell **13.04%** (`1,408.3 µs` → `1,224.7 µs`). Preserved byte-identical QOI outputs across all 2,200 test images and passed a dedicated `word.c` regression fixture.
+1. **Incremental translation & check pipeline (retained — [evidence/build-before.json](evidence/build-before.json) vs [evidence/build-rc.json](evidence/build-rc.json)):**
+   - Content-addressed per-unit AST/lowering cache (`compiler/src/cache.blood`, depfile-verified) plus persistent `blood --db` incremental type-check store (512 MiB auto-prune cap) and content-addressed `check-ok` receipt reduced 21-unit Lua single-unit rebuild (`add pub fn` to `embed.c`) from `3,109.7 ms` (pre-parallel) / `605.2 ms` (unit cache only) down to **`437.1 ms` wall** (`check`: `307.9 ms`, 20/21 unit cache hits). Unchanged/verify rebuilds hit the check receipt in **`1.7 ms`** (`60.0 ms` total wall); pristine cold rebuild is **`1,309.9 ms`**.
+2. **Runtime leaf inlining, `.rodata` folding, fixed-width memops, non-capturing `&local` promotion, pure-memory loop slice hoisting, and inline `switch` dispatch (retained — [evidence/pairs-final.json](evidence/pairs-final.json), [evidence/blocks-rc.json](evidence/blocks-rc.json)):**
+   - Guided by `blood profile --static` and `--asm` disassembly: promoted hot runtime memory leaves to `@inline(always)`, folded immutable `.rodata` scalars and 4-byte constant unions (`LZ4_isLittleEndian`, `LZ4_skipTrigger`), specialized fixed-width overlap-safe `c2_copy*`/`c2_fill*` and registerized `memcpy(&local, ...)`, promoted non-capturing `&local` scalars (`ip`, `p`) out of guest memory, hoisted `c.m.slice_mut(0, c.mem_len())` once outside pure-memory loops across all 5 packages, and kept label-free `switch` arms inside direct `while true { match }` loops (`luaV_execute` outer flattened pieces `96 → 11`).
+   - Verified gains vs pre-optimization `7380e72` baseline:
+     - **LZ4 blocks:** `records64k` decode `+183.4%` (`2,444 → 6,926 MiB/s`, `0.27× → 0.85×` native), `pattern64k` decode `+89.4%` (`1.44×` native), `random64k` decode `+27.1%` (`1.56×` native), `records64k` encode `+29.7%`.
+     - **QOI & composed job (20 alternating AB/BA pairs, [evidence/pairs-final.json](evidence/pairs-final.json)):** **20/20 pairs faster**; `qoi_encode` **`-42.24%`** (`292.8 → 169.1 µs`), `compare_and_qoi_decode` **`-65.37%`** (`420.2 → 145.5 µs`), total job **`-36.78%`** from QOI alone (`1,092.5 → 690.7 µs`).
+     - **Lua 5.5 VM (10 alternating AB/BA pairs):** **10/10 pairs faster** on every workload; total runtime **`-50.49%`** (`21.98 → 10.88 ms`, `num_loop -55.4%`, `fib23 -41.0%`, `tfor_iter -43.4%`, `branch_mix -59.9%`).
+3. **Rejected trials:**
+   - **4-byte fast path in `Cx.copy_to` ([evidence/pairs-rejected.json](evidence/pairs-rejected.json)):** 10/20 pairs faster, `-0.27%` noise; discarded.
+   - **`LZ4_FAST_DEC_LOOP=1` recipe override:** Regressed `records64k` decode `-21.3%` when stacked on compiler optimizations due to unhoisted `LZ4_wildCopy32` code growth; discarded (kept unmodified recipe defaults).
 
 ## Clean-room release procedure
 
@@ -163,7 +168,6 @@ This command:
 ## Known limitations, exclusions, and risks
 
 - **Platform coverage:** Tested exclusively on macOS 15.4.1 Apple Silicon with Blood 0.0.24, Apple Clang 17.0.0, and Python 3.9.6. Linux (`ldd`, `/usr/bin/time -v`, `renameat2`) and Windows growable-memory paths exist in code but have not been exercised on those platforms.
-- **No hostile-code sandboxing:** Guest memory is an indexed 4 GiB flat byte vector with demand-backed zero pages (`0x100000010` virtual bytes per live guest instance). There is no object-level bounds enforcement, null-trap guarantee, instruction quota, or memory quota. Run only reviewed C code and trusted, bounded scripts.
+- **No hostile-code sandboxing:** Guest memory is an indexed 4 GiB flat byte vector with demand-backed zero pages (`0x100000010` virtual bytes per live guest instance). While `Cx.set_memory_limit(bytes)` enforces an optional logical heap cap (`ENOMEM`) and the slab/block allocator detects double-frees and misaligned/interior frees via `c.fault`, there is no object-level bounds enforcement, null-trap guarantee, or instruction quota. Run only reviewed C code and trusted, bounded scripts.
 - **Virtual address footprint:** Five simultaneous guest instances in `job` reserve ~20 GiB of virtual address space (while using 4.75 MiB peak RSS). Applications creating hundreds of simultaneous live instances or running under tight `RLIMIT_AS` limits should pool or close instances promptly.
 - **Unsupported C & libc surface:** No C++, threads, atomics, TLS, inline assembly, computed goto, weak symbols, `long double` arithmetic, full POSIX/filesystem/network libc, or general build-system import. Unsupported reachable constructs fail strictly rather than falling back silently; see [docs/compatibility.md](docs/compatibility.md) and [docs/troubleshooting.md](docs/troubleshooting.md).
-- **No incremental unit cache:** Single-unit regeneration rebuilds all units in a recipe (~2.0 s for Lua's 21 units).

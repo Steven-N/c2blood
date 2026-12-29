@@ -202,9 +202,12 @@ pub fn lua.mem.Cx.luaC_checkfinalizer(mut c: lua.mem.Cx, L: u32, o: u32, mt: u32
             correctpointers(mut c, g, o)
         }
         // search for pointer pointing to 'o'
-        p = g + 88
-        while c.u32(p) != o {
-            p = c.u32(p)
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            p = g + 88
+            while lua.mem.m_u32(p, _1) != o {
+                p = lua.mem.m_u32(p, _1)
+            }
         }
         // empty
         c.set_u32(p, c.u32(o))
@@ -958,10 +961,13 @@ fn traversethread(mut c: lua.mem.Cx, g: u32, th: u32) -> i32 needs { lua.mem.Wor
             c.luaD_shrinkstack(th)?
         }
         // do not change stack in emergency cycle
-        o = c.u32(th + 8)
-        while o < c.u32(th + 20) + 80 {
-            c.set_u8(o + 8, 0)
-            o += 16
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            o = lua.mem.m_u32(th + 8, _1)
+            while o < lua.mem.m_u32(th + 20, _1) + 80 {
+                lua.mem.m_set_u8(o + 8, 0, mut _1, mut c.fault)
+                o += 16
+            }
         }
         // clear dead stack slice
         // 'remarkupvals' may have removed thread from 'twups' list
@@ -971,7 +977,7 @@ fn traversethread(mut c: lua.mem.Cx, g: u32, th: u32) -> i32 needs { lua.mem.Wor
             c.set_u32(g + 156, th)
         }
     }
-    return 1 + (c.u32(th + 8) - c.u32(th + 24)).to_i32() / 16
+    return 1 + ((c.u32(th + 8).to_i64() - c.u32(th + 24).to_i64()) / 16i64).to_i32()
 }
 
 /// traverse one gray object, turning it to black. Return an estimate
@@ -1295,7 +1301,7 @@ fn GCTM(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.Throw
             c.set_u32(L + 8, c.u32(L + 8) - 16)
         }
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// call all pending finalizers
@@ -1311,8 +1317,11 @@ fn callallpendingfinalizers(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } f
 @overflow(wrap)
 fn findlast(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
     let p = p
-    while c.u32(p) != 0 {
-        p = c.u32(p)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while lua.mem.m_u32(p, _1) != 0 {
+            p = lua.mem.m_u32(p, _1)
+        }
     }
     return p
 }
@@ -1327,24 +1336,27 @@ fn separatetobefnz(mut c: lua.mem.Cx, g: u32, all: i32) needs { lua.mem.World } 
     let curr: u32 = 0
     let p: u32 = g + 96
     let lastnext: u32 = findlast(mut c, g + 120)
-    while ({ curr = c.u32(p); curr } != c.u32(g + 148)) {
-        // traverse all finalizable objects
-        if !(c.u8(curr + 5).to_i32() & 24 != 0 || all != 0) {
-            // not being collected?
-            p = curr
-        } else {
-            // don't bother with it
-            if curr == c.u32(g + 144) {
-                // removing 'finobjsur'?
-                c.set_u32(g + 144, c.u32(curr))
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ({ curr = lua.mem.m_u32(p, _1); curr } != lua.mem.m_u32(g + 148, _1)) {
+            // traverse all finalizable objects
+            if !(lua.mem.m_u8(curr + 5, _1).to_i32() & 24 != 0 || all != 0) {
+                // not being collected?
+                p = curr
+            } else {
+                // don't bother with it
+                if curr == lua.mem.m_u32(g + 144, _1) {
+                    // removing 'finobjsur'?
+                    lua.mem.m_set_u32(g + 144, lua.mem.m_u32(curr, _1), mut _1, mut c.fault)
+                }
+                // correct it
+                lua.mem.m_set_u32(p, lua.mem.m_u32(curr, _1), mut _1, mut c.fault)
+                // remove 'curr' from 'finobj' list
+                lua.mem.m_set_u32(curr, lua.mem.m_u32(lastnext, _1), mut _1, mut c.fault)
+                // link at the end of 'tobefnz' list
+                lua.mem.m_set_u32(lastnext, curr, mut _1, mut c.fault)
+                lastnext = curr
             }
-            // correct it
-            c.set_u32(p, c.u32(curr))
-            // remove 'curr' from 'finobj' list
-            c.set_u32(curr, c.u32(lastnext))
-            // link at the end of 'tobefnz' list
-            c.set_u32(lastnext, curr)
-            lastnext = curr
         }
     }
 }
@@ -1625,13 +1637,12 @@ fn checkminormajor(mut c: lua.mem.Cx, g: u32) -> i32 needs { lua.mem.World } {
 @overflow(wrap)
 fn youngcollection(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let fp = c.enter(8)?
-    let addedold1 = fp
-    let dummy = fp + 4
-    c.set_i32(addedold1, 0)
+    let addedold1: i32 = 0
     let marked: i32 = c.i32(g + 16)
     // preserve 'g->GCmarked'
     let psurvival: u32 = 0
     // to point to first non-dead survival object
+    let dummy: u32 = 0
     // dummy out parameter to 'sweepgen'
     if c.u32(g + 140) != 0 {
         // are there regular OLD1 objects?
@@ -1646,28 +1657,28 @@ fn youngcollection(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fa
     // will lose 'g->marked'
     // sweep nursery and get a pointer to its last live element
     c.set_u8(g + 83, 3)
-    psurvival = sweepgen(mut c, L, g, g + 88, c.u32(g + 128), g + 140, addedold1)?
+    psurvival = { c.set_i32(fp, addedold1); let _1 = sweepgen(mut c, L, g, g + 88, c.u32(g + 128), g + 140, fp)?; addedold1 = c.i32(fp); _1 }
     // sweep 'survival'
-    sweepgen(mut c, L, g, psurvival, c.u32(g + 132), g + 140, addedold1)?
+    { c.set_i32(fp, addedold1); let _2 = sweepgen(mut c, L, g, psurvival, c.u32(g + 132), g + 140, fp)?; addedold1 = c.i32(fp); _2 }
     c.set_u32(g + 136, c.u32(g + 132))
     c.set_u32(g + 132, c.u32(psurvival))
     // 'survival' survivals are old now
     c.set_u32(g + 128, c.u32(g + 88))
     // all news are survivals
     // repeat for 'finobj' lists
-    c.set_u32(dummy, 0)
+    dummy = 0
     // no 'firstold1' optimization for 'finobj' lists
-    psurvival = sweepgen(mut c, L, g, g + 96, c.u32(g + 144), dummy, addedold1)?
+    psurvival = { c.set_u32((fp + 4), dummy); c.set_i32(fp, addedold1); let _3 = sweepgen(mut c, L, g, g + 96, c.u32(g + 144), (fp + 4), fp)?; dummy = c.u32((fp + 4)); addedold1 = c.i32(fp); _3 }
     // sweep 'survival'
-    sweepgen(mut c, L, g, psurvival, c.u32(g + 148), dummy, addedold1)?
+    { c.set_u32((fp + 4), dummy); c.set_i32(fp, addedold1); let _4 = sweepgen(mut c, L, g, psurvival, c.u32(g + 148), (fp + 4), fp)?; dummy = c.u32((fp + 4)); addedold1 = c.i32(fp); _4 }
     c.set_u32(g + 152, c.u32(g + 148))
     c.set_u32(g + 148, c.u32(psurvival))
     // 'survival' survivals are old now
     c.set_u32(g + 144, c.u32(g + 96))
     // all news are survivals
-    sweepgen(mut c, L, g, g + 120, 0, dummy, addedold1)?
+    { c.set_u32((fp + 4), dummy); c.set_i32(fp, addedold1); let _5 = sweepgen(mut c, L, g, g + 120, 0, (fp + 4), fp)?; dummy = c.u32((fp + 4)); addedold1 = c.i32(fp); _5 }
     // keep total number of added old1 bytes
-    c.set_i32(g + 16, marked + c.i32(addedold1))
+    c.set_i32(g + 16, marked + addedold1)
     // decide whether to shift to major mode
     if checkminormajor(mut c, g) != 0 {
         minor2inc(mut c, L, g, 2)?
@@ -1677,7 +1688,7 @@ fn youngcollection(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fa
         // avoid pause in first major cycle (see 'setpause')
         finishgencycle(mut c, L, g)?
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Clears all gray lists, sweeps objects, and prepare sublists to enter

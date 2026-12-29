@@ -226,3 +226,96 @@ pub fn unit_cache_store(
     save_json(path_join(dir, "manifest.json"), manifest) catch { CliError { .. } => { return false } }
     true
 }
+
+/// Computes the total size in bytes of all regular files under `dir`.
+priv fn dir_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    if !is_dir_nofollow(dir) { return 0u64 }
+    let files = list_files_sorted(dir) catch { CliError { .. } => { return 0u64 } }
+    let total = 0u64
+    for rel in files {
+        let sz = try { std.sys.Fs.lstat(path_join(dir, rel))?.len } catch { std.sys.IoError { .. } => 0u64 }
+        total += sz
+    }
+    total
+}
+
+/// Incrementally syncs regular files from `src_dir` into `dst_dir`, preserving unchanged
+/// files untouched so Blood's persistent `--db` incremental checker can skip them.
+pub fn sync_tree_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch { e => { fail io_err(e, "cannot create check staging dir") } }
+    let want_files = list_files_sorted(src_dir)?
+    let want_set = Set.new<str>()
+    for rel in want_files {
+        want_set.insert(rel.clone())
+        let sp = path_join(src_dir, rel)
+        let dp = path_join(dst_dir, rel)
+        let src_bytes = std.sys.Fs.read(sp) catch { e => { fail io_err(e, "cannot read staged file $rel") } }
+        let same = if is_file_nofollow(dp) {
+            let cur = try { std.sys.Fs.read(dp)? } catch { std.sys.IoError { .. } => [] }
+            cur.len() == src_bytes.len() && sha256_bytes(cur.view_of()) == sha256_bytes(src_bytes.view_of())
+        } else { false }
+        if !same {
+            let parent = path_parent(dp)
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch { e => { fail io_err(e, "cannot create dir for $rel") } }
+            }
+            write_scratch(dp, src_bytes.view_of()) catch { e => { fail io_err(e, "cannot write check file $rel") } }
+        }
+    }
+    let cur_files = list_files_sorted(dst_dir)?
+    for rel in cur_files {
+        if !want_set.contains(rel) {
+            let stale = path_join(dst_dir, rel)
+            if is_file_nofollow(stale) {
+                std.sys.Fs.remove(stale) catch { e => { fail io_err(e, "cannot remove stale check file $rel") } }
+            }
+        }
+    }
+}
+
+/// Computes a content fingerprint over all `.blood` files in `package_dir` plus `blood_ver`,
+/// excluding metadata such as `provenance.json` that `blood check` does not read.
+pub fn check_input_key(package_dir: str, blood_ver: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let files = list_files_sorted(package_dir)?
+    let entries: Vec<(str, str)> = [("__blood_ver__", blood_ver.clone())]
+    for rel in files {
+        if !rel.ends_with(".blood") { continue }
+        let sha = sha256_file(path_join(package_dir, rel))?
+        entries.push((rel.clone(), move sha))
+    }
+    fingerprint(entries)
+}
+
+/// Returns `true` if `receipt` exists and matches `key`.
+pub fn check_receipt_matches(receipt: str, key: str) -> bool needs { std.sys.Fs } {
+    if !is_file_nofollow(receipt) { return false }
+    let prev = std.sys.Fs.read_text(receipt) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
+    }
+    prev.trim() == key
+}
+
+/// Saves a verified `blood check` receipt; returns `false` if the optional write fails.
+pub fn save_check_receipt(receipt: str, key: str) -> bool needs { std.sys.Fs } {
+    write_scratch_text(receipt, key) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+/// Returns `(check_db_dir, check_stage_dir, receipt_path)` under `<ws.cache>/check/`
+/// keyed by package name and blood version. Resets the DB if it exceeds 512 MiB.
+pub fn persistent_check_dirs(ws: Workspace, pkg_name: str, blood_ver: str) -> (str, str, str) needs { std.sys.Fs } fails { CliError } {
+    let key = sha256_bytes(std.bytes.of_str("check-v1|$pkg_name|$blood_ver"))[0u64..16u64].clone()
+    let check_root = checked_in(ws.cache, "check")?
+    let slot = checked_in(check_root, key)?
+    let db_dir = path_join(slot, "db")
+    let stage_dir = path_join(slot, "package")
+    let receipt = path_join(slot, "check-ok.sha256")
+    // Explicit `--db` paths skip Blood's default store pruning; cap at 512 MiB.
+    if is_dir_nofollow(db_dir) && dir_bytes(db_dir) > 536870912u64 {
+        std.sys.Fs.remove_tree(db_dir) catch { e => { fail io_err(e, "cannot prune check db dir") } }
+    }
+    std.sys.Fs.make_dir_all(db_dir) catch { e => { fail io_err(e, "cannot create check db dir") } }
+    (db_dir, stage_dir, receipt)
+}

@@ -902,7 +902,14 @@ pub fn translate_recipe(
         let ltree = path_join(objects, "__c2layout.json")
         let largv: Vec<str> = ["clang"]
         for f in base_flags { largv.push(f.clone()) }
-        for f in parse_options(recipe.data)? { largv.push(f.clone()) }
+        let layout_opts = if !recipe.units.is_empty() {
+            let first = recipe.units[0].flags.clone()
+            let same = for i in 1u64..recipe.units.len() {
+                if recipe.units[i].flags != first { break false }
+            } else { true }
+            if same { first } else { parse_options(recipe.data)? }
+        } else { parse_options(recipe.data)? }
+        for f in layout_opts { largv.push(f.clone()) }
         largv.push("-ivfsoverlay")
         largv.push(overlay.clone())
         largv.push("-Xclang")
@@ -983,7 +990,31 @@ pub fn translate_recipe(
     let emit_ns = std.perf.now_ns() - emit_start
 
     let check_start = std.perf.now_ns()
-    let _ = run_cmd(ws, ["blood", "--db", path_join(work, "check-db"), "check", "--all-errors"], package, [], 180u64, .None)?
+    if cache_mode == .Enabled {
+        let (check_db, check_stage, receipt) = persistent_check_dirs(ws, recipe.package, blood_ver)?
+        let chk_key = check_input_key(package, blood_ver)?
+        if !check_receipt_matches(receipt, chk_key) {
+            sync_tree_files(package, check_stage)?
+            let _ = run_cmd(ws, ["blood", "--db", check_db, "check", "--all-errors"], check_stage, [], 180u64, .None)?
+            let _ = save_check_receipt(receipt, chk_key)
+        }
+    } else if cache_mode == .Refresh {
+        // Cold check in a freshly reset persistent DB so subsequent incremental builds warm-hit it.
+        let (check_db, check_stage, receipt) = persistent_check_dirs(ws, recipe.package, blood_ver)?
+        if is_dir_nofollow(check_db) {
+            std.sys.Fs.remove_tree(check_db) catch { e => { fail io_err(e, "cannot reset check db dir") } }
+        }
+        if is_file_nofollow(receipt) {
+            std.sys.Fs.remove(receipt) catch { e => { fail io_err(e, "cannot reset check receipt") } }
+        }
+        std.sys.Fs.make_dir_all(check_db) catch { e => { fail io_err(e, "cannot create check db dir") } }
+        sync_tree_files(package, check_stage)?
+        let _ = run_cmd(ws, ["blood", "--db", check_db, "check", "--all-errors"], check_stage, [], 180u64, .None)?
+        let chk_key = check_input_key(package, blood_ver)?
+        let _ = save_check_receipt(receipt, chk_key)
+    } else {
+        let _ = run_cmd(ws, ["blood", "--db", path_join(work, "check-db"), "check", "--all-errors"], package, [], 180u64, .None)?
+    }
     let check_ns = std.perf.now_ns() - check_start
 
     if mode == .Verify {

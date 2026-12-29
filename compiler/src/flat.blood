@@ -41,7 +41,17 @@ fn G.tangle(g: G, n: u32, mut seen: Vec<u64>) -> bool {
             if g.entered(body, false) { return true }
             return g.tangle(body, mut seen)
         }
-        .While | .Do | .For | .If | .Case | .Default | .Attributed | .LabelStmt => {
+        .If => {
+            let mark = seen.len()
+            for k in g.children(n) {
+                g.see(k, mut seen)
+                let bad = g.tangle(k, mut seen)
+                seen.truncate(mark)
+                if bad { return true }
+            }
+            return false
+        }
+        .While | .Do | .For | .Case | .Default | .Attributed | .LabelStmt => {
             let mark = seen.len()
             for k in g.children(n) { g.see(k, mut seen); if g.tangle(k, mut seen) { return true } }
             seen.truncate(mark)
@@ -214,21 +224,34 @@ fn G.lower(mut g: G, n: u32) {
         .For => {
             let kids = g.children(n)
             if kids.len() < 5u64 { g.trouble(n, "for"); return }
-            let h = g.piece()
-            let a = g.piece()
-            let s = g.piece()
-            let e = g.piece()
             if !g.flat.ended { if g.t.at(kids[0]).kind == .DeclStmt { g.stmt(kids[0]) } else if g.t.at(kids[0]).kind != .Null { let t = g.effect(kids[0]); g.line(t) } }
+            let no_cond = g.t.at(kids[2]).kind == .Null
+            let no_step = g.t.at(kids[3]).kind == .Null
+            if no_cond && no_step && g.try_fast_dispatch_loop(kids[4]) {
+                let (b, c) = old
+                g.brk = b
+                g.cont = c
+                return
+            }
+            let h = g.piece()
+            let a = if no_cond { h } else { g.piece() }
+            let s = if no_step { h } else { g.piece() }
+            let e = g.piece()
             g.go(h)
             g.begin_piece(h)
-            if g.t.at(kids[2]).kind == .Null { g.go(a) } else { g.fork(kids[2], a, e) }
+            if !no_cond {
+                g.fork(kids[2], a, e)
+                g.begin_piece(a)
+            }
             g.inside(e, s)
-            g.begin_piece(a)
             g.lower(kids[4])
             g.go(s)
-            g.begin_piece(s)
-            if g.t.at(kids[3]).kind != .Null { let t = g.effect(kids[3]); g.line(t) }
-            g.go(h)
+            if !no_step {
+                g.begin_piece(s)
+                let t = g.effect(kids[3])
+                g.line(t)
+                g.go(h)
+            }
             g.begin_piece(e)
         }
         .Switch => {
@@ -296,4 +319,119 @@ pub fn G.to_piece(mut g: G, p: u32) {
     let k = g.flat.frame
     g.line("${g.flat.at} = $p")
     g.jump(k, true)
+}
+
+/// Lowers an infinite dispatch loop (`for (;;) { prefix...; switch (op) { ... } }`) whose
+/// switch is not Duff's device by keeping label-free, non-fallthrough arms directly inside
+/// an inner `while true { match op { ... } }` loop. Only arms that are entered by a `goto`
+/// or participate in fallthrough dispatch out to the enclosing flattened state machine.
+priv fn G.try_fast_dispatch_loop(mut g: G, body: u32) -> bool {
+    let stmts: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
+    if stmts.is_empty() { return false }
+    let sw = stmts[stmts.len() - 1u64]
+    if g.t.at(sw).kind != .Switch || g.cases_inside(sw) { return false }
+    // Ensure prefix statements before the switch contain no labels or nested case entries.
+    for i in 0u64..stmts.len() - 1u64 {
+        let s = stmts[i]
+        if g.cut(s) || g.entered(s, true) { return false }
+        if g.t.at(s).kind == .If && g.leap_buffer(g.t.at(s).child) != 0u32 { return false }
+    }
+    let sw_body = g.last_child(sw)
+    let arms = g.collect_arms(sw_body)
+    let count = arms.len()
+    if count < 2u64 { return false }
+
+    let has_cut: Vec<bool> = []
+    let ends_arm: Vec<bool> = []
+    for i in 0u64..count {
+        let cut_i = false
+        let end_i = false
+        for s in arms[i].items {
+            if g.cut(s) || g.entered(s, true) { cut_i = true }
+            if g.ends(s) { end_i = true }
+        }
+        has_cut.push(cut_i)
+        ends_arm.push(end_i)
+    }
+
+    let inline_ok: Vec<bool> = []
+    let inline_count = 0u64
+    for i in 0u64..count {
+        let prev_ends = i == 0u64 || ends_arm[i - 1u64]
+        let ok = !has_cut[i] && prev_ends && (ends_arm[i] || i + 1u64 == count)
+        inline_ok.push(ok)
+        if ok { inline_count += 1u64 }
+    }
+    if inline_count < 2u64 { return false }
+
+    // Pre-allocate outer piece numbers only for arms that cannot be inlined.
+    let arm_pieces: Vec<u32> = []
+    for i in 0u64..count {
+        arm_pieces.push(if inline_ok[i] { 0u32 } else { g.piece() })
+    }
+
+    let h = g.piece()
+    let e = g.piece()
+    g.go(h)
+    g.begin_piece(h)
+
+    let inner = g.frames.len()
+    let before = g.open_loop("")
+    g.brk = .Piece { p: e }
+    g.cont = .Loop { k: inner }
+    if stmts.len() > 1u64 {
+        g.run(stmts, 0u64, stmts.len() - 1u64)
+    }
+    let probe = g.t.at(sw).child
+    let v = g.value(probe)
+    let ty = g.type_of(probe)
+    g.line("match ${head(v.typed(g.y))} {")
+    g.depth += 1u64
+    let default_idx: Option<u64> = .None
+    for i in 0u64..count {
+        if arms[i].other { default_idx = .Some(i); continue }
+        let pat = g.pattern(arms[i], ty)
+        if inline_ok[i] {
+            g.emit_dispatch_arm(pat, arms[i].items, inner)
+        } else {
+            g.line("$pat => { ${g.flat.at} = ${arm_pieces[i]}; break }")
+        }
+    }
+    if default_idx is .Some(di) {
+        if inline_ok[di] {
+            g.emit_dispatch_arm("_", arms[di].items, inner)
+        } else {
+            g.line("_ => { ${g.flat.at} = ${arm_pieces[di]}; break }")
+        }
+    } else {
+        g.line("_ => {}")
+    }
+    g.depth -= 1u64
+    g.line("}")
+    g.close_loop(move before, "true")
+    g.line("continue")
+    g.flat.ended = true
+
+    // Emit outer pieces only for non-inline arms (e.g. arms containing goto labels or fallthrough).
+    g.brk = .Piece { p: h }
+    g.cont = .Piece { p: h }
+    for i in 0u64..count {
+        if inline_ok[i] { continue }
+        g.begin_piece(arm_pieces[i])
+        for s in arms[i].items { g.lower(s) }
+        if ends_arm[i] || i + 1u64 == count { g.go(h) }
+    }
+    g.begin_piece(e)
+    true
+}
+
+priv fn G.emit_dispatch_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) {
+    let tail = g.tail_ok(items, 0u64)
+    g.brk = if tail { .Tail } else { .SwitchLoop { k: inner } }
+    g.cont = .Loop { k: inner }
+    g.line("$pat => {")
+    g.depth += 1u64
+    g.list(items, 0u64)
+    g.depth -= 1u64
+    g.line("}")
 }

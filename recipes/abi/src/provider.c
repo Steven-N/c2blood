@@ -9,3 +9,4 @@ struct Cell { int value; struct Cell *next; };
 static struct Cell cell = {42, 0};
 struct Cell *first_cell(void) { cell.next = &cell; return &cell; }
 int cell_value(struct Cell *p) { return p->next->value; }
+int (*provider_inline_addr(void))(int) { return &shared_inline_fn; }

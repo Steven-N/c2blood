@@ -589,8 +589,6 @@ pub fn lua.mem.Cx.luaK_prefix(mut c: lua.mem.Cx, fs: u32, opr: u32, e: u32, line
 @overflow(wrap)
 pub fn lua.mem.Cx.luaK_infix(mut c: lua.mem.Cx, fs: u32, op: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let fp = c.enter(8)?
-    let dummy = fp
-    let dummy2 = fp + 4
     c.luaK_dischargevars(fs, v)?
     match op {
         19u32 => {
@@ -619,14 +617,16 @@ pub fn lua.mem.Cx.luaK_infix(mut c: lua.mem.Cx, fs: u32, op: u32, v: u32) needs 
             // else keep numeral, which may be an immediate operand
         }
         14u32 | 15u32 | 17u32 | 18u32 => {
-            if isSCnumber(mut c, v, dummy, dummy2)? == 0 {
+            let dummy: i32 = 0
+            let dummy2: i32 = 0
+            if ({ c.set_i32(fp, dummy); c.set_i32((fp + 4), dummy2); let _1 = isSCnumber(mut c, v, fp, (fp + 4))?; dummy = c.i32(fp); dummy2 = c.i32((fp + 4)); _1 } == 0) {
                 let _ = c.luaK_exp2anyreg(fs, v)?
             }
             // else keep numeral, which may be an immediate operand
         }
         _ => {}
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Finalize code for binary operation, after reading 2nd operand.
@@ -763,7 +763,6 @@ pub fn lua.mem.Cx.luaK_finish(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World 
     i = 0
     while i < c.i32(fs + 20) {
         let pc: u32 = c.u32(p + 52) + i.to_u32() * 4
-        let target: i32 = 0
         let _1: u32 = match (c.u32(pc) >> 0) & 127 {
             71u32 | 72u32 => 0
             70u32 | 69u32 => 1
@@ -815,7 +814,7 @@ pub fn lua.mem.Cx.luaK_finish(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World 
             }
             4 => {
                 // to optimize jumps to jumps
-                target = finaltarget(mut c, c.u32(p + 52), i)
+                let target: i32 = finaltarget(mut c, c.u32(p + 52), i)
                 fixjump(mut c, fs, i, target)?
                 // jump directly to final target
             }
@@ -841,7 +840,7 @@ pub fn lua.mem.Cx.luaK_semerror(mut c: lua.mem.Cx, ls: u32, fmt: u32, va: u32) n
     c.set_i32(ls + 4, c.i32(ls + 8))
     // back to line of last used token
     c.luaX_syntaxerror(ls, msg)?
-    c.leave(va - 16)
+    c.sp = va - 16
 }
 
 /// Format and emit an 'isJ' instruction.
@@ -1132,8 +1131,11 @@ fn addk(mut c: lua.mem.Cx, fs: u32, f: u32, v: u32) -> i32 needs { lua.mem.World
     let oldsize: i32 = c.i32(f + 16)
     let k: i32 = c.i32(fs + 32)
     c.set_u32(f + 48, c.luaM_growaux_(L, c.u32(f + 48), k, f + 16, 16, 33554431, S + 111)?)  // "constants"
-    while oldsize < c.i32(f + 16) {
-        c.set_u8(c.u32(f + 48) + { let _1 = oldsize; oldsize += 1; _1 }.to_u32() * 16 + 8, 0)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while oldsize < lua.mem.m_i32(f + 16, _1) {
+            lua.mem.m_set_u8(lua.mem.m_u32(f + 48, _1) + { let _2 = oldsize; oldsize += 1; _2 }.to_u32() * 16 + 8, 0, mut _1, mut c.fault)
+        }
     }
     let io1: u32 = c.u32(f + 48) + k.to_u32() * 16
     let io2: u32 = v
@@ -1159,7 +1161,7 @@ fn k2proto(mut c: lua.mem.Cx, fs: u32, key: u32, v: u32) -> i32 needs { lua.mem.
         // is there an index there?
         let k: i32 = { (); c.i64(val) }.to_i32()
         // collisions can happen only for float keys
-        c.leave(fp)
+        c.sp = fp
         return k
     } else {
         // reuse index
@@ -1171,10 +1173,10 @@ fn k2proto(mut c: lua.mem.Cx, fs: u32, key: u32, v: u32) -> i32 needs { lua.mem.
         c.set_i64(io, k_2.to_i64())
         c.set_u8(io + 8, 3)
         c.luaH_set(c.u32(c.u32(fs + 8) + 52), c.u32(fs + 16), key, val)?
-        c.leave(fp)
+        c.sp = fp
         return k_2
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -1188,7 +1190,7 @@ fn stringK(mut c: lua.mem.Cx, fs: u32, s: u32) -> i32 needs { lua.mem.World } fa
     c.set_u32(io, { (); x_ })
     c.set_u8(io + 8, (c.u8(x_ + 4).to_i32() | 64).to_u8())
     let _r: i32 = k2proto(mut c, fs, o, o)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1201,7 +1203,7 @@ fn luaK_intK(mut c: lua.mem.Cx, fs: u32, n: i64) -> i32 needs { lua.mem.World } 
     c.set_i64(io, n)
     c.set_u8(io + 8, 3)
     let _r: i32 = k2proto(mut c, fs, o, o)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1232,7 +1234,7 @@ fn luaK_numberK(mut c: lua.mem.Cx, fs: u32, r: f64) -> i32 needs { lua.mem.World
         c.set_u8(io_2 + 8, 2)
         // use FuncState as index
         let _r: i32 = k2proto(mut c, fs, kv, o)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     } else {
         // cannot collide
@@ -1250,17 +1252,17 @@ fn luaK_numberK(mut c: lua.mem.Cx, fs: u32, r: f64) -> i32 needs { lua.mem.World
             // use key
             if c.luaV_equalobj(0, c.u32(c.u32(fs) + 48) + n.to_u32() * 16, o)? != 0 {
                 // correct value?
-                c.leave(fp)
+                c.sp = fp
                 return n
             }
         }
         // else, either key is still an integer or there was a collision;
         // anyway, do not try to reuse constant; instead, create a new one
         let _r: i32 = addk(mut c, fs, c.u32(fs), o)?
-        c.leave(fp)
+        c.sp = fp
         return _r
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -1271,7 +1273,7 @@ fn boolF(mut c: lua.mem.Cx, fs: u32) -> i32 needs { lua.mem.World } fails { lua.
     let o = fp
     c.set_u8(o + 8, 1)
     let _r: i32 = k2proto(mut c, fs, o, o)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1282,7 +1284,7 @@ fn boolT(mut c: lua.mem.Cx, fs: u32) -> i32 needs { lua.mem.World } fails { lua.
     let o = fp
     c.set_u8(o + 8, 17)
     let _r: i32 = k2proto(mut c, fs, o, o)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1298,7 +1300,7 @@ fn nilK(mut c: lua.mem.Cx, fs: u32) -> i32 needs { lua.mem.World } fails { lua.m
     c.set_u32(io, { (); x_ })
     c.set_u8(io + 8, 69)
     let _r: i32 = k2proto(mut c, fs, k, c.u32(L + 12) + 56)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1325,7 +1327,7 @@ fn luaK_float(mut c: lua.mem.Cx, fs: u32, reg: i32, f: f64) needs { lua.mem.Worl
     } else {
         let _ = luaK_codek(mut c, fs, reg, luaK_numberK(mut c, fs, f)?)?
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Convert a constant in 'v' into an expression description 'e'
@@ -1679,20 +1681,20 @@ fn isSCnumber(mut c: lua.mem.Cx, e: u32, pi: u32, isfloat: u32) -> i32 needs { l
         if c.u32(e) == 5 && c.luaV_flttointeger(c.f64(e + 8), i, 0) != 0 {
             c.set_i32(isfloat, 1)
         } else {
-            c.leave(fp)
+            c.sp = fp
             return 0
         }
     }
     // not a number
     if c.i32(e + 16) == c.i32(e + 20) && fitsC(mut c, c.i64(i)) != 0 {
         c.set_i32(pi, c.i64(i).to_i32() + 127)
-        c.leave(fp)
+        c.sp = fp
         return 1
     } else {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -1714,21 +1716,21 @@ fn validop(mut c: lua.mem.Cx, op: i32, v1: u32, v2: u32) -> i32 needs { lua.mem.
         7i32 | 8i32 | 9i32 | 10i32 | 11i32 | 13i32 => {
             // conversion errors
             let _r: i32 = lua.mem.int(c.luaV_tointegerns(v1, i, 0) != 0 && c.luaV_tointegerns(v2, i, 0) != 0)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         5i32 | 6i32 | 3i32 => {
             // division by 0
             let _r: i32 = lua.mem.int({ (); if c.u8(v2 + 8).to_i32() == 3 { { (); c.i64(v2) }.to_f64() } else { { (); c.f64(v2) } } } != 0.0)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         _ => {
-            c.leave(fp)
+            c.sp = fp
             return 1
         }
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -1741,7 +1743,7 @@ fn constfolding(mut c: lua.mem.Cx, fs: u32, op: i32, e1: u32, e2: u32) -> i32 ne
     let v2 = fp + 16
     let res = fp + 32
     if tonumeral(mut c, e1, v1) == 0 || tonumeral(mut c, e2, v2) == 0 || validop(mut c, op, v1, v2)? == 0 {
-        c.leave(fp)
+        c.sp = fp
         return 0
     }
     // non-numeric operands or not safe to fold
@@ -1754,13 +1756,13 @@ fn constfolding(mut c: lua.mem.Cx, fs: u32, op: i32, e1: u32, e2: u32) -> i32 ne
         // folds neither NaN nor 0.0 (to avoid problems with -0.0)
         let n: f64 = { (); c.f64(res) }
         if n != n || n == 0.0 {
-            c.leave(fp)
+            c.sp = fp
             return 0
         }
         c.set_u32(e1, 5)
         c.set_f64(e1 + 8, n)
     }
-    c.leave(fp)
+    c.sp = fp
     return 1
 }
 
@@ -1875,7 +1877,7 @@ fn swapexps(mut c: lua.mem.Cx, e1: u32, e2: u32) needs { lua.mem.World } fails {
     c.copy_to(temp, e1, 24)
     c.copy_to(e1, e2, 24)
     c.copy_to(e2, temp, 24)
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Code binary operators with no constant operand.
@@ -1945,22 +1947,21 @@ fn codebitwise(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32, line: i32
 @overflow(wrap)
 fn codeorder(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let fp = c.enter(8)?
-    let im = fp
-    let isfloat = fp + 4
     let r1: i32 = 0
     let r2: i32 = 0
-    c.set_i32(isfloat, 0)
+    let im: i32 = 0
+    let isfloat: i32 = 0
     let op: u32 = 0
-    if isSCnumber(mut c, e2, im, isfloat)? != 0 {
+    if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _1 = isSCnumber(mut c, e2, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _1 } != 0) {
         // use immediate operand
         r1 = c.luaK_exp2anyreg(fs, e1)?
-        r2 = c.i32(im)
+        r2 = im
         op = binopr2op(mut c, opr, 14, 62)
     } else {
-        if isSCnumber(mut c, e1, im, isfloat)? != 0 {
+        if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _2 = isSCnumber(mut c, e1, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _2 } != 0) {
             // transform (A < B) to (B > A) and (A <= B) to (B >= A)
             r1 = c.luaK_exp2anyreg(fs, e2)?
-            r2 = c.i32(im)
+            r2 = im
             op = binopr2op(mut c, opr, 14, 64)
         } else {
             // regular case, compare two registers
@@ -1970,9 +1971,9 @@ fn codeorder(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua
         }
     }
     freeexps(mut c, fs, e1, e2)
-    c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, c.i32(isfloat), 1)?)
+    c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, isfloat, 1)?)
     c.set_u32(e1, 19)
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Emit code for equality comparisons ('==', '~=').
@@ -1980,11 +1981,10 @@ fn codeorder(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua
 @overflow(wrap)
 fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let fp = c.enter(8)?
-    let im = fp
-    let isfloat = fp + 4
     let r1: i32 = 0
     let r2: i32 = 0
-    c.set_i32(isfloat, 0)
+    let im: i32 = 0
+    let isfloat: i32 = 0
     // not needed here, but kept for symmetry
     let op: u32 = 0
     if c.u32(e1) != 8 {
@@ -1992,9 +1992,9 @@ fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.me
     }
     r1 = c.luaK_exp2anyreg(fs, e1)?
     // 1st expression must be in register
-    if isSCnumber(mut c, e2, im, isfloat)? != 0 {
+    if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _1 = isSCnumber(mut c, e2, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _1 } != 0) {
         op = 61
-        r2 = c.i32(im)
+        r2 = im
     } else {
         // immediate operand
         if exp2RK(mut c, fs, e2)? != 0 {
@@ -2009,9 +2009,9 @@ fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.me
         }
     }
     freeexps(mut c, fs, e1, e2)
-    c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, c.i32(isfloat), lua.mem.int(opr == 13))?)
+    c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, isfloat, lua.mem.int(opr == 13))?)
     c.set_u32(e1, 19)
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Create code for '(e1 .. e2)'.
@@ -2043,15 +2043,19 @@ fn codeconcat(mut c: lua.mem.Cx, fs: u32, e1: u32, e2: u32, line: i32) needs { l
 fn finaltarget(mut c: lua.mem.Cx, code: u32, i: i32) -> i32 needs { lua.mem.World } {
     let i = i
     let count: i32 = 0
-    while count < 100 {
-        // avoid infinite loops
-        let pc: u32 = c.u32(code + i.to_u32() * 4)
-        if ((pc >> 0) & 127) != 56 {
-            break
-        } else {
-            i += { (); ((pc >> 7) & 33554431).to_i32() - 16777215 } + 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        count = 0
+        while count < 100 {
+            // avoid infinite loops
+            let pc: u32 = lua.mem.m_u32(code + i.to_u32() * 4, _1)
+            if ((pc >> 0) & 127) != 56 {
+                break
+            } else {
+                i += { (); ((pc >> 7) & 33554431).to_i32() - 16777215 } + 1
+            }
+            count += 1
         }
-        count += 1
     }
     return i
 }

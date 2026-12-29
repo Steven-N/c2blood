@@ -279,7 +279,34 @@ priv struct Scan {
             if !found { return count }
         }
         if !has(mut s) { return ended(count) }
+        let wide = ch == 'C' || ch == 'S' || (long && (ch == 'c' || ch == 's' || ch == '['))
         if ch == 'c' || ch == 'C' {
+            if wide {
+                let want = std.num.max(width, 1u32)
+                let start_p = s.p
+                let got = 0u32
+                while got < want && s.p < s.end {
+                    let (_, adv) = scan_wide_char(c, s.p, s.end)
+                    if adv == 0u32 { break }
+                    s.p = s.p + adv
+                    got = got + 1u32
+                }
+                if got < want { s.hit = true; if s.more { return count }; if got == 0u32 { return count } }
+                if !quiet {
+                    let to = c.u32(va)
+                    va = va + 8u32
+                    let q = start_p
+                    let out_i = 0u32
+                    while out_i < got {
+                        let (cp, adv) = scan_wide_char(c, q, s.end)
+                        c.set_u32(to + out_i * 4u32, cp)
+                        q = q + adv
+                        out_i = out_i + 1u32
+                    }
+                    count = count + 1
+                }
+                continue
+            }
             let n = std.num.min(std.num.max(width, 1), s.end - s.p)
             if n < width { s.hit = true }
             if s.hit && s.more { return count }
@@ -310,8 +337,21 @@ priv struct Scan {
                 if !quiet {
                     let to = c.u32(va)
                     va = va + 8
-                    copy(mut c, to, from, s.p - from)
-                    c.set_u8(to + (s.p - from), 0)
+                    if wide {
+                        let q = from
+                        let out_i = 0u32
+                        while q < s.p {
+                            let (cp, adv) = scan_wide_char(c, q, s.p)
+                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
+                            c.set_u32(to + out_i * 4u32, cp)
+                            q = q + adv
+                            out_i = out_i + 1u32
+                        }
+                        c.set_u32(to + out_i * 4u32, 0u32)
+                    } else {
+                        copy(mut c, to, from, s.p - from)
+                        c.set_u8(to + (s.p - from), 0)
+                    }
                     count = count + 1
                 }
             }
@@ -350,6 +390,34 @@ priv struct Scan {
     count
 }
 @inline priv fn ended(count: i32) -> i32 { if count > 0 { count } else { -1 } }
+
+/// Decodes one wide character from `[p..end)`: single byte in C locale, UTF-8 otherwise.
+/// Returns `(codepoint, bytes_consumed)`; `bytes_consumed == 0` indicates an invalid sequence.
+@overflow(wrap) priv fn scan_wide_char(c: Cx, p: u32, end: u32) -> (u32, u32) {
+    if p >= end { return (0u32, 0u32) }
+    let b0 = c.u8(p).to_u32()
+    if b0 < 0x80u32 || c.u32(0x1020u32) != 0u32 { return (b0, 1u32) }
+    if b0 >= 0xc2u32 && b0 <= 0xdfu32 && p + 2u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 { return (((b0 & 0x1fu32) << 6u32) | (b1 & 0x3fu32), 2u32) }
+    } else if b0 >= 0xe0u32 && b0 <= 0xefu32 && p + 3u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        let b2 = c.u8(p + 2u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x0fu32) << 12u32) | ((b1 & 0x3fu32) << 6u32) | (b2 & 0x3fu32)
+            if cp >= 0x800u32 && (cp < 0xd800u32 || cp >= 0xe000u32) { return (cp, 3u32) }
+        }
+    } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 && p + 4u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        let b2 = c.u8(p + 2u32).to_u32()
+        let b3 = c.u8(p + 3u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 && (b3 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3fu32) << 12u32) | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32)
+            if cp >= 0x10000u32 && cp <= 0x10ffffu32 { return (cp, 4u32) }
+        }
+    }
+    (0u32, 0u32)
+}
 
 pub fn Cx.vsscanf(mut c: Cx, text: u32, fmt: u32, va: u32) -> i32 {
     let s = Scan { p: text, end: text_end(c, text), hit: false, more: false }

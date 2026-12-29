@@ -63,10 +63,13 @@ pub fn lua.mem.Cx.lua_newstate(mut c: lua.mem.Cx, f: u32, ud: u32, seed: u32) ->
     c.set_u8(g + 76, c.luaO_codeparam(20))
     c.set_u8(g + 78, c.luaO_codeparam(70))
     c.set_u8(g + 77, c.luaO_codeparam(50))
-    i = 0
-    while i < 9 {
-        c.set_u32(g + i.to_u32() * 4 + 268, 0)
-        i += 1
+    {
+        let _6 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0
+        while i < 9 {
+            lua.mem.m_set_u32(g + i.to_u32() * 4 + 268, 0, mut _6, mut c.fault)
+            i += 1
+        }
     }
     if c.luaD_rawrunprotected(L, F, 0)?.to_i32() != 0 {
         // memory allocation error: free partial state
@@ -107,7 +110,7 @@ pub fn lua.mem.Cx.lua_newthread(mut c: lua.mem.Cx, L: u32) -> u32 needs { lua.me
     c.set_u32(L1 + 84, c.u32(L + 84))
     c.set_i32(L1 + 108, c.i32(L1 + 104))
     // initialize L1 extra space
-    c.memcpy(L1 - 4, g + 736, 4)
+    c.c2_copy4(L1 - 4, g + 736)
     stack_init(mut c, L1, L)?
     // init stack
     return L1
@@ -153,7 +156,7 @@ pub fn lua.mem.Cx.luaE_freethread(mut c: lua.mem.Cx, L: u32, L1: u32) needs { lu
 pub fn lua.mem.Cx.luaE_threadsize(mut c: lua.mem.Cx, L: u32) -> u32 needs { lua.mem.World } {
     let sz: u32 = 128 + c.i32(L + 100).to_u32() * 36
     if c.u32(L + 24) != 0 {
-        sz += ((c.u32(L + 20) - c.u32(L + 24)).to_i32() / 16 + 5).to_u32() * 16
+        sz += (((c.u32(L + 20).to_i64() - c.u32(L + 24).to_i64()) / 16i64).to_i32() + 5).to_u32() * 16
     }
     return sz
 }
@@ -271,7 +274,7 @@ pub fn lua.mem.Cx.luaE_resetthread(mut c: lua.mem.Cx, L: u32, status: u8) -> u8 
     } else {
         c.set_u32(L + 8, c.u32(L + 24) + 16)
     }
-    c.luaD_reallocstack(L, (c.u32(c.u32(L + 16) + 4) - c.u32(L + 24)).to_i32() / 16, 0)?
+    c.luaD_reallocstack(L, ((c.u32(c.u32(L + 16) + 4).to_i64() - c.u32(L + 24).to_i64()) / 16i64).to_i32(), 0)?
     return status
 }
 
@@ -308,10 +311,13 @@ fn stack_init(mut c: lua.mem.Cx, L1: u32, L: u32) needs { lua.mem.World } fails 
     // initialize stack array
     c.set_u32(L1 + 24, c.luaM_malloc_(L, 720, 0)?)
     c.set_u32(L1 + 32, c.u32(L1 + 24))
-    i = 0
-    while i < 45 {
-        c.set_u8(c.u32(L1 + 24) + i.to_u32() * 16 + 8, 0)
-        i += 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0
+        while i < 45 {
+            lua.mem.m_set_u8(lua.mem.m_u32(L1 + 24, _1) + i.to_u32() * 16 + 8, 0, mut _1, mut c.fault)
+            i += 1
+        }
     }
     // erase new stack
     c.set_u32(L1 + 20, c.u32(L1 + 24) + 640)
@@ -330,7 +336,7 @@ fn freestack(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.
     // free the entire 'ci' list
     freeCI(mut c, L)?
     // free stack
-    c.luaM_free_(L, c.u32(L + 24), ((c.u32(L + 20) - c.u32(L + 24)).to_i32() / 16 + 5).to_u32() * 16)?
+    c.luaM_free_(L, c.u32(L + 24), (((c.u32(L + 20).to_i64() - c.u32(L + 24).to_i64()) / 16i64).to_i32() + 5).to_u32() * 16)?
 }
 
 /// Create registry table and its predefined values
@@ -360,7 +366,7 @@ fn init_registry(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fail
     c.set_u32(io_3, { (); x__3 })
     c.set_u8(io_3 + 8, 69)
     c.luaH_setint(L, registry, 2, aux)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// open parts of the state that may cause memory-allocation errors.

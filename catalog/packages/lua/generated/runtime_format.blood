@@ -217,13 +217,12 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     let start = o.at
     let f = fmt
     let va = args
-    let bad = false
     while true {
         let ch = c.u8(f)
         if ch != '%' {
             if ch == 0u8 {
                 if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
-                return if bad { -1i32 } else { (o.at - start).to_i32() }
+                return (o.at - start).to_i32()
             }
             let stop = next_fmt(c, f)
             let run = stop - f
@@ -232,7 +231,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
             ch = c.u8(f)
             if ch == 0u8 {
                 if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
-                return if bad { -1i32 } else { (o.at - start).to_i32() }
+                return (o.at - start).to_i32()
             }
         }
         let c1 = c.u8(f + 1u32)
@@ -440,7 +439,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
         } else if ch == 's' || ch == 'S' {
             let p = c.u32(va)
             va = va + 8u32
-            if p != 0u32 && (ch == 'S' || hash == 'l') { if !put_wide(mut c, mut o, s, p) { bad = true } }
+            if p != 0u32 && (ch == 'S' || hash == 'l') { if !put_wide(mut c, mut o, s, p) { return -1i32 } }
             else {
                 let n = if p == 0u32 { 6i64 } else if s.prec >= 0i64 { c.strnlen(p, s.prec.to_u32()).to_i64() } else { text_len(c, p).to_i64() }
                 if p == 0u32 && s.prec >= 0i64 && s.prec < 6i64 { n = s.prec }
@@ -467,8 +466,8 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
                 let v = c.u32(va)
                 va = va + 8u32
                 if ch == 'C' || hash == 'l' {
-                    let (bytes, k) = utf8(v)
-                    if k == 0u64 { bad = true; c.set_errno(EILSEQ); return -1i32 }
+                    let (bytes, k) = encode_wide(c, v)
+                    if k == 0u64 { c.set_errno(EILSEQ); return -1i32 }
                     one = bytes
                     n = k
                 } else { one[0] = v.to_u8() }
@@ -698,12 +697,23 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     (b, 4u64)
 }
 
-/// %ls: characters of 4 bytes each, as UTF-8. The precision counts bytes and cuts no character.
+/// Encodes a wide character according to the active locale (single-byte in C locale, UTF-8 otherwise).
+@overflow(wrap) priv fn encode_wide(c: Cx, v: u32) -> ([u8; 4], u64) {
+    if c.u32(0x1020u32) != 0u32 {
+        let b: [u8; 4] = [0u8; 4]
+        if v > 255u32 { return (b, 0u64) }
+        b[0] = v.to_u8()
+        return (b, 1u64)
+    }
+    utf8(v)
+}
+
+/// %ls: characters of 4 bytes each, encoded in the active locale. Precision counts bytes and cuts no character.
 @overflow(wrap) priv fn put_wide(mut c: Cx, mut o: Out, s: Spec, p: u32) -> bool {
     let bytes = 0i64
     let q = p
     while (s.prec < 0i64 || bytes < s.prec) && c.u32(q) != 0u32 {
-        let (_, n) = utf8(c.u32(q))
+        let (_, n) = encode_wide(c, c.u32(q))
         if n == 0u64 { c.set_errno(EILSEQ); return false }
         if s.prec >= 0i64 && bytes + n.to_i64() > s.prec { break }
         bytes = bytes + n.to_i64()
@@ -712,7 +722,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     if !s.left { pad(mut c, mut o, if s.zero { '0' } else { ' ' }, s.width - bytes) }
     let r = p
     while r < q {
-        let (b, n) = utf8(c.u32(r))
+        let (b, n) = encode_wide(c, c.u32(r))
         put_text(mut c, mut o, b[0u64..n])
         r = r + 4u32
     }

@@ -48,7 +48,7 @@ pub fn lua.mem.Cx.luaY_parser(mut c: lua.mem.Cx, L: u32, z: u32, anchor: u32, bu
     c.luaX_setinput(L, lexstate, z, c.u32(c.u32(funcstate) + 76), firstchar)?
     mainfunc(mut c, lexstate, funcstate)?
     // all scopes should be correctly finished
-    c.leave(fp)
+    c.sp = fp
     return cl
 }
 
@@ -255,13 +255,16 @@ fn registerlocalvar(mut c: lua.mem.Cx, ls: u32, fs: u32, varname: u32) -> i16 ne
     let f: u32 = c.u32(fs)
     let oldsize: i32 = c.i32(f + 32)
     c.set_u32(f + 72, c.luaM_growaux_(c.u32(ls + 52), c.u32(f + 72), c.i16(fs + 52).to_i32(), f + 32, 12, 32767, S + 325)?)  // "local variables"
-    while oldsize < c.i32(f + 32) {
-        c.set_u32(c.u32(f + 72) + { let _1 = oldsize; oldsize += 1; _1 }.to_u32() * 12, 0)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while oldsize < lua.mem.m_i32(f + 32, _1) {
+            lua.mem.m_set_u32(lua.mem.m_u32(f + 72, _1) + { let _2 = oldsize; oldsize += 1; _2 }.to_u32() * 12, 0, mut _1, mut c.fault)
+        }
     }
     c.set_u32(c.u32(f + 72) + c.i16(fs + 52).to_u32() * 12, varname)
     c.set_i32(c.u32(f + 72) + c.i16(fs + 52).to_u32() * 12 + 4, c.i32(fs + 20))
     if c.u8(f + 5).to_i32() & 32 != 0 && c.u8(varname + 5).to_i32() & 24 != 0 { c.luaC_barrier_(c.u32(ls + 52), { (); f }, { (); varname }) }
-    return { let _2 = c.i16(fs + 52); c.set_i16(fs + 52, c.i16(fs + 52) + 1); _2 }
+    return { let _3 = c.i16(fs + 52); c.set_i16(fs + 52, c.i16(fs + 52) + 1); _3 }
 }
 
 /// Create a new variable with the given 'name' and given 'kind'.
@@ -422,12 +425,15 @@ fn removevars(mut c: lua.mem.Cx, fs: u32, tolevel: i32) needs { lua.mem.World } 
 fn searchupvalue(mut c: lua.mem.Cx, fs: u32, name: u32) -> i32 needs { lua.mem.World } {
     let i: i32 = 0
     let up: u32 = c.u32(c.u32(fs) + 60)
-    i = 0
-    while i < c.u8(fs + 56).to_i32() {
-        if c.u32(up + i.to_u32() * 8) == name {
-            return i
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0
+        while i < lua.mem.m_u8(fs + 56, _1).to_i32() {
+            if lua.mem.m_u32(up + i.to_u32() * 8, _1) == name {
+                return i
+            }
+            i += 1
         }
-        i += 1
     }
     return -1
 }
@@ -438,10 +444,13 @@ fn allocupvalue(mut c: lua.mem.Cx, fs: u32) -> u32 needs { lua.mem.World } fails
     let oldsize: i32 = c.i32(f + 12)
     c.luaY_checklimit(fs, c.u8(fs + 56).to_i32() + 1, 255, S + 66)?  // "upvalues"
     c.set_u32(f + 60, c.luaM_growaux_(c.u32(c.u32(fs + 8) + 52), c.u32(f + 60), c.u8(fs + 56).to_i32(), f + 12, 8, 255, S + 66)?)  // "upvalues"
-    while oldsize < c.i32(f + 12) {
-        c.set_u32(c.u32(f + 60) + { let _1 = oldsize; oldsize += 1; _1 }.to_u32() * 8, 0)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while oldsize < lua.mem.m_i32(f + 12, _1) {
+            lua.mem.m_set_u32(lua.mem.m_u32(f + 60, _1) + { let _2 = oldsize; oldsize += 1; _2 }.to_u32() * 8, 0, mut _1, mut c.fault)
+        }
     }
-    return c.u32(f + 60) + { let _2 = c.u8(fs + 56); c.set_u8(fs + 56, c.u8(fs + 56) + 1); _2 }.to_u32() * 8
+    return c.u32(f + 60) + { let _3 = c.u8(fs + 56); c.set_u8(fs + 56, c.u8(fs + 56) + 1); _3 }.to_u32() * 8
 }
 
 @overflow(wrap)
@@ -526,8 +535,11 @@ fn searchvar(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32) -> i32 needs { lua.me
 @overflow(wrap)
 fn markupval(mut c: lua.mem.Cx, fs: u32, level: i32) needs { lua.mem.World } {
     let bl: u32 = c.u32(fs + 12)
-    while c.i16(bl + 12).to_i32() > level {
-        bl = c.u32(bl)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while lua.mem.m_i16(bl + 12, _1).to_i32() > level {
+            bl = lua.mem.m_u32(bl, _1)
+        }
     }
     c.set_u8(bl + 14, 1)
     c.set_u8(fs + 59, 1)
@@ -605,7 +617,7 @@ fn buildglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.m
     codestring(mut c, key, varname)
     // key is variable name
     c.luaK_indexed(fs, var, key)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Find a variable with the given name 'n', handling global variables
@@ -715,11 +727,14 @@ fn closegoto(mut c: lua.mem.Cx, ls: u32, g: i32, label: u32, bup: i32) needs { l
     // must point to jump instruction
     c.luaK_patchlist(c.u32(ls + 48), c.i32(gt + 4), c.i32(label + 4))?
     // goto jumps to label
-    i = g
-    while i < c.i32(gl + 4) - 1 {
-        // remove goto from pending list
-        c.copy_to(c.u32(gl) + i.to_u32() * 16, c.u32(gl) + (i + 1).to_u32() * 16, 16)
-        i += 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = g
+        while i < lua.mem.m_i32(gl + 4, _1) - 1 {
+            // remove goto from pending list
+            lua.mem.m_copy_to(lua.mem.m_u32(gl, _1) + i.to_u32() * 16, lua.mem.m_u32(gl, _1) + (i + 1).to_u32() * 16, 16, mut _1, mut c.fault)
+            i += 1
+        }
     }
     c.set_i32(gl + 4, c.i32(gl + 4) - 1)
 }
@@ -731,13 +746,16 @@ fn closegoto(mut c: lua.mem.Cx, ls: u32, g: i32, label: u32, bup: i32) needs { l
 fn findlabel(mut c: lua.mem.Cx, ls: u32, name: u32, ilb: i32) -> u32 needs { lua.mem.World } {
     let ilb = ilb
     let dyd: u32 = c.u32(ls + 68)
-    while ilb < c.i32(dyd + 28) {
-        let lb: u32 = c.u32(dyd + 24) + ilb.to_u32() * 16
-        if c.u32(lb) == name {
-            // correct label?
-            return lb
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ilb < lua.mem.m_i32(dyd + 28, _1) {
+            let lb: u32 = lua.mem.m_u32(dyd + 24, _1) + ilb.to_u32() * 16
+            if lua.mem.m_u32(lb, _1) == name {
+                // correct label?
+                return lb
+            }
+            ilb += 1
         }
-        ilb += 1
     }
     return 0
 }
@@ -891,12 +909,15 @@ fn addprototype(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.World } fails
     if c.i32(fs + 36) >= c.i32(f + 28) {
         let oldsize: i32 = c.i32(f + 28)
         c.set_u32(f + 56, c.luaM_growaux_(L, c.u32(f + 56), c.i32(fs + 36), f + 28, 4, 131071, S + 468)?)  // "functions"
-        while oldsize < c.i32(f + 28) {
-            c.set_u32(c.u32(f + 56) + { let _1 = oldsize; oldsize += 1; _1 }.to_u32() * 4, 0)
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            while oldsize < lua.mem.m_i32(f + 28, _1) {
+                lua.mem.m_set_u32(lua.mem.m_u32(f + 56, _1) + { let _2 = oldsize; oldsize += 1; _2 }.to_u32() * 4, 0, mut _1, mut c.fault)
+            }
         }
     }
-    let _3: u32 = { clp = c.luaF_newproto(L)?; clp }
-    c.set_u32(c.u32(f + 56) + { let _2 = c.i32(fs + 36); c.set_i32(fs + 36, c.i32(fs + 36) + 1); _2 }.to_u32() * 4, _3)
+    let _4: u32 = { clp = c.luaF_newproto(L)?; clp }
+    c.set_u32(c.u32(f + 56) + { let _3 = c.i32(fs + 36); c.set_i32(fs + 36, c.i32(fs + 36) + 1); _3 }.to_u32() * 4, _4)
     if c.u8(f + 5).to_i32() & 32 != 0 && c.u8(clp + 5).to_i32() & 24 != 0 { c.luaC_barrier_(L, { (); f }, { (); clp }) }
     return clp
 }
@@ -975,7 +996,7 @@ fn close_func(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.me
     if c.i32(c.u32(L + 12) + 12) <= 0 {
         c.luaC_step(L)?
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// check whether current token is in the follow set of a block.
@@ -1021,7 +1042,7 @@ fn fieldsel(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { 
     // skip the dot or colon
     codename(mut c, ls, key)?
     c.luaK_indexed(fs, v, key)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -1056,7 +1077,7 @@ fn recfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails {
     expr(mut c, ls, val)?
     c.luaK_storevar(fs, tab, val)?
     c.set_u8(fs + 57, reg)
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -1182,7 +1203,7 @@ fn constructor(mut c: lua.mem.Cx, ls: u32, t: u32) needs { lua.mem.World } fails
     // }
     lastlistfield(mut c, fs, cc)?
     c.luaK_settablesize(fs, pc, c.i32(t + 8), c.i32(cc + 32), c.i32(cc + 28))
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// }======================================================================
@@ -1259,7 +1280,7 @@ fn body(mut c: lua.mem.Cx, ls: u32, e: u32, ismethod: i32, line: i32) needs { lu
     check_match(mut c, ls, 261, 264, line)?
     codeclosure(mut c, ls, e)?
     close_func(mut c, ls)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1312,7 +1333,7 @@ fn funcargs(mut c: lua.mem.Cx, ls: u32, f: u32) needs { lua.mem.World } fails { 
         }
         _ => {
             c.luaX_syntaxerror(ls, S + 623)?  // "function arguments expected"
-            c.leave(fp)
+            c.sp = fp
             return
         }
     }
@@ -1334,7 +1355,7 @@ fn funcargs(mut c: lua.mem.Cx, ls: u32, f: u32) needs { lua.mem.World } fails { 
     // call removes function and arguments and leaves one result (unless
     // changed later)
     c.set_u8(fs + 57, (base + 1).to_u8())
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// {======================================================================
@@ -1396,12 +1417,12 @@ fn suffixedexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails
                 funcargs(mut c, ls, v)?
             }
             _ => {
-                c.leave(fp)
+                c.sp = fp
                 return
             }
         }
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1585,7 +1606,7 @@ fn subexpr(mut c: lua.mem.Cx, ls: u32, v: u32, limit: i32) -> u32 needs { lua.me
         op = nextop
     }
     c.set_u32(c.u32(ls + 52) + 92, c.u32(c.u32(ls + 52) + 92) - 1)
-    c.leave(fp)
+    c.sp = fp
     return op
 }
 
@@ -1600,7 +1621,7 @@ fn block(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thr
     enterblock(mut c, fs, bl, 0)
     statlist(mut c, ls)?
     leaveblock(mut c, fs)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// check whether, in an assignment to an upvalue/local variable, the
@@ -1614,35 +1635,38 @@ fn check_conflict(mut c: lua.mem.Cx, ls: u32, lh: u32, v: u32) needs { lua.mem.W
     let extra: u8 = c.u8(fs + 57)
     // eventual position to save local variable
     let conflict: i32 = 0
-    while lh != 0 {
-        // check all previous assignments
-        if 14 <= c.u32(lh + 8) && c.u32(lh + 8) <= 18 {
-            // assignment to table field?
-            if c.u32(lh + 8) == 16 {
-                // is table an upvalue?
-                if c.u32(v) == 12 && c.u8(lh + 18).to_i32() == c.i32(v + 8) {
-                    conflict = 1
-                    // table is the upvalue being assigned now
-                    c.set_u32(lh + 8, 18)
-                    c.set_u8(lh + 18, extra)
-                }
-            } else {
-                // assignment will use safe copy
-                // table is a register
-                if c.u32(v) == 9 && c.u8(lh + 18).to_i32() == c.u8(v + 8).to_i32() {
-                    conflict = 1
-                    // table is the local being assigned now
-                    c.set_u8(lh + 18, extra)
-                }
-                // assignment will use safe copy
-                // is index the local being assigned?
-                if c.u32(lh + 8) == 14 && c.u32(v) == 9 && c.i16(lh + 16).to_i32() == c.u8(v + 8).to_i32() {
-                    conflict = 1
-                    c.set_i16(lh + 16, extra.to_i16())
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while lh != 0 {
+            // check all previous assignments
+            if 14 <= lua.mem.m_u32(lh + 8, _1) && lua.mem.m_u32(lh + 8, _1) <= 18 {
+                // assignment to table field?
+                if lua.mem.m_u32(lh + 8, _1) == 16 {
+                    // is table an upvalue?
+                    if lua.mem.m_u32(v, _1) == 12 && lua.mem.m_u8(lh + 18, _1).to_i32() == lua.mem.m_i32(v + 8, _1) {
+                        conflict = 1
+                        // table is the upvalue being assigned now
+                        lua.mem.m_set_u32(lh + 8, 18, mut _1, mut c.fault)
+                        lua.mem.m_set_u8(lh + 18, extra, mut _1, mut c.fault)
+                    }
+                } else {
+                    // assignment will use safe copy
+                    // table is a register
+                    if lua.mem.m_u32(v, _1) == 9 && lua.mem.m_u8(lh + 18, _1).to_i32() == lua.mem.m_u8(v + 8, _1).to_i32() {
+                        conflict = 1
+                        // table is the local being assigned now
+                        lua.mem.m_set_u8(lh + 18, extra, mut _1, mut c.fault)
+                    }
+                    // assignment will use safe copy
+                    // is index the local being assigned?
+                    if lua.mem.m_u32(lh + 8, _1) == 14 && lua.mem.m_u32(v, _1) == 9 && lua.mem.m_i16(lh + 16, _1).to_i32() == lua.mem.m_u8(v + 8, _1).to_i32() {
+                        conflict = 1
+                        lua.mem.m_set_i16(lh + 16, extra.to_i16(), mut _1, mut c.fault)
+                    }
                 }
             }
+            lh = lua.mem.m_u32(lh, _1)
         }
-        lh = c.u32(lh)
     }
     // previous assignment will use safe copy
     if conflict != 0 {
@@ -1663,7 +1687,7 @@ fn storevartop(mut c: lua.mem.Cx, fs: u32, var: u32) needs { lua.mem.World } fai
     let e = fp
     init_exp(mut c, e, 8, c.u8(fs + 57).to_i32() - 1)
     c.luaK_storevar(fs, var, e)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Parse and compile a multiple assignment. The first "variable"
@@ -1702,13 +1726,13 @@ fn restassign(mut c: lua.mem.Cx, ls: u32, lh: u32, nvars: i32) needs { lua.mem.W
             c.luaK_setoneret(c.u32(ls + 48), e)
             // close last expression
             c.luaK_storevar(c.u32(ls + 48), lh + 8, e)?
-            c.leave(fp)
+            c.sp = fp
             return
         }
     }
     // avoid default
     storevartop(mut c, c.u32(ls + 48), lh + 8)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1724,7 +1748,7 @@ fn cond(mut c: lua.mem.Cx, ls: u32) -> i32 needs { lua.mem.World } fails { lua.m
     // 'falses' are all equal here
     c.luaK_goiftrue(c.u32(ls + 48), v)?
     let _r: i32 = c.i32(v + 20)
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1811,7 +1835,7 @@ fn whilestat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fail
     check_match(mut c, ls, 261, 278, line)?
     leaveblock(mut c, fs)?
     c.luaK_patchtohere(fs, condexit)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1850,7 +1874,7 @@ fn repeatstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fai
     leaveblock(mut c, fs)?
     // finish scope
     leaveblock(mut c, fs)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Read an expression and generate code to put its results in next
@@ -1861,7 +1885,7 @@ fn exp1(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thro
     let e = fp
     expr(mut c, ls, e)?
     c.luaK_exp2nextreg(c.u32(ls + 48), e)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Fix for instruction at position 'pc' to jump to 'dest'.
@@ -1909,7 +1933,7 @@ fn forbody(mut c: lua.mem.Cx, ls: u32, base: i32, line: i32, nvars: i32, isgen: 
     endfor = c.luaK_codeABx(fs, c.u32(S + isgen.to_u32() * 4 + 460), base, 0)?
     fixforjump(mut c, fs, endfor, prep + 1, 1)?
     c.luaK_fixline(fs, line)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1974,7 +1998,7 @@ fn forlist(mut c: lua.mem.Cx, ls: u32, indexname: u32) needs { lua.mem.World } f
     c.luaK_checkstack(fs, 2)?
     // extra space to call iterator
     forbody(mut c, ls, base, line, nvars - 3, 1)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2003,7 +2027,7 @@ fn forstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails 
     }
     check_match(mut c, ls, 261, 263, line)?
     leaveblock(mut c, fs)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2046,7 +2070,7 @@ fn ifstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails {
     // 'else' part
     check_match(mut c, ls, 261, 267, line)?
     c.luaK_patchtohere(fs, c.i32(escapelist))?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2064,7 +2088,7 @@ fn localfunc(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem
     // function created in next register
     // debug information will only see the variable after this point!
     c.set_i32(localdebuginfo(mut c, fs, fvar) + 4, c.i32(fs + 20))
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2157,7 +2181,7 @@ fn localstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem
         adjustlocalvars(mut c, ls, nvars)?
     }
     checktoclose(mut c, fs, toclose)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2191,7 +2215,7 @@ fn checkglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.
     k = c.i32(var + 12)
     // index of global name in 'k'
     c.luaK_codecheckglobal(fs, var, k, line)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Recursively traverse list of globals to be initalized. When
@@ -2223,7 +2247,7 @@ fn initglobal(mut c: lua.mem.Cx, ls: u32, nvars: i32, firstidx: i32, n: i32, lin
         checkglobal(mut c, ls, varname, line)?
         storevartop(mut c, fs, var)?
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2281,7 +2305,7 @@ fn globalfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fai
     checkglobal(mut c, ls, fname, line)?
     c.luaK_storevar(fs, var, b)?
     c.luaK_fixline(fs, line)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -2325,7 +2349,7 @@ fn funcstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails
     body(mut c, ls, b, ismethod, line)?
     c.luaK_storevar(c.u32(ls + 48), v, b)?
     c.luaK_fixline(c.u32(ls + 48), line)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2348,7 +2372,7 @@ fn exprstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.
         inst = c.u32(c.u32(fs) + 52) + c.i32(v + 8 + 8).to_u32() * 4
         c.set_u32(inst, (c.u32(inst) & 16777215) | 16777216)
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -2388,7 +2412,7 @@ fn retstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.T
     }
     c.luaK_ret(fs, first, nret)?
     let _ = testnext(mut c, ls, 59)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// compiles the main function, which is a regular vararg function with an
@@ -2414,7 +2438,7 @@ fn mainfunc(mut c: lua.mem.Cx, ls: u32, fs: u32) needs { lua.mem.World } fails {
     // parse main body
     check(mut c, ls, 289)?
     close_func(mut c, ls)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Calls function `k` of this file through a pointer.

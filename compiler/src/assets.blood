@@ -73,6 +73,16 @@ priv const S_SIZE: u32 = 12u32
 priv const S_NEXT: u32 = 16u32
 priv const S_PREV: u32 = 20u32
 priv const S_LISTED: u32 = 24u32
+priv const S_KEY: u32 = 28u32
+
+@inline @overflow(wrap) priv fn slab_key(slab: u32) -> u32 { (slab ^ 0x9e3779b9u32) | 1u32 }
+
+/// Effective upper address bound for heap growth, respecting optional `c.limit`.
+@inline priv fn heap_cap(c: Cx) -> u64 {
+    if c.limit == 0u64 { return HEAP_MAX }
+    let base = c.u32(HEAP_READY).to_u64()
+    if c.limit >= HEAP_MAX - base { HEAP_MAX } else { base + c.limit }
+}
 
 
 // ---------------------------------------------------------------------------
@@ -168,11 +178,12 @@ priv const S_LISTED: u32 = 24u32
     let last = c.u32(p - 4u32)
     let have = if (last & 2u32) != 0u32 { c.u32(p - 8u32) } else { 0u32 }
     if have >= size { return p - have }
+    let cap = heap_cap(c)
     let need = (size - have).to_u64()
     let step = std.num.max(1048576u64, end >> 5u64)
     let more = (std.num.max(need, step) + 65535u64) & ~65535u64
-    if end + more > HEAP_MAX { more = (need + 65535u64) & ~65535u64 }
-    if end + more > HEAP_MAX { return 0u32 }
+    if end + more > cap { more = (need + 65535u64) & ~65535u64 }
+    if end + more > cap { return 0u32 }
     if std.os.target() is .Windows && end + more + 16u64 > c.m.len() {
         let doubled = if c.m.len() > MEMORY / 2u64 { MEMORY } else { c.m.len() * 2u64 }
         let want = std.num.min(std.num.max(end + more + 65536u64, doubled), MEMORY)
@@ -207,7 +218,7 @@ priv const S_LISTED: u32 = 24u32
 }
 
 @cold @overflow(wrap) priv fn alloc_block(mut c: Cx, n: u32) -> u32 {
-    if n.to_u64() > MAX_REQUEST { return no_memory(mut c) }
+    if n.to_u64() > MAX_REQUEST || (c.limit != 0u64 && n.to_u64() > c.limit) { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size)
     if p == 0u32 {
@@ -221,7 +232,7 @@ priv const S_LISTED: u32 = 24u32
 
 /// A block whose address is a multiple of `align`, a power of two above 16.
 @cold @overflow(wrap) priv fn alloc_aligned(mut c: Cx, align: u32, n: u32) -> u32 {
-    if align > 0x40000000u32 || n.to_u64() + align.to_u64() > MAX_REQUEST { return no_memory(mut c) }
+    if align > 0x40000000u32 || n.to_u64() + align.to_u64() > MAX_REQUEST || (c.limit != 0u64 && n.to_u64() > c.limit) { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size + align)
     if p == 0u32 {
@@ -260,6 +271,7 @@ priv const S_LISTED: u32 = 24u32
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 return p
             }
@@ -289,6 +301,7 @@ priv const S_LISTED: u32 = 24u32
     std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), 0u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), 0u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_KEY).to_u64(), slab_key(slab))
     std.bytes.store_u32_le_slice(mut m, list.to_u64(), slab)
     slab + SLAB_HEAD
 }
@@ -342,6 +355,17 @@ priv const S_LISTED: u32 = 24u32
 // The C functions
 // ---------------------------------------------------------------------------
 
+@cold @overflow(wrap) priv fn is_in_slab_freelist(m: [u8], slab: u32, target: u32) -> bool {
+    let cur = m.load_u32_le((slab + S_FREE).to_u64())
+    let steps = 0u32
+    while cur != 0u32 && steps < 4096u32 {
+        if cur == target { return true }
+        cur = m.load_u32_le(cur.to_u64())
+        steps = steps + 1u32
+    }
+    false
+}
+
 @inline @overflow(wrap)
 pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     if n > SMALL_MAX { return alloc_block(mut c, n) }
@@ -353,6 +377,7 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 return p
             }
@@ -368,31 +393,51 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let slab = 0u32
     let used = 0u32
     let slow = false
+    let bad = false
     {
         let m = c.all_mut()
         small = is_small_in(m, p)
         if small {
             slab = p & ~(SLAB - 1u32)
-            used = m.load_u32_le((slab + S_USED).to_u64()) - 1u32
-            std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
-            std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
-            std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
-            slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let cur_used = m.load_u32_le((slab + S_USED).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || (slot_sz > 16u32 && (p - start) % slot_sz != 0u32) {
+                bad = true
+            } else {
+                let key = m.load_u32_le((slab + S_KEY).to_u64())
+                if m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p) {
+                    bad = true
+                } else {
+                    used = cur_used - 1u32
+                    std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
+                    std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
+                    std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
+                    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
+                    slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+                }
+            }
         }
     }
+    if bad { c.fault = true; return }
     if !small { free_block(mut c, p); return }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
 @cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.fault = true; return }
     let tag = c.u32(p - 4u32)
     // Not something malloc gave, or freed before.
-    if (tag & 13u32) != 0u32 || tag < 16u32 || (p & 15u32) != 0u32 { c.fault = true; return }
-    release_block(mut c, p, tag & ~15u32, (tag & 2u32) != 0u32)
+    if (tag & 13u32) != 0u32 || tag < 16u32 { c.fault = true; return }
+    let sz = tag & ~15u32
+    if p.to_u64() + sz.to_u64() > c.brk || (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.fault = true; return }
+    release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
 @cold @overflow(wrap) priv fn calloc_slow(mut c: Cx, n: u64) -> u32 {
-    if n > MAX_REQUEST { return no_memory(mut c) }
+    if n > MAX_REQUEST || (c.limit != 0u64 && n > c.limit) { return no_memory(mut c) }
     let k = n.to_u32()
     let p = c.malloc(k)
     if p != 0u32 {
@@ -415,6 +460,7 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 if k == 0u32 { return p }
                 if k <= 128u32 { fill_in(mut m, p, 0u8, k); return p }
@@ -553,7 +599,7 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, sp: STACK_LO, fault: false,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32, fault: false,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
     }
 }
@@ -650,23 +696,38 @@ namespace rt
         std.simd.u8x16.store(e, mut m, (end - 16u32).to_u64())
         return
     }
-    if n >= 16u32 {
+    if n > 16u32 {
         let a = std.simd.u8x16.load(m, from.to_u64())
         let b = std.simd.u8x16.load(m, (last - 16u32).to_u64())
         std.simd.u8x16.store(a, mut m, to.to_u64())
         std.simd.u8x16.store(b, mut m, (end - 16u32).to_u64())
         return
     }
-    if n >= 8u32 {
+    if n == 16u32 {
+        let a = std.simd.u8x16.load(m, from.to_u64())
+        std.simd.u8x16.store(a, mut m, to.to_u64())
+        return
+    }
+    if n > 8u32 {
         let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((last - 8u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
         std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), b)
         return
     }
-    if n >= 4u32 {
+    if n == 8u32 {
+        let a = m.load_u64_le(from.to_u64())
+        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
+        return
+    }
+    if n > 4u32 {
         let (a, b) = (m.load_u32_le(from.to_u64()), m.load_u32_le((last - 4u32).to_u64()))
         std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
         std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), b)
+        return
+    }
+    if n == 4u32 {
+        let a = m.load_u32_le(from.to_u64())
+        std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
         return
     }
     let (a, b, d) = (m[from.to_u64()], m[(from + (n >> 1u32)).to_u64()], m[(last - 1u32).to_u64()])
@@ -695,10 +756,247 @@ namespace rt
     p
 }
 
-@inline pub fn Cx.memcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
-@inline pub fn Cx.memmove(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
-@inline pub fn Cx.memset(mut c: Cx, p: u32, v: i32, n: u32) -> u32 { fill(mut c, p, v.to_u8(), n); p }
-@inline pub fn Cx.mempcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to.wrapping_add(n) }
+@inline(always) pub fn Cx.memcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
+@inline(always) pub fn Cx.memmove(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
+@inline(always) pub fn Cx.memset(mut c: Cx, p: u32, v: i32, n: u32) -> u32 { fill(mut c, p, v.to_u8(), n); p }
+@inline(always) pub fn Cx.mempcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to.wrapping_add(n) }
+
+/// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 1u32) || !fits(c, from, 1u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let v = m[from.to_u64()]
+    m[to.to_u64()] = v
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 2u32) || !fits(c, from, 2u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let v = m.load_u16_le(from.to_u64())
+    std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 4u32) || !fits(c, from, 4u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let v = m.load_u32_le(from.to_u64())
+    std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 8u32) || !fits(c, from, 8u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let v = m.load_u64_le(from.to_u64())
+    std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 16u32) || !fits(c, from, 16u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let a = std.simd.u8x16.load(m, from.to_u64())
+    std.simd.u8x16.store(a, mut m, to.to_u64())
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, 32u32) || !fits(c, from, 32u32)) { c.fault = true; return to }
+    let m = c.all_mut()
+    let a = std.simd.u8x16.load(m, from.to_u64())
+    let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
+    std.simd.u8x16.store(a, mut m, to.to_u64())
+    std.simd.u8x16.store(b, mut m, (to + 16u32).to_u64())
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    m[p.to_u64()] = v
+    p
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    let w = (v.to_u16() << 8u16) | v.to_u16()
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    let w = v.to_u32() * 0x01010101u32
+    std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    let w = v.to_u64() * 0x0101010101010101u64
+    std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    let q = std.simd.u8x16.splat(v)
+    std.simd.u8x16.store(q, mut m, p.to_u64())
+    p
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.fault = true; return p }
+    let m = c.all_mut()
+    let q = std.simd.u8x16.splat(v)
+    std.simd.u8x16.store(q, mut m, p.to_u64())
+    std.simd.u8x16.store(q, mut m, (p + 16u32).to_u64())
+    p
+}
+
+/// Hoisted-slice fixed-width and general copies/fills (no `Cx` header reloads or COW checks).
+@inline(always) @overflow(wrap) priv fn fits_m(m: [u8], p: u32, n: u32) -> bool { p.to_u64() + n.to_u64() <= m.len() }
+
+@inline(always) @overflow(wrap) pub fn m_copy1(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 1u32) || !fits_m(m, from, 1u32)) { fault = true; return to }
+    let v = m[from.to_u64()]
+    m[to.to_u64()] = v
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_copy2(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 2u32) || !fits_m(m, from, 2u32)) { fault = true; return to }
+    let v = m.load_u16_le(from.to_u64())
+    std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_copy4(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 4u32) || !fits_m(m, from, 4u32)) { fault = true; return to }
+    let v = m.load_u32_le(from.to_u64())
+    std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_copy8(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 8u32) || !fits_m(m, from, 8u32)) { fault = true; return to }
+    let v = m.load_u64_le(from.to_u64())
+    std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_copy16(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 16u32) || !fits_m(m, from, 16u32)) { fault = true; return to }
+    let a = std.simd.u8x16.load(m, from.to_u64())
+    std.simd.u8x16.store(a, mut m, to.to_u64())
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_copy32(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && (!fits_m(m, to, 32u32) || !fits_m(m, from, 32u32)) { fault = true; return to }
+    let a = std.simd.u8x16.load(m, from.to_u64())
+    let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
+    std.simd.u8x16.store(a, mut m, to.to_u64())
+    std.simd.u8x16.store(b, mut m, (to + 16u32).to_u64())
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_fill1(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 1u32) { fault = true; return p }
+    m[p.to_u64()] = v
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_fill2(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 2u32) { fault = true; return p }
+    let w = (v.to_u16() << 8u16) | v.to_u16()
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_fill4(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 4u32) { fault = true; return p }
+    let w = v.to_u32() * 0x01010101u32
+    std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_fill8(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 8u32) { fault = true; return p }
+    let w = v.to_u64() * 0x0101010101010101u64
+    std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_fill16(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 16u32) { fault = true; return p }
+    let q = std.simd.u8x16.splat(v)
+    std.simd.u8x16.store(q, mut m, p.to_u64())
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_fill32(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, 32u32) { fault = true; return p }
+    let q = std.simd.u8x16.splat(v)
+    std.simd.u8x16.store(q, mut m, p.to_u64())
+    std.simd.u8x16.store(q, mut m, (p + 16u32).to_u64())
+    p
+}
+@overflow(wrap) pub fn m_copy_dyn(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if n == 0u32 { return to }
+    if std.os.target() is .Windows && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
+    if n <= 64u32 {
+        let end = to + n
+        let last = from + n
+        if n > 32u32 {
+            let a = std.simd.u8x16.load(m, from.to_u64())
+            let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
+            let d = std.simd.u8x16.load(m, (last - 32u32).to_u64())
+            let e = std.simd.u8x16.load(m, (last - 16u32).to_u64())
+            std.simd.u8x16.store(a, mut m, to.to_u64())
+            std.simd.u8x16.store(b, mut m, (to + 16u32).to_u64())
+            std.simd.u8x16.store(d, mut m, (end - 32u32).to_u64())
+            std.simd.u8x16.store(e, mut m, (end - 16u32).to_u64())
+            return to
+        }
+        if n > 16u32 {
+            let a = std.simd.u8x16.load(m, from.to_u64())
+            let b = std.simd.u8x16.load(m, (last - 16u32).to_u64())
+            std.simd.u8x16.store(a, mut m, to.to_u64())
+            std.simd.u8x16.store(b, mut m, (end - 16u32).to_u64())
+            return to
+        }
+        if n == 16u32 {
+            let a = std.simd.u8x16.load(m, from.to_u64())
+            std.simd.u8x16.store(a, mut m, to.to_u64())
+            return to
+        }
+        if n > 8u32 {
+            let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((last - 8u32).to_u64()))
+            std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
+            std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), b)
+            return to
+        }
+        if n == 8u32 {
+            let a = m.load_u64_le(from.to_u64())
+            std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
+            return to
+        }
+        if n > 4u32 {
+            let (a, b) = (m.load_u32_le(from.to_u64()), m.load_u32_le((last - 4u32).to_u64()))
+            std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
+            std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), b)
+            return to
+        }
+        if n == 4u32 {
+            let a = m.load_u32_le(from.to_u64())
+            std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
+            return to
+        }
+        let (a, b, d) = (m[from.to_u64()], m[(from + (n >> 1u32)).to_u64()], m[(last - 1u32).to_u64()])
+        m[to.to_u64()] = a
+        m[(to + (n >> 1u32)).to_u64()] = b
+        m[(end - 1u32).to_u64()] = d
+        return to
+    }
+    if !fits_m(m, to, n) || !fits_m(m, from, n) { return to }
+    std.slice.copy_within<u8>(mut m, to.to_u64(), from.to_u64(), n.to_u64())
+    to
+}
+@overflow(wrap) pub fn m_fill_dyn(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if n == 0u32 { return p }
+    if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
+    let b = v.to_u8()
+    if n <= 128u32 { fill_in(mut m, p, b, n); return p }
+    if !fits_m(m, p, n) { return p }
+    let end = p.to_u64() + n.to_u64()
+    std.slice.fill<u8>(mut m[p.to_u64()..end], b)
+    p
+}
 
 /// Where two pieces first differ: the difference of those bytes, or 0. macOS gives that difference.
 @inline @overflow(wrap) priv fn compare(c: Cx, a: u32, b: u32, n: u32) -> i32 {
@@ -854,7 +1152,7 @@ pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
     c.putchar(10)
 }
 "#)
-        "control.blood" => .Some(r#"// Adapted from Vampire Tap src/rt/except.blood and stdlib.blood.
+        "control.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
 namespace rt
@@ -862,15 +1160,23 @@ namespace rt
 /// A jump is a typed failure caught by the translated enclosing region.
 pub const JUMP_GROUP: u32 = 0x6a756d70
 @derive(Copy)
-pub struct Mark { sp: u32 }
+pub struct Mark { sp: u32, seq: u32 }
 
-@inline pub fn Cx.mark(c: Cx) -> Mark { Mark { sp: c.sp } }
+/// Arms a `setjmp` site, recording its dynamic invocation ID in `env[0]`.
+@inline @overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark {
+    c.jump_seq = c.jump_seq + 1u32
+    if c.jump_seq == 0u32 { c.jump_seq = 1u32 }
+    let seq = c.jump_seq
+    if env >= RT_LO { c.set_u32(env, seq) }
+    Mark { sp: c.sp, seq }
+}
 
 pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
-    if c.exc_group != JUMP_GROUP || c.exc_data != env { fail Thrown {} }
+    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
     c.sp = k.sp
     c.exc_group = 0
     c.exc_data = 0
+    c.exc_msg = 0
     c.exc_code = 0
 }
 
@@ -882,9 +1188,11 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     c.exc_group = JUMP_GROUP
     c.exc_code = if value == 0 { 1 } else { value.to_u32() }
     c.exc_data = env
+    c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
     fail Thrown {}
 }
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 @cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }
 @cold pub fn Cx.__assert_rtn(mut c: Cx, fun: u32, file: u32, line: i32, condition: u32) fails { Thrown } {
@@ -1073,8 +1381,12 @@ pub struct Cx {
     pub m: Vec<u8>
     /// The end of the heap.
     pub brk: u64
+    /// Optional logical heap byte cap (0 = unlimited up to HEAP_MAX).
+    pub limit: u64
     /// The top of the shadow stack.
     pub sp: u32
+    /// Monotonic counter identifying each dynamic setjmp invocation.
+    pub jump_seq: u32
     /// Something read or wrote outside memory.
     pub fault: bool
     pub exc_group: u32
@@ -1083,27 +1395,30 @@ pub struct Cx {
     pub exc_data: u32
 }
 
+/// Sets an optional logical heap byte limit (0 removes the cap).
+@inline pub fn Cx.set_memory_limit(mut c: Cx, max_bytes: u64) { c.limit = max_bytes }
+
 // ---------------------------------------------------------------------------
 // Reading and writing
 // ---------------------------------------------------------------------------
 
 /// Backing memory length: compile-time constant `MEMORY` on POSIX, dynamic `c.m.len()` on Windows.
-@inline pub fn Cx.mem_len(c: Cx) -> u64 {
+@inline(always) pub fn Cx.mem_len(c: Cx) -> u64 {
     if std.os.target() is .Windows { c.m.len() } else { MEMORY }
 }
 
 /// All of the memory, with a length that the compiler knows on POSIX (`MEMORY`) and `c.m.len()` on Windows.
-@inline pub fn Cx.all(c: Cx) -> [u8] from { c } {
+@inline(always) pub fn Cx.all(c: Cx) -> [u8] from { c } {
     if std.os.target() is .Windows { c.m[0u64..c.m.len()] } else { c.m[0u64..MEMORY] }
 }
 
 /// Mutable view of all backing memory (`MEMORY` on POSIX, `c.m.len()` on Windows).
-@inline pub fn Cx.all_mut(mut c: Cx) -> [u8] from { c } {
+@inline(always) pub fn Cx.all_mut(mut c: Cx) -> [u8] from { c } {
     let n = if std.os.target() is .Windows { c.m.len() } else { MEMORY }
     c.m.slice_mut(0u64, n)
 }
 
-@inline pub fn Cx.u8(c: Cx, p: u32) -> u8 {
+@inline(always) pub fn Cx.u8(c: Cx, p: u32) -> u8 {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1111,7 +1426,7 @@ pub struct Cx {
     }
     c.m[0u64..MEMORY][p.to_u64()]
 }
-@inline @overflow(wrap) pub fn Cx.u16(c: Cx, p: u32) -> u16 {
+@inline(always) @overflow(wrap) pub fn Cx.u16(c: Cx, p: u32) -> u16 {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1119,7 +1434,7 @@ pub struct Cx {
     }
     std.bytes.load_u16_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline @overflow(wrap) pub fn Cx.u32(c: Cx, p: u32) -> u32 {
+@inline(always) @overflow(wrap) pub fn Cx.u32(c: Cx, p: u32) -> u32 {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1127,7 +1442,7 @@ pub struct Cx {
     }
     std.bytes.load_u32_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline @overflow(wrap) pub fn Cx.u64(c: Cx, p: u32) -> u64 {
+@inline(always) @overflow(wrap) pub fn Cx.u64(c: Cx, p: u32) -> u64 {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1135,16 +1450,16 @@ pub struct Cx {
     }
     std.bytes.load_u64_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline pub fn Cx.i8(c: Cx, p: u32) -> i8 { c.u8(p).to_i8() }
-@inline pub fn Cx.i16(c: Cx, p: u32) -> i16 { c.u16(p).to_i16() }
-@inline pub fn Cx.i32(c: Cx, p: u32) -> i32 { c.u32(p).to_i32() }
-@inline pub fn Cx.i64(c: Cx, p: u32) -> i64 { c.u64(p).to_i64() }
-@inline pub fn Cx.bool(c: Cx, p: u32) -> bool { c.u8(p) != 0u8 }
-@inline pub fn Cx.f32(c: Cx, p: u32) -> f32 { std.f32.from_bits(c.u32(p)) }
-@inline pub fn Cx.f64(c: Cx, p: u32) -> f64 { std.f64.from_bits(c.u64(p)) }
+@inline(always) pub fn Cx.i8(c: Cx, p: u32) -> i8 { c.u8(p).to_i8() }
+@inline(always) pub fn Cx.i16(c: Cx, p: u32) -> i16 { c.u16(p).to_i16() }
+@inline(always) pub fn Cx.i32(c: Cx, p: u32) -> i32 { c.u32(p).to_i32() }
+@inline(always) pub fn Cx.i64(c: Cx, p: u32) -> i64 { c.u64(p).to_i64() }
+@inline(always) pub fn Cx.bool(c: Cx, p: u32) -> bool { c.u8(p) != 0u8 }
+@inline(always) pub fn Cx.f32(c: Cx, p: u32) -> f32 { std.f32.from_bits(c.u32(p)) }
+@inline(always) pub fn Cx.f64(c: Cx, p: u32) -> f64 { std.f64.from_bits(c.u64(p)) }
 
-@inline priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
-@inline pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
+@inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
+@inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1153,7 +1468,7 @@ pub struct Cx {
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
+@inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1162,7 +1477,7 @@ pub struct Cx {
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
+@inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1171,7 +1486,7 @@ pub struct Cx {
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
+@inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1180,13 +1495,93 @@ pub struct Cx {
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline pub fn Cx.set_i8(mut c: Cx, p: u32, v: i8) { c.set_u8(p, v.to_u8()) }
-@inline pub fn Cx.set_i16(mut c: Cx, p: u32, v: i16) { c.set_u16(p, v.to_u16()) }
-@inline pub fn Cx.set_i32(mut c: Cx, p: u32, v: i32) { c.set_u32(p, v.to_u32()) }
-@inline pub fn Cx.set_i64(mut c: Cx, p: u32, v: i64) { c.set_u64(p, v.to_u64()) }
-@inline pub fn Cx.set_bool(mut c: Cx, p: u32, v: bool) { c.set_u8(p, if v { 1u8 } else { 0u8 }) }
-@inline pub fn Cx.set_f32(mut c: Cx, p: u32, v: f32) { c.set_u32(p, std.f32.to_bits(v)) }
-@inline pub fn Cx.set_f64(mut c: Cx, p: u32, v: f64) { c.set_u64(p, std.f64.to_bits(v)) }
+@inline(always) pub fn Cx.set_i8(mut c: Cx, p: u32, v: i8) { c.set_u8(p, v.to_u8()) }
+@inline(always) pub fn Cx.set_i16(mut c: Cx, p: u32, v: i16) { c.set_u16(p, v.to_u16()) }
+@inline(always) pub fn Cx.set_i32(mut c: Cx, p: u32, v: i32) { c.set_u32(p, v.to_u32()) }
+@inline(always) pub fn Cx.set_i64(mut c: Cx, p: u32, v: i64) { c.set_u64(p, v.to_u64()) }
+@inline(always) pub fn Cx.set_bool(mut c: Cx, p: u32, v: bool) { c.set_u8(p, if v { 1u8 } else { 0u8 }) }
+@inline(always) pub fn Cx.set_f32(mut c: Cx, p: u32, v: f32) { c.set_u32(p, std.f32.to_bits(v)) }
+@inline(always) pub fn Cx.set_f64(mut c: Cx, p: u32, v: f64) { c.set_u64(p, std.f64.to_bits(v)) }
+
+// ---------------------------------------------------------------------------
+// Hoisted-slice reading and writing (slice passed last so index/value eval first)
+// ---------------------------------------------------------------------------
+
+@inline(always) pub fn m_u8(p: u32, m: [u8]) -> u8 {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i < m.len() { m[i] } else { 0u8 }
+    }
+    m[p.to_u64()]
+}
+@inline(always) @overflow(wrap) pub fn m_u16(p: u32, m: [u8]) -> u16 {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 2u64 <= m.len() { std.bytes.load_u16_le(m, i) } else { 0u16 }
+    }
+    std.bytes.load_u16_le(m, p.to_u64())
+}
+@inline(always) @overflow(wrap) pub fn m_u32(p: u32, m: [u8]) -> u32 {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 4u64 <= m.len() { std.bytes.load_u32_le(m, i) } else { 0u32 }
+    }
+    std.bytes.load_u32_le(m, p.to_u64())
+}
+@inline(always) @overflow(wrap) pub fn m_u64(p: u32, m: [u8]) -> u64 {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 8u64 <= m.len() { std.bytes.load_u64_le(m, i) } else { 0u64 }
+    }
+    std.bytes.load_u64_le(m, p.to_u64())
+}
+@inline(always) pub fn m_i8(p: u32, m: [u8]) -> i8 { m_u8(p, m).to_i8() }
+@inline(always) pub fn m_i16(p: u32, m: [u8]) -> i16 { m_u16(p, m).to_i16() }
+@inline(always) pub fn m_i32(p: u32, m: [u8]) -> i32 { m_u32(p, m).to_i32() }
+@inline(always) pub fn m_i64(p: u32, m: [u8]) -> i64 { m_u64(p, m).to_i64() }
+@inline(always) pub fn m_bool(p: u32, m: [u8]) -> bool { m_u8(p, m) != 0u8 }
+@inline(always) pub fn m_f32(p: u32, m: [u8]) -> f32 { std.f32.from_bits(m_u32(p, m)) }
+@inline(always) pub fn m_f64(p: u32, m: [u8]) -> f64 { std.f64.from_bits(m_u64(p, m)) }
+
+@inline(always) pub fn m_set_u8(p: u32, v: u8, mut m: [u8], mut fault: bool) {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i < m.len() { m[i] = v } else { fault = true }
+        return
+    }
+    m[p.to_u64()] = v
+}
+@inline(always) @overflow(wrap) pub fn m_set_u16(p: u32, v: u16, mut m: [u8], mut fault: bool) {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 2u64 <= m.len() { std.bytes.store_u16_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) @overflow(wrap) pub fn m_set_u32(p: u32, v: u32, mut m: [u8], mut fault: bool) {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 4u64 <= m.len() { std.bytes.store_u32_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u32_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) @overflow(wrap) pub fn m_set_u64(p: u32, v: u64, mut m: [u8], mut fault: bool) {
+    if std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 8u64 <= m.len() { std.bytes.store_u64_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u64_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) pub fn m_set_i8(p: u32, v: i8, mut m: [u8], mut fault: bool) { m_set_u8(p, v.to_u8(), mut m, mut fault) }
+@inline(always) pub fn m_set_i16(p: u32, v: i16, mut m: [u8], mut fault: bool) { m_set_u16(p, v.to_u16(), mut m, mut fault) }
+@inline(always) pub fn m_set_i32(p: u32, v: i32, mut m: [u8], mut fault: bool) { m_set_u32(p, v.to_u32(), mut m, mut fault) }
+@inline(always) pub fn m_set_i64(p: u32, v: i64, mut m: [u8], mut fault: bool) { m_set_u64(p, v.to_u64(), mut m, mut fault) }
+@inline(always) pub fn m_set_bool(p: u32, v: bool, mut m: [u8], mut fault: bool) { m_set_u8(p, if v { 1u8 } else { 0u8 }, mut m, mut fault) }
+@inline(always) pub fn m_set_f32(p: u32, v: f32, mut m: [u8], mut fault: bool) { m_set_u32(p, std.f32.to_bits(v), mut m, mut fault) }
+@inline(always) pub fn m_set_f64(p: u32, v: f64, mut m: [u8], mut fault: bool) { m_set_u64(p, std.f64.to_bits(v), mut m, mut fault) }
 
 // ---------------------------------------------------------------------------
 // The shadow stack
@@ -1207,7 +1602,7 @@ pub struct Cx {
 }
 
 /// Reserves `n` bytes (16-byte aligned, not cleared) and returns their address.
-@inline @overflow(wrap) pub fn Cx.enter(mut c: Cx, n: u32) -> u32 fails { Thrown } {
+@inline(always) @overflow(wrap) pub fn Cx.enter(mut c: Cx, n: u32) -> u32 fails { Thrown } {
     let fp = c.sp
     if n > STACK_HI - STACK_LO { return c.stack_full()? }
     let top = fp + ((n + 15u32) & 0xfffffff0u32)
@@ -1215,7 +1610,7 @@ pub struct Cx {
     c.sp = top
     fp
 }
-@inline pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
+@inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
 
 /// Report shadow stack exhaustion to the embedding caller.
 @cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
@@ -1492,13 +1887,12 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     let start = o.at
     let f = fmt
     let va = args
-    let bad = false
     while true {
         let ch = c.u8(f)
         if ch != '%' {
             if ch == 0u8 {
                 if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
-                return if bad { -1i32 } else { (o.at - start).to_i32() }
+                return (o.at - start).to_i32()
             }
             let stop = next_fmt(c, f)
             let run = stop - f
@@ -1507,7 +1901,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
             ch = c.u8(f)
             if ch == 0u8 {
                 if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
-                return if bad { -1i32 } else { (o.at - start).to_i32() }
+                return (o.at - start).to_i32()
             }
         }
         let c1 = c.u8(f + 1u32)
@@ -1715,7 +2109,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
         } else if ch == 's' || ch == 'S' {
             let p = c.u32(va)
             va = va + 8u32
-            if p != 0u32 && (ch == 'S' || hash == 'l') { if !put_wide(mut c, mut o, s, p) { bad = true } }
+            if p != 0u32 && (ch == 'S' || hash == 'l') { if !put_wide(mut c, mut o, s, p) { return -1i32 } }
             else {
                 let n = if p == 0u32 { 6i64 } else if s.prec >= 0i64 { c.strnlen(p, s.prec.to_u32()).to_i64() } else { text_len(c, p).to_i64() }
                 if p == 0u32 && s.prec >= 0i64 && s.prec < 6i64 { n = s.prec }
@@ -1742,8 +2136,8 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
                 let v = c.u32(va)
                 va = va + 8u32
                 if ch == 'C' || hash == 'l' {
-                    let (bytes, k) = utf8(v)
-                    if k == 0u64 { bad = true; c.set_errno(EILSEQ); return -1i32 }
+                    let (bytes, k) = encode_wide(c, v)
+                    if k == 0u64 { c.set_errno(EILSEQ); return -1i32 }
                     one = bytes
                     n = k
                 } else { one[0] = v.to_u8() }
@@ -1973,12 +2367,23 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     (b, 4u64)
 }
 
-/// %ls: characters of 4 bytes each, as UTF-8. The precision counts bytes and cuts no character.
+/// Encodes a wide character according to the active locale (single-byte in C locale, UTF-8 otherwise).
+@overflow(wrap) priv fn encode_wide(c: Cx, v: u32) -> ([u8; 4], u64) {
+    if c.u32(0x1020u32) != 0u32 {
+        let b: [u8; 4] = [0u8; 4]
+        if v > 255u32 { return (b, 0u64) }
+        b[0] = v.to_u8()
+        return (b, 1u64)
+    }
+    utf8(v)
+}
+
+/// %ls: characters of 4 bytes each, encoded in the active locale. Precision counts bytes and cuts no character.
 @overflow(wrap) priv fn put_wide(mut c: Cx, mut o: Out, s: Spec, p: u32) -> bool {
     let bytes = 0i64
     let q = p
     while (s.prec < 0i64 || bytes < s.prec) && c.u32(q) != 0u32 {
-        let (_, n) = utf8(c.u32(q))
+        let (_, n) = encode_wide(c, c.u32(q))
         if n == 0u64 { c.set_errno(EILSEQ); return false }
         if s.prec >= 0i64 && bytes + n.to_i64() > s.prec { break }
         bytes = bytes + n.to_i64()
@@ -1987,7 +2392,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
     if !s.left { pad(mut c, mut o, if s.zero { '0' } else { ' ' }, s.width - bytes) }
     let r = p
     while r < q {
-        let (b, n) = utf8(c.u32(r))
+        let (b, n) = encode_wide(c, c.u32(r))
         put_text(mut c, mut o, b[0u64..n])
         r = r + 4u32
     }
@@ -2045,26 +2450,206 @@ namespace rt
 // ============================================================================
 
 @inline pub fn Cx.fabs(mut c: Cx, x: f64) -> f64 { x.abs() }
+@inline pub fn Cx.fabsf(mut c: Cx, x: f32) -> f32 { x.abs() }
 @inline pub fn Cx.floor(mut c: Cx, x: f64) -> f64 { x.floor() }
+@inline pub fn Cx.floorf(mut c: Cx, x: f32) -> f32 { x.floor() }
 @inline pub fn Cx.ceil(mut c: Cx, x: f64) -> f64 { x.ceil() }
+@inline pub fn Cx.ceilf(mut c: Cx, x: f32) -> f32 { x.ceil() }
 @inline pub fn Cx.trunc(mut c: Cx, x: f64) -> f64 { x.trunc() }
+@inline pub fn Cx.truncf(mut c: Cx, x: f32) -> f32 { x.trunc() }
+@inline pub fn Cx.round(mut c: Cx, x: f64) -> f64 { x.round() }
+@inline pub fn Cx.roundf(mut c: Cx, x: f32) -> f32 { x.round() }
+@inline pub fn Cx.rint(mut c: Cx, x: f64) -> f64 { x.round_ties_even() }
+@inline pub fn Cx.rintf(mut c: Cx, x: f32) -> f32 { x.round_ties_even() }
+@inline pub fn Cx.nearbyint(mut c: Cx, x: f64) -> f64 { x.round_ties_even() }
+@inline pub fn Cx.nearbyintf(mut c: Cx, x: f32) -> f32 { x.round_ties_even() }
 @inline pub fn Cx.sqrt(mut c: Cx, x: f64) -> f64 { x.sqrt() }
+@inline pub fn Cx.sqrtf(mut c: Cx, x: f32) -> f32 { x.sqrt() }
+@inline pub fn Cx.cbrt(mut c: Cx, x: f64) -> f64 { std.f64.cbrt(x) }
+@inline pub fn Cx.cbrtf(mut c: Cx, x: f32) -> f32 { std.f32.cbrt(x) }
 pub fn Cx.fmod(mut c: Cx, x: f64, y: f64) -> f64 { x % y }
-pub fn Cx.fmin(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x < y { x } else { y } }
-pub fn Cx.fmax(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x > y { x } else { y } }
+pub fn Cx.fmodf(mut c: Cx, x: f32, y: f32) -> f32 { x % y }
+pub fn Cx.fmin(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x { return y }
+    if y != y { return x }
+    if x == 0.0 && y == 0.0 {
+        return if ((x.to_bits() | y.to_bits()) >> 63u64) != 0u64 { -0.0 } else { 0.0 }
+    }
+    if x < y { x } else { y }
+}
+pub fn Cx.fmax(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x { return y }
+    if y != y { return x }
+    if x == 0.0 && y == 0.0 {
+        return if ((x.to_bits() & y.to_bits()) >> 63u64) != 0u64 { -0.0 } else { 0.0 }
+    }
+    if x > y { x } else { y }
+}
+pub fn Cx.fminf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x { return y }
+    if y != y { return x }
+    if x == 0.0f32 && y == 0.0f32 {
+        return if ((x.to_bits() | y.to_bits()) >> 31u32) != 0u32 { -0.0f32 } else { 0.0f32 }
+    }
+    if x < y { x } else { y }
+}
+pub fn Cx.fmaxf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x { return y }
+    if y != y { return x }
+    if x == 0.0f32 && y == 0.0f32 {
+        return if ((x.to_bits() & y.to_bits()) >> 31u32) != 0u32 { -0.0f32 } else { 0.0f32 }
+    }
+    if x > y { x } else { y }
+}
+@inline pub fn Cx.__fpclassifyd(mut c: Cx, x: f64) -> i32 {
+    let b = x.to_bits()
+    let e = (b >> 52u64) & 0x7ffu64
+    let f = b & 0xfffffffffffffu64
+    if e == 0x7ffu64 { return if f != 0u64 { 1i32 } else { 2i32 } }
+    if e == 0u64 { return if f == 0u64 { 3i32 } else { 5i32 } }
+    4i32
+}
+@inline pub fn Cx.__isnormald(mut c: Cx, x: f64) -> i32 {
+    let e = (x.to_bits() >> 52u64) & 0x7ffu64
+    if e > 0u64 && e < 0x7ffu64 { 1i32 } else { 0i32 }
+}
 @inline pub fn Cx.__isnand(mut c: Cx, x: f64) -> i32 { if x != x { 1 } else { 0 } }
 @inline pub fn Cx.__isinfd(mut c: Cx, x: f64) -> i32 { if x.abs() == INFINITY { 1 } else { 0 } }
 @inline pub fn Cx.__isfinited(mut c: Cx, x: f64) -> i32 { if x - x == 0.0 { 1 } else { 0 } }
 @inline pub fn Cx.__signbitd(mut c: Cx, x: f64) -> i32 { (x.to_bits() >> 63).to_i32() }
 
 @inline @overflow(wrap) pub fn Cx.abs(mut c: Cx, n: i32) -> i32 { if n < 0 { -n } else { n } }
-pub fn Cx.sin(mut c: Cx, x: f64) -> f64 { x.sin() }
-pub fn Cx.pow(mut c: Cx, x: f64, n: f64) -> f64 { x.pow(n) }
+@inline @overflow(wrap) pub fn Cx.labs(mut c: Cx, n: i32) -> i32 { if n < 0 { -n } else { n } }
+@inline @overflow(wrap) pub fn Cx.llabs(mut c: Cx, n: i64) -> i64 { if n < 0i64 { -n } else { n } }
+
+pub fn Cx.sin(mut c: Cx, x: f64) -> f64 { std.f64.sin(x) }
+pub fn Cx.sinf(mut c: Cx, x: f32) -> f32 { std.f32.sin(x) }
+pub fn Cx.cos(mut c: Cx, x: f64) -> f64 { std.f64.cos(x) }
+pub fn Cx.cosf(mut c: Cx, x: f32) -> f32 { std.f32.cos(x) }
+pub fn Cx.tan(mut c: Cx, x: f64) -> f64 { std.f64.tan(x) }
+pub fn Cx.tanf(mut c: Cx, x: f32) -> f32 { std.f32.tan(x) }
+pub fn Cx.asin(mut c: Cx, x: f64) -> f64 { std.f64.asin(x) }
+pub fn Cx.asinf(mut c: Cx, x: f32) -> f32 { std.f32.asin(x) }
+pub fn Cx.acos(mut c: Cx, x: f64) -> f64 { std.f64.acos(x) }
+pub fn Cx.acosf(mut c: Cx, x: f32) -> f32 { std.f32.acos(x) }
+pub fn Cx.atan(mut c: Cx, x: f64) -> f64 { std.f64.atan(x) }
+pub fn Cx.atanf(mut c: Cx, x: f32) -> f32 { std.f32.atan(x) }
+pub fn Cx.atan2(mut c: Cx, y: f64, x: f64) -> f64 { std.f64.atan2(y, x) }
+pub fn Cx.atan2f(mut c: Cx, y: f32, x: f32) -> f32 { std.f32.atan2(y, x) }
+pub fn Cx.sinh(mut c: Cx, x: f64) -> f64 { std.f64.sinh(x) }
+pub fn Cx.sinhf(mut c: Cx, x: f32) -> f32 { std.f32.sinh(x) }
+pub fn Cx.cosh(mut c: Cx, x: f64) -> f64 { std.f64.cosh(x) }
+pub fn Cx.coshf(mut c: Cx, x: f32) -> f32 { std.f32.cosh(x) }
+pub fn Cx.tanh(mut c: Cx, x: f64) -> f64 { std.f64.tanh(x) }
+pub fn Cx.tanhf(mut c: Cx, x: f32) -> f32 { std.f32.tanh(x) }
+pub fn Cx.asinh(mut c: Cx, x: f64) -> f64 {
+    if x != x || x.abs() == INFINITY || x == 0.0 { return x }
+    let ax = x.abs()
+    let r = if ax > 1.0e8 { std.f64.ln(ax) + 0.6931471805599453 }
+        else { std.f64.log1p(ax + ax * ax / (1.0 + (1.0 + ax * ax).sqrt())) }
+    std.f64.copysign(r, x)
+}
+pub fn Cx.asinhf(mut c: Cx, x: f32) -> f32 { c.asinh(x.to_f64()).to_f32() }
+pub fn Cx.acosh(mut c: Cx, x: f64) -> f64 {
+    if x != x { return x }
+    if x < 1.0 { return std.f64.NAN }
+    if x == INFINITY { return INFINITY }
+    if x > 1.0e8 { return std.f64.ln(x) + 0.6931471805599453 }
+    let d = x - 1.0
+    std.f64.log1p(d + (d * (x + 1.0)).sqrt())
+}
+pub fn Cx.acoshf(mut c: Cx, x: f32) -> f32 { c.acosh(x.to_f64()).to_f32() }
+pub fn Cx.atanh(mut c: Cx, x: f64) -> f64 {
+    if x != x { return x }
+    let ax = x.abs()
+    if ax > 1.0 { return std.f64.NAN }
+    if ax == 1.0 { return std.f64.copysign(INFINITY, x) }
+    if x == 0.0 { return x }
+    std.f64.copysign(0.5 * std.f64.log1p(2.0 * ax / (1.0 - ax)), x)
+}
+pub fn Cx.atanhf(mut c: Cx, x: f32) -> f32 { c.atanh(x.to_f64()).to_f32() }
+
+pub fn Cx.exp(mut c: Cx, x: f64) -> f64 { std.f64.exp(x) }
+pub fn Cx.expf(mut c: Cx, x: f32) -> f32 { std.f32.exp(x) }
+pub fn Cx.exp2(mut c: Cx, x: f64) -> f64 { std.f64.exp2(x) }
+pub fn Cx.exp2f(mut c: Cx, x: f32) -> f32 { std.f32.exp2(x) }
+pub fn Cx.expm1(mut c: Cx, x: f64) -> f64 { std.f64.expm1(x) }
+pub fn Cx.expm1f(mut c: Cx, x: f32) -> f32 { std.f32.expm1(x) }
+pub fn Cx.log(mut c: Cx, x: f64) -> f64 { std.f64.ln(x) }
+pub fn Cx.logf(mut c: Cx, x: f32) -> f32 { std.f32.ln(x) }
+pub fn Cx.log2(mut c: Cx, x: f64) -> f64 { std.f64.log2(x) }
+pub fn Cx.log2f(mut c: Cx, x: f32) -> f32 { std.f32.log2(x) }
+pub fn Cx.log10(mut c: Cx, x: f64) -> f64 { std.f64.log10(x) }
+pub fn Cx.log10f(mut c: Cx, x: f32) -> f32 { std.f32.log10(x) }
+pub fn Cx.log1p(mut c: Cx, x: f64) -> f64 { std.f64.log1p(x) }
+pub fn Cx.log1pf(mut c: Cx, x: f32) -> f32 { std.f32.log1p(x) }
+pub fn Cx.pow(mut c: Cx, x: f64, n: f64) -> f64 { std.f64.pow(x, n) }
+pub fn Cx.powf(mut c: Cx, x: f32, n: f32) -> f32 { std.f32.pow(x, n) }
+pub fn Cx.hypot(mut c: Cx, x: f64, y: f64) -> f64 { std.f64.hypot(x, y) }
+pub fn Cx.hypotf(mut c: Cx, x: f32, y: f32) -> f32 { std.f32.hypot(x, y) }
+@inline pub fn Cx.copysign(mut c: Cx, x: f64, y: f64) -> f64 { std.f64.copysign(x, y) }
+@inline pub fn Cx.copysignf(mut c: Cx, x: f32, y: f32) -> f32 { std.f32.copysign(x, y) }
+pub fn Cx.erf(mut c: Cx, x: f64) -> f64 { std.f64.erf(x) }
+pub fn Cx.erff(mut c: Cx, x: f32) -> f32 { std.f32.erf(x) }
+pub fn Cx.erfc(mut c: Cx, x: f64) -> f64 { std.f64.erfc(x) }
+pub fn Cx.erfcf(mut c: Cx, x: f32) -> f32 { std.f32.erfc(x) }
+pub fn Cx.fdim(mut c: Cx, x: f64, y: f64) -> f64 { if x != x || y != y { x + y } else if x > y { x - y } else { 0.0 } }
+pub fn Cx.fdimf(mut c: Cx, x: f32, y: f32) -> f32 { if x != x || y != y { x + y } else if x > y { x - y } else { 0.0f32 } }
+pub fn Cx.lround(mut c: Cx, x: f64) -> i32 { x.round().to_i32() }
+pub fn Cx.lroundf(mut c: Cx, x: f32) -> i32 { x.round().to_i32() }
+pub fn Cx.llround(mut c: Cx, x: f64) -> i64 { x.round().to_i64() }
+pub fn Cx.llroundf(mut c: Cx, x: f32) -> i64 { x.round().to_i64() }
+pub fn Cx.lrint(mut c: Cx, x: f64) -> i32 { x.round_ties_even().to_i32() }
+pub fn Cx.lrintf(mut c: Cx, x: f32) -> i32 { x.round_ties_even().to_i32() }
+pub fn Cx.llrint(mut c: Cx, x: f64) -> i64 { x.round_ties_even().to_i64() }
+pub fn Cx.llrintf(mut c: Cx, x: f32) -> i64 { x.round_ties_even().to_i64() }
+
+pub fn Cx.modf(mut c: Cx, x: f64, iptr: u32) -> f64 {
+    if x != x { c.set_f64(iptr, x); return x }
+    if x.abs() == INFINITY { c.set_f64(iptr, x); return std.f64.copysign(0.0, x) }
+    let i = x.trunc()
+    c.set_f64(iptr, i)
+    let f = x - i
+    if f == 0.0 { std.f64.copysign(0.0, x) } else { f }
+}
+pub fn Cx.modff(mut c: Cx, x: f32, iptr: u32) -> f32 {
+    if x != x { c.set_f32(iptr, x); return x }
+    if x.abs() == std.f32.INFINITY { c.set_f32(iptr, x); return std.f32.copysign(0.0f32, x) }
+    let i = x.trunc()
+    c.set_f32(iptr, i)
+    let f = x - i
+    if f == 0.0f32 { std.f32.copysign(0.0f32, x) } else { f }
+}
+pub fn Cx.ilogb(mut c: Cx, x: f64) -> i32 {
+    if x == 0.0 || x != x { return -2147483648i32 }
+    if x.abs() == INFINITY { return 2147483647i32 }
+    let (_, e) = split(x)
+    e - 1i32
+}
+pub fn Cx.ilogbf(mut c: Cx, x: f32) -> i32 { c.ilogb(x.to_f64()) }
+pub fn Cx.logb(mut c: Cx, x: f64) -> f64 {
+    if x == 0.0 { return -INFINITY }
+    if x != x { return x }
+    if x.abs() == INFINITY { return INFINITY }
+    let (_, e) = split(x)
+    (e - 1i32).to_f64()
+}
+pub fn Cx.logbf(mut c: Cx, x: f32) -> f32 { c.logb(x.to_f64()).to_f32() }
 
 /// What `fetestexcept` tells: only `ldexp` and its like keep it.
 const FP_FLAGS: u32 = 0x1194u32
 priv const FE_OVERFLOW: u32 = 4
 priv const FE_UNDERFLOW: u32 = 8
+
+pub fn Cx.feclearexcept(mut c: Cx, excepts: i32) -> i32 {
+    c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) & ~excepts.to_u32())
+    0i32
+}
+pub fn Cx.fetestexcept(mut c: Cx, excepts: i32) -> i32 {
+    (c.u32(FP_FLAGS) & excepts.to_u32()).to_i32()
+}
+pub fn Cx.fegetround(mut c: Cx) -> i32 { 0i32 }
+pub fn Cx.fesetround(mut c: Cx, mode: i32) -> i32 { if mode == 0i32 { 0i32 } else { -1i32 } }
 
 priv const TWO_1023: f64 = 8.98846567431158e307
 /// x * 2^n, rounded once.
@@ -2090,7 +2675,9 @@ priv const TWO_1023: f64 = 8.98846567431158e307
     y
 }
 pub fn Cx.ldexp(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.ldexpf(mut c: Cx, x: f32, n: i32) -> f32 { scale(mut c, x.to_f64(), n).to_f32() }
 pub fn Cx.scalbn(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.scalbnf(mut c: Cx, x: f32, n: i32) -> f32 { scale(mut c, x.to_f64(), n).to_f32() }
 pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
 
 /// A number from a half up to one and the power of two that goes with it.
@@ -2102,6 +2689,7 @@ pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
     (std.f64.from_bits((b & 0x800fffffffffffff) | 0x3fe0000000000000), e - 1022)
 }
 pub fn Cx.frexp(mut c: Cx, x: f64, e: u32) -> f64 { let (m, n) = split(x); c.set_i32(e, n); m }
+pub fn Cx.frexpf(mut c: Cx, x: f32, e: u32) -> f32 { let (m, n) = split(x.to_f64()); c.set_i32(e, n); m.to_f32() }
 "#)
         "number.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -2299,13 +2887,13 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     true
 }
 
-/// A number found in a text: its value, where it ends (0: there is none), and whether it was out of range.
-@derive(Copy) priv struct Real { v: f64, end: u32, range: bool }
+/// A number found in a text: its value, where it ends (0: there is none), whether out of range, and whether hexadecimal.
+@derive(Copy) priv struct Real { v: f64, end: u32, range: bool, hex: bool }
 
 /// What stands before a fraction. Arabic has a mark of two bytes, which is only written, never read.
 @inline priv fn point_byte(c: Cx) -> u8 { let v = decimal_now(c); if v == 0u32 { '.' } else if v > 127u32 { 255u8 } else { v.to_u8() } }
 @overflow(wrap) priv fn read_real(mut c: Cx, s: u32) -> Real {
-    let none = Real { v: 0.0, end: 0u32, range: false }
+    let none = Real { v: 0.0, end: 0u32, range: false, hex: false }
     let p = s
     while is(c, c.u8(p).to_i32(), SPACE) != 0i32 { p = p + 1u32 }
     let from = p
@@ -2317,7 +2905,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     if !is_digit(ch) && ch != point {
         if has_word(c, p, "inf") {
             let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
-            return Real { v, end: if has_word(c, p, "infinity") { p + 8u32 } else { p + 3u32 }, range: false }
+            return Real { v, end: if has_word(c, p, "infinity") { p + 8u32 } else { p + 3u32 }, range: false, hex: false }
         }
         if !has_word(c, p, "nan") { return none }
         return read_nan(mut c, p + 3u32, neg)
@@ -2325,7 +2913,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     if ch == '0' && (c.u8(p + 1u32) | 32u8) == 'x' {
         let first_digit = if c.u8(p + 2u32) == point { c.u8(p + 3u32) } else { c.u8(p + 2u32) }
         if digit_of(first_digit) < 16u32 { return read_hex_real(c, p + 2u32, neg, point) }
-        return Real { v: if neg { -0.0 } else { 0.0 }, end: p + 1u32, range: false }
+        return Real { v: if neg { -0.0 } else { 0.0 }, end: p + 1u32, range: false, hex: false }
     }
     let digits = false
     let not_zero = false
@@ -2349,7 +2937,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
         std.num.parse_f64_bytes(copied) ?? 0.0
     }
     let e = (std.f64.to_bits(v) >> 52u64) & 0x7ffu64
-    Real { v, end: p, range: not_zero && (e == 0u64 || e == 0x7ffu64) }
+    Real { v, end: p, range: not_zero && (e == 0u64 || e == 0x7ffu64), hex: false }
 }
 
 /// What may follow `nan`: a number in parentheses, which goes into its low bits.
@@ -2367,7 +2955,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
             if w.end == q { bits = bits | (w.v & 0x7ffffffffffffu64) }
         }
     }
-    Real { v: std.f64.from_bits(bits), end, range: false }
+    Real { v: std.f64.from_bits(bits), end, range: false, hex: false }
 }
 
 /// A hexadecimal number, after its `0x`.
@@ -2398,15 +2986,15 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
         if minus || c.u8(q) == '+' { q = q + 1u32 }
         if is_digit(c.u8(q)) {
             let n = 0i64
-            while is_digit(c.u8(q)) { if n < 100000i64 { n = n * 10i64 + (c.u8(q) - 48u8).to_i64() }; q = q + 1u32 }
+            while is_digit(c.u8(q)) { if n < 1000000000000i64 { n = n * 10i64 + (c.u8(q) - 48u8).to_i64() }; q = q + 1u32 }
             e = e + (if minus { 0i64 - n } else { n })
             p = q
         }
     }
     let sign = if neg { 0x8000000000000000u64 } else { 0u64 }
-    if v == 0u64 { return Real { v: std.f64.from_bits(sign), end: p, range: false } }
+    if v == 0u64 { return Real { v: std.f64.from_bits(sign), end: p, range: false, hex: true } }
     let (bits, range) = pack_f64(v, e, rest)
-    Real { v: std.f64.from_bits(sign | bits), end: p, range }
+    Real { v: std.f64.from_bits(sign | bits), end: p, range, hex: true }
 }
 
 /// The f64 nearest to `m * 2^x` (a bit more if `rest`), and whether it does not fit.
@@ -2443,10 +3031,6 @@ pub fn Cx.strtod_l(mut c: Cx, s: u32, end: u32, loc: u32) -> f64 {
 }
 pub fn Cx.atof(mut c: Cx, s: u32) -> f64 { c.strtod(s, 0u32) }
 
-@cold priv fn has_x(c: Cx, s: u32, end: u32) -> bool {
-    for p in s..end { if (c.u8(p) | 32u8) == 'x' { return true } }
-    false
-}
 @overflow(wrap)
 pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     let r = read_real(mut c, s)
@@ -2455,7 +3039,7 @@ pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     let v = std.f64.to_f32(r.v)
     if r.v != r.v {
         v = std.f32.from_bits(0x7fc00000u32 | ((bits >> 32u64).to_u32() & 0x80000000u32) | (bits.to_u32() & 0x3fffffu32))
-    } else if (bits & 0x1fffffffu64) == 0x10000000u64 || std.f64.abs(r.v) < 1.2e-38 {
+    } else if r.v != 0.0 && ((bits & 0x1fffffffu64) == 0x10000000u64 || std.f64.abs(r.v) < 1.2e-38) {
         // Halfway between two floats, or tiny: rounding twice would go wrong, so the text is read once more.
         let from = s
         while is(c, c.u8(from).to_i32(), SPACE) != 0i32 { from = from + 1u32 }
@@ -2463,7 +3047,7 @@ pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     }
     let e = (std.f32.to_bits(v) >> 23u32) & 255u32
     // A tiny number in base 16 is only out of range if it lost something.
-    let exact = r.end != 0u32 && has_x(c, s, r.end) && std.f32.to_f64(v) == r.v
+    let exact = r.hex && std.f32.to_f64(v) == r.v
     if r.range || (r.v != 0.0 && e == 0u32 && !exact) || (e == 255u32 && std.f64.is_finite(r.v)) { c.set_errno(ERANGE) }
     v
 }
@@ -2483,36 +3067,36 @@ pub const INFINITY: f64 = 1.0 / 0.0
 pub const NAN: f64 = 0.0 / 0.0
 
 /// A comparison as C's `int`.
-@inline pub fn int(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
+@inline(always) pub fn int(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
 
 /// Argument `k` of a call through a pointer; 0 when the caller passed fewer.
-@inline pub fn arg(a: [u64], k: u64) -> u64 { if k < a.len() { a[k] } else { 0u64 } }
+@inline(always) pub fn arg(a: [u64], k: u64) -> u64 { if k < a.len() { a[k] } else { 0u64 } }
 
 // ---------------------------------------------------------------------------
 // Division: by zero gives 0, as on ARM
 // ---------------------------------------------------------------------------
 
-@inline @overflow(wrap) pub fn div_i32(a: i32, b: i32) -> i32 { if b == 0i32 { 0i32 } else if b == -1i32 { 0i32 - a } else { a / b } }
-@inline @overflow(wrap) pub fn rem_i32(a: i32, b: i32) -> i32 { if b == 0i32 { a } else if b == -1i32 { 0i32 } else { a % b } }
-@inline pub fn div_u32(a: u32, b: u32) -> u32 { if b == 0u32 { 0u32 } else { a / b } }
-@inline pub fn rem_u32(a: u32, b: u32) -> u32 { if b == 0u32 { a } else { a % b } }
-@inline @overflow(wrap) pub fn div_i64(a: i64, b: i64) -> i64 { if b == 0i64 { 0i64 } else if b == -1i64 { 0i64 - a } else { a / b } }
-@inline @overflow(wrap) pub fn rem_i64(a: i64, b: i64) -> i64 { if b == 0i64 { a } else if b == -1i64 { 0i64 } else { a % b } }
-@inline pub fn div_u64(a: u64, b: u64) -> u64 { if b == 0u64 { 0u64 } else { a / b } }
-@inline pub fn rem_u64(a: u64, b: u64) -> u64 { if b == 0u64 { a } else { a % b } }
+@inline(always) @overflow(wrap) pub fn div_i32(a: i32, b: i32) -> i32 { if b == 0i32 { 0i32 } else if b == -1i32 { 0i32 - a } else { a / b } }
+@inline(always) @overflow(wrap) pub fn rem_i32(a: i32, b: i32) -> i32 { if b == 0i32 { a } else if b == -1i32 { 0i32 } else { a % b } }
+@inline(always) pub fn div_u32(a: u32, b: u32) -> u32 { if b == 0u32 { 0u32 } else { a / b } }
+@inline(always) pub fn rem_u32(a: u32, b: u32) -> u32 { if b == 0u32 { a } else { a % b } }
+@inline(always) @overflow(wrap) pub fn div_i64(a: i64, b: i64) -> i64 { if b == 0i64 { 0i64 } else if b == -1i64 { 0i64 - a } else { a / b } }
+@inline(always) @overflow(wrap) pub fn rem_i64(a: i64, b: i64) -> i64 { if b == 0i64 { a } else if b == -1i64 { 0i64 } else { a % b } }
+@inline(always) pub fn div_u64(a: u64, b: u64) -> u64 { if b == 0u64 { 0u64 } else { a / b } }
+@inline(always) pub fn rem_u64(a: u64, b: u64) -> u64 { if b == 0u64 { a } else { a % b } }
 
 // ---------------------------------------------------------------------------
 // Bits
 // ---------------------------------------------------------------------------
 
-@inline @overflow(wrap) pub fn clz32(v: u32) -> i32 { v.leading_zeros().to_i32() }
-@inline @overflow(wrap) pub fn clz64(v: u64) -> i32 { v.leading_zeros().to_i32() }
-@inline @overflow(wrap) pub fn ctz32(v: u32) -> i32 { v.trailing_zeros().to_i32() }
-@inline @overflow(wrap) pub fn ctz64(v: u64) -> i32 { v.trailing_zeros().to_i32() }
-@inline @overflow(wrap) pub fn popcount(v: u64) -> i32 { v.popcount().to_i32() }
-@inline pub fn swap16(v: u16) -> u16 { v.swap_bytes() }
-@inline pub fn swap32(v: u32) -> u32 { v.swap_bytes() }
-@inline pub fn swap64(v: u64) -> u64 { v.swap_bytes() }
+@inline(always) @overflow(wrap) pub fn clz32(v: u32) -> i32 { v.leading_zeros().to_i32() }
+@inline(always) @overflow(wrap) pub fn clz64(v: u64) -> i32 { v.leading_zeros().to_i32() }
+@inline(always) @overflow(wrap) pub fn ctz32(v: u32) -> i32 { v.trailing_zeros().to_i32() }
+@inline(always) @overflow(wrap) pub fn ctz64(v: u64) -> i32 { v.trailing_zeros().to_i32() }
+@inline(always) @overflow(wrap) pub fn popcount(v: u64) -> i32 { v.popcount().to_i32() }
+@inline(always) pub fn swap16(v: u16) -> u16 { v.swap_bytes() }
+@inline(always) pub fn swap32(v: u32) -> u32 { v.swap_bytes() }
+@inline(always) pub fn swap64(v: u64) -> u64 { v.swap_bytes() }
 
 pub fn is_nan(v: f64) -> bool { v != v }
 pub fn is_finite(v: f64) -> bool { v - v == 0.0 }
@@ -2523,21 +3107,77 @@ pub fn copysign(v: f64, s: f64) -> f64 { std.f64.from_bits((std.f64.to_bits(v) &
 pub fn unordered(a: f64, b: f64) -> bool { is_nan(a) || is_nan(b) }
 pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 
-/// The unit of `size` bytes that a bit-field lies in; a field can also run into the next bytes.
-@inline priv fn unit_from(m: [u8], p: u32, size: u32) -> u64 {
-    let at = p.to_u64()
-    if size == 1u32 { return m[at].to_u64() }
-    if size == 2u32 { return m.load_u16_le(at).to_u64() }
-    if size == 4u32 { return m.load_u32_le(at).to_u64() }
-    m.load_u64_le(at)
+/// Reads only the exact bytes spanned by a bitfield starting at `p + bit/8`, avoiding OOB
+/// loads past narrow packed structs whose declared bitfield unit is wider than the struct.
+@inline(always) @overflow(wrap) priv fn read_bits_in(m: [u8], p: u32, bit: u32, width: u32) -> u64 {
+    let base = p + (bit >> 3u32)
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
+    let raw = if span == 1u32 {
+        m[base.to_u64()].to_u64()
+    } else if span == 2u32 {
+        m.load_u16_le(base.to_u64()).to_u64()
+    } else if span == 4u32 {
+        m.load_u32_le(base.to_u64()).to_u64()
+    } else if span == 8u32 {
+        m.load_u64_le(base.to_u64())
+    } else {
+        let acc = 0u64
+        for i in 0u32..span {
+            acc = acc | (m[(base + i).to_u64()].to_u64() << (i * 8u32).to_u64())
+        }
+        acc
+    }
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let v = raw >> shift.to_u64()
+    if span > 8u32 {
+        v = v | (m[(base + 8u32).to_u64()].to_u64() << (64u32 - shift).to_u64())
+    }
+    v & mask
+}
+
+/// Writes only the exact bytes spanned by a bitfield, preventing OOB RMW past narrow packed structs.
+@inline(always) @overflow(wrap) priv fn write_bits_in(mut m: [u8], p: u32, bit: u32, width: u32, v: u64) {
+    let base = p + (bit >> 3u32)
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let at = base.to_u64()
+    if span == 1u32 {
+        let km = ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64).to_u8()
+        m[at] = (m[at] & km) | (((v & mask) << shift.to_u64()).to_u8())
+        return
+    }
+    if span == 2u32 {
+        let cur = m.load_u16_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u16_le_slice(mut m, at, u.to_u16())
+        return
+    }
+    if span == 4u32 {
+        let cur = m.load_u32_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u32_le_slice(mut m, at, u.to_u32())
+        return
+    }
+    if span == 8u32 {
+        let cur = m.load_u64_le(at)
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u64_le_slice(mut m, at, u)
+        return
+    }
+    for i in 0u32..width {
+        let pos = shift + i
+        let q = (base + (pos >> 3u32)).to_u64()
+        let bm = 1u8 << (pos & 7u32).to_u8()
+        let old = m[q]
+        m[q] = if ((v >> i.to_u64()) & 1u64) != 0u64 { old | bm } else { old & (bm ^ 0xffu8) }
+    }
 }
 
 @inline @overflow(wrap) pub fn Cx.bits(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> u64 {
-    let m = c.all()
-    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
-    let v = unit_from(m, p, size) >> bit.to_u64()
-    if bit + width > size * 8u32 { v = v | (m[(p + size).to_u64()].to_u64() << (size * 8u32 - bit).to_u64()) }
-    v & mask
+    let _ = size
+    read_bits_in(c.all(), p, bit, width)
 }
 @inline @overflow(wrap) pub fn Cx.bits_signed(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> i64 {
     let v = c.bits(p, size, bit, width)
@@ -2545,26 +3185,12 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     (v << up).to_i64() >> up.to_i64()
 }
 @inline @overflow(wrap) pub fn Cx.set_bits(mut c: Cx, p: u32, size: u32, bit: u32, width: u32, v: u64) {
-    if bit + width > size * 8u32 { c.set_bits_over(p, bit, width, v); return }
+    let _ = size
+    let base = p + (bit >> 3u32)
+    let span = ((bit & 7u32) + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > c.m.len()) { c.fault = true; return }
     let m = c.all_mut()
-    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
-    let u = (unit_from(m, p, size) & ((mask << bit.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << bit.to_u64())
-    let at = p.to_u64()
-    if size == 1u32 { m[at] = u.to_u8() }
-    else if size == 2u32 { std.bytes.store_u16_le_slice(mut m, at, u.to_u16()) }
-    else if size == 4u32 { std.bytes.store_u32_le_slice(mut m, at, u.to_u32()) }
-    else { std.bytes.store_u64_le_slice(mut m, at, u) }
-}
-/// A field that runs into the bytes after its unit: bit by bit.
-@overflow(wrap) priv fn Cx.set_bits_over(mut c: Cx, p: u32, bit: u32, width: u32, v: u64) {
-    let m = c.all_mut()
-    for i in 0u32..width {
-        let at = bit + i
-        let q = (p + at / 8u32).to_u64()
-        let mask = 1u8 << (at % 8u32).to_u8()
-        let old = m[q]
-        m[q] = if ((v >> i.to_u64()) & 1u64) != 0u64 { old | mask } else { old & (mask ^ 0xffu8) }
-    }
+    write_bits_in(mut m, p, bit, width, v)
 }
 
 // ---------------------------------------------------------------------------
@@ -2574,7 +3200,10 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 /// `*to = *from` for structs of `n` bytes.
 ///
 /// Nearly always `n` is a constant, so that only one of these lines is left.
-@inline @overflow(wrap) pub fn Cx.copy_to(mut c: Cx, to: u32, from: u32, n: u32) {
+@inline(always) @overflow(wrap) pub fn Cx.copy_to(mut c: Cx, to: u32, from: u32, n: u32) {
+    if n == 1u32 { let _ = c.c2_copy1(to, from); return }
+    if n == 2u32 { let _ = c.c2_copy2(to, from); return }
+    if n == 4u32 { let _ = c.c2_copy4(to, from); return }
     if n == 8u32 {
         let m = c.all_mut()
         let a = m.load_u64_le(from.to_u64())
@@ -2599,7 +3228,10 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let _ = c.memmove(to, from, n)
 }
 
-@inline @overflow(wrap) pub fn Cx.zero(mut c: Cx, p: u32, n: u32) {
+@inline(always) @overflow(wrap) pub fn Cx.zero(mut c: Cx, p: u32, n: u32) {
+    if n == 1u32 { let _ = c.c2_fill1(p, 0u8); return }
+    if n == 2u32 { let _ = c.c2_fill2(p, 0u8); return }
+    if n == 4u32 { let _ = c.c2_fill4(p, 0u8); return }
     if n == 8u32 {
         let m = c.all_mut()
         std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
@@ -2627,6 +3259,53 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
         return
     }
     let _ = c.memset(p, 0i32, n)
+}
+
+@inline(always) @overflow(wrap) pub fn m_bits(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> u64 {
+    let _ = size
+    read_bits_in(m, p, bit, width)
+}
+@inline(always) @overflow(wrap) pub fn m_bits_signed(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> i64 {
+    let v = m_bits(p, size, bit, width, m)
+    let up = (64u32 - width).to_u64()
+    (v << up).to_i64() >> up.to_i64()
+}
+@inline(always) @overflow(wrap) pub fn m_set_bits(p: u32, size: u32, bit: u32, width: u32, v: u64, mut m: [u8], mut fault: bool) {
+    let _ = size
+    let base = p + (bit >> 3u32)
+    let span = ((bit & 7u32) + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > m.len()) { fault = true; return }
+    write_bits_in(mut m, p, bit, width, v)
+}
+@inline(always) @overflow(wrap) pub fn m_copy_to(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) {
+    if n == 1u32 { let _ = m_copy1(to, from, mut m, mut fault); return }
+    if n == 2u32 { let _ = m_copy2(to, from, mut m, mut fault); return }
+    if n == 4u32 { let _ = m_copy4(to, from, mut m, mut fault); return }
+    if n == 8u32 { let _ = m_copy8(to, from, mut m, mut fault); return }
+    if n == 16u32 { let _ = m_copy16(to, from, mut m, mut fault); return }
+    if n == 24u32 {
+        if std.os.target() is .Windows && (to.to_u64() + 24u64 > m.len() || from.to_u64() + 24u64 > m.len()) { fault = true; return }
+        let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
+        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
+        std.bytes.store_u64_le_slice(mut m, (to + 8u32).to_u64(), b)
+        std.bytes.store_u64_le_slice(mut m, (to + 16u32).to_u64(), d)
+        return
+    }
+    let _ = m_copy_dyn(to, from, n, mut m, mut fault)
+}
+@inline(always) @overflow(wrap) pub fn m_zero(p: u32, n: u32, mut m: [u8], mut fault: bool) {
+    if n == 1u32 { let _ = m_fill1(p, 0u8, mut m, mut fault); return }
+    if n == 2u32 { let _ = m_fill2(p, 0u8, mut m, mut fault); return }
+    if n == 4u32 { let _ = m_fill4(p, 0u8, mut m, mut fault); return }
+    if n == 8u32 { let _ = m_fill8(p, 0u8, mut m, mut fault); return }
+    if n == 16u32 { let _ = m_fill16(p, 0u8, mut m, mut fault); return }
+    if n == 24u32 {
+        let _ = m_fill16(p, 0u8, mut m, mut fault)
+        let _ = m_fill8(p + 16u32, 0u8, mut m, mut fault)
+        return
+    }
+    if n == 32u32 { let _ = m_fill32(p, 0u8, mut m, mut fault); return }
+    let _ = m_fill_dyn(p, 0i32, n, mut m, mut fault)
 }
 
 // ---------------------------------------------------------------------------
@@ -3247,7 +3926,34 @@ priv struct Scan {
             if !found { return count }
         }
         if !has(mut s) { return ended(count) }
+        let wide = ch == 'C' || ch == 'S' || (long && (ch == 'c' || ch == 's' || ch == '['))
         if ch == 'c' || ch == 'C' {
+            if wide {
+                let want = std.num.max(width, 1u32)
+                let start_p = s.p
+                let got = 0u32
+                while got < want && s.p < s.end {
+                    let (_, adv) = scan_wide_char(c, s.p, s.end)
+                    if adv == 0u32 { break }
+                    s.p = s.p + adv
+                    got = got + 1u32
+                }
+                if got < want { s.hit = true; if s.more { return count }; if got == 0u32 { return count } }
+                if !quiet {
+                    let to = c.u32(va)
+                    va = va + 8u32
+                    let q = start_p
+                    let out_i = 0u32
+                    while out_i < got {
+                        let (cp, adv) = scan_wide_char(c, q, s.end)
+                        c.set_u32(to + out_i * 4u32, cp)
+                        q = q + adv
+                        out_i = out_i + 1u32
+                    }
+                    count = count + 1
+                }
+                continue
+            }
             let n = std.num.min(std.num.max(width, 1), s.end - s.p)
             if n < width { s.hit = true }
             if s.hit && s.more { return count }
@@ -3278,8 +3984,21 @@ priv struct Scan {
                 if !quiet {
                     let to = c.u32(va)
                     va = va + 8
-                    copy(mut c, to, from, s.p - from)
-                    c.set_u8(to + (s.p - from), 0)
+                    if wide {
+                        let q = from
+                        let out_i = 0u32
+                        while q < s.p {
+                            let (cp, adv) = scan_wide_char(c, q, s.p)
+                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
+                            c.set_u32(to + out_i * 4u32, cp)
+                            q = q + adv
+                            out_i = out_i + 1u32
+                        }
+                        c.set_u32(to + out_i * 4u32, 0u32)
+                    } else {
+                        copy(mut c, to, from, s.p - from)
+                        c.set_u8(to + (s.p - from), 0)
+                    }
                     count = count + 1
                 }
             }
@@ -3318,6 +4037,34 @@ priv struct Scan {
     count
 }
 @inline priv fn ended(count: i32) -> i32 { if count > 0 { count } else { -1 } }
+
+/// Decodes one wide character from `[p..end)`: single byte in C locale, UTF-8 otherwise.
+/// Returns `(codepoint, bytes_consumed)`; `bytes_consumed == 0` indicates an invalid sequence.
+@overflow(wrap) priv fn scan_wide_char(c: Cx, p: u32, end: u32) -> (u32, u32) {
+    if p >= end { return (0u32, 0u32) }
+    let b0 = c.u8(p).to_u32()
+    if b0 < 0x80u32 || c.u32(0x1020u32) != 0u32 { return (b0, 1u32) }
+    if b0 >= 0xc2u32 && b0 <= 0xdfu32 && p + 2u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 { return (((b0 & 0x1fu32) << 6u32) | (b1 & 0x3fu32), 2u32) }
+    } else if b0 >= 0xe0u32 && b0 <= 0xefu32 && p + 3u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        let b2 = c.u8(p + 2u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x0fu32) << 12u32) | ((b1 & 0x3fu32) << 6u32) | (b2 & 0x3fu32)
+            if cp >= 0x800u32 && (cp < 0xd800u32 || cp >= 0xe000u32) { return (cp, 3u32) }
+        }
+    } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 && p + 4u32 <= end {
+        let b1 = c.u8(p + 1u32).to_u32()
+        let b2 = c.u8(p + 2u32).to_u32()
+        let b3 = c.u8(p + 3u32).to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 && (b3 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3fu32) << 12u32) | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32)
+            if cp >= 0x10000u32 && cp <= 0x10ffffu32 { return (cp, 4u32) }
+        }
+    }
+    (0u32, 0u32)
+}
 
 pub fn Cx.vsscanf(mut c: Cx, text: u32, fmt: u32, va: u32) -> i32 {
     let s = Scan { p: text, end: text_end(c, text), hit: false, more: false }
@@ -3422,7 +4169,12 @@ priv fn median(mut c: Cx, a: u32, b: u32, d: u32, by: Compare) -> u32 needs { Wo
     let n = count
     let left = depth
     while true {
-        if left <= 0i32 { heap_sort(mut c, a, n, size, by)?; return }
+        if left <= 0i32 {
+            if heap_sort(mut c, a, n, size, by)? < 0i32 {
+                heap_sort_inplace(mut c, a, n, size, by)?
+            }
+            return
+        }
         left = left - 1i32
         if n <= 7u32 { insertion_sort(mut c, a, n, size, by, 0u32)?; return }
         let pl = a
@@ -3534,6 +4286,41 @@ priv fn median(mut c: Cx, a: u32, b: u32, d: u32, by: Compare) -> u32 needs { Wo
     }
     c.free(k)
     0i32
+}
+
+/// Allocation-free in-place heapsort fallback so `qsort` never leaves data unsorted on OOM.
+@cold @overflow(wrap) priv fn heap_sort_inplace(mut c: Cx, from: u32, count: u32, size: u32, by: Compare) needs { World } fails { Thrown } {
+    let n = count
+    if n <= 1u32 || size == 0u32 { return }
+    let base = from - size
+    let l = n / 2u32
+    while l > 0u32 {
+        let i = l
+        while i * 2u32 <= n {
+            let j = i * 2u32
+            let p = base + j * size
+            if j < n && by.of(mut c, p, p + size)? < 0i32 { p = p + size; j = j + 1u32 }
+            let t = base + i * size
+            if by.of(mut c, p, t)? <= 0i32 { break }
+            swap(mut c, t, p, size)
+            i = j
+        }
+        l = l - 1u32
+    }
+    while n > 1u32 {
+        swap(mut c, base + size, base + n * size, size)
+        n = n - 1u32
+        let i = 1u32
+        while i * 2u32 <= n {
+            let j = i * 2u32
+            let p = base + j * size
+            if j < n && by.of(mut c, p, p + size)? < 0i32 { p = p + size; j = j + 1u32 }
+            let t = base + i * size
+            if by.of(mut c, p, t)? <= 0i32 { break }
+            swap(mut c, t, p, size)
+            i = j
+        }
+    }
 }
 
 @overflow(wrap) priv fn sort(mut c: Cx, a: u32, n: u32, size: u32, by: Compare) needs { World } fails { Thrown } {
@@ -3874,6 +4661,7 @@ pub fn embedded_include_names() -> Vec<str> {
         "assert.h",
         "ctype.h",
         "errno.h",
+        "fenv.h",
         "float.h",
         "inttypes.h",
         "limits.h",
@@ -3881,6 +4669,7 @@ pub fn embedded_include_names() -> Vec<str> {
         "math.h",
         "memory.h",
         "setjmp.h",
+        "stdalign.h",
         "stdarg.h",
         "stdbool.h",
         "stddef.h",
@@ -4082,6 +4871,25 @@ int *__error(void);
 #define EQFULL 106
 #define ELAST 106
 typedef int errno_t;
+"#)
+        "fenv.h" => .Some(r#"/* cenv/include/fenv.h: minimal C99 floating-point environment header (round-to-nearest). */
+#pragma once
+typedef unsigned int fenv_t;
+typedef unsigned int fexcept_t;
+#define FE_INVALID 0x01
+#define FE_DIVBYZERO 0x02
+#define FE_OVERFLOW 0x04
+#define FE_UNDERFLOW 0x08
+#define FE_INEXACT 0x10
+#define FE_ALL_EXCEPT 0x1f
+#define FE_TONEAREST 0
+#define FE_DOWNWARD 1
+#define FE_UPWARD 2
+#define FE_TOWARDZERO 3
+int feclearexcept(int);
+int fetestexcept(int);
+int fegetround(void);
+int fesetround(int);
 "#)
         "float.h" => .Some(r#"/* cenv/include/float.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
@@ -4367,7 +5175,7 @@ typedef double double_t;
 #define FP_SUBNORMAL 5
 #define MATH_ERRNO 1
 #define MATH_ERREXCEPT 2
-#define math_errhandling 2
+#define math_errhandling 0
 #define FP_ILOGB0 (-2147483647 - 1)
 #define FP_ILOGBNAN (-2147483647 - 1)
 /* Every float is also a double with the same class and sign, so one function each is enough. */
@@ -4470,6 +5278,13 @@ int _setjmp(jmp_buf) __attribute__((returns_twice));
 __attribute__((noreturn)) void _longjmp(jmp_buf, int);
 int sigsetjmp(sigjmp_buf, int) __attribute__((returns_twice));
 __attribute__((noreturn)) void siglongjmp(sigjmp_buf, int);
+"#)
+        "stdalign.h" => .Some(r#"/* cenv/include/stdalign.h: minimal C11 alignment header for the 32-bit target. */
+#pragma once
+#define alignas _Alignas
+#define alignof _Alignof
+#define __alignas_is_defined 1
+#define __alignof_is_defined 1
 "#)
         "stdarg.h" => .Some(r#"/* cenv/include/stdarg.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once

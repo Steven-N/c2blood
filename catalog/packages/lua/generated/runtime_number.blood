@@ -194,13 +194,13 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     true
 }
 
-/// A number found in a text: its value, where it ends (0: there is none), and whether it was out of range.
-@derive(Copy) priv struct Real { v: f64, end: u32, range: bool }
+/// A number found in a text: its value, where it ends (0: there is none), whether out of range, and whether hexadecimal.
+@derive(Copy) priv struct Real { v: f64, end: u32, range: bool, hex: bool }
 
 /// What stands before a fraction. Arabic has a mark of two bytes, which is only written, never read.
 @inline priv fn point_byte(c: Cx) -> u8 { let v = decimal_now(c); if v == 0u32 { '.' } else if v > 127u32 { 255u8 } else { v.to_u8() } }
 @overflow(wrap) priv fn read_real(mut c: Cx, s: u32) -> Real {
-    let none = Real { v: 0.0, end: 0u32, range: false }
+    let none = Real { v: 0.0, end: 0u32, range: false, hex: false }
     let p = s
     while is(c, c.u8(p).to_i32(), SPACE) != 0i32 { p = p + 1u32 }
     let from = p
@@ -212,7 +212,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     if !is_digit(ch) && ch != point {
         if has_word(c, p, "inf") {
             let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
-            return Real { v, end: if has_word(c, p, "infinity") { p + 8u32 } else { p + 3u32 }, range: false }
+            return Real { v, end: if has_word(c, p, "infinity") { p + 8u32 } else { p + 3u32 }, range: false, hex: false }
         }
         if !has_word(c, p, "nan") { return none }
         return read_nan(mut c, p + 3u32, neg)
@@ -220,7 +220,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
     if ch == '0' && (c.u8(p + 1u32) | 32u8) == 'x' {
         let first_digit = if c.u8(p + 2u32) == point { c.u8(p + 3u32) } else { c.u8(p + 2u32) }
         if digit_of(first_digit) < 16u32 { return read_hex_real(c, p + 2u32, neg, point) }
-        return Real { v: if neg { -0.0 } else { 0.0 }, end: p + 1u32, range: false }
+        return Real { v: if neg { -0.0 } else { 0.0 }, end: p + 1u32, range: false, hex: false }
     }
     let digits = false
     let not_zero = false
@@ -244,7 +244,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
         std.num.parse_f64_bytes(copied) ?? 0.0
     }
     let e = (std.f64.to_bits(v) >> 52u64) & 0x7ffu64
-    Real { v, end: p, range: not_zero && (e == 0u64 || e == 0x7ffu64) }
+    Real { v, end: p, range: not_zero && (e == 0u64 || e == 0x7ffu64), hex: false }
 }
 
 /// What may follow `nan`: a number in parentheses, which goes into its low bits.
@@ -262,7 +262,7 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
             if w.end == q { bits = bits | (w.v & 0x7ffffffffffffu64) }
         }
     }
-    Real { v: std.f64.from_bits(bits), end, range: false }
+    Real { v: std.f64.from_bits(bits), end, range: false, hex: false }
 }
 
 /// A hexadecimal number, after its `0x`.
@@ -293,15 +293,15 @@ pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
         if minus || c.u8(q) == '+' { q = q + 1u32 }
         if is_digit(c.u8(q)) {
             let n = 0i64
-            while is_digit(c.u8(q)) { if n < 100000i64 { n = n * 10i64 + (c.u8(q) - 48u8).to_i64() }; q = q + 1u32 }
+            while is_digit(c.u8(q)) { if n < 1000000000000i64 { n = n * 10i64 + (c.u8(q) - 48u8).to_i64() }; q = q + 1u32 }
             e = e + (if minus { 0i64 - n } else { n })
             p = q
         }
     }
     let sign = if neg { 0x8000000000000000u64 } else { 0u64 }
-    if v == 0u64 { return Real { v: std.f64.from_bits(sign), end: p, range: false } }
+    if v == 0u64 { return Real { v: std.f64.from_bits(sign), end: p, range: false, hex: true } }
     let (bits, range) = pack_f64(v, e, rest)
-    Real { v: std.f64.from_bits(sign | bits), end: p, range }
+    Real { v: std.f64.from_bits(sign | bits), end: p, range, hex: true }
 }
 
 /// The f64 nearest to `m * 2^x` (a bit more if `rest`), and whether it does not fit.
@@ -338,10 +338,6 @@ pub fn Cx.strtod_l(mut c: Cx, s: u32, end: u32, loc: u32) -> f64 {
 }
 pub fn Cx.atof(mut c: Cx, s: u32) -> f64 { c.strtod(s, 0u32) }
 
-@cold priv fn has_x(c: Cx, s: u32, end: u32) -> bool {
-    for p in s..end { if (c.u8(p) | 32u8) == 'x' { return true } }
-    false
-}
 @overflow(wrap)
 pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     let r = read_real(mut c, s)
@@ -350,7 +346,7 @@ pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     let v = std.f64.to_f32(r.v)
     if r.v != r.v {
         v = std.f32.from_bits(0x7fc00000u32 | ((bits >> 32u64).to_u32() & 0x80000000u32) | (bits.to_u32() & 0x3fffffu32))
-    } else if (bits & 0x1fffffffu64) == 0x10000000u64 || std.f64.abs(r.v) < 1.2e-38 {
+    } else if r.v != 0.0 && ((bits & 0x1fffffffu64) == 0x10000000u64 || std.f64.abs(r.v) < 1.2e-38) {
         // Halfway between two floats, or tiny: rounding twice would go wrong, so the text is read once more.
         let from = s
         while is(c, c.u8(from).to_i32(), SPACE) != 0i32 { from = from + 1u32 }
@@ -358,7 +354,7 @@ pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
     }
     let e = (std.f32.to_bits(v) >> 23u32) & 255u32
     // A tiny number in base 16 is only out of range if it lost something.
-    let exact = r.end != 0u32 && has_x(c, s, r.end) && std.f32.to_f64(v) == r.v
+    let exact = r.hex && std.f32.to_f64(v) == r.v
     if r.range || (r.v != 0.0 && e == 0u32 && !exact) || (e == 255u32 && std.f64.is_finite(r.v)) { c.set_errno(ERANGE) }
     v
 }

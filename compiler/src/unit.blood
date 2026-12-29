@@ -24,11 +24,21 @@ pub fn G.collect(mut g: G, n: u32) {
             let named = written.contains("(") && !written.contains("(unnamed") && !written.contains("(anonymous")
             let owned = if named || !bare { 0u64 } else { g.owned_tag(x.child) }
             if owned != 0u64 {
-                if g.y.rec_of.lookup(owned) is .Some(r) { ty = g.wrap_like(g.t.text(x.ty), r) }
-                if ty == T_BAD { if g.y.enum_of.lookup(owned) is .Some(e) { ty = e } }
+                if g.y.rec_of.lookup(owned) is .Some(r) { ty = g.y.read_with_owned(written, r) }
+                if ty == T_BAD { if g.y.enum_of.lookup(owned) is .Some(e) { ty = g.y.read_with_owned(written, e) } }
             }
             if ty == T_BAD { ty = g.y.read_of(g.t, x.ty, x.dty) }
-            if ty != T_BAD { g.y.mean(true, name, ty) }
+            if ty != T_BAD {
+                let forced: u32 = 0u32
+                for k in g.children(n) {
+                    if g.t.at(k).kind == .Aligned {
+                        let a = attribute_value(g.t, k)
+                        if a > forced { forced = a }
+                    }
+                }
+                if forced > 0u32 { ty = g.y.with_align(ty, forced) }
+                g.y.mean(true, name, ty)
+            }
         }
         .Record => {
             // nested ones first, their types are named by where they are
@@ -145,13 +155,6 @@ priv fn G.owned_tag(g: G, n: u32) -> u64 {
     0u64
 }
 
-/// `typedef struct {..} *name`: the pointers and arrays around an unnamed record.
-priv fn G.wrap_like(mut g: G, text: str, rec: u32) -> u32 {
-    let ty = rec
-    for ch in std.bytes.of_str(text) { if ch == '*' { ty = g.y.ptr_to(ty) } }
-    ty
-}
-
 /// `FILE:LINE:COL`, as clang names a type without a name.
 priv fn G.place_name(g: G, x: Node) -> str { "${g.t.files[x.file.to_u64()]}:${x.line}:${x.col}" }
 
@@ -258,7 +261,7 @@ priv fn G.use_global(mut g: G, k: u32) {
     let size = g.y.size(g.t, ty)
     if size == 0u32 { size = g.size_from(ty, init) } else { size = std.num.max(size, g.open_end(ty, init)) }
     let align = g.y.alignment(g.t, ty)
-    let ro = is_const_text(g.globals[i].text)
+    let ro = is_const_text(g.globals[i].text) && !g.globals[i].text.contains("volatile")
     if size == 0u32 || size > 16777216u32 || align == 0u32 || align > 16u32 {
         g.trouble(init, "${g.globals[i].name}: invalid or oversized static layout")
         return
@@ -816,14 +819,86 @@ pub fn G.flush_notes(mut g: G, x: Node) {
 priv fn G.scan(mut g: G, n: u32) {
     let k = n
     while k != 0u32 {
-        g.scan_one(k)
+        g.scan_one(k, false)
         k = g.t.at(k).next
     }
 }
 
-priv fn G.scan_one(mut g: G, k: u32) {
+priv fn G.scan_list(mut g: G, n: u32, void_ctx: bool) {
+    let k = n
+    while k != 0u32 {
+        g.scan_one(k, void_ctx)
+        k = g.t.at(k).next
+    }
+}
+
+priv fn G.scan_one(mut g: G, k: u32, void_ctx: bool) {
     if k == 0u32 { return }
     let x = g.t.at(k)
+    if x.kind == .Compound {
+        g.scan_list(x.child, true)
+        return
+    }
+    if x.kind == .Label || x.kind == .Case || x.kind == .Default {
+        let c = x.child
+        while c != 0u32 {
+            let last = g.t.at(c).next == 0u32
+            g.scan_one(c, last)
+            c = g.t.at(c).next
+        }
+        return
+    }
+    if x.kind == .If {
+        let c = x.child
+        if c != 0u32 { g.scan_one(c, false); let t = g.t.at(c).next; if t != 0u32 { g.scan_one(t, true); let e = g.t.at(t).next; if e != 0u32 { g.scan_one(e, true) } } }
+        return
+    }
+    if x.kind == .While {
+        let c = x.child
+        if c != 0u32 { g.scan_one(c, false); let b = g.t.at(c).next; if b != 0u32 { g.scan_one(b, true) } }
+        return
+    }
+    if x.kind == .Do {
+        let b = x.child
+        if b != 0u32 { g.scan_one(b, true); let c = g.t.at(b).next; if c != 0u32 { g.scan_one(c, false) } }
+        return
+    }
+    if x.kind == .For {
+        let c = x.child
+        let idx = 0u32
+        while c != 0u32 {
+            g.scan_one(c, idx == 0u32 || idx >= 3u32)
+            c = g.t.at(c).next
+            idx += 1u32
+        }
+        return
+    }
+    if (x.kind == .Cast || x.kind == .Implicit) && g.t.raw(x.val) == b"ToVoid" {
+        g.scan_one(x.child, true)
+        return
+    }
+    if x.kind == .Paren {
+        g.scan_one(x.child, void_ctx)
+        return
+    }
+    if x.kind == .Implicit && g.t.raw(x.val) == b"ArrayToPointerDecay" {
+        let r = g.base_ref(x.child)
+        if r != 0u64 { g.mem_ids.insert(r) }
+    }
+    if x.kind == .Index {
+        let a = x.child
+        let i = g.t.at(a).next
+        let ab = g.bare(a)
+        let ib = g.bare(i)
+        let ik = g.t.at(ib).kind
+        let idx_lit = ik == .Int || ik == .Char || (ik == .Const && g.t.at(ib).val.len > 0u32)
+        if idx_lit && g.t.at(ab).kind == .Implicit && g.t.raw(g.t.at(ab).val) == b"ArrayToPointerDecay" {
+            // Constant-index element access does not let the array address escape.
+            g.scan_one(g.t.at(ab).child, false)
+            g.scan_one(i, false)
+            return
+        }
+    }
     if x.kind == .Unary {
         let op = g.t.raw(x.val)
         if op == b"&" { let r = g.base_ref(x.child); if r != 0u64 { g.mem_ids.insert(r) } }
@@ -835,6 +910,23 @@ priv fn G.scan_one(mut g: G, k: u32) {
         let name = g.callee(k)
         if name == "alloca" || name == "__builtin_alloca" { g.has_alloca = true }
         if name == "__builtin_va_start" || name == "__builtin_va_copy" { let r = g.base_ref(g.t.at(x.child).next); if r != 0u64 { g.params_set.insert(r) } }
+        if name == "memcpy" || name == "__builtin_memcpy" || name == "memmove" || name == "__builtin_memmove" {
+            let a0 = g.t.at(x.child).next
+            let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
+            let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
+            if a2 != 0u32 && g.t.at(a2).next == 0u32 {
+                let r0 = if void_ctx { g.reg_memcpy_target(a0, a2) } else { 0u64 }
+                let r1 = g.reg_memcpy_target(a1, a2)
+                if r0 != 0u64 || r1 != 0u64 {
+                    if r0 != 0u64 { g.params_set.insert(r0) }
+                    g.scan_one(x.child, false)
+                    if r0 == 0u64 { g.scan_one(a0, false) }
+                    if r1 == 0u64 { g.scan_one(a1, false) }
+                    g.scan_one(a2, false)
+                    return
+                }
+            }
+        }
         if name == "__builtin_add_overflow" || name == "__builtin_sub_overflow" || name == "__builtin_mul_overflow" {
             let a0 = g.t.at(x.child).next
             let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
@@ -844,16 +936,198 @@ priv fn G.scan_one(mut g: G, k: u32) {
                 if dst != 0u64 {
                     // Register-lowered overflow writes to the local directly; keep it out of mem_ids.
                     g.params_set.insert(dst)
-                    g.scan_one(x.child)
-                    g.scan_one(a0)
-                    g.scan_one(a1)
+                    g.scan_one(x.child, false)
+                    g.scan_one(a0, false)
+                    g.scan_one(a1, false)
                     return
+                }
+            }
+        }
+        if !g.has_leap && !name.is_empty() && !g.natives.contains(name) {
+            if g.func_named.lookup(name) is .Some(fk) {
+                if g.is_ours(fk) {
+                    let ft = g.funcs[fk.to_u64()].ty
+                    let fq = g.y.at(ft)
+                    let cargs: Vec<u32> = []
+                    let ak = g.t.at(x.child).next
+                    while ak != 0u32 { cargs.push(ak); ak = g.t.at(ak).next }
+                    if fq.shape == .Fun && !fq.variadic && cargs.len() == fq.count.to_u64() {
+                        let promoted: Vec<u64> = []
+                        let any = false
+                        for i in 0u64..cargs.len() {
+                            let pt = g.y.params[fq.first.to_u64() + i]
+                            let tid = if g.param_non_capturing(fk, i) { g.scalar_addr_target(cargs[i], pt) } else { 0u64 }
+                            promoted.push(tid)
+                            if tid != 0u64 { any = true }
+                        }
+                        if any {
+                            // Reject aliasing: same local passed twice, or referenced by another argument.
+                            for i in 0u64..cargs.len() {
+                                let tid = promoted[i]
+                                if tid == 0u64 { continue }
+                                let alias = for j in 0u64..cargs.len() {
+                                    if i == j { continue }
+                                    if promoted[j] == tid || g.node_mentions_id(cargs[j], tid) { break true }
+                                } else { false }
+                                if alias { promoted[i] = 0u64 }
+                            }
+                            g.scan_one(x.child, false)
+                            for i in 0u64..cargs.len() {
+                                if promoted[i] != 0u64 {
+                                    g.params_set.insert(promoted[i])
+                                } else {
+                                    g.scan_one(cargs[i], false)
+                                }
+                            }
+                            return
+                        }
+                    }
                 }
             }
         }
     }
     if x.kind == .Goto { g.labels.insert(x.to, (0u64, 0u32)) }
-    if x.child != 0u32 { g.scan(x.child) }
+    if x.child != 0u32 { g.scan_list(x.child, false) }
+}
+
+/// Whether `arg` is `&scalar_local` whose exact byte size matches constant `n_node`,
+/// allowing `memcpy`/`memmove` to load/store the local in a Blood register.
+pub fn G.reg_memcpy_target(mut g: G, arg: u32, n_node: u32) -> u64 {
+    let .Some(nv) = g.constant(n_node) else { return 0u64 }
+    if nv != 1i64 && nv != 2i64 && nv != 4i64 && nv != 8i64 { return 0u64 }
+    let p = g.bare(arg)
+    while g.t.at(p).kind == .Implicit || g.t.at(p).kind == .Cast {
+        let kind = g.t.raw(g.t.at(p).val)
+        if kind == b"BitCast" || kind == b"NoOp" { p = g.bare(g.t.at(p).child); continue }
+        break
+    }
+    let px = g.t.at(p)
+    if px.kind != .Unary || g.t.raw(px.val) != b"&" { return 0u64 }
+    if g.t.text(g.t.at(arg).ty).contains("volatile") { return 0u64 }
+    let inner = g.bare(px.child)
+    while g.t.at(inner).kind == .Implicit && g.t.raw(g.t.at(inner).val) == b"NoOp" { inner = g.bare(g.t.at(inner).child) }
+    let rx = g.t.at(inner)
+    if rx.kind != .Ref || (rx.to_kind != .Var && rx.to_kind != .Parm) { return 0u64 }
+    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") { return 0u64 }
+    let vt = g.type_of(inner)
+    let vq = g.y.at(vt)
+    if vq.shape != .Int && vq.shape != .Ptr && vq.shape != .Float { return 0u64 }
+    if vq.size.to_i64() != nv { return 0u64 }
+    rx.to
+}
+
+/// Whether `n` contains any direct `setjmp`/`_setjmp`/`sigsetjmp` call.
+priv fn G.contains_setjmp(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Call {
+        let name = g.callee(n)
+        if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { return true }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.contains_setjmp(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Whether subtree `n` contains any reference to AST decl `id`.
+priv fn G.node_mentions_id(g: G, n: u32, id: u64) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Ref && x.to == id { return true }
+    let c = x.child
+    while c != 0u32 {
+        if g.node_mentions_id(c, id) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Whether `n` is a direct non-cast read of parameter `pid`.
+priv fn G.is_direct_param_ref(g: G, n: u32, pid: u64) -> bool {
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"LValueToRValue" || kd == b"NoOp" { k = g.bare(g.t.at(k).child); continue }
+        break
+    }
+    let x = g.t.at(k)
+    x.kind == .Ref && x.to == pid
+}
+
+/// Conservatively verifies that every occurrence of parameter `pid` in `n` is strictly a
+/// direct dereference (`*pid` or `pid[0]`) — never stored, returned, cast, compared, or passed on.
+priv fn G.body_only_derefs(g: G, n: u32, pid: u64) -> bool {
+    if n == 0u32 { return true }
+    let x = g.t.at(n)
+    if x.kind == .Ref && x.to == pid { return false }
+    if x.kind == .Unary && g.t.raw(x.val) == b"*" && g.is_direct_param_ref(x.child, pid) {
+        return true
+    }
+    if x.kind == .Index {
+        let a = x.child
+        let idx = g.t.at(a).next
+        let ib = g.bare(idx)
+        if g.is_direct_param_ref(a, pid) && g.t.at(ib).kind == .Int && g.t.raw(g.t.at(ib).val) == b"0" {
+            return true
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if !g.body_only_derefs(c, pid) { return false }
+        c = g.t.at(c).next
+    }
+    true
+}
+
+/// Whether parameter `param_idx` of private same-unit function `func_idx` is a pointer
+/// parameter proven never to escape or capture its address.
+pub fn G.param_non_capturing(g: G, func_idx: u32, param_idx: u64) -> bool {
+    let f = g.funcs[func_idx.to_u64()]
+    if !g.is_ours(func_idx) || f.node == 0u32 { return false }
+    let fq = g.y.at(f.ty)
+    if fq.shape != .Fun || fq.variadic || param_idx >= fq.count.to_u64() { return false }
+    let pt = g.y.params[fq.first.to_u64() + param_idx]
+    if g.y.at(pt).shape != .Ptr { return false }
+    let body = g.body_of(f.node)
+    if body == 0u32 || g.calls_self(body, f.name) { return false }
+    let pid = 0u64
+    let seen = 0u64
+    let c = g.t.at(f.node).child
+    while c != 0u32 {
+        let cx = g.t.at(c)
+        if cx.kind == .Parm {
+            if seen == param_idx { pid = cx.id; break }
+            seen += 1u64
+        }
+        c = cx.next
+    }
+    if pid == 0u64 { return false }
+    g.body_only_derefs(body, pid)
+}
+
+/// Whether `arg` is `&scalar_local` matching pointer parameter type `param_ty`.
+pub fn G.scalar_addr_target(mut g: G, arg: u32, param_ty: u32) -> u64 {
+    let pq = g.y.at(param_ty)
+    if pq.shape != .Ptr { return 0u64 }
+    let p = g.bare(arg)
+    while g.t.at(p).kind == .Implicit && g.t.raw(g.t.at(p).val) == b"NoOp" { p = g.bare(g.t.at(p).child) }
+    let px = g.t.at(p)
+    if px.kind != .Unary || g.t.raw(px.val) != b"&" { return 0u64 }
+    if g.t.text(g.t.at(arg).ty).contains("volatile") { return 0u64 }
+    let inner = g.bare(px.child)
+    while g.t.at(inner).kind == .Implicit && g.t.raw(g.t.at(inner).val) == b"NoOp" { inner = g.bare(g.t.at(inner).child) }
+    let rx = g.t.at(inner)
+    if rx.kind != .Ref || (rx.to_kind != .Var && rx.to_kind != .Parm) { return 0u64 }
+    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") { return 0u64 }
+    let vt = g.type_of(inner)
+    let vq = g.y.at(vt)
+    if vq.shape != .Int && vq.shape != .Ptr && vq.shape != .Float && vq.shape != .Bool { return 0u64 }
+    let oq = g.y.at(pq.of)
+    if vq.size != oq.size || g.y.blood(vt) != g.y.blood(pq.of) { return 0u64 }
+    rx.to
 }
 
 /// Whether `name(a0, a1, a2)` can be lowered in pure Blood registers when `a2` is `&local`.
@@ -926,6 +1200,10 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.names = Set.new<str>()
     g.params_set = Set.new<u64>()
     g.mem_ids = Set.new<u64>()
+    g.spill_slots = Map.new<u64, str>()
+    g.has_leap = false
+    g.hoist_mem = false
+    g.hoist_var = ""
     g.words = Set.new<u64>()
     g.hoisted = Set.new<u64>()
     g.settled = Set.new<u64>()
@@ -947,6 +1225,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.remarks = Vec.new<str>()
     g.out = std.bytes.Bytes.new()
     let body = g.body_of(n)
+    g.has_leap = g.contains_setjmp(body)
     g.scan(body)
     g.note_from = g.t.at(body).at
     while g.note < g.notes.len() && g.notes[g.note].at < g.note_from { g.note += 1u64 }
@@ -967,7 +1246,8 @@ pub fn G.function(mut g: G, k: u32) -> str {
         p_i += 1u32
         params.push(", $pn: ${g.y.blood(pt)}")
         let rec = s == .Rec
-        let mem = rec || g.mem_ids.contains(p.id)
+        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty))
+        let mem = rec || g.mem_ids.contains(p.id) || is_vol
         if mem {
             let size = g.y.size(g.t, pt)
             let own = if rec { "${pn}_own" } else { "${pn}_at" }
@@ -1020,13 +1300,13 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let pad = l[0u64..mark].clone()
         let v = l[mark + 1u64..l.len()].clone()
         if !g.has_frame { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
-        else if v.is_empty() { o.push_str("${pad}c.leave($base)\n${pad}return\n") }
-        else if is_plain(v) { o.push_str("${pad}c.leave($base)\n${pad}return $v\n") }
-        else { o.push_str("${pad}let _r: $ret = $v\n${pad}c.leave($base)\n${pad}return _r\n") }
+        else if v.is_empty() { o.push_str("${pad}c.sp = $base\n${pad}return\n") }
+        else if is_plain(v) { o.push_str("${pad}c.sp = $base\n${pad}return $v\n") }
+        else { o.push_str("${pad}let _r: $ret = $v\n${pad}c.sp = $base\n${pad}return _r\n") }
         ends_returning = mark <= 4u64
     }
     if !ends_returning {
-        if g.has_frame { o.push_str("    c.leave($base)\n") }
+        if g.has_frame { o.push_str("    c.sp = $base\n") }
         if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
     }
     o.push_str("}\n")
@@ -1171,7 +1451,7 @@ pub fn G.new(move t: Tree, unit: str, path: str, move natives: Map<str, Native>)
         globals: [], global_of: Map.new<u64, u32>(), global_named: Map.new<str, u32>(), funcs: [], func_named: Map.new<str, u32>(),
         natives: move natives, sources: Map.new<str, Vec<u8>>(), ro: [], rw: [], relocs: [], strings: Map.new<str, u32>(),
         calls: Set.new<str>(), outer: Set.new<str>(), taken: Set.new<str>(), taken_static: [],
-        todo: [], troubles: [], fname: "", locals: Map.new<u64, Local>(), array_sizes: Map.new<u64, str>(), names: Set.new<str>(), params_set: Set.new<u64>(), mem_ids: Set.new<u64>(), words: Set.new<u64>(),
+        todo: [], troubles: [], fname: "", locals: Map.new<u64, Local>(), array_sizes: Map.new<u64, str>(), names: Set.new<str>(), params_set: Set.new<u64>(), mem_ids: Set.new<u64>(), spill_slots: Map.new<u64, str>(), has_leap: false, hoist_mem: false, hoist_var: "", words: Set.new<u64>(),
         frame: 0u32, has_frame: false, has_alloca: false, ret: 0u32, ret_struct: false, temps: 0u64, frames: [], brk: .Nowhere, cont: .Nowhere,
         labels: Map.new<u64, (u64, u32)>(), label_at: Map.new<u64, str>(), hoisted: Set.new<u64>(), settled: Set.new<u64>(), flat: Flat { frame: 0u64, at: "", count: 0u32, ended: false, open: 0u32 }, case_at: Map.new<u32, u32>(), local_ids: [], folding: false, tops: [],
         out: std.bytes.Bytes.new(), depth: 0u64, notes: [], note: 0u64, line_end: 0u32, decls: 0u32,
@@ -1194,7 +1474,11 @@ priv fn G.validate_input(mut g: G) {
         let n = i.to_u32()
         if x.kind == .Function || x.kind == .Record || x.kind == .Var { owner = g.t.text(x.name) }
         if x.has(F_THREAD_LOCAL) { g.trouble(n, "thread-local storage is unsupported") }
-        if x.has(F_UNSUPPORTED_ATTR) { g.trouble(n, "$owner: unsupported declaration or attribute") }
+        if x.has(F_UNSUPPORTED_ATTR) {
+            let attr = g.t.text(x.val)
+            let detail = if attr.is_empty() { "" } else { " ($attr)" }
+            g.trouble(n, "$owner: unsupported declaration or attribute$detail")
+        }
         if x.kind == .Constructor && (x.at != x.end || x.has(F_MACRO)) {
             g.trouble(n, "$owner: constructor priorities and macro attributes are unsupported")
         }
@@ -1236,7 +1520,10 @@ priv fn G.validate_input(mut g: G) {
 priv fn unsupported_type(s: str) -> bool {
     s.contains("long double") || s.contains("_Complex") || s.contains("_BitInt(") ||
     s.contains("__vector_size__") || s.contains("ext_vector_type") ||
-    s.contains("__int128") || s.contains("_Atomic(") || s.contains("_Float16")
+    s.contains("__int128") || s.contains("_Atomic(") || s.contains("_Float16") ||
+    s.contains("__fp16") || s.contains("__bf16") || s.contains("__float128") ||
+    s.contains("_Float128") || s.contains("_Decimal32") || s.contains("_Decimal64") ||
+    s.contains("_Decimal128")
 }
 
 pub fn G.run_unit(mut g: G, main: str) -> Done {
@@ -1346,7 +1633,7 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
             }
         }
     }
-    for w in starts { if g.func_named.lookup(w) is .Some(k) { l.push_str(if g.is_ours(k) { "start ${g.funcs[k.to_u64()].slot}\n" } else { "start $w\n" }) } }
+    for w in starts { if g.func_named.lookup(w) is .Some(k) { l.push_str(if g.funcs[k.to_u64()].is_static { "start ${g.funcs[k.to_u64()].slot}\n" } else { "start $w\n" }) } }
     let located = Set.new<str>()
     for x in g.t.nodes {
         if x.kind != .Ref || x.to_kind != .Function && x.to_kind != .Var { continue }

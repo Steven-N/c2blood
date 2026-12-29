@@ -142,6 +142,13 @@ priv fn Rd.eat(mut r: Rd, ch: u8) -> bool {
     true
 }
 
+/// Returns a type identical to `ty` with alignment raised to at least `align`.
+pub fn Types.with_align(mut t: Types, ty: u32, align: u32) -> u32 {
+    let q = t.at(ty)
+    if align <= q.align { return ty }
+    t.add(Ty { align, ..q })
+}
+
 /// The type that clang writes as `s`.
 pub fn Types.read(mut t: Types, s: str) -> u32 {
     if t.known.lookup(s) is .Some(v) { return v }
@@ -149,6 +156,14 @@ pub fn Types.read(mut t: Types, s: str) -> u32 {
     let v = t.read_type(mut r)
     if v != T_BAD && !(t.shared.len() > 0u64 && s.contains(" at ")) { t.known.insert(s.clone(), v) }
     v
+}
+
+/// Reads `s` while binding a leading unnamed `struct`/`union`/`enum` directly to `owned`.
+pub fn Types.read_with_owned(mut t: Types, s: str, owned: u32) -> u32 {
+    let r = Rd { s: std.bytes.of_str(s), p: 0u64 }
+    let base = t.read_base(mut r, owned)
+    if base == T_BAD { return T_BAD }
+    t.read_declarator(mut r, base)
 }
 
 /// An unnamed record or enum is known by where it stands.
@@ -162,7 +177,7 @@ priv fn is_qualifier(w: str) -> bool {
 }
 
 priv fn Types.read_type(mut t: Types, mut r: Rd) -> u32 {
-    let base = t.read_base(mut r)
+    let base = t.read_base(mut r, T_BAD)
     t.read_declarator(mut r, base)
 }
 
@@ -192,7 +207,7 @@ priv fn Rd.unnamed(mut r: Rd) -> str {
     all[at + 4u64..all.len() - 1u64].clone()
 }
 
-priv fn Types.read_base(mut t: Types, mut r: Rd) -> u32 {
+priv fn Types.read_base(mut t: Types, mut r: Rd, owned: u32) -> u32 {
     let longs: u32 = 0u32
     let short = false
     let sign: u32 = 0u32
@@ -227,12 +242,16 @@ priv fn Types.read_base(mut t: Types, mut r: Rd) -> u32 {
             r.p = mark
             if r.peek() == '(' {
                 let place = r.unnamed()
-                got = t.tags.lookup("@$place") ?? T_BAD
-                if t.shared.contains(place) && t.spare != T_BAD { got = t.spare }
-                if got == T_BAD && t.spare != T_BAD { got = t.spare; t.tags.insert("@$place", got) }
+                if owned != T_BAD {
+                    got = owned
+                } else {
+                    got = t.tags.lookup("@$place") ?? T_BAD
+                    if t.shared.contains(place) && t.spare != T_BAD { got = t.spare }
+                    if got == T_BAD && t.spare != T_BAD { got = t.spare; t.tags.insert("@$place", got) }
+                }
             } else {
                 let name = r.word()
-                got = t.tag(w == "enum", name)
+                got = if owned != T_BAD { owned } else { t.tag(w == "enum", name) }
             }
             continue
         }
@@ -428,8 +447,8 @@ pub fn Types.size(mut t: Types, g: Tree, i: u32) -> u32 {
 pub fn Types.alignment(mut t: Types, g: Tree, i: u32) -> u32 {
     let x = t.at(i)
     match x.shape {
-        .Arr => t.alignment(g, x.of)
-        .Rec => { t.lay_out(g, x.of); t.recs[x.of.to_u64()].align }
+        .Arr => std.num.max(x.align, t.alignment(g, x.of))
+        .Rec => { t.lay_out(g, x.of); std.num.max(x.align, t.recs[x.of.to_u64()].align) }
         _ => x.align
     }
 }
@@ -503,7 +522,7 @@ pub fn Types.lay_out(mut t: Types, g: Tree, rec: u32) {
                 let start = bits / unit.to_u64()
                 let end = (bits + width.to_u64() - 1u64) / unit.to_u64()
                 if start != end { bits = end * unit.to_u64() }
-                if falign > align { align = falign }
+                if x.name.len > 0u32 && falign > align { align = falign }
             }
             // the unit that is read and written holds the whole field
             let off = (bits / unit.to_u64() * fsize.to_u64()).to_u32()
@@ -551,7 +570,7 @@ pub fn first_number(g: Tree, n: u32) -> i64 {
 
 priv fn attribute_value(g: Tree, n: u32) -> u32 {
     let v = first_number(g, g.at(n).child).to_u32()
-    if v == 0u32 { 8u32 } else { v }
+    if v == 0u32 { 16u32 } else { v }
 }
 
 pub fn number_in(s: [u8]) -> i64 {

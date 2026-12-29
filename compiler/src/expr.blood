@@ -33,6 +33,46 @@ fn G.place_addr(mut g: G, p: Place) -> E {
     }
 }
 
+/// Folds a direct scalar integer/bool load from an immutable, non-relocated `g.ro` offset.
+priv fn G.ro_scalar_literal(g: G, off: u32, ty: u32) -> Option<E> {
+    let q = g.y.at(ty)
+    if q.shape != .Int && q.shape != .Bool { return .None }
+    let sz = q.size
+    if sz != 1u32 && sz != 2u32 && sz != 4u32 && sz != 8u32 { return .None }
+    let end = off.to_u64() + sz.to_u64()
+    if end > g.ro.len() { return .None }
+    for r in g.relocs {
+        if r.ro && r.off < off + sz && r.off + 4u32 > off { return .None }
+    }
+    let u = 0u64
+    for i in 0u32..sz {
+        u = u | (g.ro[(off + i).to_u64()].to_u64() << (i * 8u32).to_u64())
+    }
+    if q.shape == .Bool { return .Some(g.lit(if u != 0u64 { 1i64 } else { 0i64 }, ty)) }
+    if q.signed && sz == 8u32 && u == 0x8000000000000000u64 { return .None }
+    .Some(g.lit(u.to_i64(), ty))
+}
+
+/// Emits a guest memory load using either the hoisted slice or `c.<bt>`.
+pub fn G.emit_load(g: G, bt: str, addr: str) -> str {
+    if g.hoist_mem { "rt.m_$bt($addr, ${g.hoist_var})" } else { "c.$bt($addr)" }
+}
+
+/// Emits a guest memory store using either the hoisted slice or `c.set_<bt>`.
+pub fn G.emit_store(g: G, bt: str, addr: str, val: str) -> str {
+    if g.hoist_mem { "rt.m_set_$bt($addr, $val, mut ${g.hoist_var}, mut c.fault)" } else { "c.set_$bt($addr, $val)" }
+}
+
+/// Emits a guest aggregate copy using either the hoisted slice or `c.copy_to`.
+pub fn G.emit_copy_to(g: G, to: str, from: str, size: u32) -> str {
+    if g.hoist_mem { "rt.m_copy_to($to, $from, $size, mut ${g.hoist_var}, mut c.fault)" } else { "c.copy_to($to, $from, $size)" }
+}
+
+/// Emits a guest zero-fill using either the hoisted slice or `c.zero`.
+pub fn G.emit_zero(g: G, at: str, size: u32) -> str {
+    if g.hoist_mem { "rt.m_zero($at, $size, mut ${g.hoist_var}, mut c.fault)" } else { "c.zero($at, $size)" }
+}
+
 fn G.load(mut g: G, p: Place) -> E {
     match p {
         .Var { name, ty } => atom(name.clone(), ty)
@@ -41,7 +81,7 @@ fn G.load(mut g: G, p: Place) -> E {
             if q.shape == .Rec {
                 // The by-value ABI expects a guest address. Spill a snapshot.
                 let tmp = g.temp_mem(ty)
-                return atom("{ c.set_u32($tmp, $name); $tmp }", ty)
+                return atom("{ ${g.emit_store("u32", tmp, name)}; $tmp }", ty)
             }
             if q.size == 4 { return atom(name.clone(), ty) }
             let bits = if off == 0 { name.clone() } else { "($name >> ${off * 8})" }
@@ -51,12 +91,20 @@ fn G.load(mut g: G, p: Place) -> E {
             let a = address(base, rank, off)
             let shape = g.y.at(ty).shape
             if shape == .Rec || shape == .Arr || shape == .Fun || shape == .Void { return E { ty, ..a } }
-            atom("c.${g.y.blood(ty)}(${a.s})", ty)
+            if base == "S" && rank == 0u8 {
+                if g.ro_scalar_literal(off, ty) is .Some(e) { return move e }
+            }
+            atom(g.emit_load(g.y.blood(ty), a.s), ty)
         }
         .Bits { base, rank, off, ty, bit, width } => {
             let a = address(base, rank, off)
             let q = g.y.at(ty)
             let size = q.size
+            if g.hoist_mem {
+                if q.shape == .Bool { return atom("rt.m_bits(${a.s}, $size, $bit, $width, ${g.hoist_var}) != 0", T_BOOL).as_cond() }
+                if q.signed { return g.convert(atom("rt.m_bits_signed(${a.s}, $size, $bit, $width, ${g.hoist_var})", T_I64), ty) }
+                return g.convert(atom("rt.m_bits(${a.s}, $size, $bit, $width, ${g.hoist_var})", T_U64), ty)
+            }
             if q.shape == .Bool { return atom("c.bits(${a.s}, $size, $bit, $width) != 0", T_BOOL).as_cond() }
             if q.signed { return g.convert(atom("c.bits_signed(${a.s}, $size, $bit, $width)", T_I64), ty) }
             g.convert(atom("c.bits(${a.s}, $size, $bit, $width)", T_U64), ty)
@@ -72,7 +120,7 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
         .Var { name, .. } => "$name = ${v.s}"
         .Word { name, off, ty } => {
             let q = g.y.at(ty)
-            if q.shape == .Rec { return "$name = c.u32(${v.s})" }
+            if q.shape == .Rec { return "$name = ${g.emit_load("u32", v.s)}" }
             if q.size == 4 { return "$name = ${v.s}" }
             let mask = ~(((1u32 << (q.size * 8)) - 1) << (off * 8))
             let slot = g.fresh()
@@ -83,16 +131,27 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
         .Mem { base, rank, off, ty } => {
             let a = address(base, rank, off)
             let q = g.y.at(ty)
-            if q.shape == .Rec || q.shape == .Arr { let n = g.y.size(g.t, ty); return "c.copy_to(${a.s}, ${v.s}, $n)" }
-            "c.set_${g.y.blood(ty)}(${a.s}, ${v.s})"
+            if q.shape == .Rec || q.shape == .Arr { let n = g.y.size(g.t, ty); return g.emit_copy_to(a.s, v.s, n) }
+            g.emit_store(g.y.blood(ty), a.s, v.s)
         }
         .Bits { base, rank, off, ty, bit, width } => {
             let a = address(base, rank, off)
             let q = g.y.at(ty)
             // of a constant only the bits that fit are written down
-            if v.lit && width < 64u32 { let u = number_in(std.bytes.of_str(v.s)).to_u64() & ((1u64 << width.to_u64()) - 1u64); return "c.set_bits(${a.s}, ${q.size}, $bit, $width, $u)" }
+            if v.lit && width < 64u32 {
+                let u = number_in(std.bytes.of_str(v.s)).to_u64() & ((1u64 << width.to_u64()) - 1u64)
+                return if g.hoist_mem {
+                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $u, mut ${g.hoist_var}, mut c.fault)"
+                } else {
+                    "c.set_bits(${a.s}, ${q.size}, $bit, $width, $u)"
+                }
+            }
             let u = g.convert(v, T_U64)
-            "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
+            if g.hoist_mem {
+                "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut c.fault)"
+            } else {
+                "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
+            }
         }
     }
 }
@@ -102,7 +161,8 @@ fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains(";
 
 /// Whether it may change what lies in memory: calls of functions written by hand change no variables.
 fn G.changes(g: G, s: str) -> bool {
-    if s.contains("?") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") { return true }
+    if s.contains("?") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") || s.contains("c.c2_") ||
+        s.contains("rt.m_set_") || s.contains("rt.m_copy") || s.contains("rt.m_fill") || s.contains("rt.m_zero(") { return true }
     let from: u64 = 0u64
     while true {
         let a = s.find_from("\x03", from) catch { NotFound => { return false } }
@@ -129,7 +189,11 @@ fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. }
 
 /// Whether the way to a place leads through memory, so that a call can change it.
 fn Place.moves(p: Place) -> bool {
-    match p { .Var { .. } | .Word { .. } => false, .Mem { base, .. } => base.contains("c.") || base.contains("?") || base.contains("\x03"), .Bits { base, .. } => base.contains("c.") || base.contains("?") || base.contains("\x03") }
+    match p {
+        .Var { .. } | .Word { .. } => false
+        .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
+        .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
+    }
 }
 
 /// The place that an expression means.
@@ -267,6 +331,18 @@ priv fn G.moved(mut g: G, move p: Place, i: u32, size: u32, ty: u32, back: bool)
             if back { let a = address(base, rank, off); return .Mem { base: "${a.within(3u8)} $sign ${step.within(2u8)}", rank: 3u8, off: 0u32, ty } }
             let b = if rank <= 3u8 { base.clone() } else { "($base)" }
             .Mem { base: "$b $sign ${step.within(2u8)}", rank: 3u8, off, ty }
+        }
+        .Word { name, off, .. } => {
+            let k = g.constant(i)
+            if k is .Some(v) {
+                let d = (if back { 0i64.wrapping_sub(v) } else { v }).wrapping_mul(size.to_i64())
+                let noff = off.to_i64() + d
+                if noff >= 0i64 && noff + size.to_i64() <= 4i64 {
+                    return .Word { name: name.clone(), off: noff.to_u32(), ty }
+                }
+            }
+            g.trouble(i, "index of a register variable")
+            .Mem { base: "0u32", rank: 0u8, off: 0u32, ty }
         }
         _ => { g.trouble(i, "index of a register variable"); .Mem { base: "0u32", rank: 0u8, off: 0u32, ty } }
     }
@@ -693,8 +769,11 @@ priv fn G.binary(mut g: G, n: u32, ty: u32) -> E {
         let a = g.value(l)
         let b = g.value(r)
         let size = g.y.size(g.t, lq.of)
-        let d = "(${a.within(3u8)} - ${b.within(2u8)}).to_i32()"
-        return if size <= 1u32 { atom(move d, ty) } else { ranked("$d / $size", 2u8, ty) }
+        if size <= 1u32 {
+            return atom("(${a.within(3u8)} - ${b.within(2u8)}).to_i32()", ty)
+        }
+        let diff = "(${a.within(0u8)}.to_i64() - ${b.within(0u8)}.to_i64())"
+        return atom("($diff / ${size}i64).to_i32()", ty)
     }
     let a = g.value(l)
     let b = g.value(r)
@@ -715,7 +794,7 @@ fn G.math(mut g: G, op: str, a: E, b: E, ty: u32) -> E {
                         let lhs = if a.lit { if a.rank > 0u8 { "(${a.typed(g.y)})" } else { a.typed(g.y) } } else { a.within(2u8) }
                         return ranked("0 - $lhs", 3u8, ty)
                     }
-                    if acts(a.s) { return atom("{ let _ = ${a.typed(g.y)}; 0 }", ty) }
+                    if !is_plain(a.s) || acts(a.s) { return atom("{ let _ = ${a.typed(g.y)}; 0${g.y.blood(ty)} }", ty) }
                     return g.lit(0i64, ty)
                 }
                 if bv != 0i64 { known_ok = true }
@@ -933,13 +1012,13 @@ priv fn G.byte_order_load(mut g: G, n: u32, ty: u32) -> Option<E> {
     if !is_le && !is_be { return .None }
     let addr = address(base0, rank0, min_off.to_u32()).s
     let res = match count {
-        2u64 => if is_le { atom("c.u16($addr)", T_U16) } else { atom("rt.swap16(c.u16($addr))", T_U16) }
-        3u64 => if is_le { ranked("c.u32($addr) & 16777215u32", 5u8, T_U32) } else { ranked("rt.swap32(c.u32($addr)) >> 8u32", 4u8, T_U32) }
-        4u64 => if is_le { atom("c.u32($addr)", T_U32) } else { atom("rt.swap32(c.u32($addr))", T_U32) }
-        5u64 => if is_le { ranked("c.u64($addr) & 1099511627775u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 24u64", 4u8, T_U64) }
-        6u64 => if is_le { ranked("c.u64($addr) & 281474976710655u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 16u64", 4u8, T_U64) }
-        7u64 => if is_le { ranked("c.u64($addr) & 72057594037927935u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 8u64", 4u8, T_U64) }
-        _ => if is_le { atom("c.u64($addr)", T_U64) } else { atom("rt.swap64(c.u64($addr))", T_U64) }
+        2u64 => { let r = g.emit_load("u16", addr); if is_le { atom(r, T_U16) } else { atom("rt.swap16($r)", T_U16) } }
+        3u64 => { let r = g.emit_load("u32", addr); if is_le { ranked("$r & 16777215u32", 5u8, T_U32) } else { ranked("rt.swap32($r) >> 8u32", 4u8, T_U32) } }
+        4u64 => { let r = g.emit_load("u32", addr); if is_le { atom(r, T_U32) } else { atom("rt.swap32($r)", T_U32) } }
+        5u64 => { let r = g.emit_load("u64", addr); if is_le { ranked("$r & 1099511627775u64", 5u8, T_U64) } else { ranked("rt.swap64($r) >> 24u64", 4u8, T_U64) } }
+        6u64 => { let r = g.emit_load("u64", addr); if is_le { ranked("$r & 281474976710655u64", 5u8, T_U64) } else { ranked("rt.swap64($r) >> 16u64", 4u8, T_U64) } }
+        7u64 => { let r = g.emit_load("u64", addr); if is_le { ranked("$r & 72057594037927935u64", 5u8, T_U64) } else { ranked("rt.swap64($r) >> 8u64", 4u8, T_U64) } }
+        _ => { let r = g.emit_load("u64", addr); if is_le { atom(r, T_U64) } else { atom("rt.swap64($r)", T_U64) } }
     }
     .Some(g.convert(res, ty))
 }
@@ -965,7 +1044,7 @@ pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
                     if p is .Word { name, .. } { return ("$name = ${v.name}", atom("", lt)) }
                     if p is .Mem { base, rank, off, .. } {
                         let a = address(base, rank, off)
-                        return ("c.set_u32(${a.s}, ${v.name})", atom("", lt))
+                        return (g.emit_store("u32", a.s, v.name.clone()), atom("", lt))
                     }
                 }
             }
@@ -1041,12 +1120,33 @@ pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
 // Expressions for their effect
 // ---------------------------------------------------------------------------
 
+/// Whether `s` names a top-level `volatile`-qualified C type (not merely pointer-to-volatile).
+pub fn is_volatile_type(s: str) -> bool {
+    if !s.contains("volatile") { return false }
+    let last_star = s.len()
+    for i in 0u64..s.len() {
+        if s.byte(i) == '*' { last_star = i }
+    }
+    let tail = if last_star < s.len() { s[last_star + 1u64..s.len()].clone() } else { s.clone() }
+    mentions_word(tail, "volatile")
+}
+
+priv fn G.is_volatile_node(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    is_volatile_type(g.t.text(x.ty)) || is_volatile_type(g.t.text(x.dty))
+}
+
 /// An expression as one line of statements, separated by `;`. Empty when it does nothing.
 pub fn G.effect(mut g: G, n: u32) -> str {
     let x = g.t.at(n)
     match x.kind {
         .Paren | .Const | .Generic => g.effect(g.chosen(n))
         .Implicit | .Cast => {
+            if x.kind == .Implicit && g.t.raw(x.val) == b"LValueToRValue" && g.is_volatile_node(x.child) {
+                let e = g.value(n)
+                return "let _ = ${e.typed(g.y)}"
+            }
             g.effect(x.child)
         }
         .Member => g.effect(x.child)
@@ -1089,6 +1189,7 @@ pub fn G.effect(mut g: G, n: u32) -> str {
             "if ${q.s} { $a } else { $b }"
         }
         .Call => {
+            if g.try_reg_memcpy_stmt(n) is .Some(stmt) { return move stmt }
             let ty = g.type_of(n)
             let e = g.call(n, ty)
             // the mark becomes `let _ = ` where the call ends a block and would be its value
@@ -1135,6 +1236,174 @@ fn G.slot(mut g: G, n: u32) -> str {
     "${e.within(0u8)}.to_u64()"
 }
 
+/// Bit-preserving conversion between two same-sized scalar Blood register types.
+priv fn G.bitcast_reg(g: G, src: str, from_ty: u32, to_ty: u32) -> str {
+    let fq = g.y.at(from_ty)
+    let tq = g.y.at(to_ty)
+    let fb = g.y.blood(from_ty)
+    let tb = g.y.blood(to_ty)
+    if fb == tb { return src.clone() }
+    if fq.shape == .Float && tq.shape != .Float {
+        let bits = if fq.size == 4u32 { "std.f32.to_bits($src)" } else { "std.f64.to_bits($src)" }
+        return if tb == "u32" || tb == "u64" { bits } else { "$bits.to_$tb()" }
+    }
+    if fq.shape != .Float && tq.shape == .Float {
+        if tq.size == 4u32 {
+            let u = if fb == "u32" { src.clone() } else { "$src.to_u32()" }
+            return "std.f32.from_bits($u)"
+        }
+        let u = if fb == "u64" { src.clone() } else { "$src.to_u64()" }
+        return "std.f64.from_bits($u)"
+    }
+    "$src.to_$tb()"
+}
+
+/// Lowers statement-context `memcpy(&local, src, N)` or `memcpy(dst, &local, N)` directly
+/// without allocating a shadow-stack slot or discarding an unused pointer return.
+priv fn G.try_reg_memcpy_stmt(mut g: G, n: u32) -> Option<str> {
+    let x = g.t.at(n)
+    let name = g.callee(n)
+    if name != "memcpy" && name != "__builtin_memcpy" && name != "memmove" && name != "__builtin_memmove" { return .None }
+    let base = if name.starts_with("__builtin_") { name[10u64..name.len()].clone() } else { name.clone() }
+    if !g.natives.contains(base) { return .None }
+    let a0 = g.t.at(x.child).next
+    let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
+    let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
+    if a2 == 0u32 || g.t.at(a2).next != 0u32 { return .None }
+    let r0 = g.reg_memcpy_target(a0, a2)
+    let r1 = g.reg_memcpy_target(a1, a2)
+    let dst_reg = false
+    let dst_name = ""
+    let dst_ty = T_BAD
+    if r0 != 0u64 {
+        if g.locals.get_view(r0) is .Some(l) {
+            if !l.mem { dst_reg = true; dst_name = l.name.clone(); dst_ty = l.ty }
+        }
+    }
+    let src_reg = false
+    let src_name = ""
+    let src_ty = T_BAD
+    if r1 != 0u64 {
+        if g.locals.get_view(r1) is .Some(l) {
+            if !l.mem { src_reg = true; src_name = l.name.clone(); src_ty = l.ty }
+        }
+    }
+    if !dst_reg && !src_reg { return .None }
+    if dst_reg && src_reg {
+        let conv = g.bitcast_reg(src_name, src_ty, dst_ty)
+        return .Some("$dst_name = $conv")
+    }
+    if dst_reg {
+        let s = g.value(a1)
+        return .Some("$dst_name = ${g.emit_load(g.y.blood(dst_ty), s.typed_addr())}")
+    }
+    let d = g.value(a0)
+    .Some(g.emit_store(g.y.blood(src_ty), d.typed_addr(), src_name))
+}
+
+/// Lowers constant-size `memcpy`/`memmove`/`memset` (and expression-context `memcpy(dst, &local, N)`).
+priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    if args.len() != 3u64 { return .None }
+    if name != "memcpy" && name != "memmove" && name != "memset" { return .None }
+    if !g.natives.contains(name) { return .None }
+    let n_opt = g.constant(args[2])
+    if n_opt is .None {
+        if !g.hoist_mem { return .None }
+        let d = g.value(args[0])
+        if name == "memset" {
+            let v = g.convert(g.value(args[1]), T_I32)
+            let cnt = g.convert(g.value(args[2]), T_U32)
+            return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+        }
+        let s = g.value(args[1])
+        let cnt = g.convert(g.value(args[2]), T_U32)
+        return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+    }
+    let .Some(nv) = n_opt else { return .None }
+    if name == "memcpy" || name == "memmove" {
+        let r0 = g.reg_memcpy_target(args[0], args[2])
+        let r1 = g.reg_memcpy_target(args[1], args[2])
+        let dst_reg = false
+        let dst_name = ""
+        let dst_ty = T_BAD
+        if r0 != 0u64 {
+            if g.locals.get_view(r0) is .Some(l) {
+                if !l.mem { dst_reg = true; dst_name = l.name.clone(); dst_ty = l.ty }
+            }
+        }
+        let src_reg = false
+        let src_name = ""
+        let src_ty = T_BAD
+        if r1 != 0u64 {
+            if g.locals.get_view(r1) is .Some(l) {
+                if !l.mem { src_reg = true; src_name = l.name.clone(); src_ty = l.ty }
+            }
+        }
+        if dst_reg && src_reg {
+            let conv = g.bitcast_reg(src_name, src_ty, dst_ty)
+            return .Some(atom("{ $dst_name = $conv; 0u32 }", ty))
+        }
+        if dst_reg {
+            let s = g.value(args[1])
+            return .Some(atom("{ $dst_name = ${g.emit_load(g.y.blood(dst_ty), s.typed_addr())}; 0u32 }", ty))
+        }
+        if src_reg {
+            let d = g.value(args[0])
+            let ds = d.typed_addr()
+            if acts(ds) {
+                let tmp = g.fresh()
+                return .Some(atom("{ let $tmp = $ds; ${g.emit_store(g.y.blood(src_ty), tmp, src_name)}; $tmp }", ty))
+            }
+            return .Some(atom("{ ${g.emit_store(g.y.blood(src_ty), ds, src_name)}; $ds }", ty))
+        }
+        if nv == 0i64 {
+            let d = g.value(args[0])
+            let s_eff = g.effect(args[1])
+            if s_eff.is_empty() { return .Some(g.convert(d, ty)) }
+            let tmp = g.fresh()
+            return .Some(atom("{ let $tmp = ${d.typed_addr()}; $s_eff; $tmp }", ty))
+        }
+        if nv == 1i64 || nv == 2i64 || nv == 4i64 || nv == 8i64 || nv == 16i64 || nv == 32i64 {
+            let d = g.value(args[0])
+            let s = g.value(args[1])
+            if g.hoist_mem {
+                return .Some(atom("rt.m_copy$nv(${d.typed_addr()}, ${s.typed_addr()}, mut ${g.hoist_var}, mut c.fault)", ty))
+            }
+            return .Some(atom("c.c2_copy$nv(${d.typed_addr()}, ${s.typed_addr()})", ty))
+        }
+        if g.hoist_mem {
+            let d = g.value(args[0])
+            let s = g.value(args[1])
+            let cnt = g.convert(g.value(args[2]), T_U32)
+            return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+        }
+        return .None
+    }
+    // memset
+    if nv == 0i64 {
+        let d = g.value(args[0])
+        let v_eff = g.effect(args[1])
+        if v_eff.is_empty() { return .Some(g.convert(d, ty)) }
+        let tmp = g.fresh()
+        return .Some(atom("{ let $tmp = ${d.typed_addr()}; $v_eff; $tmp }", ty))
+    }
+    if nv == 1i64 || nv == 2i64 || nv == 4i64 || nv == 8i64 || nv == 16i64 || nv == 32i64 {
+        let d = g.value(args[0])
+        let v = g.convert(g.value(args[1]), T_U8)
+        if g.hoist_mem {
+            return .Some(atom("rt.m_fill$nv(${d.typed_addr()}, ${v.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+        }
+        return .Some(atom("c.c2_fill$nv(${d.typed_addr()}, ${v.s})", ty))
+    }
+    if g.hoist_mem {
+        let d = g.value(args[0])
+        let v = g.convert(g.value(args[1]), T_I32)
+        let cnt = g.convert(g.value(args[2]), T_U32)
+        return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+    }
+    .None
+}
+
 priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
     let x = g.t.at(n)
     let name = g.callee(n)
@@ -1150,6 +1419,7 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             if g.natives.contains(base) || g.func_named.contains(base) { name = base }
         }
     }
+    if g.try_fast_memop(name, args, ty) is .Some(e) { return move e }
     if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { g.trouble(n, "$name that is not alone in an if") }
     let ret_rec = g.y.at(ty).shape == .Rec
     let list = ""
@@ -1177,8 +1447,42 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         let s = if slots.is_empty() { "c.call(${f.typed_addr()}, rt.NO_ARGS)?" } else { "c.call(${f.typed_addr()}, [$slots])?" }
         return g.from_slot(move s, ty)
     }
+    let spills: Vec<(str, u32, str)> = []
+    let our_callee: Option<u32> = if !g.has_leap && !name.is_empty() && !g.natives.contains(name) {
+        if g.func_named.lookup(name) is .Some(fk) {
+            if g.is_ours(fk) && fq.shape == .Fun && !fq.variadic && args.len() == fq.count.to_u64() { .Some(fk) } else { .None }
+        } else { .None }
+    } else { .None }
     for i in 0u64..args.len() {
         if i >= fixed { break }
+        if our_callee is .Some(fk) {
+            let pt = g.y.params[fq.first.to_u64() + i]
+            if g.param_non_capturing(fk, i) {
+                let tid = g.scalar_addr_target(args[i], pt)
+                if tid != 0u64 {
+                    let reg_hit = false
+                    let lname = ""
+                    let lty = T_BAD
+                    if g.locals.get_view(tid) is .Some(l) {
+                        if !l.mem { reg_hit = true; lname = l.name.clone(); lty = l.ty }
+                    }
+                    if reg_hit {
+                        let tmp = match g.spill_slots.get_cloned(tid) {
+                            .Some(s) => s
+                            .None => {
+                                let s = g.temp_mem(lty)
+                                g.spill_slots.insert(tid, s.clone())
+                                s
+                            }
+                        }
+                        if !list.is_empty() { list.push(", ") }
+                        list.push(tmp)
+                        spills.push((lname, lty, tmp))
+                        continue
+                    }
+                }
+            }
+        }
         let e = g.value(args[i])
         if fq.shape == .Fun && i < fq.count.to_u64() {
             let pt = g.y.params[(fq.first.to_u64() + i)]
@@ -1191,7 +1495,20 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         g.trouble(n, "$name has $fixed fixed parameters but received ${args.len()} arguments")
     }
     if fq.variadic { let more = g.va_list(args, fixed); if !list.is_empty() { list.push(", ") }; list.push(more) }
-    g.call_named(name, list, ty)
+    let res = g.call_named(name, list, ty)
+    if spills.is_empty() { return move res }
+    let pre = ""
+    let post = ""
+    for (lname, lty, tmp) in spills {
+        let bt = g.y.blood(lty)
+        pre.push("c.set_$bt($tmp, $lname); ")
+        post.push("; $lname = c.$bt($tmp)")
+    }
+    if g.y.at(ty).shape == .Void {
+        return atom("{ $pre${res.s}$post }", ty)
+    }
+    let rv = g.fresh()
+    atom("{ ${pre}let $rv = ${res.s}$post; $rv }", ty)
 }
 
 /// `c.name(list)?`, as the function is a method or a plain one, and can fail or not.
@@ -1218,11 +1535,13 @@ pub fn method(name: str) -> str { if machine_own(name) { "${name}_" } else { saf
 /// name is not written by hand in `rt`, though a method is called so.
 pub fn machine_own(name: str) -> bool {
     match name {
-        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle"
+        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle" | "limit" | "jump_seq" | "set_memory_limit"
         | "bad_call" | "captured" | "new_machine" | "mem_len" | "all" | "all_mut"
         | "set_u8" | "set_u16" | "set_u32" | "set_u64" | "set_i8" | "set_i16" | "set_i32" | "set_i64" | "set_f32" | "set_f64" | "set_bool"
         | "landed" | "may_throw" | "bits_signed" | "enter_va" | "set_errno" | "add_overflow" | "sub_overflow" | "mul_overflow"
-        | "unreachable" | "endtry" | "stack_full" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => true
+        | "unreachable" | "endtry" | "stack_full" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+        | "c2_copy1" | "c2_copy2" | "c2_copy4" | "c2_copy8" | "c2_copy16" | "c2_copy32"
+        | "c2_fill1" | "c2_fill2" | "c2_fill4" | "c2_fill8" | "c2_fill16" | "c2_fill32" => true
         _ => false
     }
 }
@@ -1275,9 +1594,9 @@ priv fn G.function_type(mut g: G, n: u32) -> u32 {
 pub fn G.take_function(mut g: G, name: str) -> Option<u32> {
     let f = g.func_named.lookup(name)
     if f is .Some(k) {
-        if g.is_ours(k) {
+        let i = k.to_u64()
+        if g.funcs[i].node != 0u32 && g.funcs[i].is_static {
             g.use_function(k)
-            let i = k.to_u64()
             if !g.funcs[i].taken {
                 g.funcs[i].taken = true
                 g.funcs[i].slot = g.taken_static.len().to_u32()

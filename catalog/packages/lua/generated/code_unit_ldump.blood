@@ -36,7 +36,7 @@ pub fn lua.mem.Cx.luaU_dump(mut c: lua.mem.Cx, L: u32, f: u32, w: u32, data: u32
     dumpBlock(mut c, D_, 0, 0)?
     // signal end of dump
     let _r: i32 = c.i32(D_ + 20)
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -69,7 +69,7 @@ fn dumpByte(mut c: lua.mem.Cx, D_: u32, y: i32) needs { lua.mem.World } fails { 
     let x = fp
     c.set_u8(x, y.to_u8())
     dumpBlock(mut c, D_, x, 1)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Dumps an unsigned integer using the MSB Varint encoding
@@ -81,12 +81,15 @@ fn dumpVarint(mut c: lua.mem.Cx, D_: u32, x: u64) needs { lua.mem.World } fails 
     let n: u32 = 1
     c.set_u8(buff + 9, (x & 127).to_u8())
     // fill least-significant byte
-    while ({ x >>= 7; x } != 0) {
-        // fill other bytes in reverse order
-        c.set_u8(buff + (10 - { n += 1; n }), ((x & 127) | 128).to_u8())
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ({ x >>= 7; x } != 0) {
+            // fill other bytes in reverse order
+            lua.mem.m_set_u8(buff + (10 - { n += 1; n }), ((x & 127) | 128).to_u8(), mut _1, mut c.fault)
+        }
     }
     dumpBlock(mut c, D_, buff + 10 - n, n * 1)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -105,7 +108,7 @@ fn dumpNumber(mut c: lua.mem.Cx, D_: u32, x: f64) needs { lua.mem.World } fails 
     let x_at = fp
     c.set_f64(x_at, x)
     dumpBlock(mut c, D_, x_at, 8)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Signed integers are coded to keep small values small. (Coding -1 as
@@ -166,7 +169,7 @@ fn dumpString(mut c: lua.mem.Cx, D_: u32, ts: u32) needs { lua.mem.World } fails
             c.luaH_set(c.u32(D_), c.u32(D_ + 24), key, value)?
         }
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 @inline(always) @overflow(wrap)
@@ -299,7 +302,7 @@ fn dumpHeader(mut c: lua.mem.Cx, D_: u32) needs { lua.mem.World } fails { lua.me
     c.set_f64(i_4, -370.5)
     dumpByte(mut c, D_, 8)?
     dumpBlock(mut c, D_, i_4, 8)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Calls function `k` of this file through a pointer.

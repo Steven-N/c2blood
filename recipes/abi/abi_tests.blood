@@ -92,4 +92,50 @@ test "generated layout constants expose record sizes, alignments, offsets and ke
     assert layoutprobe.code.layout.Storage_bytes == 0u32
     assert layoutprobe.code.layout.match_ == -3i32
     assert layoutprobe.code.layout.loop_ == 7i32
+    assert layoutprobe.code.layout.PackedBits_flags == 0u32
+    assert layoutprobe.code.layout.PackedBits_flags_bit == 0u32
+    assert layoutprobe.code.layout.PackedBits_flags_width == 3u32
+    assert layoutprobe.code.layout.PackedBits_flags_mask == 7u64
+    assert layoutprobe.code.layout.PackedBits_kind_bit == 3u32
+    assert layoutprobe.code.layout.PackedBits_kind_width == 5u32
+    assert layoutprobe.code.layout.PackedBits_kind_mask == 31u64
+}
+
+test "compiler layout, C-semantics, libc fidelity, and bitfield regression suite" {
+    provide { layoutprobe.code.call.All } {
+        let vm = machine()?
+        assert vm.check_regressions()? == 0
+        assert !vm.fault && vm.sp == layoutprobe.mem.STACK_LO
+    }
+}
+
+test "setjmp rest extent, re-arming identity, else branch, and volatile locals" {
+    provide { layoutprobe.code.call.All } {
+        let vm = machine()?
+        assert vm.check_setjmp_soundness()? == 0
+        assert !vm.fault && vm.sp == layoutprobe.mem.STACK_LO
+    }
+}
+
+test "slab double-free detection, interior-free rejection, logical cap, and OOM qsort" {
+    let vm1 = machine()?
+    let p = vm1.malloc(32u32)
+    assert p != 0u32 && !vm1.fault
+    vm1.free(p)
+    assert !vm1.fault
+    vm1.free(p)
+    assert vm1.fault
+
+    let vm2 = machine()?
+    let q = vm2.malloc(64u32)
+    assert q != 0u32 && !vm2.fault
+    vm2.free(q + 16u32)
+    assert vm2.fault
+
+    provide { layoutprobe.code.call.All } {
+        let vm3 = machine()?
+        vm3.set_memory_limit(1048576u64)
+        assert vm3.check_oom_qsort()? == 0
+        assert !vm3.fault && vm3.sp == layoutprobe.mem.STACK_LO
+    }
 }

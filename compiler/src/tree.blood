@@ -281,6 +281,7 @@ pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
         end_len: 0u32, col: 0u32, id: 0u64, to: 0u64, name: NONE, ty: NONE, dty: NONE, val: NONE, ty2: NONE, to_kind: .Null, to_ty: NONE, sp_file: 0u16, sp_at: 0u32,
     }
     t.nodes.push(n)
+    let last_child: u32 = 0u32
     t.want('{')?
     while t.more()? {
         let k = t.string()?
@@ -297,6 +298,7 @@ pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
                 kind == b"TransparentUnionAttr" || kind == b"WeakRefAttr" ||
                 kind == b"CommonAttr" || kind == b"MSStructAttr" {
                 n.flags = n.flags | F_UNSUPPORTED_ATTR
+                n.val = s
             }
         }
         else if key == b"tls" { let _ = t.string()?; n.flags = n.flags | F_THREAD_LOCAL }
@@ -317,7 +319,6 @@ pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
         else if key == b"loc" { let l = t.loc()?; if l.line > 0u32 { n.col = l.col } }
         else if key == b"inner" {
             t.want('[')?
-            let last: u32 = 0u32
             // the parts after `inner` refer to n, so save it first
             while t.more()? {
                 let ch = t.node()?
@@ -325,18 +326,17 @@ pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
                 if t.nodes[ch.to_u64()].kind == .Constructor { n.flags = n.flags | F_STARTS }
                 if t.nodes[ch.to_u64()].kind == .AlwaysInline { n.flags = n.flags | F_ALWAYS_INLINE }
                 if t.nodes[ch.to_u64()].kind == .NoInline { n.flags = n.flags | F_NO_INLINE }
-                if last == 0u32 { n.child = ch } else { t.nodes[last.to_u64()].next = ch }
-                last = ch
+                if last_child == 0u32 { n.child = ch } else { t.nodes[last_child.to_u64()].next = ch }
+                last_child = ch
             }
         }
         else if key == b"array_filler" {
             // the value of the elements that are not listed, then the listed ones
             t.want('[')?
-            let last: u32 = 0u32
             while t.more()? {
                 let ch = t.node()?
-                if last == 0u32 { n.child = ch } else { t.nodes[last.to_u64()].next = ch }
-                last = ch
+                if last_child == 0u32 { n.child = ch } else { t.nodes[last_child.to_u64()].next = ch }
+                last_child = ch
             }
             n.flags = n.flags | F_FILLER
         }
@@ -441,6 +441,7 @@ fn kind_of(s: [u8]) -> K {
         if s == b"ChooseExpr" { return .Choose }
         if s == b"ObjCAvailabilityCheckExpr" { return .NullPtr }
         if s == b"StmtExpr" { return .StmtExpr }
+        if s == b"ExprWithCleanups" { return .Paren }
         return .Other
     }
     if s.ends_with(b"Stmt") {

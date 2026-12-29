@@ -59,7 +59,7 @@ pub struct Reloc { ro: bool, off: u32, kind: u8, name: str, add: u32 }
 pub struct Frame { back: str, var: str, used: bool, passes: Vec<u64> }
 
 @derive(Copy)
-pub enum Way { Nowhere, Tail, Loop { k: u64 }, Piece { p: u32 } }
+pub enum Way { Nowhere, Tail, Loop { k: u64 }, SwitchLoop { k: u64 }, Piece { p: u32 } }
 
 pub struct G {
     t: Tree
@@ -93,6 +93,13 @@ pub struct G {
     names: Set<str>
     params_set: Set<u64>
     mem_ids: Set<u64>
+    /// Reusable shadow-stack spill slot per register-promoted local passed to non-capturing helpers.
+    spill_slots: Map<u64, str>
+    /// Whether the current function contains setjmp/_setjmp/sigsetjmp.
+    has_leap: bool
+    /// Whether guest memory accesses inside the current pure loop use a hoisted `[u8]` slice.
+    hoist_mem: bool
+    hoist_var: str
     /// Unaliased, four-byte unsigned records represented as a local u32.
     words: Set<u64>
     frame: u32
@@ -411,8 +418,8 @@ fn calc(op: str, a: i64, b: i64, signed: bool, size: u32) -> Option<i64> {
         "+" => .Some(a + b)
         "-" => .Some(a - b)
         "*" => .Some(a * b)
-        "/" => if b == 0i64 { .None } else if signed { .Some(a / b) } else { .Some((ua / ub).to_i64()) }
-        "%" => if b == 0i64 { .None } else if signed { .Some(a % b) } else { .Some((ua % ub).to_i64()) }
+        "/" => if b == 0i64 || (signed && b == -1i64 && (a == -9223372036854775808i64 || (size == 4u32 && a == -2147483648i64))) { .None } else if signed { .Some(a / b) } else { .Some((ua / ub).to_i64()) }
+        "%" => if b == 0i64 || (signed && b == -1i64 && (a == -9223372036854775808i64 || (size == 4u32 && a == -2147483648i64))) { .None } else if signed { .Some(a % b) } else { .Some((ua % ub).to_i64()) }
         "&" => .Some(a & b)
         "|" => .Some(a | b)
         "^" => .Some(a ^ b)

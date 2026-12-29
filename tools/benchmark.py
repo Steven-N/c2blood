@@ -96,14 +96,6 @@ def benchmark(pkg=None, loops=256):
         return out
 
 
-if __name__ == "__main__":
-    import sys as _sys
-    if "--job" in _sys.argv[1:]:
-        print(json.dumps(benchmark_job(), indent=2))
-    else:
-        print(json.dumps(benchmark(), indent=2))
-
-
 PHASES = ["setup", "parse_and_eval", "paint", "qoi_encode", "frame_encode",
           "frame_decode", "compare_and_qoi_decode", "total"]
 
@@ -151,3 +143,11 @@ def benchmark_job(catalog=None):
                     setup="construct cJSON, Lua, QOI and both frame streams each iteration",
                     total="includes pixel and metadata comparison plus Lua callback and close",
                     guest_reservations_bytes=5 * 0x100000010, input_pixels=320*192)
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if "--job" in _sys.argv[1:]:
+        print(json.dumps(benchmark_job(), indent=2))
+    else:
+        print(json.dumps(benchmark(), indent=2))

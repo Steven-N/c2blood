@@ -49,9 +49,9 @@ def check_version(header, prefix, native_text, driver):
 
 
 class Driver:
-    def __init__(self, name, package=None):
+    def __init__(self, name, package=None, opt=3):
         # Use a fixed private workspace per driver so Blood can reuse its own store.
-        work = BUILD / f"verify {name}"
+        work = BUILD / f"verify {name} opt{opt}"
         if work.exists():
             shutil.rmtree(work)
         driver = work / "verify"
@@ -70,7 +70,7 @@ class Driver:
         if version.exists():
             shutil.copy(version, work / "library")
         self.binary = work / "probe"
-        run(["blood", "build", "verify.main", "--opt", "3", "-o", self.binary], cwd=work)
+        run(["blood", "build", "verify.main", "--opt", str(opt), "-o", self.binary], cwd=work)
         linked_libraries(self.binary)
         self.name = name
 

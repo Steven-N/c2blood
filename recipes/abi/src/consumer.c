@@ -61,7 +61,173 @@ int enum_layout(void) {
     return t.d != 4294967295LL;
 }
 
+#include <stdlib.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <math.h>
+#include <fenv.h>
+#include <stdalign.h>
+#include <setjmp.h>
+#include <errno.h>
+
 struct Cell;
 extern struct Cell *first_cell(void);
 extern int cell_value(struct Cell *);
 int opaque_cell(void) { return cell_value(first_cell()); }
+
+extern inline int shared_inline_fn(int x);
+
+static int check_if_label_jump(int x) {
+    if (x)
+        L: x += 10;
+    else
+        goto L;
+    return x;
+}
+
+static int check_vla_with_goto(int n) {
+    int sum = 0;
+    if (n < 0) goto done;
+    {
+        int buf[n];
+        for (int i = 0; i < n; i++) buf[i] = i + 1;
+        for (int i = 0; i < n; i++) sum += buf[i];
+    }
+done:
+    return sum;
+}
+
+static long long check_const_div_guard(long long x, int f) {
+    if (f) return x + (LLONG_MIN / -1);
+    return x + 1;
+}
+
+static volatile int vol_cell = 7;
+
+int check_regressions(void) {
+    /* B01: array & fn-ptr typedefs of unnamed structs */
+    typedef struct { int x; } Arr3[3];
+    typedef struct { int x; } (*FnPtr)(int);
+    if (sizeof(Arr3) != 12 || sizeof(FnPtr) != 4) return 1;
+    /* B02: typedef aligned(8) */
+    typedef int aint8 __attribute__((aligned(8)));
+    struct TA { char c; aint8 x; };
+    if (sizeof(struct TA) != 16 || offsetof(struct TA, x) != 8 || _Alignof(struct TA) != 8) return 2;
+    /* B03: unnamed bitfields do not inflate alignment */
+    struct UnnamedBF { char a; int :4; char b; };
+    union UnnamedBFU { char c; int :4; };
+    if (sizeof(struct UnnamedBF) != 3 || _Alignof(struct UnnamedBF) != 1) return 3;
+    if (sizeof(union UnnamedBFU) != 1 || _Alignof(union UnnamedBFU) != 1) return 4;
+    /* B04: argumentless aligned == wasm32 max alignment (16) */
+    struct __attribute__((aligned)) BigAl { int x; };
+    if (sizeof(struct BigAl) != 16 || _Alignof(struct BigAl) != 16) return 5;
+    /* B06: 64-bit pointer subtraction without 32-bit sign wrap */
+    typedef char (*BigRow)[0x60000000];
+    BigRow br = (BigRow)(uintptr_t)0x10000000u;
+    if ((int)((br + 2) - br) != 2) return 6;
+    /* B08: C99 inline cross-TU function pointer identity */
+    int (*ia)(int) = provider_inline_addr();
+    int (*ib)(int) = &shared_inline_fn;
+    if (ia != ib || ia(35) != 42) return 7;
+    /* B09: volatile read preservation */
+    (void)vol_cell;
+    if (vol_cell % -1 != 0) return 8;
+    /* B10: sscanf wide %ls / %lc writes 4-byte wchar_t */
+    wchar_t w[5] = { 0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA };
+    if (sscanf("abc", "%ls", w) != 1 || w[0] != 'a' || w[2] != 'c' || w[3] != 0 || w[4] != 0xAAAA) return 9;
+    /* B12 + libm + stdalign + fenv */
+    if (!signbit(fmin(-0.0, +0.0)) || !signbit(fmin(+0.0, -0.0))) return 10;
+    if (signbit(fmax(-0.0, +0.0)) || signbit(fmax(+0.0, -0.0))) return 11;
+    if (fpclassify(1.0) != FP_NORMAL || fpclassify(0.0) != FP_ZERO || !isnormal(1.0)) return 12;
+    if (fabs(cos(0.0) - 1.0) > 1e-12 || fabs(hypot(3.0, 4.0) - 5.0) > 1e-12) return 13;
+    if (labs(-9L) != 9L || llabs(-9000000000LL) != 9000000000LL) return 14;
+    if (fegetround() != FE_TONEAREST || alignof(double) != 8) return 15;
+    /* B13: large hex-float exponent cancellation & strtof */
+    char *hx = (char *)malloc(3 + 249999 + 10);
+    if (!hx) return 16;
+    hx[0] = '0'; hx[1] = 'x'; hx[2] = '1';
+    memset(hx + 3, '0', 249999);
+    memcpy(hx + 3 + 249999, "p-1000000", 10);
+    double hv = strtod(hx, NULL);
+    free(hx);
+    if (hv != 0.0625 || strtof("0.0", NULL) != 0.0f) return 17;
+    /* B15: 1-byte packed uint64_t bitfield does not touch trailing bytes */
+    struct __attribute__((packed)) P1 { uint64_t a : 1; };
+    struct __attribute__((packed)) PGuard { struct P1 p; uint8_t pad[8]; };
+    struct PGuard pg;
+    memset(&pg, 0x5A, sizeof(pg));
+    pg.p.a = 1;
+    if (sizeof(struct P1) != 1 || pg.p.a != 1) return 18;
+    for (int i = 0; i < 8; i++) if (pg.pad[i] != 0x5A) return 19;
+    /* B16: invalid %ls stops emitting trailing format characters */
+    wchar_t badw[2] = { (wchar_t)0xD800, 0 };
+    char fbuf[32];
+    memset(fbuf, 'Z', sizeof(fbuf));
+    if (snprintf(fbuf, sizeof(fbuf), "ok:%ls:TRAIL", badw) >= 0 || strstr(fbuf, "TRAIL") != NULL) return 20;
+    /* B18, B19, B20 */
+    if (check_const_div_guard(41, 0) != 42) return 21;
+    if (check_if_label_jump(0) != 10 || check_if_label_jump(1) != 11) return 22;
+    if (check_vla_with_goto(5) != 15 || check_vla_with_goto(-1) != 0) return 23;
+    return 0;
+}
+
+static void do_longjmp(jmp_buf env, int v) { longjmp(env, v); }
+
+static int check_rearm_env(void) {
+    jmp_buf env;
+    volatile int stage = 0;
+    if (setjmp(env)) { return stage + 100; }
+    stage = 1;
+    if (setjmp(env)) { return stage + 20; }
+    stage = 2;
+    do_longjmp(env, 1);
+    return -1;
+}
+
+int check_setjmp_soundness(void) {
+    /* Rest extent after if (setjmp(e) == 0) */
+    {
+        jmp_buf env;
+        volatile int x = 0, n = 1;
+        if (setjmp(env) == 0) { x = 10; }
+        if (n) { n = 0; x += 5; do_longjmp(env, 2); }
+        if (x != 15) return 1;
+    }
+    /* Sequential re-arming of the same jmp_buf */
+    if (check_rearm_env() != 22) return 2;
+    /* if (setjmp(e) == 0) A else B; rest */
+    {
+        jmp_buf env;
+        volatile int out = 0;
+        if (setjmp(env) == 0) { out = 1; do_longjmp(env, 1); out = 2; }
+        else { out += 50; }
+        out += 100;
+        if (out != 151) return 6;
+    }
+    return 0;
+}
+
+static int cmp_i32(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+int check_oom_qsort(void) {
+    int arr[64];
+    for (int i = 0; i < 64; i++) arr[i] = (i * 37 + 13) & 63;
+    if (malloc(2 * 1024 * 1024) != NULL || errno != ENOMEM) return 1;
+    void *held[32];
+    int n = 0;
+    while (n < 32) {
+        void *q = malloc(65536);
+        if (!q) break;
+        held[n++] = q;
+    }
+    qsort(arr, 64, sizeof(int), cmp_i32);
+    for (int i = 0; i < n; i++) free(held[i]);
+    for (int i = 1; i < 64; i++) if (arr[i - 1] > arr[i]) return 2;
+    void *ok = malloc(65536);
+    if (!ok) return 3;
+    free(ok);
+    return 0;
+}

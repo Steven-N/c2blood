@@ -95,7 +95,12 @@ priv fn median(mut c: Cx, a: u32, b: u32, d: u32, by: Compare) -> u32 needs { Wo
     let n = count
     let left = depth
     while true {
-        if left <= 0i32 { heap_sort(mut c, a, n, size, by)?; return }
+        if left <= 0i32 {
+            if heap_sort(mut c, a, n, size, by)? < 0i32 {
+                heap_sort_inplace(mut c, a, n, size, by)?
+            }
+            return
+        }
         left = left - 1i32
         if n <= 7u32 { insertion_sort(mut c, a, n, size, by, 0u32)?; return }
         let pl = a
@@ -207,6 +212,41 @@ priv fn median(mut c: Cx, a: u32, b: u32, d: u32, by: Compare) -> u32 needs { Wo
     }
     c.free(k)
     0i32
+}
+
+/// Allocation-free in-place heapsort fallback so `qsort` never leaves data unsorted on OOM.
+@cold @overflow(wrap) priv fn heap_sort_inplace(mut c: Cx, from: u32, count: u32, size: u32, by: Compare) needs { World } fails { Thrown } {
+    let n = count
+    if n <= 1u32 || size == 0u32 { return }
+    let base = from - size
+    let l = n / 2u32
+    while l > 0u32 {
+        let i = l
+        while i * 2u32 <= n {
+            let j = i * 2u32
+            let p = base + j * size
+            if j < n && by.of(mut c, p, p + size)? < 0i32 { p = p + size; j = j + 1u32 }
+            let t = base + i * size
+            if by.of(mut c, p, t)? <= 0i32 { break }
+            swap(mut c, t, p, size)
+            i = j
+        }
+        l = l - 1u32
+    }
+    while n > 1u32 {
+        swap(mut c, base + size, base + n * size, size)
+        n = n - 1u32
+        let i = 1u32
+        while i * 2u32 <= n {
+            let j = i * 2u32
+            let p = base + j * size
+            if j < n && by.of(mut c, p, p + size)? < 0i32 { p = p + size; j = j + 1u32 }
+            let t = base + i * size
+            if by.of(mut c, p, t)? <= 0i32 { break }
+            swap(mut c, t, p, size)
+            i = j
+        }
+    }
 }
 
 @overflow(wrap) priv fn sort(mut c: Cx, a: u32, n: u32, size: u32, by: Compare) needs { World } fails { Thrown } {

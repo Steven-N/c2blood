@@ -22,7 +22,7 @@ pub fn lua.mem.Cx.luaH_get(mut c: lua.mem.Cx, t: u32, key: u32, res: u32) -> u8 
         }
         3i32 => {
             let _r: u8 = c.luaH_getint(t, { (); c.i64(key) }, res)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         0i32 => {
@@ -32,7 +32,7 @@ pub fn lua.mem.Cx.luaH_get(mut c: lua.mem.Cx, t: u32, key: u32, res: u32) -> u8 
             if (c.luaV_flttointeger({ (); c.f64(key) }, k, 0) != 0) {
                 // integral index?
                 let _r: u8 = c.luaH_getint(t, c.i64(k), res)
-                c.leave(fp)
+                c.sp = fp
                 return _r
             }
             // use specialized version
@@ -45,7 +45,7 @@ pub fn lua.mem.Cx.luaH_get(mut c: lua.mem.Cx, t: u32, key: u32, res: u32) -> u8 
         }
     }
     let _r: u8 = finishnodeget(mut c, slot, res)
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -78,18 +78,21 @@ pub fn lua.mem.Cx.luaH_getint(mut c: lua.mem.Cx, t: u32, key: i64, res: u32) -> 
 @overflow(wrap)
 pub fn lua.mem.Cx.luaH_Hgetshortstr(mut c: lua.mem.Cx, t: u32, key: u32) -> u32 needs { lua.mem.World } {
     let n: u32 = c.u32(t + 16) + { (); c.u32(key + 8) & ((1u32 << c.u8(t + 7).to_i32().to_u32()) - 1) } * 24
-    while true {
-        // check whether 'key' is somewhere in the chain
-        if (c.u8(n + 9).to_i32() == 68 && { (); { (); c.u32(n + 16) } == key }) {
-            return n
-        } else {
-            // that's it
-            let nx: i32 = c.i32(n + 12)
-            if nx == 0 {
-                return S
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while true {
+            // check whether 'key' is somewhere in the chain
+            if (lua.mem.m_u8(n + 9, _1).to_i32() == 68 && { (); { (); lua.mem.m_u32(n + 16, _1) } == key }) {
+                return n
+            } else {
+                // that's it
+                let nx: i32 = lua.mem.m_i32(n + 12, _1)
+                if nx == 0 {
+                    return S
+                }
+                // not found
+                n += nx.to_u32() * 24
             }
-            // not found
-            n += nx.to_u32() * 24
         }
     }
     0
@@ -117,7 +120,7 @@ pub fn lua.mem.Cx.luaH_psetshortstr(mut c: lua.mem.Cx, t: u32, key: u32, val: u3
         c.copy_to(io1, io2, 8)
         c.set_u8(io1 + 8, c.u8(io2 + 8))
         // update it
-        c.leave(fp)
+        c.sp = fp
         return 0
     } else {
         // done
@@ -125,7 +128,7 @@ pub fn lua.mem.Cx.luaH_psetshortstr(mut c: lua.mem.Cx, t: u32, key: u32, val: u3
             // no metamethod?
             if (c.u8(val + 8).to_i32() & 15) == 0 {
                 // new value is nil?
-                c.leave(fp)
+                c.sp = fp
                 return 0
             }
             // done (value is already nil/absent)
@@ -140,7 +143,7 @@ pub fn lua.mem.Cx.luaH_psetshortstr(mut c: lua.mem.Cx, t: u32, key: u32, val: u3
                 if insertkey(mut c, t, tk, val)? != 0 {
                     // insert key, if there is space
                     c.set_u8(t + 6, c.u8(t + 6) & 192)
-                    c.leave(fp)
+                    c.sp = fp
                     return 0
                 }
             }
@@ -150,7 +153,7 @@ pub fn lua.mem.Cx.luaH_psetshortstr(mut c: lua.mem.Cx, t: u32, key: u32, val: u3
     // or it needs to rehash for the new key. In any of these cases, the
     // operation cannot be completed here. Return a code for the caller.
     let _r: i32 = retpsetcode(mut c, t, slot)
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -171,39 +174,39 @@ pub fn lua.mem.Cx.luaH_pset(mut c: lua.mem.Cx, t: u32, key: u32, val: u32) -> i3
     match c.u8(key + 8).to_i32() & 63 {
         4i32 => {
             let _r: i32 = c.luaH_psetshortstr(t, { (); { (); c.u32(key) } }, val)?
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         3i32 => {
             let _r: i32 = psetint(mut c, t, { (); c.i64(key) }, val)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         0i32 => {
-            c.leave(fp)
+            c.sp = fp
             return 1
         }
         19i32 => {
             if (c.luaV_flttointeger({ (); c.f64(key) }, k, 0) != 0) {
                 // integral index?
                 let _r: i32 = psetint(mut c, t, c.i64(k), val)
-                c.leave(fp)
+                c.sp = fp
                 return _r
             }
             // use specialized version
             // else...
             // FALLTHROUGH
             let _r: i32 = finishnodeset(mut c, t, getgeneric(mut c, t, key, 0)?, val)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
         _ => {
             let _r: i32 = finishnodeset(mut c, t, getgeneric(mut c, t, key, 0)?, val)
-            c.leave(fp)
+            c.sp = fp
             return _r
         }
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -225,7 +228,7 @@ pub fn lua.mem.Cx.luaH_setint(mut c: lua.mem.Cx, L: u32, t: u32, key: i64, value
             luaH_newkey(mut c, L, t, k, value)?
         }
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// beware: when using this function you probably need to check a GC
@@ -280,7 +283,7 @@ pub fn lua.mem.Cx.luaH_finishset(mut c: lua.mem.Cx, L: u32, t: u32, key: u32, va
                     // anchor 'ts' (EXTRA_STACK)
                     luaH_newkey(mut c, L, t, c.u32(L + 8) - 16, value)?
                     c.set_u32(L + 8, c.u32(L + 8) - 16)
-                    c.leave(fp)
+                    c.sp = fp
                     return
                 }
             }
@@ -300,7 +303,7 @@ pub fn lua.mem.Cx.luaH_finishset(mut c: lua.mem.Cx, L: u32, t: u32, key: u32, va
             c.set_u8(c.u32(t + 12) + hres.to_u32() + 4, c.u8(value + 8)); c.copy_to(c.u32(t + 12) - 8 - hres.to_u32() * 8, value, 8)
         }
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// }=============================================================
@@ -377,7 +380,7 @@ pub fn lua.mem.Cx.luaH_resize(mut c: lua.mem.Cx, L: u32, t: u32, newasize: u32, 
     reinserthash(mut c, L, newt, t)?
     // 'newt' now has the old hash
     freehash(mut c, L, newt)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -408,36 +411,42 @@ pub fn lua.mem.Cx.luaH_next(mut c: lua.mem.Cx, L: u32, t: u32, key: u32) -> i32 
     let asize: u32 = c.u32(t + 8)
     let i: u32 = findindex(mut c, L, t, key, asize)?
     // find original key
-    while i < asize {
-        // try first array part
-        let tag: u8 = c.u8(c.u32(t + 12) + i + 4)
-        if (tag.to_i32() & 15) != 0 {
-            // a non-empty entry?
-            let io: u32 = key
-            c.set_i64(io, (i.to_i32() + 1).to_i64())
-            c.set_u8(io + 8, 3)
-            c.set_u8(key + 16 + 8, tag); c.copy_to(key + 16, c.u32(t + 12) - 8 - i * 8, 8)
-            return 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while i < asize {
+            // try first array part
+            let tag: u8 = lua.mem.m_u8(lua.mem.m_u32(t + 12, _1) + i + 4, _1)
+            if (tag.to_i32() & 15) != 0 {
+                // a non-empty entry?
+                let io: u32 = key
+                lua.mem.m_set_i64(io, (i.to_i32() + 1).to_i64(), mut _1, mut c.fault)
+                lua.mem.m_set_u8(io + 8, 3, mut _1, mut c.fault)
+                lua.mem.m_set_u8(key + 16 + 8, tag, mut _1, mut c.fault); lua.mem.m_copy_to(key + 16, lua.mem.m_u32(t + 12, _1) - 8 - i * 8, 8, mut _1, mut c.fault)
+                return 1
+            }
+            i += 1
         }
-        i += 1
     }
-    i -= asize
-    while i < (1u32 << c.u8(t + 7).to_i32().to_u32()) {
-        // hash part
-        if (c.u8(c.u32(t + 16) + i * 24 + 8).to_i32() & 15) != 0 {
-            // a non-empty entry?
-            let n: u32 = c.u32(t + 16) + i * 24
-            let io_: u32 = key
-            let n_: u32 = n
-            c.copy_to(io_, n_ + 16, 8)
-            c.set_u8(io_ + 8, c.u8(n_ + 9))
-            let io1: u32 = key + 16
-            let io2: u32 = n
-            c.copy_to(io1, io2, 8)
-            c.set_u8(io1 + 8, c.u8(io2 + 8))
-            return 1
+    {
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        i -= asize
+        while i < (1u32 << lua.mem.m_u8(t + 7, _2).to_i32().to_u32()) {
+            // hash part
+            if (lua.mem.m_u8(lua.mem.m_u32(t + 16, _2) + i * 24 + 8, _2).to_i32() & 15) != 0 {
+                // a non-empty entry?
+                let n: u32 = lua.mem.m_u32(t + 16, _2) + i * 24
+                let io_: u32 = key
+                let n_: u32 = n
+                lua.mem.m_copy_to(io_, n_ + 16, 8, mut _2, mut c.fault)
+                lua.mem.m_set_u8(io_ + 8, lua.mem.m_u8(n_ + 9, _2), mut _2, mut c.fault)
+                let io1: u32 = key + 16
+                let io2: u32 = n
+                lua.mem.m_copy_to(io1, io2, 8, mut _2, mut c.fault)
+                lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _2), mut _2, mut c.fault)
+                return 1
+            }
+            i += 1
         }
-        i += 1
     }
     return 0
 }
@@ -548,16 +557,16 @@ fn l_hashfloat(mut c: lua.mem.Cx, n: f64) -> u32 needs { lua.mem.World } fails {
     n = c.frexp(n, i) * 2147483648.0
     if (!(n >= -9223372036854775808.0 && n < 9223372036854775808.0 && { c.set_i64(ni, n.to_i64()); true })) {
         // is 'n' inf/-inf/NaN?
-        c.leave(fp)
+        c.sp = fp
         return 0
     } else {
         // normal case
         let u: u32 = c.i32(i).to_u32() + c.i64(ni).to_u32()
         let _r: u32 = if u <= 2147483647 { u } else { ~u }
-        c.leave(fp)
+        c.sp = fp
         return _r
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
@@ -613,7 +622,7 @@ fn mainpositionfromnode(mut c: lua.mem.Cx, t: u32, nd: u32) -> u32 needs { lua.m
     c.copy_to(io_, n_ + 16, 8)
     c.set_u8(io_ + 8, c.u8(n_ + 9))
     let _r: u32 = mainpositionTV(mut c, t, key)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -737,7 +746,7 @@ fn findindex(mut c: lua.mem.Cx, L: u32, t: u32, key: u32, asize: u32) -> u32 nee
             c.luaG_runerror(L, S + 96, c.va(lua.mem.NO_ARGS)?)?  // "invalid key to 'next'"
         }
         // key not found
-        i = ((n - c.u32(t + 16)).to_i32() / 24).to_u32()
+        i = ((n.to_i64() - c.u32(t + 16).to_i64()) / 24i64).to_i32().to_u32()
         // key index in hash table
         // hash elements are numbered after array ones
         return i + 1 + asize
@@ -783,16 +792,19 @@ fn insertkey(mut c: lua.mem.Cx, t: u32, key: u32, value: u32) -> i32 needs { lua
         if othern != mp {
             // is colliding node out of its main position?
             // yes; move colliding node into free position
-            while othern + c.i32(othern + 12).to_u32() * 24 != mp {
-                // find previous
-                othern += c.i32(othern + 12).to_u32() * 24
+            {
+                let _1 = c.m.slice_mut(0u64, c.mem_len())
+                while othern + lua.mem.m_i32(othern + 12, _1).to_u32() * 24 != mp {
+                    // find previous
+                    othern += lua.mem.m_i32(othern + 12, _1).to_u32() * 24
+                }
             }
-            c.set_i32(othern + 12, (f - othern).to_i32() / 24)
+            c.set_i32(othern + 12, ((f.to_i64() - othern.to_i64()) / 24i64).to_i32())
             // rechain to point to 'f'
             c.copy_to(f, mp, 24)
             // copy colliding node into free pos. (mp->next also goes)
             if c.i32(mp + 12) != 0 {
-                c.set_i32(f + 12, c.i32(f + 12) + (mp - f).to_i32() / 24)
+                c.set_i32(f + 12, c.i32(f + 12) + ((mp.to_i64() - f.to_i64()) / 24i64).to_i32())
                 // correct 'next'
                 c.set_i32(mp + 12, 0)
             }
@@ -802,11 +814,11 @@ fn insertkey(mut c: lua.mem.Cx, t: u32, key: u32, value: u32) -> i32 needs { lua
             // colliding node is in its own main position
             // new node will go into free position
             if c.i32(mp + 12) != 0 {
-                c.set_i32(f + 12, (mp + c.i32(mp + 12).to_u32() * 24 - f).to_i32() / 24)
+                c.set_i32(f + 12, (((mp + c.i32(mp + 12).to_u32() * 24).to_i64() - f.to_i64()) / 24i64).to_i32())
             } else {
                 // chain new position
             }
-            c.set_i32(mp + 12, (f - mp).to_i32() / 24)
+            c.set_i32(mp + 12, ((f.to_i64() - mp.to_i64()) / 24i64).to_i32())
             mp = f
         }
     }
@@ -857,18 +869,21 @@ fn computesizes(mut c: lua.mem.Cx, ct: u32) -> u32 needs { lua.mem.World } {
     // optimal size for array part
     // traverse slices while 'twotoi' does not overflow and total of array
     // indices still can satisfy 'arrayXhash' against the array size
-    i = 0; twotoi = 1
-    while twotoi > 0 && twotoi <= c.u32(ct + 4) * 3 {
-        let nums: u32 = c.u32(ct + i.to_u32() * 4 + 12)
-        a += nums
-        if nums > 0 && twotoi <= a * 3 {
-            // grows array only if it gets more elements...
-            // ...while using "less memory"
-            optimal = twotoi
-            // optimal size (till now)
-            na = a
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0; twotoi = 1
+        while twotoi > 0 && twotoi <= lua.mem.m_u32(ct + 4, _1) * 3 {
+            let nums: u32 = lua.mem.m_u32(ct + i.to_u32() * 4 + 12, _1)
+            a += nums
+            if nums > 0 && twotoi <= a * 3 {
+                // grows array only if it gets more elements...
+                // ...while using "less memory"
+                optimal = twotoi
+                // optimal size (till now)
+                na = a
+            }
+            i += 1; twotoi *= 2
         }
-        i += 1; twotoi *= 2
     }
     // all elements up to 'optimal' will go to array part
     c.set_u32(ct + 4, na)
@@ -1050,13 +1065,16 @@ fn setnodevector(mut c: lua.mem.Cx, L: u32, t: u32, size: u32) needs { lua.mem.W
         // all positions are free
         c.set_u8(t + 7, lsize.to_u8())
         c.set_u8(t + 6, c.u8(t + 6) & 191)
-        i = 0
-        while i < size.to_i32() {
-            let n: u32 = c.u32(t + 16) + i.to_u32() * 24
-            c.set_i32(n + 12, 0)
-            c.set_u8(n + 9, 0)
-            c.set_u8(n + 8, 16)
-            i += 1
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            i = 0
+            while i < size.to_i32() {
+                let n: u32 = lua.mem.m_u32(t + 16, _1) + i.to_u32() * 24
+                lua.mem.m_set_i32(n + 12, 0, mut _1, mut c.fault)
+                lua.mem.m_set_u8(n + 9, 0, mut _1, mut c.fault)
+                lua.mem.m_set_u8(n + 8, 16, mut _1, mut c.fault)
+                i += 1
+            }
         }
     }
 }
@@ -1082,7 +1100,7 @@ fn reinserthash(mut c: lua.mem.Cx, L: u32, ot: u32, t: u32) needs { lua.mem.Worl
         }
         j += 1
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Exchange the hash part of 't1' and 't2'. (In 'flags', only the dummy
@@ -1124,16 +1142,19 @@ fn reinsertOldSlice(mut c: lua.mem.Cx, t: u32, oldasize: u32, newasize: u32) nee
         }
         i += 1
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Clear new slice of the array.
 @overflow(wrap)
 fn clearNewSlice(mut c: lua.mem.Cx, t: u32, oldasize: u32, newasize: u32) needs { lua.mem.World } {
     let oldasize = oldasize
-    while oldasize < newasize {
-        c.set_u8(c.u32(t + 12) + oldasize + 4, 16)
-        oldasize += 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while oldasize < newasize {
+            lua.mem.m_set_u8(lua.mem.m_u32(t + 12, _1) + oldasize + 4, 16, mut _1, mut c.fault)
+            oldasize += 1
+        }
     }
 }
 
@@ -1150,10 +1171,13 @@ fn rehash(mut c: lua.mem.Cx, L: u32, t: u32, ek: u32) needs { lua.mem.World } fa
     let nsize: u32 = 0
     // size for the hash part
     // reset counts
-    i = 0
-    while i <= 31 {
-        c.set_u32(ct + i * 4 + 12, 0)
-        i += 1
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0
+        while i <= 31 {
+            lua.mem.m_set_u32(ct + i * 4 + 12, 0, mut _1, mut c.fault)
+            i += 1
+        }
     }
     c.set_u32(ct + 4, 0)
     c.set_i32(ct + 8, 0)
@@ -1185,7 +1209,7 @@ fn rehash(mut c: lua.mem.Cx, L: u32, t: u32, ek: u32) needs { lua.mem.World } fa
     }
     // resize the table to new computed sizes
     c.luaH_resize(L, t, asize, nsize)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 @overflow(wrap)
@@ -1193,20 +1217,26 @@ fn getfreepos(mut c: lua.mem.Cx, t: u32) -> u32 needs { lua.mem.World } {
     if c.u8(t + 7).to_i32() >= 3 {
         // does it have 'lastfree' information?
         // look for a spot before 'lastfree', updating 'lastfree'
-        while c.u32(c.u32(t + 16) - 8) > c.u32(t + 16) {
-            let free: u32 = { c.set_u32(c.u32(t + 16) - 8, c.u32(c.u32(t + 16) - 8) - 24); c.u32(c.u32(t + 16) - 8) }
-            if c.u8(free + 9).to_i32() == 0 {
-                return free
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            while lua.mem.m_u32(lua.mem.m_u32(t + 16, _1) - 8, _1) > lua.mem.m_u32(t + 16, _1) {
+                let free: u32 = { lua.mem.m_set_u32(lua.mem.m_u32(t + 16, _1) - 8, lua.mem.m_u32(lua.mem.m_u32(t + 16, _1) - 8, _1) - 24, mut _1, mut c.fault); lua.mem.m_u32(lua.mem.m_u32(t + 16, _1) - 8, _1) }
+                if lua.mem.m_u8(free + 9, _1).to_i32() == 0 {
+                    return free
+                }
             }
         }
     } else {
         // no 'lastfree' information
         let i: u32 = 1u32 << c.u8(t + 7).to_i32().to_u32()
-        while ({ let _1 = i; i -= 1; _1 } != 0) {
-            // do a linear search
-            let free_2: u32 = c.u32(t + 16) + i * 24
-            if c.u8(free_2 + 9).to_i32() == 0 {
-                return free_2
+        {
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            while ({ let _3 = i; i -= 1; _3 } != 0) {
+                // do a linear search
+                let free_2: u32 = lua.mem.m_u32(t + 16, _2) + i * 24
+                if lua.mem.m_u8(free_2 + 9, _2).to_i32() == 0 {
+                    return free_2
+                }
             }
         }
     }
@@ -1233,17 +1263,20 @@ fn luaH_newkey(mut c: lua.mem.Cx, L: u32, t: u32, key: u32, value: u32) needs { 
 @overflow(wrap)
 fn getintfromhash(mut c: lua.mem.Cx, t: u32, key: i64) -> u32 needs { lua.mem.World } {
     let n: u32 = hashint(mut c, t, key)
-    while true {
-        // check whether 'key' is somewhere in the chain
-        if c.u8(n + 9).to_i32() == 3 && c.i64(n + 16) == key {
-            return n
-        } else {
-            // that's it
-            let nx: i32 = c.i32(n + 12)
-            if nx == 0 {
-                break
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while true {
+            // check whether 'key' is somewhere in the chain
+            if lua.mem.m_u8(n + 9, _1).to_i32() == 3 && lua.mem.m_i64(n + 16, _1) == key {
+                return n
+            } else {
+                // that's it
+                let nx: i32 = lua.mem.m_i32(n + 12, _1)
+                if nx == 0 {
+                    break
+                }
+                n += nx.to_u32() * 24
             }
-            n += nx.to_u32() * 24
         }
     }
     return S
@@ -1275,7 +1308,7 @@ fn Hgetlongstr(mut c: lua.mem.Cx, t: u32, key: u32) -> u32 needs { lua.mem.World
     c.set_u32(io, { (); x_ })
     c.set_u8(io + 8, (c.u8(x_ + 4).to_i32() | 64).to_u8())
     let _r: u32 = getgeneric(mut c, t, ko, 0)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
@@ -1298,7 +1331,7 @@ fn retpsetcode(mut c: lua.mem.Cx, t: u32, slot: u32) -> i32 needs { lua.mem.Worl
     } else {
         // no slot with that key
         // return node encoded
-        return (slot - c.u32(t + 16)).to_i32() / 24 + 3
+        return ((slot.to_i64() - c.u32(t + 16).to_i64()) / 24i64).to_i32() + 3
     }
     0
 }

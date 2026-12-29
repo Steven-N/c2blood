@@ -43,6 +43,16 @@ priv const S_SIZE: u32 = 12u32
 priv const S_NEXT: u32 = 16u32
 priv const S_PREV: u32 = 20u32
 priv const S_LISTED: u32 = 24u32
+priv const S_KEY: u32 = 28u32
+
+@inline @overflow(wrap) priv fn slab_key(slab: u32) -> u32 { (slab ^ 0x9e3779b9u32) | 1u32 }
+
+/// Effective upper address bound for heap growth, respecting optional `c.limit`.
+@inline priv fn heap_cap(c: Cx) -> u64 {
+    if c.limit == 0u64 { return HEAP_MAX }
+    let base = c.u32(HEAP_READY).to_u64()
+    if c.limit >= HEAP_MAX - base { HEAP_MAX } else { base + c.limit }
+}
 
 
 // ---------------------------------------------------------------------------
@@ -138,11 +148,12 @@ priv const S_LISTED: u32 = 24u32
     let last = c.u32(p - 4u32)
     let have = if (last & 2u32) != 0u32 { c.u32(p - 8u32) } else { 0u32 }
     if have >= size { return p - have }
+    let cap = heap_cap(c)
     let need = (size - have).to_u64()
     let step = std.num.max(1048576u64, end >> 5u64)
     let more = (std.num.max(need, step) + 65535u64) & ~65535u64
-    if end + more > HEAP_MAX { more = (need + 65535u64) & ~65535u64 }
-    if end + more > HEAP_MAX { return 0u32 }
+    if end + more > cap { more = (need + 65535u64) & ~65535u64 }
+    if end + more > cap { return 0u32 }
     if std.os.target() is .Windows && end + more + 16u64 > c.m.len() {
         let doubled = if c.m.len() > MEMORY / 2u64 { MEMORY } else { c.m.len() * 2u64 }
         let want = std.num.min(std.num.max(end + more + 65536u64, doubled), MEMORY)
@@ -177,7 +188,7 @@ priv const S_LISTED: u32 = 24u32
 }
 
 @cold @overflow(wrap) priv fn alloc_block(mut c: Cx, n: u32) -> u32 {
-    if n.to_u64() > MAX_REQUEST { return no_memory(mut c) }
+    if n.to_u64() > MAX_REQUEST || (c.limit != 0u64 && n.to_u64() > c.limit) { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size)
     if p == 0u32 {
@@ -191,7 +202,7 @@ priv const S_LISTED: u32 = 24u32
 
 /// A block whose address is a multiple of `align`, a power of two above 16.
 @cold @overflow(wrap) priv fn alloc_aligned(mut c: Cx, align: u32, n: u32) -> u32 {
-    if align > 0x40000000u32 || n.to_u64() + align.to_u64() > MAX_REQUEST { return no_memory(mut c) }
+    if align > 0x40000000u32 || n.to_u64() + align.to_u64() > MAX_REQUEST || (c.limit != 0u64 && n.to_u64() > c.limit) { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size + align)
     if p == 0u32 {
@@ -230,6 +241,7 @@ priv const S_LISTED: u32 = 24u32
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 return p
             }
@@ -259,6 +271,7 @@ priv const S_LISTED: u32 = 24u32
     std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), 0u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), 0u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_KEY).to_u64(), slab_key(slab))
     std.bytes.store_u32_le_slice(mut m, list.to_u64(), slab)
     slab + SLAB_HEAD
 }
@@ -312,6 +325,17 @@ priv const S_LISTED: u32 = 24u32
 // The C functions
 // ---------------------------------------------------------------------------
 
+@cold @overflow(wrap) priv fn is_in_slab_freelist(m: [u8], slab: u32, target: u32) -> bool {
+    let cur = m.load_u32_le((slab + S_FREE).to_u64())
+    let steps = 0u32
+    while cur != 0u32 && steps < 4096u32 {
+        if cur == target { return true }
+        cur = m.load_u32_le(cur.to_u64())
+        steps = steps + 1u32
+    }
+    false
+}
+
 @inline @overflow(wrap)
 pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     if n > SMALL_MAX { return alloc_block(mut c, n) }
@@ -323,6 +347,7 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 return p
             }
@@ -338,31 +363,51 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let slab = 0u32
     let used = 0u32
     let slow = false
+    let bad = false
     {
         let m = c.all_mut()
         small = is_small_in(m, p)
         if small {
             slab = p & ~(SLAB - 1u32)
-            used = m.load_u32_le((slab + S_USED).to_u64()) - 1u32
-            std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
-            std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
-            std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
-            slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let cur_used = m.load_u32_le((slab + S_USED).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || (slot_sz > 16u32 && (p - start) % slot_sz != 0u32) {
+                bad = true
+            } else {
+                let key = m.load_u32_le((slab + S_KEY).to_u64())
+                if m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p) {
+                    bad = true
+                } else {
+                    used = cur_used - 1u32
+                    std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
+                    std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
+                    std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
+                    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
+                    slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+                }
+            }
         }
     }
+    if bad { c.fault = true; return }
     if !small { free_block(mut c, p); return }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
 @cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.fault = true; return }
     let tag = c.u32(p - 4u32)
     // Not something malloc gave, or freed before.
-    if (tag & 13u32) != 0u32 || tag < 16u32 || (p & 15u32) != 0u32 { c.fault = true; return }
-    release_block(mut c, p, tag & ~15u32, (tag & 2u32) != 0u32)
+    if (tag & 13u32) != 0u32 || tag < 16u32 { c.fault = true; return }
+    let sz = tag & ~15u32
+    if p.to_u64() + sz.to_u64() > c.brk || (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.fault = true; return }
+    release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
 @cold @overflow(wrap) priv fn calloc_slow(mut c: Cx, n: u64) -> u32 {
-    if n > MAX_REQUEST { return no_memory(mut c) }
+    if n > MAX_REQUEST || (c.limit != 0u64 && n > c.limit) { return no_memory(mut c) }
     let k = n.to_u32()
     let p = c.malloc(k)
     if p != 0u32 {
@@ -385,6 +430,7 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 if k == 0u32 { return p }
                 if k <= 128u32 { fill_in(mut m, p, 0u8, k); return p }
@@ -523,7 +569,7 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, sp: STACK_LO, fault: false,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32, fault: false,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
     }
 }

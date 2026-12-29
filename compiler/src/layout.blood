@@ -30,10 +30,11 @@ fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     o.push_str("$NOTICE\n/// Target C record sizes, alignments, member offsets, and enum values.\nnamespace c2gen.layout\n")
     let seen_records = Set.new<str>()
     let seen_consts = Set.new<str>()
+    let seen_enums = Set.new<u64>()
     for n in g.children(1u32) {
         let x = g.t.at(n)
         if is_system_decl(g, x) { continue }
-        if x.kind == .Enum { g.name_enum(n, mut o, mut seen_consts) }
+        if x.kind == .Enum { g.name_enum(n, mut o, mut seen_consts, mut seen_enums) }
         if x.kind == .Typedef {
             let name = g.t.text(x.name)
             let ty = g.y.typedefs.lookup(name) ?? T_BAD
@@ -68,6 +69,17 @@ fn G.name_record(mut g: G, name: str, ty: u32, mut o: std.bytes.Bytes, mut seen_
     g.name_members(name, ty, 0u32, mut o, mut seen_consts)
 }
 
+priv fn unique_const(base: str, mut seen_consts: Set<str>) -> str {
+    let cand = base.clone()
+    let idx: u32 = 2u32
+    while seen_consts.contains(cand) {
+        cand = "${base}_$idx"
+        idx += 1u32
+    }
+    seen_consts.insert(cand.clone())
+    cand
+}
+
 fn G.name_members(mut g: G, name: str, ty: u32, base: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>) {
     let r = g.y.at(ty).of.to_u64()
     g.y.lay_out(g.t, r.to_u32())
@@ -75,11 +87,16 @@ fn G.name_members(mut g: G, name: str, ty: u32, base: u32, mut o: std.bytes.Byte
     for m in members {
         let own = g.t.text(m.name)
         if own.is_empty() { if g.y.at(m.ty).shape == .Rec { g.name_members(name, m.ty, base + m.off, mut o, mut seen_consts) }; continue }
-        let full = safe("${name}_$own")
-        if seen_consts.contains(full) { continue }
-        seen_consts.insert(full.clone())
+        let full = unique_const(safe("${name}_$own"), mut seen_consts)
         let note = if m.is_bits { "bit ${m.bit}, ${m.width} wide, in ${g.kind_of_type(m.ty)}" } else { g.kind_of_type(m.ty) }
         o.push_str("/// $note\npub const $full: u32 = ${base + m.off}\n")
+        if m.is_bits {
+            let bit_name = unique_const("${full}_bit", mut seen_consts)
+            let width_name = unique_const("${full}_width", mut seen_consts)
+            let mask_name = unique_const("${full}_mask", mut seen_consts)
+            let mask: u64 = if m.width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << m.width) - 1u64 }
+            o.push_str("pub const $bit_name: u32 = ${m.bit}\npub const $width_name: u32 = ${m.width}\npub const $mask_name: u64 = ${mask}u64\n")
+        }
         // A nested anonymous record has no standalone name, so flatten its fields under the parent.
         if g.y.at(m.ty).shape == .Rec && g.y.recs[g.y.at(m.ty).of.to_u64()].name.is_empty() {
             g.name_members(full, m.ty, base + m.off, mut o, mut seen_consts)
@@ -102,18 +119,17 @@ fn G.kind_of_type(mut g: G, ty: u32) -> str {
     }
 }
 
-fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>) {
+fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>, mut seen_enums: Set<u64>) {
     let x = g.t.at(n)
     let tag = g.t.text(x.name)
     let first = true
     for k in g.children(n) {
         let c = g.t.at(k)
         if c.kind != .EnumConst { continue }
+        if !seen_enums.insert(c.id) { continue }
         let raw = g.t.text(c.name)
         if raw.starts_with("_") { continue }
-        let name = safe(raw)
-        if seen_consts.contains(name) { continue }
-        seen_consts.insert(name.clone())
+        let name = unique_const(safe(raw), mut seen_consts)
         if first {
             first = false
             o.push_str(if tag.is_empty() { "\n/// enum\n" } else { "\n/// enum $tag\n" })

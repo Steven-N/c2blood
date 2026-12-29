@@ -52,8 +52,11 @@ pub fn lua.mem.Cx.luaF_newLclosure(mut c: lua.mem.Cx, L: u32, nupvals: i32) -> u
     let c_: u32 = { (); o }
     c.set_u32(c_ + 12, 0)
     c.set_u8(c_ + 6, nupvals.to_u8())
-    while ({ let _1 = nupvals; nupvals -= 1; _1 } != 0) {
-        c.set_u32(c_ + nupvals.to_u32() * 4 + 16, 0)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ({ let _2 = nupvals; nupvals -= 1; _2 } != 0) {
+            lua.mem.m_set_u32(c_ + nupvals.to_u32() * 4 + 16, 0, mut _1, mut c.fault)
+        }
     }
     return c_
 }
@@ -80,14 +83,17 @@ pub fn lua.mem.Cx.luaF_initupvals(mut c: lua.mem.Cx, L: u32, cl: u32) needs { lu
 pub fn lua.mem.Cx.luaF_findupval(mut c: lua.mem.Cx, L: u32, level: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let pp: u32 = L + 28
     let p: u32 = 0
-    while ({ p = c.u32(pp); p } != 0 && { (); c.u32(p + 8) } >= level) {
-        // search for it
-        if ({ (); c.u32(p + 8) } == level) {
-            // corresponding upvalue?
-            return p
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ({ p = lua.mem.m_u32(pp, _1); p } != 0 && { (); lua.mem.m_u32(p + 8, _1) } >= level) {
+            // search for it
+            if ({ (); lua.mem.m_u32(p + 8, _1) } == level) {
+                // corresponding upvalue?
+                return p
+            }
+            // return it
+            pp = p + 16
         }
-        // return it
-        pp = p + 16
     }
     // not found: create a new upvalue after 'pp'
     return newupval(mut c, L, level, pp)?
@@ -102,12 +108,15 @@ pub fn lua.mem.Cx.luaF_newtbcupval(mut c: lua.mem.Cx, L: u32, level: u32) needs 
     // false doesn't need to be closed
     checkclosemth(mut c, L, level)?
     // value must have a close method
-    while ((level - c.u32(L + 32)).to_i32() / 16).to_u32() > 65535 {
-        c.set_u32(L + 32, c.u32(L + 32) + 1048560)
-        // create a dummy node at maximum delta
-        c.set_u16(c.u32(L + 32) + 10, 0)
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while ((level.to_i64() - lua.mem.m_u32(L + 32, _1).to_i64()) / 16i64).to_i32().to_u32() > 65535 {
+            lua.mem.m_set_u32(L + 32, lua.mem.m_u32(L + 32, _1) + 1048560, mut _1, mut c.fault)
+            // create a dummy node at maximum delta
+            lua.mem.m_set_u16(lua.mem.m_u32(L + 32, _1) + 10, 0, mut _1, mut c.fault)
+        }
     }
-    c.set_u16(level + 10, ((level - c.u32(L + 32)).to_i32() / 16).to_u16())
+    c.set_u16(level + 10, ((level.to_i64() - c.u32(L + 32).to_i64()) / 16i64).to_i32().to_u16())
     c.set_u32(L + 32, level)
 }
 
@@ -196,15 +205,19 @@ pub fn lua.mem.Cx.luaF_freeproto(mut c: lua.mem.Cx, L: u32, f: u32) needs { lua.
 pub fn lua.mem.Cx.luaF_getlocalname(mut c: lua.mem.Cx, f: u32, local_number: i32, pc: i32) -> u32 needs { lua.mem.World } {
     let local_number = local_number
     let i: i32 = 0
-    while i < c.i32(f + 32) && c.i32(c.u32(f + 72) + i.to_u32() * 12 + 4) <= pc {
-        if pc < c.i32(c.u32(f + 72) + i.to_u32() * 12 + 8) {
-            // is variable active?
-            local_number -= 1
-            if local_number == 0 {
-                return if c.i8(c.u32(c.u32(f + 72) + i.to_u32() * 12) + 7).to_i32() >= 0 { c.u32(c.u32(f + 72) + i.to_u32() * 12) + 16 } else { c.u32(c.u32(c.u32(f + 72) + i.to_u32() * 12) + 16) }
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        i = 0
+        while i < lua.mem.m_i32(f + 32, _1) && lua.mem.m_i32(lua.mem.m_u32(f + 72, _1) + i.to_u32() * 12 + 4, _1) <= pc {
+            if pc < lua.mem.m_i32(lua.mem.m_u32(f + 72, _1) + i.to_u32() * 12 + 8, _1) {
+                // is variable active?
+                local_number -= 1
+                if local_number == 0 {
+                    return if lua.mem.m_i8(lua.mem.m_u32(lua.mem.m_u32(f + 72, _1) + i.to_u32() * 12, _1) + 7, _1).to_i32() >= 0 { lua.mem.m_u32(lua.mem.m_u32(f + 72, _1) + i.to_u32() * 12, _1) + 16 } else { lua.mem.m_u32(lua.mem.m_u32(lua.mem.m_u32(f + 72, _1) + i.to_u32() * 12, _1) + 16, _1) }
+                }
             }
+            i += 1
         }
-        i += 1
     }
     return 0
 }
@@ -276,7 +289,7 @@ fn checkclosemth(mut c: lua.mem.Cx, L: u32, level: u32) needs { lua.mem.World } 
     let tm: u32 = c.luaT_gettmbyobj(L, level, 24)
     if (c.u8(tm + 8).to_i32() & 15) == 0 {
         // no metamethod?
-        let idx: i32 = (level - c.u32(c.u32(L + 16))).to_i32() / 16
+        let idx: i32 = ((level.to_i64() - c.u32(c.u32(L + 16)).to_i64()) / 16i64).to_i32()
         // variable index
         let vname: u32 = c.luaG_findlocal(L, c.u32(L + 16), idx, 0)
         if vname == 0 {
@@ -325,8 +338,11 @@ fn poptbclist(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } {
     let tbc: u32 = c.u32(L + 32)
     // first element cannot be dummy
     tbc -= c.u16(tbc + 10).to_i32().to_u32() * 16
-    while tbc > c.u32(L + 24) && c.u16(tbc + 10).to_i32() == 0 {
-        tbc -= 1048560
+    {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        while tbc > lua.mem.m_u32(L + 24, _1) && lua.mem.m_u16(tbc + 10, _1).to_i32() == 0 {
+            tbc -= 1048560
+        }
     }
     // remove dummy nodes
     c.set_u32(L + 32, tbc)

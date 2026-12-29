@@ -189,7 +189,7 @@ pub fn lua.mem.Cx.luaT_trybiniTM(mut c: lua.mem.Cx, L: u32, p1: u32, i2: i64, fl
     c.set_i64(io, i2)
     c.set_u8(io + 8, 3)
     c.luaT_trybinassocTM(L, p1, aux, flip, res, event)?
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Calls an order tag method.
@@ -230,13 +230,13 @@ pub fn lua.mem.Cx.luaT_callorderiTM(mut c: lua.mem.Cx, L: u32, p1: u32, v2: i32,
         p2 = aux
     }
     let _r: i32 = c.luaT_callorderTM(L, p1, p2, event)?
-    c.leave(fp)
+    c.sp = fp
     return _r
 }
 
 @overflow(wrap)
 pub fn lua.mem.Cx.luaT_adjustvarargs(mut c: lua.mem.Cx, L: u32, ci: u32, p: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let totalargs: i32 = (c.u32(L + 8) - c.u32(ci)).to_i32() / 16 - 1
+    let totalargs: i32 = ((c.u32(L + 8).to_i64() - c.u32(ci).to_i64()) / 16i64).to_i32() - 1
     let nfixparams: i32 = c.u8(p + 6).to_i32()
     let nextra: i32 = totalargs - nfixparams
     // number of extra arguments
@@ -269,7 +269,7 @@ pub fn lua.mem.Cx.luaT_getvararg(mut c: lua.mem.Cx, ci: u32, ra: u32, rc: u32) n
             let io2: u32 = slot
             c.copy_to(io1, io2, 8)
             c.set_u8(io1 + 8, c.u8(io2 + 8))
-            c.leave(fp)
+            c.sp = fp
             return
         }
     } else {
@@ -282,13 +282,13 @@ pub fn lua.mem.Cx.luaT_getvararg(mut c: lua.mem.Cx, ci: u32, ra: u32, rc: u32) n
                 let io: u32 = ra
                 c.set_i64(io, nextra.to_i64())
                 c.set_u8(io + 8, 3)
-                c.leave(fp)
+                c.sp = fp
                 return
             }
         }
     }
     c.set_u8(ra + 8, 0)
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// Get 'wanted' vararg arguments and put them in 'where'. 'vatab' is
@@ -306,7 +306,7 @@ pub fn lua.mem.Cx.luaT_getvarargs(mut c: lua.mem.Cx, L: u32, ci: u32, where: u32
     if wanted < 0 {
         touse = { wanted = nargs; wanted }
         // get all extra arguments available
-        if lua.mem.int((c.u32(L + 20) - c.u32(L + 8)).to_i32() / 16 <= nargs) != 0 {
+        if lua.mem.int(((c.u32(L + 20).to_i64() - c.u32(L + 8).to_i64()) / 16i64).to_i32() <= nargs) != 0 {
             let t__: i32 = (where - c.u32(L + 24)).to_i32()
             c.luaD_growstack(L, nargs, 1)?
             where = c.u32(L + 24) + t__.to_u32()
@@ -319,14 +319,17 @@ pub fn lua.mem.Cx.luaT_getvarargs(mut c: lua.mem.Cx, L: u32, ci: u32, where: u32
     }
     if h == 0 {
         // no vararg table?
-        i = 0
-        while i < touse {
-            // get vararg values from the stack
-            let io1: u32 = where + i.to_u32() * 16
-            let io2: u32 = c.u32(ci) - nargs.to_u32() * 16 + i.to_u32() * 16
-            c.copy_to(io1, io2, 8)
-            c.set_u8(io1 + 8, c.u8(io2 + 8))
-            i += 1
+        {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            i = 0
+            while i < touse {
+                // get vararg values from the stack
+                let io1: u32 = where + i.to_u32() * 16
+                let io2: u32 = lua.mem.m_u32(ci, _1) - nargs.to_u32() * 16 + i.to_u32() * 16
+                lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
+                lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
+                i += 1
+            }
         }
     } else {
         // get vararg values from vararg table
@@ -339,10 +342,13 @@ pub fn lua.mem.Cx.luaT_getvarargs(mut c: lua.mem.Cx, L: u32, ci: u32, where: u32
             i += 1
         }
     }
-    while i < wanted {
-        // complete required results with nil
-        c.set_u8(where + i.to_u32() * 16 + 8, 0)
-        i += 1
+    {
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        while i < wanted {
+            // complete required results with nil
+            lua.mem.m_set_u8(where + i.to_u32() * 16 + 8, 0, mut _2, mut c.fault)
+            i += 1
+        }
     }
 }
 
@@ -400,7 +406,7 @@ fn createvarargtab(mut c: lua.mem.Cx, L: u32, f: u32, n: i32) needs { lua.mem.Wo
     if c.i32(c.u32(L + 12) + 12) <= 0 {
         c.luaC_step(L)?
     }
-    c.leave(fp)
+    c.sp = fp
 }
 
 /// initial stack:  func arg1 ... argn extra1 ...
@@ -411,7 +417,7 @@ fn createvarargtab(mut c: lua.mem.Cx, L: u32, f: u32, n: i32) needs { lua.mem.Wo
 fn buildhiddenargs(mut c: lua.mem.Cx, L: u32, ci: u32, p: u32, totalargs: i32, nfixparams: i32, nextra: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let i: i32 = 0
     c.set_i32(ci + 24, nextra)
-    if lua.mem.int((c.u32(L + 20) - c.u32(L + 8)).to_i32() / 16 <= c.u8(p + 8).to_i32() + 1) != 0 {
+    if lua.mem.int(((c.u32(L + 20).to_i64() - c.u32(L + 8).to_i64()) / 16i64).to_i32() <= c.u8(p + 8).to_i32() + 1) != 0 {
         let _ = c.luaD_growstack(L, c.u8(p + 8).to_i32() + 1, 1)?
     }
     // copy function to the top of the stack, after extra arguments
@@ -420,14 +426,17 @@ fn buildhiddenargs(mut c: lua.mem.Cx, L: u32, ci: u32, p: u32, totalargs: i32, n
     c.copy_to(io1, io2, 8)
     c.set_u8(io1 + 8, c.u8(io2 + 8))
     // move fixed parameters to after the copied function
-    i = 1
-    while i <= nfixparams {
-        let io1_2: u32 = { let _2 = c.u32(L + 8); c.set_u32(L + 8, c.u32(L + 8) + 16); _2 }
-        let io2_2: u32 = c.u32(ci) + i.to_u32() * 16
-        c.copy_to(io1_2, io2_2, 8)
-        c.set_u8(io1_2 + 8, c.u8(io2_2 + 8))
-        c.set_u8(c.u32(ci) + i.to_u32() * 16 + 8, 0)
-        i += 1
+    {
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        i = 1
+        while i <= nfixparams {
+            let io1_2: u32 = { let _3 = lua.mem.m_u32(L + 8, _2); lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault); _3 }
+            let io2_2: u32 = lua.mem.m_u32(ci, _2) + i.to_u32() * 16
+            lua.mem.m_copy_to(io1_2, io2_2, 8, mut _2, mut c.fault)
+            lua.mem.m_set_u8(io1_2 + 8, lua.mem.m_u8(io2_2 + 8, _2), mut _2, mut c.fault)
+            lua.mem.m_set_u8(lua.mem.m_u32(ci, _2) + i.to_u32() * 16 + 8, 0, mut _2, mut c.fault)
+            i += 1
+        }
     }
     // erase original parameter (for GC)
     c.set_u32(ci, c.u32(ci) + (totalargs + 1).to_u32() * 16)
@@ -447,17 +456,17 @@ fn getnumargs(mut c: lua.mem.Cx, L: u32, ci: u32, h: u32) -> i32 needs { lua.mem
     if h == 0 {
         // no vararg table?
         let _r: i32 = c.i32(ci + 24)
-        c.leave(fp)
+        c.sp = fp
         return _r
     } else {
         if (c.luaH_getshortstr(h, c.luaS_new(L, S + 455)?, res).to_i32() != 3 || { (); c.i64(res) }.to_u64() > 1073741823) {
             c.luaG_runerror(L, S + 457, c.va(lua.mem.NO_ARGS)?)?  // "n", "vararg table has no proper 'n'"
         }
         let _r: i32 = { (); c.i64(res) }.to_i32()
-        c.leave(fp)
+        c.sp = fp
         return _r
     }
-    c.leave(fp)
+    c.sp = fp
     0
 }
 
