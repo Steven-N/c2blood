@@ -44,3 +44,21 @@ test "decoder failure closes only its own stream" {
     b.push(chunk[3..])?
     assert b.finish()?.view_of() == b"abcdefgh"
 }
+
+test "finish, abort and bad input release the guest reservation immediately" {
+    let writer = FrameEncoder.new()?
+    writer.push(b"xyz")?
+    let complete = writer.finish()?
+    assert writer.stream.vm.m.is_empty() && writer.stream.result.is_empty()
+    let reader = FrameDecoder.new(3)?
+    reader.push(complete)?
+    reader.close()
+    assert reader.stream.vm.m.is_empty() && reader.stream.result.is_empty()
+    assert (try reader.finish()) is .Err(.Closed)
+    let aborted = FrameEncoder.new()?
+    aborted.close()
+    assert aborted.stream.vm.m.is_empty() && aborted.stream.result.is_empty()
+    let broken = FrameDecoder.new(0)?
+    assert (try broken.push(complete)) is .Err(.TooLarge)
+    assert broken.stream.vm.m.is_empty() && broken.stream.result.is_empty()
+}

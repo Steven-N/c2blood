@@ -19,3 +19,20 @@ test "dimensions are checked before guest allocation, then recover" {
     let encoded = codec.encode(info, b"abc")?
     assert codec.decode(encoded)?.pixels.view_of() == b"abc"
 }
+
+test "maximum dimensions, excessive bounds and stable reuse" {
+    let c = Codec.new()
+    assert size(Info { width: 2048, height: 2048, channels: 4 })? == 16777216
+    assert (try c.decode(b"qoif\xff\xff\xff\xff\xff\xff\xff\xff\x04\x01xxxxxxxx")) is .Err(.TooLarge)
+    let meta = Info { width: 32, height: 16, channels: 4 }
+    let pixels = Vec.zeroed_u8(2048)
+    let high = 0u64
+    for i in 0u64..4096 {
+        pixels[i % 2048] = (i % 251).to_u8()
+        let blob = c.encode(meta, pixels)?
+        let image = c.decode(blob)?
+        assert image.info == meta && image.pixels.view_of() == pixels.view_of()
+        if i == 2500 { high = c.vm.brk }
+    }
+    assert c.vm.brk == high && !c.vm.fault && c.vm.sp == qoi.mem.STACK_LO
+}

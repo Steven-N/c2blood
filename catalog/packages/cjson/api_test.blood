@@ -35,3 +35,21 @@ test "partial tree cleanup and repeated failure recover without heap growth" {
     }
     assert brk == parser.vm.brk
 }
+
+test "printable bounds and cJSON nonfinite semantics" {
+    let parser = Parser.new()
+    assert parser.stringify(.Number(std.f64.INFINITY))? == "null"
+    assert parser.stringify(.Number(cjson.mem.NAN))? == "null"
+    assert parser.stringify(parser.parse("-1e309")?)? == "null"
+    let long = ""
+    for _ in 0..32769 { long.push("\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t") }
+    assert (try parser.stringify(.String(long.clone()))) is .Err(.TooLarge)
+    long.push(long.clone())
+    assert (try parser.parse(long)) is .Err(.TooLarge)
+    assert (try parser.stringify(.String(long))) is .Err(.TooLarge)
+    let items = Vec.new<Value>()
+    for _ in 0u32..MAX_NODES { items.push(.Null) }
+    assert (try parser.stringify(.Array(items))) is .Err(.TooLarge)
+    assert parser.stringify(parser.parse("2")?)? == "2"
+    assert !parser.vm.fault && parser.vm.sp == cjson.mem.STACK_LO
+}

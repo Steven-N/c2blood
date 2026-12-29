@@ -75,6 +75,9 @@ priv fn close_stream(mut s: Stream) {
         s.vm.free(s.control)
         s.control = 0
         s.vm.leave(lz4.mem.STACK_LO)
+        // A closed stream cannot be reused. Release the address reservation and buffered bytes now.
+        s.vm.m = []
+        s.result = []
     }
 }
 
@@ -160,17 +163,19 @@ pub fn FrameEncoder.finish(mut encoder: FrameEncoder) -> Vec<u8> fails { Error }
             lz4.mem.Thrown { .. } => { fail .Runtime }, _ => ?
         }
     }
+    let answer = std.mem.take(mut encoder.stream.result)
     encoder.close()
     if encoder.stream.vm.fault { fail .Runtime }
-    std.mem.take(mut encoder.stream.result)
+    answer
 }
 
 pub fn FrameDecoder.finish(mut decoder: FrameDecoder) -> Vec<u8> fails { Error } {
     if decoder.stream.handle == 0 { fail .Closed }
+    let answer = std.mem.take(mut decoder.stream.result)
     decoder.close()
     if decoder.stream.vm.fault { fail .Runtime }
     if !decoder.stream.done { fail .Truncated }
-    std.mem.take(mut decoder.stream.result)
+    answer
 }
 
 pub fn frame(data: [u8]) -> Vec<u8> fails { Error } {

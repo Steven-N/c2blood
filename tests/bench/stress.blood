@@ -1,0 +1,61 @@
+namespace stress
+
+// Keep three codecs and an allocator-heavy parser alive. Create and destroy
+// fresh Lua and frame states each cycle, checking recovery in every package.
+@overflow(wrap)
+fn callback(n: i64) -> i64 { n*3+7 }
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails {
+    lua.Error, cjson.Error, qoi.Error, lz4.Error, atlas.Error, std.sys.IoError
+} {
+    let bytes = std.sys.Stdio.read_all_bytes(4)?
+    if bytes.len() != 4 { return 1 }
+    let cycles = bytes.view_of().load_u32_le(0)
+    if cycles == 0 || cycles > 16384 { return 1 }
+    let parser = cjson.Parser.new()
+    let images = qoi.Codec.new()
+    let blocks = lz4.Codec.new()
+    let tiles = atlas.Packer.new()
+    let info = qoi.Info { width: 32, height: 16, channels: 4 }
+    let size = atlas.Size { width: 32, height: 16 }
+    let scene = "{\"name\":\"example\",\"positions\":[2,null,true,-42.25]}"
+    let pixels = Vec.zeroed_u8(2048)
+    let checks = 0u32
+
+    for i in 0u32..cycles {
+        if !((try parser.parse("{\"x\":[1,2],\"y\":[")) is .Err(.Invalid)) { return 2 }
+        let root = parser.parse(scene)?
+        if parser.stringify(root)? != scene { return 3 }
+        let s = lua.State.with_callback(callback)?
+        if !((try s.eval("local t={}; t.t=t; error('retry')")) is .Err(.Script("retry"))) { return 4 }
+        if !(s.start("local t={1,2,3}; return host(yield(t[2]))")? is .Yielded(.Integer(2))) { return 5 }
+        let _ = s.collect()?
+        let .Done(.Integer(output)) = s.resume(i.to_i64())? else { return 6 }
+        if output != i.to_i64()*3+7 || s.callback_count() != 1 { return 7 }
+        s.close()?
+        if !((try s.eval("return 0")) is .Err(.Closed)) { return 8 }
+
+        pixels[(i % 2048).to_u64()] = (i % 251).to_u8()
+        if !((try images.decode(b"qoif")) is .Err(.InvalidImage)) { return 9 }
+        let encoded = images.encode(info, pixels)?
+        if !((try blocks.decompress(b"\xff", encoded.len())) is .Err(.InvalidBlock)) { return 10 }
+        let raw = blocks.compress(encoded)?
+        let back = blocks.decompress(raw, encoded.len())?
+        if back.view_of() != encoded.view_of() { return 11 }
+        let frame = lz4.frame(back)?
+        if !((try lz4.unframe(frame[..frame.len()-1], back.len())) is .Err(.Truncated)) { return 12 }
+        let restored = lz4.unframe(frame, back.len())?
+        let image = images.decode(restored)?
+        if image.info != info || image.pixels.view_of() != pixels.view_of() { return 13 }
+
+        let empty = atlas.Size { width: 0, height: 1 }
+        if !((try tiles.pack(empty, [size], .BestFit)) is .Err(.InvalidTarget)) { return 14 }
+        let layout = tiles.pack(size, [size, size], .BottomLeft)?
+        if layout.complete || layout.positions.len() != 2 ||
+            !(layout.positions[0] is .Some(atlas.Point { x: 0, y: 0 })) ||
+            !(layout.positions[1] is .None) { return 15 }
+        checks += 1
+    }
+    std.sys.Stdio.write_out("$checks\n")?
+    0
+}

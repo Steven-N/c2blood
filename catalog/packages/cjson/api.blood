@@ -14,6 +14,7 @@ pub enum Value {
 pub enum Error { Invalid, TooLarge, NoMemory, Runtime }
 
 pub struct Parser { priv vm: cjson.mem.Cx }
+/// Input document, aggregate string data, and serialized output are individually bounded.
 pub const MAX_BYTES: u64 = 1048576
 pub const MAX_NODES: u32 = 65536
 pub const MAX_DEPTH: u32 = 64
@@ -168,7 +169,12 @@ priv fn write_node(mut c: cjson.mem.Cx, v: Value, mut budget: Budget, depth: u32
     let p = match v {
         .Null => c.cJSON_CreateNull()?
         .Bool(b) => c.cJSON_CreateBool(if b { 1 } else { 0 })?
-        .Number(n) => c.cJSON_CreateNumber(n)?
+        .Number(n) => {
+            // The upstream printer maps non-finite numbers to null. Avoid the
+            // out-of-range NaN-to-int conversion in its node constructor.
+            if std.f64.is_finite(n) { c.cJSON_CreateNumber(n)? }
+            else { c.cJSON_CreateNull()? }
+        }
         .String(s) => {
             let value = checked_text(mut c, s, mut budget)?
             defer c.free(value)
@@ -210,5 +216,6 @@ priv fn serialize(mut c: cjson.mem.Cx, v: Value) -> str
     if out == 0 { fail .NoMemory }
     defer c.free(out)
     if c.fault { fail .Runtime }
+    if c.strlen(out).to_u64() > MAX_BYTES { fail .TooLarge }
     copy_text(mut c, out)?
 }

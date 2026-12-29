@@ -60,7 +60,7 @@ def corpus(count):
             return [tree(depth - 1) for _ in range(rng.randrange(7))]
         return {word(): tree(depth - 1) for _ in range(rng.randrange(6))}
     fixed = [b'null', b' true \n', b'-0', b'0.001', b'1.2e-5', b'1.2345678901234567',
-             b'9007199254740993', b'1.7976931348623157e308', b'5e-324', b'1e-500',
+             b'9007199254740993', b'1.7976931348623157e308', b'5e-324', b'1e-500', b'1e309', b'-1e309',
              b'\xef\xbb\xbf[true]', b'{"a":1,"a":2,"A":3}', b'"\\ud83c\\udf0d"',
              b'"\\\\u0000"', b'[' * 64 + b'0' + b']' * 64, b'{"":[[],{},{}]}']
     invalid = [b'', b' ', b'[0,]', b'{"a":null', b'[] false', b'"\\uD800"', b'"\\uDC00"',

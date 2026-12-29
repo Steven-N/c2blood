@@ -25,3 +25,19 @@ test "owned data and reuse after failures" {
     assert first.view_of() == input
     assert c.vm.sp == lz4.mem.STACK_LO && !c.vm.fault
 }
+
+test "variable lengths and failures stabilize the guest heap" {
+    let codec = Codec.new()
+    let bytes = Vec.zeroed_u8(65537)
+    let high = 0u64
+    for i in 0u64..256 {
+        let n = if i % 2 == 0 { 65537u64 } else { 63u64 }
+        let plain = bytes[..n]
+        let block = codec.compress(plain)?
+        assert (try codec.decompress(block, n-1)) is .Err(.InvalidBlock)
+        assert codec.decompress(block, n)?.view_of() == plain
+        if i == 31 { high = codec.vm.brk }
+    }
+    assert high == codec.vm.brk && !codec.vm.fault
+    assert (try codec.decompress_bounded(b"\x00", 0xffffffffffffffff)) is .Err(.TooLarge)
+}
