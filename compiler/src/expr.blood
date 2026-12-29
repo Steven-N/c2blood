@@ -138,13 +138,10 @@ pub fn G.place(mut g: G, n: u32) -> Place {
     match x.kind {
         .Paren | .Const | .Generic => g.place(g.chosen(n))
         .Ref => {
-            if g.locals.contains(x.to) {
-                let l = g.locals.get_view(x.to)
-                if l is .Some(v) {
-                    if g.words.contains(x.to) { return .Word { name: v.name.clone(), off: 0, ty: v.ty } }
-                    if v.mem { return .Mem { base: v.name.clone(), rank: 0u8, off: 0u32, ty: v.ty } }
-                    return .Var { name: v.name.clone(), ty: v.ty }
-                }
+            if g.locals.get_view(x.to) is .Some(v) {
+                if g.words.contains(x.to) { return .Word { name: v.name.clone(), off: 0, ty: v.ty } }
+                if v.mem { return .Mem { base: v.name.clone(), rank: 0u8, off: 0u32, ty: v.ty } }
+                return .Var { name: v.name.clone(), ty: v.ty }
             }
             let ty = g.type_of(n)
             if x.to_kind == .Function { return g.function_place(g.t.text(x.name), ty) }
@@ -193,7 +190,7 @@ pub fn G.place(mut g: G, n: u32) -> Place {
         .Compound2 => {
             let ty = g.type_of(n)
             let at = g.temp_mem(ty)
-            let fill = g.init_text(at.clone(), 0u32, ty, x.child)
+            let fill = g.init_text(at, 0u32, ty, x.child)
             .Mem { base: "{ $fill; $at }", rank: 0u8, off: 0u32, ty }
         }
         .Implicit | .Cast => {
@@ -554,7 +551,7 @@ pub fn G.offset_of(mut g: G, n: u32) -> i64 {
     let off: u32 = 0u32
     let word = ""
     for ch in std.bytes.of_str(rest) {
-        if is_word(ch) { word.push_byte(ch); continue }
+        if ch < 128u8 && is_word(ch) { word.push_byte(ch); continue }
         if !word.is_empty() {
             let q = g.y.at(ty)
             let found = false
@@ -731,11 +728,11 @@ fn G.math(mut g: G, op: str, a: E, b: E, ty: u32) -> E {
         }
     }
     let rank: u8 = match op { "*" | "/" | "%" => 2u8, "+" | "-" => 3u8, "<<" | ">>" => 4u8, "&" => 5u8, "^" => 6u8, _ => 7u8 }
-    let b = if op == "<<" || op == ">>" { g.convert(b, ty) } else if b.lit || a.lit || g.y.blood(a.ty) == g.y.blood(b.ty) { E { s: b.s.clone(), rank: b.rank, lit: b.lit, ty: b.ty, cv: b.cv } } else { g.convert(b, ty) }
-    let left = if a.lit { if b.lit || op == "<<" || op == ">>" { a.typed(g.y) } else { a.s.clone() } } else if a.rank == rank && op != "%" && op != "/" { a.s.clone() } else if rank >= 4u8 { a.within(1u8) } else { a.within(rank) }
-    let right = if rank >= 4u8 { b.within(1u8) } else { b.within(rank - 1u8) }
+    let rhs = if op == "<<" || op == ">>" { g.convert(b, ty) } else if b.lit || a.lit || g.y.blood(a.ty) == g.y.blood(b.ty) { E { s: b.s.clone(), rank: b.rank, lit: b.lit, ty: b.ty, cv: b.cv } } else { g.convert(b, ty) }
+    let left = if a.lit { if rhs.lit || op == "<<" || op == ">>" { a.typed(g.y) } else { a.s.clone() } } else if a.rank == rank && op != "%" && op != "/" { a.s.clone() } else if rank >= 4u8 { a.within(1u8) } else { a.within(rank) }
+    let right = if rank >= 4u8 { rhs.within(1u8) } else { rhs.within(rank - 1u8) }
     if a.lit && a.rank > 0u8 { left = "($left)" }
-    if b.lit && b.rank > 0u8 { right = "($right)" }
+    if rhs.lit && rhs.rank > 0u8 { right = "($right)" }
     ranked("$left $op $right", rank, ty)
 }
 
@@ -1338,8 +1335,8 @@ priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Optio
         "__builtin_bswap16" => { let a = g.arg(args[0]); return .Some(atom("rt.swap16($a)", ty)) }
         "__builtin_bswap32" => { let a = g.arg(args[0]); return .Some(atom("rt.swap32($a)", ty)) }
         "__builtin_bswap64" => { let a = g.arg(args[0]); return .Some(atom("rt.swap64($a)", ty)) }
-        "__builtin_rotateleft32" => { let a = g.arg(args[0]); let n = g.arg(args[1]); return .Some(atom("rt.rotate32($a, $n)", ty)) }
-        "__builtin_rotateleft64" => { let a = g.arg(args[0]); let n = g.value(args[1]); let n = g.convert(n, T_U32); return .Some(atom("rt.rotate64($a, ${n.s})", ty)) }
+        "__builtin_rotateleft32" => { let a = g.arg(args[0]); let rot = g.arg(args[1]); return .Some(atom("rt.rotate32($a, $rot)", ty)) }
+        "__builtin_rotateleft64" => { let a = g.arg(args[0]); let rot_e = g.value(args[1]); let rot = g.convert(rot_e, T_U32); return .Some(atom("rt.rotate64($a, ${rot.s})", ty)) }
         "__builtin_isnan" => { let a = g.real(args[0]).s; return .Some(atom("rt.int(rt.is_nan($a))", ty)) }
         "__builtin_isinf" | "__builtin_isinf_sign" => { let a = g.real(args[0]).s; return .Some(atom("rt.inf_sign($a)", ty)) }
         "__builtin_isfinite" => { let a = g.real(args[0]).s; return .Some(atom("rt.int(rt.is_finite($a))", ty)) }
