@@ -2,17 +2,20 @@
 from pathlib import Path
 import shutil
 import tempfile
-from common import BUILD, PACKAGES, ROOT, Problem, hashes, run, save_json
+from common import BUILD, PACKAGES, ROOT, Problem, checked, hashes, run
 from inputs import Recipe, require
-from build import Builder, output_for, fingerprint
+from build import Builder, output_for, fingerprint, reject_links
 
 
 def consumer(example, packages):
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="offline workspace ") as path:
         workspace = Path(path)
         shutil.copyfile(ROOT / "catalog/workspace.blood", workspace / "workspace.blood")
-        shutil.copytree(ROOT / "catalog/examples" / example, workspace / "examples" / example)
+        sample = checked(ROOT, "catalog/examples/" + example)
+        reject_links(sample)
+        shutil.copytree(sample, workspace / "examples" / example)
         for name, src in packages.items():
+            reject_links(src)
             shutil.copytree(src, workspace / "packages" / name)
         inputs = hashes(workspace)
         for relative in inputs:

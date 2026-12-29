@@ -1,26 +1,112 @@
 # Adding a library
 
-1. Choose a lowercase recipe key. Copy `recipes/answer` to `recipes/myport` and replace the sample files in its `src` with reviewed sources. Set the package and namespace to `myport`. List files, translation units and expected C definitions explicitly. Use one translation unit per independently compiled C file. For a single-header implementation, see the [QOI recipe](../recipes/qoi/recipe.json).
-2. For an upstream archive, add its HTTPS URL, top directory, verification note and SHA-256 to `sources.lock.json`. Set `source` in the recipe to the lock key. Use `./c2blood fetch myport` once. Include the upstream notices in both `files` and `notices`. Review each update before changing the pin. Never edit the staged archive.
-3. Run `./c2blood analyze myport` and then `./c2blood build myport`. Address unresolved dependencies by selecting additional translation units, switching off unwanted features with upstream configuration, or implementing a tested portable runtime operation.
-4. Read the emitted method signatures in `catalog/packages/myport/generated/code_unit_*.blood`. Write your API in the parent package beside package.blood. Open the namespace you selected. `machine()` constructs a fresh context using embedded data. When there are C constructors it also runs them and can fail with `myport.mem.Thrown`. Call methods inside `provide { myport.code.call.All }`. Bound counts before converting them, use `defer` for every acquired guest resource, translate runtime failures into a public error, and return owned copies. See [blocks.blood](../catalog/packages/lz4/blocks.blood).
-5. Add sibling Blood tests. Compare an independently compiled pristine native reference and run a consumer outside your development package. Run `./c2blood build myport`, `./c2blood test myport` and `./c2blood verify myport`. Native tests for a new package must be supplied by the porter. Keep test-only C out of the package.
+Work from an unpacked c2blood source release. The examples below run from its root. The project-local CLI sets up the compiler environment and keeps caches and build products in `.local/`. Use reviewed sources. Clang, the translated code and native test libraries all process your inputs with your privileges.
 
-## Recipe fields
+## Learn the complete loop with one small recipe
 
-All paths are relative to the staged input root unless indicated. Absolute paths, traversal, symlinks, arbitrary compiler switches and unknown fields are rejected.
+~~~sh
+./c2blood analyze answer
+./c2blood build answer
+./c2blood test answer
+./c2blood verify answer
+~~~
+
+[answer.c](../recipes/answer/src/answer.c) defines an initialized array and a function. The [recipe](../recipes/answer/recipe.json) has no archive, so the paths are relative to its own src directory.
+
+~~~json
+{
+  "package": "answer",
+  "namespace": "answer",
+  "files": ["answer.c"],
+  "units": [{"path": "answer.c"}],
+  "exports": ["answer"],
+  "runtime": ["core"]
+}
+~~~
+
+The [handwritten package file](../catalog/packages/answer/api.blood) supplies the public function and its test. A first build creates package.blood and a generated subdirectory. Subsequent builds check a fresh candidate and replace only generated. The following is the complete wrapper.
+
+~~~blood
+namespace answer
+
+pub fn calculate(x: i32) -> i32 {
+    provide { answer.code.call.All } {
+        let vm = machine()
+        vm.answer(x)
+    }
+}
+
+test "reads initialized static values" {
+    assert calculate(2) == 42
+}
+~~~
+
+## Port a new upstream
+
+1. Choose a new lowercase key, for example myport. Create recipes/myport/recipe.json. Use the same package and namespace for the first attempt. List the C files and headers needed together. Put one entry in units for each compiled source. List required C definitions in exports. Use defines for upstream feature selection. A single-header library can be its own translation unit with an implementation macro, as in the [QOI recipe](../recipes/qoi/recipe.json).
+2. For a tar.gz distribution add an entry to [sources.lock.json](../sources.lock.json) with an immutable key, HTTPS url, top-level directory root, lowercase sha256 and a verification note. Check the digest against the publisher where possible. Record a locally observed pin as such. Add the key in the recipe's source field, and include copyright and license texts in both files and notices. Stage once with the fetch command below. An already staged archive in .local/inputs/KEY.tar.gz is rehashed. For small reviewed local sources, omit source and supply files in recipes/myport/src.
+3. Run the initial commands. The analysis uses the full translator and linker without installing output. Build reports the static image and complete generated tree digests. Generated files live at catalog/packages/myport/generated. Inspect code_unit_*.blood for the actual signatures. Keep every handwritten file at package level, outside generated.
+
+~~~sh
+./c2blood fetch myport
+./c2blood analyze myport
+./c2blood build myport
+~~~
+
+4. Add catalog/packages/myport/api.blood using your namespace. For stateful work put the context in a private field of type myport.mem.Cx. Construct it with machine(). If there are C constructors, handle myport.mem.Thrown on initialization too. Wrap calls with the generated layer as above. A method with a fails clause needs a question mark and a catch or a matching fails declaration. Convert guest exceptions to your own error type.
+5. Pointers and size_t are u32. Check sizes before converting, bound both input and output and check each allocation. Copy input with vm.m.copy_from_slice(p.to_u64(), bytes, 0, bytes.len()). For C strings explicitly append a zero and define a policy for embedded zeroes. Use vm.u32(p), vm.set_u32(p, value), vm.i32(p) and corresponding widths for little-endian fields. Verify a returned range against vm.brk and check vm.fault. Return an owned slice copy using .to_vec() or decode with std.text.from_utf8_slice. Save vm.sp and defer vm.leave(sp) for exceptional exits. Pair each vm.malloc with defer vm.free(p). Follow upstream ownership rules for returned pointers. The [block wrapper](../catalog/packages/lz4/blocks.blood) and [tree parser](../catalog/packages/cjson/api.blood) show the patterns.
+6. Place Blood tests beside the wrapper. Include invalid input, recovery and resource reuse. Add a trusted native test module as described below. Build again to check wrapper compatibility, run both corpus sizes and verify deterministic generation. A named extra output stays in .local/exports/trial. Use a fresh name when changing the wrapper.
+
+~~~sh
+./c2blood build myport
+./c2blood test myport
+./c2blood test --full myport
+./c2blood verify myport
+./c2blood build --out trial myport
+~~~
+
+7. For a consumer, create catalog/examples/mydemo/package.blood and main.blood. The workspace includes packages/* and examples/*. The entry should exercise the public API and fail with a nonzero exit status on a wrong result. See the [block example](../catalog/examples/blocks/main.blood). The isolated check copies only the example and listed packages, checks dependencies and links, runs Blood tests and executes the result.
+
+~~~blood
+Package {
+    name: "mydemo"
+    entry: "mydemo.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "myport", source: .Path { path: "../../packages/myport" }, caps: [] }]
+}
+~~~
+
+~~~sh
+./c2blood consumer mydemo myport
+~~~
+
+## Native comparison extension
+
+Only project-owned test code belongs in tools/check_myport.py. The test command loads its suite function when present. It reports "oracle" as "not configured" when no such file exists. Keep this separate from build and from the package you distribute.
+
+- Define a function with signature suite(src, package, full). Return a nonempty dictionary of metrics. The src argument is a fresh staging of the original files before any patches, support or extra files. The package argument identifies the exact Blood package under test, including an alternate release. full is a boolean. Use fixed seeds, count rejections separately, and raise on the first unexplained disagreement.
+- Import native, signature, Driver and compare from harness. native("myport", [src / "unit.c"], ["-DMY_OPTION=1"]) returns a ctypes library built at -O3. Declare the exact ctypes result and argument types via signature(lib, "function", restype, *argtypes). Free upstream allocations. For callbacks or macro-only entry points, supply reviewed test-only C glue explicitly. Never silently edit the oracle.
+- Put the test driver in tests/harness/myport.blood in namespace verify. Define struct State, fn State.new() returning Option<State>, and fn State.invoke(mut s: State, op: u32, arg: u32, data: [u8]) returning Option<Vec<u8>> with an explicit fails clause for unexpected failures. Use .None for a defined rejection. Send lists of (op, arg, bytes) to Driver("myport", package). It builds the Blood-only probe and returns a list of bytes or None. Each batch gets one process and one reusable State. Limit batches to 64 MiB including 12 bytes of framing per request. The runner enforces a 45-second timeout per batch.
+- Call compare("myport", seed, input_bytes, expected, actual) for each case. Failures are saved to .local/build/failures. See the [QOI oracle](../tools/check_qoi.py) and [Blood driver](../tests/harness/qoi.blood). Adding a catalog entry to the aggregate suite is a separate change to ci.
+
+## Manifest reference
+
+Paths are relative to the staged source root unless indicated. Absolute paths, traversal, symlinks, arbitrary compiler switches and unknown fields are rejected.
 
 | Field | Meaning |
 | --- | --- |
-| package, namespace | Independent package name and Blood prefix. Use lowercase identifiers. Namespace defaults to the package name. |
-| source | Optional lock key. Omit for local files under the recipe's src directory. |
-| files | Nonempty list of staged paths or glob patterns. Only regular files are copied. |
-| units | Objects with `path` and optional `name` (defaults to file stem), `flags`, `includes`, `defines`, `isolate`. The last prefixes the definitions of a standalone program for multi-test builds. |
-| defines, includes, flags | Object of literal macro values and two lists. Common options precede per-unit options. The allowlist in tools/inputs.py includes C99, C11, C17, GNU variants, wrapv and selected warnings. |
-| exports | Required C definitions checked at link time. All externally defined functions are translated, plus reachable static ones. This field asserts the expected API and does not prune code. |
-| runtime | Include `core`. Add `text` for number, string and printf formatting, `sort` for qsort, `control` for structured longjmp, or `capture` with text for test-only in-memory output. |
+| package, namespace | Package name and Blood prefix. Use lowercase identifiers. Namespace defaults to the package name. |
+| source | Optional archive lock key. Omit for local src files. |
+| files | Nonempty list of relative paths or glob patterns. Each must match. Only regular files are copied. |
+| units | Objects with path and optional name (defaults to file stem), flags, includes, defines and isolate. The latter prefixes the definitions of a standalone test program. Use a unique name for each unit. |
+| defines, includes, flags | Macro object, list of include directories and list of flags. Common options precede unit options. Supported flags include C99, C11, C17, GNU variants, -fwrapv, -fno-strict-aliasing, -fno-math-errno and selected warnings listed in [inputs.py](../tools/inputs.py). |
+| exports | Nonempty list of C definitions required at link time. This field asserts the expected API. External definitions and reachable static functions are translated. |
+| runtime | Always include core. Add text for string and numeric conversions, C locale and printf formatting, scan for sscanf with text, math for the implemented math subset, sort for qsort, control for structured longjmp and assertions, or capture with text for test-only in-memory output. |
 | notices | Paths to upstream license and notice texts copied into the package. |
-| extra, support | Extra source inputs from the recipe's src directory, or portable Blood runtime files relative to the recipe. Both are translation-only. |
-| patches | Recipe-relative JSON files. Each is an ordered list of objects with `file`, `before`, `after` and `reason`. Exact byte matches must occur once. Patches touch only scratch copies. |
+| extra | Extra source files from the recipe's src directory, only on the translation side. |
+| support | Portable Blood runtime files relative to the recipe. Use namespace rt. A host.blood file may provide per-context Host state and its pure Host.new() constructor. See [Lua's callback](../recipes/lua/host.blood). |
+| patches | Recipe-relative JSON files. Each is an ordered list of objects with file, before, after and reason. Exact byte matches must occur once. Only scratch copies change. |
 
-A second `build --out trial myport` installs into `.local/exports/trial`. Generated files have an ownership ledger and hashes. Move any handwritten changes to sibling files before rebuilding. Never edit the generated directory or copy a cache into source control.
+## Update a pin
+
+Keep the old lock entry and add the new one. Stage via ./c2blood fetch myport --source NEWKEY and use ./c2blood update myport NEWKEY. This creates a separate trial and runs the existing tests with the same wrappers. Inspect the new sources and notices, then change source in recipe.json and repeat build, test and verify to adopt it. A change in a patch's context requires review. Existing generated folders have an ownership ledger and hashes. Preserve handwritten files outside that folder.

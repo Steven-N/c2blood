@@ -101,3 +101,7 @@ def check(src, count=80, package=None):
         compare("cjson", f"{SEED}-{i}", line, expected, reply)
     return dict(seed=SEED, valid=count, invalid=count, mismatches=0,
                 comparison="ordered tree, keys, binary64 bits, compact UTF-8")
+
+
+def suite(src, package, full):
+    return dict(trees=check(src, 2500 if full else 80, package))

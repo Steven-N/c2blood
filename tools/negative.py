@@ -60,6 +60,11 @@ def check():
             require(hashes(pkg) == good, f"{name}: damaged previous package")
             passes.append(name)
 
+        unrelated = pkg / "generated/unrelated"
+        unrelated.mkdir()
+        bad("empty-unowned-directory", "unrelated directory")
+        require(unrelated.is_dir(), "lost empty directory")
+        unrelated.rmdir()
         for name, invalid, diagnostic in CASES:
             source.write_text(invalid)
             bad(name, diagnostic)

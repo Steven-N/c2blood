@@ -5,7 +5,7 @@ import struct
 import tarfile
 from common import ROOT, Problem
 from harness import Driver, compare, native, signature
-from inputs import Recipe
+from inputs import Recipe, Source
 
 SEED = 0x51A55
 TEST_PIN = "lua-5.5.1-tests"
@@ -26,7 +26,7 @@ UPSTREAM = {
 
 
 def upstream():
-    tests = Recipe("lua", TEST_PIN)
+    tests = Source(TEST_PIN)
     tests.verify()
     with tarfile.open(tests.archive, "r:gz") as archive:
         for name, sections in UPSTREAM.items():
@@ -168,3 +168,7 @@ def check(src, count=96, package=None):
     return dict(seed=SEED, generated_valid=count-invalid, errors=invalid, coroutines=threads,
                 upstream=cases, records=len(records), mismatches=0,
                 comparison="result tag, integer or double bits, strings and error text")
+
+
+def suite(src, package, full):
+    return dict(scripts=check(src, 2560 if full else 96, package))

@@ -79,7 +79,47 @@ def options(group):
     return flags + inc + values
 
 
-class Recipe:
+class Source:
+    """A locked tar archive. Fetch and verification are independent of compilation."""
+    def __init__(self, source):
+        self.source = source
+        self.lock = None
+        if self.source:
+            ident(self.source, SOURCE)
+            self.lock = obj(LOCK).get(self.source)
+            require(self.lock, f"unknown source pin {self.source}")
+            fields(self.lock, "url root sha256 verification", self.source)
+            ident(self.lock["root"], SOURCE)
+            require(isinstance(self.lock.get("verification"), str) and self.lock["verification"],
+                    f"missing verification note for {self.source}")
+            require(re.fullmatch("[a-f0-9]{64}", self.lock["sha256"]), "invalid SHA-256")
+            parsed = urlsplit(self.lock["url"])
+            require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
+                    and parsed.password is None, "require HTTPS URL without credentials")
+            self.archive = checked(INPUTS, self.source + ".tar.gz")
+
+    def verify(self):
+        if not self.lock:
+            return
+        require(self.archive.is_file(), f"input missing: {self.archive.name}. Run ./c2blood fetch --all")
+        require(sha(self.archive) == self.lock["sha256"], f"SHA-256 mismatch for {self.archive.name}")
+
+    def fetch(self):
+        if not self.lock:
+            return
+        if not self.archive.exists():
+            with tempfile.TemporaryDirectory(dir=INPUTS) as tmp:
+                part = Path(tmp) / "archive"
+                run(["curl", "--disable", "--fail", "--silent", "--show-error",
+                     "--location", "--proto", "=https", "--proto-redir", "=https",
+                     "--retry", "2", "--max-time", "90", "--max-filesize", "67108864",
+                     "-o", part, self.lock["url"]], timeout=300)
+                require(sha(part) == self.lock["sha256"], f"SHA-256 mismatch for {self.source}")
+                os.replace(part, self.archive)
+        self.verify()
+
+
+class Recipe(Source):
     def __init__(self, key, source=None):
         self.path = checked(ROOT / "recipes", ident(key, NAME))
         self.file = checked(self.path, "recipe.json")
@@ -89,16 +129,7 @@ class Recipe:
                "patches notices extra support", key)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
-        self.source = source or m.get("source")
-        self.lock = None
-        if self.source:
-            ident(self.source, SOURCE)
-            self.lock = obj(LOCK).get(self.source)
-            require(self.lock, f"unknown source pin {self.source}")
-            ident(self.lock["root"], SOURCE)
-            require(re.fullmatch("[a-f0-9]{64}", self.lock["sha256"]), "invalid SHA-256")
-            require(urlsplit(self.lock["url"]).scheme == "https", "require HTTPS URL")
-            self.archive = checked(INPUTS, self.source + ".tar.gz")
+        super().__init__(source or m.get("source"))
         for file in array(m, "files", True):
             relative(file, glob=True)
         for k in ("notices", "extra", "support", "patches"):
@@ -121,26 +152,6 @@ class Recipe:
         require("core" in self.modules, "runtime must include core")
         for module in self.modules:
             require(isinstance(module, str) and module in MODULES, f"unknown runtime {module!r}")
-
-    def verify(self):
-        if not self.lock:
-            return
-        require(self.archive.is_file(), f"input missing: {self.archive.name}. Run ./c2blood fetch {self.path.name}")
-        require(sha(self.archive) == self.lock["sha256"], f"SHA-256 mismatch for {self.archive.name}")
-
-    def fetch(self):
-        if not self.lock:
-            return
-        if not self.archive.exists():
-            with tempfile.TemporaryDirectory(dir=INPUTS) as tmp:
-                part = Path(tmp) / "archive"
-                run(["curl", "--disable", "--fail", "--silent", "--show-error",
-                     "--location", "--proto", "=https", "--proto-redir", "=https",
-                     "--retry", "2", "--max-time", "90", "--max-filesize", "67108864",
-                     "-o", part, self.lock["url"]], timeout=300)
-                require(sha(part) == self.lock["sha256"], f"SHA-256 mismatch for {self.source}")
-                os.replace(part, self.archive)
-        self.verify()
 
     def stage(self, dest, *, translated):
         """Copy a closed set of regular files. An oracle never sees patches or overlays."""

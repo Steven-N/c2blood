@@ -1,11 +1,9 @@
+"""Only reviewed, project-owned Python modules can implement a native comparison."""
+import runpy
 import tempfile
 from pathlib import Path
-from common import BUILD, PACKAGES, run
-from check_cjson import check as trees
-from check_lua import check as scripts
-from check_frames import check as frames
-from check_qoi import check as images
-from check_lz4 import check as blocks
+from common import BUILD, PACKAGES, ROOT, checked, run
+from inputs import require
 
 
 def check(recipe, package=None, full=False):
@@ -13,15 +11,15 @@ def check(recipe, package=None, full=False):
     run(["blood", "check"], cwd=package)
     tests = run(["blood", "test", "."], cwd=package, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
     result = dict(package=recipe.package, blood_tests=tests)
+    script = checked(ROOT, "tools/check_" + recipe.package + ".py")
+    if not script.exists():
+        return dict(result, oracle="not configured")
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         src = recipe.stage(Path(tmp) / "reference", translated=False)
-        if recipe.package == "lz4":
-            result["blocks"] = blocks(src, 2400 if full else 128, package)
-            result["frames"] = frames(src, 512 if full else 120, package)
-        if recipe.package == "lua":
-            result["scripts"] = scripts(src, 2560 if full else 96, package)
-        if recipe.package == "cjson":
-            result["trees"] = trees(src, 2500 if full else 80, package)
-        if recipe.package == "qoi":
-            result["images"] = images(src, 2200 if full else 64, package)
+        suite = runpy.run_path(str(script)).get("suite")
+        require(callable(suite), f"{script.name} must define suite(src, package, full)")
+        fields = suite(src, package, full)
+        require(isinstance(fields, dict) and fields and not result.keys() & fields.keys(),
+                f"{script.name} must return a nonempty dict of test results")
+        result.update(fields)
     return result

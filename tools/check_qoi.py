@@ -100,3 +100,7 @@ def check(src, count=64, package=None):
     return dict(seed=SEED, valid=count, malformed_rejected=rejected,
                 truncated_accepted=accepted, same_encoding=identical,
                 decode_checks=count*4, mismatches=0)
+
+
+def suite(src, package, full):
+    return dict(images=check(src, 2200 if full else 64, package))

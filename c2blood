@@ -5,11 +5,10 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 from pathlib import Path
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
-from common import BUILD, ROOT, Problem, run
-from inputs import Recipe
+from common import BUILD, PACKAGES, ROOT, Problem, checked, run
+from inputs import LOCK, NAME, Recipe, Source, ident, obj
 from build import Builder, VERSION, exclusive
 
 
@@ -25,11 +24,17 @@ def main():
         ("test", "run package tests and its native differential checks"),
     ]:
         sub = commands.add_parser(cmd, help=helptext)
-        sub.add_argument("recipes", nargs="+", metavar="RECIPE")
+        sub.add_argument("recipes", nargs="*" if cmd == "fetch" else "+", metavar="RECIPE")
+        if cmd == "test":
+            sub.add_argument("--full", action="store_true", help="run the larger differential corpus")
         if cmd == "fetch":
+            sub.add_argument("--all", action="store_true", help="verify or retrieve every locked input")
             sub.add_argument("--source", help="select an alternate source pin for one recipe")
         if cmd == "build":
             sub.add_argument("--out", help="private destination relative to .local/exports")
+    sample = commands.add_parser("consumer", help="check, test, build and run an isolated example")
+    sample.add_argument("example")
+    sample.add_argument("packages", nargs="+", help="package folders to copy into the clean workspace")
     trial = commands.add_parser("update", help="stage and test another locked release without changing the catalog")
     trial.add_argument("key")
     trial.add_argument("pin")
@@ -39,6 +44,22 @@ def main():
     commands.add_parser("demo", help="build and run the standalone block consumer")
     args = parser.parse_args()
     with exclusive():
+        if args.command == "fetch":
+            if args.all:
+                if args.recipes or args.source:
+                    parser.error("use --all by itself")
+                for key in obj(LOCK):
+                    Source(key).fetch()
+                    print(key, "verified", flush=True)
+                return
+            if not args.recipes:
+                parser.error("fetch needs a recipe or --all")
+        if args.command == "consumer":
+            from isolate import consumer
+            key = ident(args.example, NAME)
+            packages = {name: checked(PACKAGES, ident(name, NAME)) for name in args.packages}
+            print(json.dumps(consumer(key, packages), sort_keys=True))
+            return
         if args.command == "update":
             from isolate import update
             print(json.dumps(update(args.key, args.pin), sort_keys=True))
@@ -64,7 +85,7 @@ def main():
                 print(key, r.source or "local", "verified")
             elif args.command == "test":
                 from checks import check
-                print(json.dumps(check(r), sort_keys=True))
+                print(json.dumps(check(r, full=args.full), sort_keys=True))
             else:
                 if getattr(args, "out", None) and len(args.recipes) != 1:
                     parser.error("--out needs a single recipe")

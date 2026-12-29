@@ -72,3 +72,9 @@ def check(src, count=128, package=None):
     return dict(seed=SEED, valid=count, same_encoding=identical,
                 different_encoding=count-identical, malformed=invalid,
                 decode_checks=count+extra+len(bad), mismatches=0)
+
+
+def suite(src, package, full):
+    from frame_oracle import check as frames
+    return dict(blocks=check(src, 2400 if full else 128, package),
+                frames=frames(src, 512 if full else 120, package))

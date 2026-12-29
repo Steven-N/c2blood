@@ -56,6 +56,8 @@ def verify_owner(dest):
     record = obj(ledger)
     require(record.get("generator") == "c2blood", f"unknown generator for {dest}")
     reject_links(dest)
+    require(not any(p.is_dir() for p in dest.iterdir()),
+            f"unrelated directory under {dest}. Move it outside generated/ first")
     contents = hashes(dest)
     del contents["provenance.json"]
     require(contents == record.get("generated"),
