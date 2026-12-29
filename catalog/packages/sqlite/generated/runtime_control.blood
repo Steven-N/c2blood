@@ -1,0 +1,46 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace sqlite.mem
+
+/// A jump is a typed failure caught by the translated enclosing region.
+pub const JUMP_GROUP: u32 = 0x6a756d70
+@derive(Copy)
+pub struct Mark { sp: u32, seq: u32 }
+
+/// Arms a `setjmp` site, recording its dynamic invocation ID in `env[0]`.
+@inline @overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark {
+    c.jump_seq = c.jump_seq + 1u32
+    if c.jump_seq == 0u32 { c.jump_seq = 1u32 }
+    let seq = c.jump_seq
+    if env >= RT_LO { c.set_u32(env, seq) }
+    Mark { sp: c.sp, seq }
+}
+
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
+    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
+    c.sp = k.sp
+    c.exc_group = 0
+    c.exc_data = 0
+    c.exc_msg = 0
+    c.exc_code = 0
+}
+
+@inline pub fn Cx.may_throw(c: Cx) fails { Thrown } {
+    if c.fault { fail Thrown {} }
+}
+
+@cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
+    c.exc_group = JUMP_GROUP
+    c.exc_code = if value == 0 { 1 } else { value.to_u32() }
+    c.exc_data = env
+    c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
+    fail Thrown {}
+}
+@cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+
+@cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }
+@cold pub fn Cx.__assert_rtn(mut c: Cx, fun: u32, file: u32, line: i32, condition: u32) fails { Thrown } {
+    c.unreachable()?
+}

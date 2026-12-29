@@ -6,7 +6,7 @@ from common import BUILD, PACKAGES, ROOT, checked, run
 from inputs import require
 
 # Single source for the checked catalog and the fresh-release rehearsal.
-CATALOG = ("answer", "lz4", "qoi", "cjson", "lua", "atlas")
+CATALOG = ("answer", "lz4", "qoi", "cjson", "lua", "atlas", "sqlite")
 
 
 def check(recipe, package=None, full=False):

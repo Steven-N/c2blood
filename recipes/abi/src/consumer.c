@@ -168,6 +168,26 @@ int check_regressions(void) {
     if (check_const_div_guard(41, 0) != 42) return 21;
     if (check_if_label_jump(0) != 10 || check_if_label_jump(1) != 11) return 22;
     if (check_vla_with_goto(5) != 15 || check_vla_with_goto(-1) != 0) return 23;
+    /* Constant sizeof/offsetof array bounds (including nested & anonymous members) */
+    struct OffSub { int x; int y; };
+    struct OffOuter {
+        char tag;
+        struct { int anon_a; int anon_b; };
+        struct OffSub arr[3];
+        long long tail;
+    };
+    char tail_buf[sizeof(struct OffOuter) - offsetof(struct OffOuter, tail)];
+    char nested_buf[sizeof(struct OffOuter) - offsetof(struct OffOuter, arr[2].y)];
+    char anon_buf[offsetof(struct OffOuter, anon_b) + 4];
+    char mat_buf[2][sizeof(struct OffOuter) - offsetof(struct OffOuter, tail)];
+    char (*ptr_buf)[sizeof(struct OffOuter) - offsetof(struct OffOuter, tail)] = mat_buf;
+    if (sizeof(tail_buf) != 8) return 24;
+    if (sizeof(nested_buf) != 16) return 25;
+    if (sizeof(anon_buf) != 12) return 26;
+    if (sizeof(mat_buf) != 16 || sizeof(*ptr_buf) != 8) return 27;
+    memset(tail_buf, 0x33, sizeof(tail_buf));
+    memset(ptr_buf[1], 0x44, sizeof(*ptr_buf));
+    if ((unsigned char)tail_buf[7] != 0x33 || (unsigned char)mat_buf[1][7] != 0x44) return 28;
     return 0;
 }
 

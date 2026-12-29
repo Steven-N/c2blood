@@ -120,6 +120,7 @@ def check():
                 ("runtime", ["core", "network"], "unknown runtime"),
                 ("patches", ["absent.json"], "absent.json"),
                 ("layouts", ["../escape.h"], "unsafe path"),
+                ("single_threaded_atomics", "yes", "must be boolean"),
                 ("package", "../../x", "invalid identifier")]:
             save_json(manifest, dict(m, **{field: value}))
             bad("unsafe-" + field, reason)
@@ -182,6 +183,35 @@ def check():
         api.write_text(api.read_text().replace("== 42", "== 49"))
         run(["blood", "--db", p / ".local/patch-db", "test", "."], cwd=copy,
             env={"BLOOD_NO_VERDICT_CACHE": "1"})
+        # Explicit opt-in single_threaded_atomics lowers scalar load/store while still rejecting RMW/CAS/_Atomic.
+        save_json(manifest, dict(m, single_threaded_atomics=True))
+        for name, invalid, diagnostic in [
+                ("sta-fetch-add", "int answer(int i){return __atomic_fetch_add(&i, 1, __ATOMIC_RELAXED);}", "atomic operations"),
+                ("sta-cas", "int answer(int i){int e=i; return __atomic_compare_exchange_n(&i,&e,1,0,__ATOMIC_SEQ_CST,__ATOMIC_RELAXED);}", "atomic operations"),
+                ("sta-atomic-type", "int answer(int i){_Atomic(int) x=i; return x;}", "unsupported type")]:
+            source.write_text(invalid)
+            bad(name, diagnostic)
+        source.write_text(
+            "static int st_cell = 0;\n"
+            "int answer(int i){\n"
+            "  int sum = 0;\n"
+            "  for (int k = 0; k < 4; k++) {\n"
+            "    __atomic_store_n(&st_cell, i + k, __ATOMIC_RELAXED);\n"
+            "    sum += __atomic_load_n(&st_cell, __ATOMIC_ACQUIRE);\n"
+            "  }\n"
+            "  return sum;\n"
+            "}\n"
+        )
+        run([cli, "build", "answer", "--out", "sta copy"], cwd=BUILD, env=env)
+        sta_copy = exports / "sta copy"
+        sta_prov = json.loads((sta_copy / "generated/provenance.json").read_text())
+        require(sta_prov.get("single_threaded_atomics") is True, "missing single_threaded_atomics provenance")
+        sta_api = sta_copy / "api.blood"
+        sta_api.write_text(sta_api.read_text().replace("== 42", "== 14"))
+        run(["blood", "--db", p / ".local/sta-db", "test", "."], cwd=sta_copy,
+            env={"BLOOD_NO_VERDICT_CACHE": "1"})
+        passes.append("single-threaded-atomics")
+        source.write_text(text)
         manifest.write_bytes(original_manifest)
         bad("nested-output", "inside a package", ("build", "answer", "--out", "patched copy/nested"))
         bad("wrong-output-owner", "different package", ("build", "lz4", "--out", "patched copy"))

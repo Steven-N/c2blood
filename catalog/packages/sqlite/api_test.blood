@@ -1,0 +1,112 @@
+namespace sqlite
+
+test "version, CRUD, and typed parameter binding" {
+    assert version() == "3.55.0"
+    let db = Database.open()?
+    db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT)")?
+    let _ = db.query_params(
+        "INSERT INTO items(name, score, raw, note) VALUES (?, ?, ?, ?)",
+        [.Text("alpha"), .Real(12.5), .Blob([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]), .Null]
+    )?
+    assert db.changes()? == 1i32
+    assert db.last_insert_rowid()? == 1i64
+
+    let _ = db.query_params(
+        "INSERT INTO items(name, score, raw, note) VALUES (?, ?, ?, ?)",
+        [.Text("beta"), .Real(-3.25), .Blob([]), .Text("ok")]
+    )?
+    assert db.last_insert_rowid()? == 2i64
+
+    let res = db.query("SELECT id, name, score, raw, note FROM items ORDER BY id")?
+    assert res.columns.len() == 5u64
+    assert res.columns[0] == "id" && res.columns[1] == "name" && res.columns[3] == "raw"
+    assert res.rows.len() == 2u64
+    assert res.rows[0].values[0] is .Integer(1i64)
+    assert res.rows[0].values[1] is .Text("alpha")
+    assert res.rows[0].values[2] is .Real(sc0) && sc0 == 12.5
+    assert res.rows[0].values[3] is .Blob(raw0) && raw0.view_of() == b"\xde\xad\xbe\xef"
+    assert res.rows[0].values[4] is .Null
+    assert res.rows[1].values[0] is .Integer(2i64)
+    assert res.rows[1].values[1] is .Text("beta")
+    assert res.rows[1].values[2] is .Real(sc1) && sc1 == -3.25
+    assert res.rows[1].values[3] is .Blob(raw1) && raw1.is_empty()
+    assert res.rows[1].values[4] is .Text("ok")
+    db.close()?
+}
+
+test "CTEs, window functions, JSON1, JSONB, STRICT, UPSERT, RETURNING, and SAVEPOINT" {
+    let db = Database.open()?
+    let fib = db.query("""
+        WITH RECURSIVE f(n, a, b) AS (
+            SELECT 0, 0, 1 UNION ALL SELECT n + 1, b, a + b FROM f WHERE n < 20
+        )
+        SELECT a FROM f WHERE n = 20
+    """)?
+    assert fib.rows.len() == 1u64
+    assert fib.rows[0].values[0] is .Integer(6765i64)
+
+    let js = db.query("""
+        SELECT json_extract(jsonb('{"k":[10,20,30]}'), '$.k[2]'),
+               datetime(1767225600, 'unixepoch', 'localtime'),
+               strftime('%Y-%m-%d %j', '2024-03-01')
+    """)?
+    assert js.rows[0].values[0] is .Integer(30i64)
+    assert js.rows[0].values[1] is .Text("2026-01-01 00:00:00")
+    assert js.rows[0].values[2] is .Text("2024-03-01 061")
+
+    db.exec("""
+        CREATE TABLE kv(
+            k TEXT PRIMARY KEY,
+            v INT NOT NULL,
+            sq INT GENERATED ALWAYS AS (v * v) STORED
+        ) STRICT, WITHOUT ROWID
+    """)?
+    let bad = try db.exec("INSERT INTO kv(k, v) VALUES ('x', 'bad')")
+    assert bad is .Err(Error.Sql { .. })
+
+    let ins = db.query("""
+        INSERT INTO kv(k, v) VALUES ('a', 3), ('b', 4)
+        ON CONFLICT(k) DO UPDATE SET v = kv.v + excluded.v
+        RETURNING k, v, sq
+    """)?
+    assert ins.rows.len() == 2u64
+    assert ins.rows[1].values[2] is .Integer(16i64)
+
+    db.exec("BEGIN; INSERT INTO kv(k, v) VALUES ('c', 5); SAVEPOINT s1; INSERT INTO kv(k, v) VALUES ('d', 6); ROLLBACK TO s1; RELEASE s1; COMMIT;")?
+    let win = db.query("SELECT k, ROW_NUMBER() OVER (ORDER BY v DESC) FROM kv ORDER BY v DESC")?
+    assert win.rows.len() == 3u64
+    assert win.rows[0].values[0] is .Text("c")
+    assert win.rows[0].values[1] is .Integer(1i64)
+    db.close()?
+}
+
+test "two databases stay isolated and recover cleanly from guest memory limits" {
+    let a = Database.open()?
+    let b = Database.open()?
+    a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES (10)")?
+    b.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES (20), (30)")?
+    let ra = a.query("SELECT SUM(x) FROM t")?
+    let rb = b.query("SELECT SUM(x) FROM t")?
+    assert ra.rows[0].values[0] is .Integer(10i64)
+    assert rb.rows[0].values[0] is .Integer(50i64)
+    a.close()?
+    assert (try a.exec("SELECT 1")) is .Err(Error.Closed)
+    let rb2 = b.query("SELECT COUNT(*) FROM t")?
+    assert rb2.rows[0].values[0] is .Integer(2i64)
+    b.close()?
+
+    let capped = Database.open_with_memory_limit(2097152u64)?
+    capped.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT); INSERT INTO big VALUES (1, 'keep')")?
+    let oom = try capped.exec("""
+        WITH RECURSIVE c(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM c WHERE n < 50000)
+        INSERT INTO big SELECT n, printf('%01000d', n) FROM c
+    """)
+    assert oom is .Err(Error.Sql { code: 7i32, .. })
+    let intact = capped.query("SELECT id, pad FROM big")?
+    assert intact.rows.len() == 1u64
+    assert intact.rows[0].values[0] is .Integer(1i64)
+    assert intact.rows[0].values[1] is .Text("keep")
+    let chk = capped.query("PRAGMA integrity_check")?
+    assert chk.rows[0].values[0] is .Text("ok")
+    capped.close()?
+}

@@ -150,20 +150,20 @@ pub fn Types.with_align(mut t: Types, ty: u32, align: u32) -> u32 {
 }
 
 /// The type that clang writes as `s`.
-pub fn Types.read(mut t: Types, s: str) -> u32 {
+pub fn Types.read(mut t: Types, g: Tree, s: str) -> u32 {
     if t.known.lookup(s) is .Some(v) { return v }
     let r = Rd { s: std.bytes.of_str(s), p: 0u64 }
-    let v = t.read_type(mut r)
+    let v = t.read_type(g, mut r)
     if v != T_BAD && !(t.shared.len() > 0u64 && s.contains(" at ")) { t.known.insert(s.clone(), v) }
     v
 }
 
 /// Reads `s` while binding a leading unnamed `struct`/`union`/`enum` directly to `owned`.
-pub fn Types.read_with_owned(mut t: Types, s: str, owned: u32) -> u32 {
+pub fn Types.read_with_owned(mut t: Types, g: Tree, s: str, owned: u32) -> u32 {
     let r = Rd { s: std.bytes.of_str(s), p: 0u64 }
-    let base = t.read_base(mut r, owned)
+    let base = t.read_base(g, mut r, owned)
     if base == T_BAD { return T_BAD }
-    t.read_declarator(mut r, base)
+    t.read_declarator(g, mut r, base)
 }
 
 /// An unnamed record or enum is known by where it stands.
@@ -176,9 +176,9 @@ priv fn is_qualifier(w: str) -> bool {
     w == "const" || w == "volatile" || w == "restrict" || w == "__restrict" || w == "_Nonnull" || w == "_Nullable" || w == "register" || w == "static" || w == "_Noreturn"
 }
 
-priv fn Types.read_type(mut t: Types, mut r: Rd) -> u32 {
-    let base = t.read_base(mut r, T_BAD)
-    t.read_declarator(mut r, base)
+priv fn Types.read_type(mut t: Types, g: Tree, mut r: Rd) -> u32 {
+    let base = t.read_base(g, mut r, T_BAD)
+    t.read_declarator(g, mut r, base)
 }
 
 /// Past a part in parentheses.
@@ -207,7 +207,7 @@ priv fn Rd.unnamed(mut r: Rd) -> str {
     all[at + 4u64..all.len() - 1u64].clone()
 }
 
-priv fn Types.read_base(mut t: Types, mut r: Rd, owned: u32) -> u32 {
+priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
     let longs: u32 = 0u32
     let short = false
     let sign: u32 = 0u32
@@ -257,9 +257,9 @@ priv fn Types.read_base(mut t: Types, mut r: Rd, owned: u32) -> u32 {
         }
         if got != T_BAD || longs > 0u32 || short || sign != 0u32 || is_char || is_int { r.p = mark; break }
         if w == "__attribute__" { r.ws(); r.skip(); continue }
-        if w == "_Atomic" { if r.eat('(') { got = t.read_type(mut r); let _ = r.eat(')') }; continue }
+        if w == "_Atomic" { if r.eat('(') { got = t.read_type(g, mut r); let _ = r.eat(')') }; continue }
         if w == "typeof" || w == "__typeof__" {
-            if r.eat('(') { got = t.read_type(mut r); let _ = r.eat(')') }
+            if r.eat('(') { got = t.read_type(g, mut r); let _ = r.eat(')') }
             continue
         }
         got = t.typedefs.lookup(w) ?? builtin_type(w)
@@ -317,7 +317,7 @@ pub fn Types.new_record(mut t: Types, name: str) -> u32 {
 }
 
 /// What follows the base type: pointers, arrays, parameter lists, and parentheses around a part.
-priv fn Types.read_declarator(mut t: Types, mut r: Rd, base: u32) -> u32 {
+priv fn Types.read_declarator(mut t: Types, g: Tree, mut r: Rd, base: u32) -> u32 {
     let ty = base
     while true {
         r.ws()
@@ -348,31 +348,49 @@ priv fn Types.read_declarator(mut t: Types, mut r: Rd, base: u32) -> u32 {
                 r.p += 1u64
             }
             r.p += 1u64
-            let whole = t.read_suffix(mut r, ty)
+            let whole = t.read_suffix(g, mut r, ty)
             let after = r.p
             r.p = inner
-            let out = t.read_declarator(mut r, whole)
+            let out = t.read_declarator(g, mut r, whole)
             r.p = after
             return out
         }
     }
-    t.read_suffix(mut r, ty)
+    t.read_suffix(g, mut r, ty)
 }
 
-priv fn Types.read_suffix(mut t: Types, mut r: Rd, ty: u32) -> u32 {
+priv fn Types.read_suffix(mut t: Types, g: Tree, mut r: Rd, ty: u32) -> u32 {
     r.ws()
     if r.peek() == '[' {
         r.p += 1u64
         let n: u32 = 0u32
         let from = r.p
         let known = true
-        while r.p < r.s.len() && r.s[r.p] != ']' {
+        let depth: u64 = 1u64
+        while r.p < r.s.len() {
             let ch = r.s[r.p]
+            if ch == '[' { depth += 1u64; known = false; r.p += 1u64; continue }
+            if ch == ']' {
+                depth -= 1u64
+                if depth == 0u64 { break }
+                known = false
+                r.p += 1u64
+                continue
+            }
             if ch >= '0' && ch <= '9' { n = n * 10u32 + (ch - '0').to_u32() } else if ch != ' ' { known = false }
             r.p += 1u64
         }
-        // A size that is only known when the program runs.
+        // A size that clang left unevaluated (e.g. offsetof arithmetic) or only known at runtime.
         let size = std.text.from_utf8_lossy(r.s.view_of()[from..r.p])
+        if !known && !size.starts_with("static ") {
+            let saved_odd = t.odd.len()
+            if t.eval_const_bound(g, size) is .Some(cnt) {
+                n = cnt
+                known = true
+            } else {
+                while t.odd.len() > saved_odd { let _ = t.odd.pop() catch { NotFound => { break } } }
+            }
+        }
         if !known && !size.starts_with("static ") {
             // Clang omits the bound expression on local declarations. Recognize
             // one identifier, including digits in it, without inventing a bound.
@@ -390,8 +408,8 @@ priv fn Types.read_suffix(mut t: Types, mut r: Rd, ty: u32) -> u32 {
             }
             if !valid { t.odd.push("unsupported variable array bound [$size]") }
         }
-        r.p += 1u64
-        let of = t.read_suffix(mut r, ty)
+        if r.p < r.s.len() { r.p += 1u64 }
+        let of = t.read_suffix(g, mut r, ty)
         return t.array_of(of, n)
     }
     if r.peek() == '(' {
@@ -404,7 +422,7 @@ priv fn Types.read_suffix(mut t: Types, mut r: Rd, ty: u32) -> u32 {
             if r.peek() == '.' { variadic = true; r.p += 3u64; continue }
             if r.eat(',') { continue }
             let from = r.p
-            let p = t.read_type(mut r)
+            let p = t.read_type(g, mut r)
             if r.p == from { return T_BAD }
             if p == T_BAD { return T_BAD }
             if t.at(p).shape != .Void || t.at(p).size != 1u32 { list.push(p) } else if p != T_VOID { list.push(p) }
@@ -551,9 +569,343 @@ pub fn Types.lay_out(mut t: Types, g: Tree, rec: u32) {
 /// The type as written, or when its typedef is unknown, as clang resolved it.
 pub fn Types.read_of(mut t: Types, g: Tree, ty: Span, dty: Span) -> u32 {
     if ty.len == 0u32 { return T_BAD }
-    let a = t.read(g.text(ty))
+    let a = t.read(g, g.text(ty))
     if a != T_BAD || dty.len == 0u32 { return a }
-    t.read(g.text(dty))
+    t.read(g, g.text(dty))
+}
+
+/// A member by name, also inside unnamed structs and unions.
+pub fn Types.find_member(mut t: Types, g: Tree, rec: u32, name: str) -> Option<Member> {
+    let count = t.recs[rec.to_u64()].members.len()
+    for i in 0u64..count {
+        let m = t.recs[rec.to_u64()].members[i]
+        if m.anon {
+            let q = t.at(m.ty)
+            if q.shape == .Rec {
+                let _ = t.size(g, m.ty)
+                if t.find_member(g, q.of, name) is .Some(v) {
+                    return .Some(Member { off: v.off + m.off, ..v })
+                }
+            }
+        } else if g.text(m.name) == name { return .Some(m) }
+    }
+    .None
+}
+
+priv fn Rd.eat_two(mut r: Rd, a: u8, b: u8) -> bool {
+    r.ws()
+    if r.p + 1u64 >= r.s.len() || r.s[r.p] != a || r.s[r.p + 1u64] != b { return false }
+    r.p += 2u64
+    true
+}
+
+/// Evaluates a compile-time constant array bound expression that Clang left unevaluated
+/// (for example `sizeof(T) - ((size_t)&((T *)0)->field)`). Fails closed (returns `.None`)
+/// on any variable, side effect, unknown identifier, division by zero, or non-positive bound.
+priv fn Types.eval_const_bound(mut t: Types, g: Tree, text: str) -> Option<u32> {
+    let r = Rd { s: std.bytes.of_str(text), p: 0u64 }
+    let .Some(v) = t.eval_bitor(g, mut r) else { return .None }
+    r.ws()
+    if r.p != r.s.len() || v <= 0i64 || v > 0x7fffffffi64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn Types.eval_bitor(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_bitxor(g, mut r) else { return .None }
+    while true {
+        r.ws()
+        if r.peek() == '|' && !(r.p + 1u64 < r.s.len() && r.s[r.p + 1u64] == '|') {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_bitxor(g, mut r) else { return .None }
+            lhs = lhs | rhs
+            continue
+        }
+        break
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_bitxor(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_bitand(g, mut r) else { return .None }
+    while r.eat('^') {
+        let .Some(rhs) = t.eval_bitand(g, mut r) else { return .None }
+        lhs = lhs ^ rhs
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_bitand(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_shift(g, mut r) else { return .None }
+    while true {
+        r.ws()
+        if r.peek() == '&' && !(r.p + 1u64 < r.s.len() && r.s[r.p + 1u64] == '&') {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_shift(g, mut r) else { return .None }
+            lhs = lhs & rhs
+            continue
+        }
+        break
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_shift(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_add(g, mut r) else { return .None }
+    while true {
+        if r.eat_two('<', '<') {
+            let .Some(rhs) = t.eval_add(g, mut r) else { return .None }
+            if rhs < 0i64 || rhs > 63i64 { return .None }
+            lhs = (lhs.to_u64() << rhs.to_u64()).to_i64()
+            continue
+        }
+        if r.eat_two('>', '>') {
+            let .Some(rhs) = t.eval_add(g, mut r) else { return .None }
+            if rhs < 0i64 || rhs > 63i64 { return .None }
+            lhs = lhs >> rhs
+            continue
+        }
+        break
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_add(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_mul(g, mut r) else { return .None }
+    while true {
+        r.ws()
+        let ch = r.peek()
+        if ch == '+' && !(r.p + 1u64 < r.s.len() && (r.s[r.p + 1u64] == '+' || r.s[r.p + 1u64] == '=')) {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_mul(g, mut r) else { return .None }
+            lhs = lhs.wrapping_add(rhs)
+            continue
+        }
+        if ch == '-' && !(r.p + 1u64 < r.s.len() && (r.s[r.p + 1u64] == '-' || r.s[r.p + 1u64] == '=' || r.s[r.p + 1u64] == '>')) {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_mul(g, mut r) else { return .None }
+            lhs = lhs.wrapping_sub(rhs)
+            continue
+        }
+        break
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_mul(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let .Some(lhs) = t.eval_unary(g, mut r) else { return .None }
+    while true {
+        r.ws()
+        let ch = r.peek()
+        if ch == '*' {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_unary(g, mut r) else { return .None }
+            lhs = lhs.wrapping_mul(rhs)
+            continue
+        }
+        if ch == '/' {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_unary(g, mut r) else { return .None }
+            if rhs == 0i64 || (lhs == -9223372036854775808i64 && rhs == -1i64) { return .None }
+            lhs = lhs / rhs
+            continue
+        }
+        if ch == '%' {
+            r.p += 1u64
+            let .Some(rhs) = t.eval_unary(g, mut r) else { return .None }
+            if rhs == 0i64 || (lhs == -9223372036854775808i64 && rhs == -1i64) { return .None }
+            lhs = lhs % rhs
+            continue
+        }
+        break
+    }
+    .Some(lhs)
+}
+
+priv fn Types.eval_unary(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    r.ws()
+    let ch = r.peek()
+    if ch == '+' && !(r.p + 1u64 < r.s.len() && r.s[r.p + 1u64] == '+') {
+        r.p += 1u64
+        return t.eval_unary(g, mut r)
+    }
+    if ch == '-' && !(r.p + 1u64 < r.s.len() && r.s[r.p + 1u64] == '-') {
+        r.p += 1u64
+        let .Some(v) = t.eval_unary(g, mut r) else { return .None }
+        return .Some(0i64.wrapping_sub(v))
+    }
+    if ch == '~' {
+        r.p += 1u64
+        let .Some(v) = t.eval_unary(g, mut r) else { return .None }
+        return .Some(~v)
+    }
+    if ch == '&' {
+        r.p += 1u64
+        return t.eval_addr_offsetof(g, mut r)
+    }
+    t.eval_primary(g, mut r)
+}
+
+/// Evaluates `&((T *)0)->field(.sub|[idx])*` and `&(*(T *)0).field(.sub|[idx])*`.
+priv fn Types.eval_addr_offsetof(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    let parens: u64 = 0u64
+    while r.eat('(') { parens += 1u64 }
+    let deref = r.eat('*')
+    if deref {
+        while r.eat('(') { parens += 1u64 }
+    }
+    if parens == 0u64 { return .None }
+    let odd_before = t.odd.len()
+    let pty = t.read_type(g, mut r)
+    if pty == T_BAD || t.odd.len() != odd_before || !r.eat(')') { return .None }
+    parens -= 1u64
+    let pq = t.at(pty)
+    if pq.shape != .Ptr { return .None }
+    let .Some(zero) = t.eval_unary(g, mut r) else { return .None }
+    if zero != 0i64 { return .None }
+    while parens > 0u64 && r.eat(')') { parens -= 1u64 }
+    let ok_sep = if deref { r.eat('.') } else { r.eat_two('-', '>') }
+    if !ok_sep { return .None }
+    let .Some(off) = t.eval_member_chain(g, mut r, pq.of) else { return .None }
+    while parens > 0u64 {
+        if !r.eat(')') { return .None }
+        parens -= 1u64
+    }
+    .Some(off)
+}
+
+/// Walks `field(.field|[const_idx])*` starting from record type `start_ty`.
+priv fn Types.eval_member_chain(mut t: Types, g: Tree, mut r: Rd, start_ty: u32) -> Option<i64> {
+    let cur_ty = start_ty
+    let off: u64 = 0u64
+    let first = r.word()
+    if first.is_empty() { return .None }
+    let q = t.at(cur_ty)
+    if q.shape != .Rec { return .None }
+    let _ = t.size(g, cur_ty)
+    let .Some(m) = t.find_member(g, q.of, first) else { return .None }
+    if m.is_bits { return .None }
+    off += m.off.to_u64()
+    cur_ty = m.ty
+    while true {
+        if r.eat('.') {
+            let w = r.word()
+            if w.is_empty() { return .None }
+            let mq = t.at(cur_ty)
+            if mq.shape != .Rec { return .None }
+            let _ = t.size(g, cur_ty)
+            let .Some(f) = t.find_member(g, mq.of, w) else { return .None }
+            if f.is_bits { return .None }
+            off += f.off.to_u64()
+            cur_ty = f.ty
+            continue
+        }
+        if r.eat('[') {
+            let .Some(idx) = t.eval_bitor(g, mut r) else { return .None }
+            if idx < 0i64 || !r.eat(']') { return .None }
+            let aq = t.at(cur_ty)
+            if aq.shape != .Arr { return .None }
+            let esz = t.size(g, aq.of)
+            if esz == 0u32 { return .None }
+            off += idx.to_u64().wrapping_mul(esz.to_u64())
+            cur_ty = aq.of
+            continue
+        }
+        break
+    }
+    .Some(off.to_i64())
+}
+
+priv fn Types.eval_primary(mut t: Types, g: Tree, mut r: Rd) -> Option<i64> {
+    r.ws()
+    if r.p >= r.s.len() { return .None }
+    if r.eat('(') {
+        // Distinguish a C-style cast `(TYPE)expr` from a parenthesized expression `(expr)`.
+        let mark = r.p
+        let odd_before = t.odd.len()
+        let cty = t.read_type(g, mut r)
+        if cty != T_BAD && t.odd.len() == odd_before && r.eat(')') {
+            let cq = t.at(cty)
+            if cq.shape == .Int || cq.shape == .Ptr || cq.shape == .Bool {
+                let .Some(v) = t.eval_unary(g, mut r) else { return .None }
+                return .Some(wrap_to(v, cq.size, cq.signed))
+            }
+        }
+        while t.odd.len() > odd_before { let _ = t.odd.pop() catch { NotFound => { break } } }
+        r.p = mark
+        let .Some(v) = t.eval_bitor(g, mut r) else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(v)
+    }
+    let ch = r.peek()
+    if ch >= '0' && ch <= '9' { return eval_int_lit(mut r) }
+    let w = r.word()
+    if w == "sizeof" {
+        if !r.eat('(') { return .None }
+        let odd_before = t.odd.len()
+        let ty = t.read_type(g, mut r)
+        if ty == T_BAD || t.odd.len() != odd_before || !r.eat(')') { return .None }
+        let sz = t.size(g, ty)
+        if sz == 0u32 { return .None }
+        return .Some(sz.to_i64())
+    }
+    if w == "_Alignof" || w == "__alignof__" || w == "__alignof" || w == "alignof" {
+        if !r.eat('(') { return .None }
+        let odd_before = t.odd.len()
+        let ty = t.read_type(g, mut r)
+        if ty == T_BAD || t.odd.len() != odd_before || !r.eat(')') { return .None }
+        let al = t.alignment(g, ty)
+        if al == 0u32 { return .None }
+        return .Some(al.to_i64())
+    }
+    if w == "__builtin_offsetof" {
+        if !r.eat('(') { return .None }
+        let odd_before = t.odd.len()
+        let ty = t.read_type(g, mut r)
+        if ty == T_BAD || t.odd.len() != odd_before || !r.eat(',') { return .None }
+        let .Some(off) = t.eval_member_chain(g, mut r, ty) else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(off)
+    }
+    .None
+}
+
+priv fn eval_int_lit(mut r: Rd) -> Option<i64> {
+    r.ws()
+    let from = r.p
+    let v: u64 = 0u64
+    if r.p + 1u64 < r.s.len() && r.s[r.p] == '0' && (r.s[r.p + 1u64] == 'x' || r.s[r.p + 1u64] == 'X') {
+        r.p += 2u64
+        let digits = 0u64
+        while r.p < r.s.len() {
+            let b = r.s[r.p]
+            if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+                v = v.wrapping_mul(16u64).wrapping_add(hex_of(b).to_u64())
+                r.p += 1u64
+                digits += 1u64
+                continue
+            }
+            break
+        }
+        if digits == 0u64 { return .None }
+    } else if r.peek() == '0' && r.p + 1u64 < r.s.len() && r.s[r.p + 1u64] >= '0' && r.s[r.p + 1u64] <= '7' {
+        while r.p < r.s.len() && r.s[r.p] >= '0' && r.s[r.p] <= '7' {
+            v = v.wrapping_mul(8u64).wrapping_add((r.s[r.p] - '0').to_u64())
+            r.p += 1u64
+        }
+    } else {
+        while r.p < r.s.len() && r.s[r.p] >= '0' && r.s[r.p] <= '9' {
+            v = v.wrapping_mul(10u64).wrapping_add((r.s[r.p] - '0').to_u64())
+            r.p += 1u64
+        }
+        if r.p == from { return .None }
+    }
+    while r.p < r.s.len() {
+        let b = r.s[r.p]
+        if b == 'u' || b == 'U' || b == 'l' || b == 'L' { r.p += 1u64; continue }
+        break
+    }
+    if r.p < r.s.len() && is_word(r.s[r.p]) { return .None }
+    .Some(v.to_i64())
 }
 
 /// The number in the first constant below a node.

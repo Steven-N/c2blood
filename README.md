@@ -35,6 +35,7 @@ Each package in [catalog/packages](catalog/packages) is self-contained — gener
 | [cjson](catalog/packages/cjson) | cJSON 1.7.19 | Ordered JSON tree parser and serializer | [tree](catalog/examples/tree) |
 | [lua](catalog/packages/lua) | Lua 5.5.1 (20 C files + adapter) | Embedded VM, coroutines, and pure Blood callbacks | [script](catalog/examples/script) |
 | [atlas](catalog/packages/atlas) | `stb_rect_pack` 1.02 | 2D skyline rectangle packing (`BottomLeft`, `BestFit`) | [sprites](catalog/examples/sprites) |
+| [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K-line amalgamation + in-memory VFS, 0 patches) | In-memory SQL engine (CTEs, window functions, JSON1/JSONB, `STRICT`, `UPSERT`, memory caps) | [sql](catalog/examples/sql) |
 
 To use one in your own Blood workspace, copy its directory from [catalog/packages](catalog/packages) (keeping `generated/`, the wrapper files, and the notices together) and add a path dependency in `package.blood`:
 
@@ -123,9 +124,9 @@ See [docs/porting.md](docs/porting.md) for the full porting walkthrough, manifes
 
 ```sh
 ./c2blood fetch --all
-./c2blood build answer lz4 qoi cjson lua atlas
-./c2blood verify answer lz4 qoi cjson lua atlas
-./c2blood test lz4 qoi       # pass --full for the larger differential corpus
+./c2blood build answer lz4 qoi cjson lua atlas sqlite
+./c2blood verify answer lz4 qoi cjson lua atlas sqlite
+./c2blood test lz4 qoi sqlite  # pass --full for the larger differential corpus
 ```
 
 To test a different pinned upstream version in an isolated trial without modifying installed packages:
@@ -137,9 +138,9 @@ To test a different pinned upstream version in an isolated trial without modifyi
 
 ## Verification and performance
 
-All five catalog packages are compared against native Clang (`-O3` and `-O1 -fsanitize=undefined,float-cast-overflow`) across **45,039 test cases** (including alternate-version trials for `lz4-1.9.4` and `cjson-1.7.18`) with **0 mismatches**. The suite also checks 201/220 public `c-testsuite` programs (19 documented exclusions), 2,048 generated C programs on 3 inputs each, 20 standalone fixtures, 8 ABI checks, a CLI negative suite, and a 16,384-cycle five-library stress test (7.47 MiB peak RSS; +128 KiB from 4,096 to 16,384 cycles).
+All six upstream catalog packages are compared against native Clang (`-O3` and `-O1 -fsanitize=undefined,float-cast-overflow`) with **0 mismatches**, including **113,008 official `sqllogictest` queries** (5,905,378 typed cells across 28 test suites) for SQLite 3.55.0 (`python3 -B tools/check_sqlite.py --slt-dir <dir>`). The suite also checks 201/220 public `c-testsuite` programs (19 documented exclusions), 2,048 generated C programs on 3 inputs each, 20 standalone fixtures, 11 ABI checks, 97 strict CLI/compiler negative checks, and a 16,384-cycle five-library stress test.
 
-Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, medians of 7 trials):
+Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, medians of 7–9 trials):
 
 | Benchmark | Native (`clang -O3`) | Translated (`blood --opt 3`) | Notes |
 | --- | --- | --- | --- |
@@ -147,6 +148,7 @@ Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, 
 | LZ4 `records64k` (enc / dec) | 2,142 / 8,972 MiB/s | 1,128 / 2,444 MiB/s | Guest buffers (public API: 1,094 / 2,304) |
 | LZ4 `random64k` (enc / dec) | 36,813 / 68,867 MiB/s | 18,678 / 72,893 MiB/s | Guest buffers (public API: 11,664 / 16,376) |
 | LZ4 `mixed256k` (enc / dec) | 29,448 / 55,375 MiB/s | 14,714 / 26,156 MiB/s | Guest buffers (public API: 11,917 / 18,252) |
+| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`) | 35.3 ms | 80.0 ms (2.26×) | 3.19 MiB `caps: []` binary; `1.66×` across 113,008 `sqllogictest` queries |
 | 4-library `job` (320×192 RGBA) | — | 1.19 ms steady-state | 4.75 MiB peak RSS across 5 guests, 750 KiB binary |
 | Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; pass `--no-cache` to bypass) |
 

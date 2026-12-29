@@ -28,7 +28,7 @@ FIXTURE = "tests/fixtures/independent.lz4"
 FIXTURE_SHA = "18ea71b94828c6e4a873ac048fcfbac9993116ba7039345cca330d2ae372e06f"
 FORBIDDEN = re.compile(
     r"(?<![\w.])/(?:Users|Volumes|home|private|Applications|var/folders)/"
-    r"|file:/{3}|[A-Za-z]:\\Users\\|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+    r"|file:/{3}(?!/)|[A-Za-z]:\\Users\\|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
     r"|(?:ghp|github_pat|sk_live)_[A-Za-z0-9_]{20,}"
 )
 
@@ -129,6 +129,7 @@ def self_test():
         else:
             raise Problem(f"failed to reject {path}")
     for path, data in (("tools/test.md", b"/" + b"Users/example/x"),
+                       ("tools/link.md", b"file:" + b"///tmp/example"),
                        ("catalog/examples/t.blood", b"allow_ffi"),
                        ("tests/module.py", b"a\0"),
                        ("tools/private.pem", b"value"),

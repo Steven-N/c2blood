@@ -591,8 +591,62 @@ pub fn G.value(mut g: G, n: u32) -> E {
         }
         .NullPtr => atom("0", ty)
         .OffsetOf => { let v = g.offset_of(n); g.lit(v, ty) }
+        .Atomic => g.atomic_op(n, ty)
         _ => { let kind = x.kind; g.trouble(n, "expression of kind ${kind_name(kind)}"); atom("0", ty) }
     }
+}
+
+/// Lowers scalar `__atomic_load_n` / `__atomic_store_n` when explicitly enabled for single-threaded guest execution.
+priv fn G.atomic_op(mut g: G, n: u32, ty: u32) -> E {
+    if !g.single_threaded_atomics {
+        g.trouble(n, "atomic operations are unsupported")
+        return atom("0", ty)
+    }
+    let x = g.t.at(n)
+    let name = g.t.text(x.name)
+    let kids = g.children(n)
+    if name == "__atomic_load_n" {
+        if kids.len() != 2u64 {
+            g.trouble(n, "unsupported atomic load form")
+            return atom("0", ty)
+        }
+        let ord = g.constant(kids[1])
+        if !(ord is .Some(o) && o >= 0i64 && o <= 5i64) {
+            g.trouble(n, "unsupported atomic memory order")
+            return atom("0", ty)
+        }
+        if !g.y.is_scalar(ty) {
+            g.trouble(n, "unsupported non-scalar atomic load")
+            return atom("0", ty)
+        }
+        let p = g.pointer_place(kids[0]).as_type(ty)
+        return g.load(p)
+    }
+    if name == "__atomic_store_n" {
+        if kids.len() != 3u64 {
+            g.trouble(n, "unsupported atomic store form")
+            return atom("()", T_VOID)
+        }
+        let ord = g.constant(kids[1])
+        if !(ord is .Some(o) && o >= 0i64 && o <= 5i64) {
+            g.trouble(n, "unsupported atomic memory order")
+            return atom("()", T_VOID)
+        }
+        let pty = g.type_of(kids[0])
+        let pq = g.y.at(pty)
+        if pq.shape != .Ptr || !g.y.is_scalar(pq.of) {
+            g.trouble(n, "unsupported non-scalar atomic store")
+            return atom("()", T_VOID)
+        }
+        let elem_ty = pq.of
+        let p = g.pointer_place(kids[0]).as_type(elem_ty)
+        let (first, p2) = g.once(p)
+        let v = g.convert(g.value(kids[2]), elem_ty)
+        let st = g.store(p2, v)
+        return if first.is_empty() { atom(move st, T_VOID) } else { atom("{ $first$st }", T_VOID) }
+    }
+    g.trouble(n, "atomic operations are unsupported")
+    atom("0", ty)
 }
 
 fn kind_name(k: K) -> str { match k { .InitList => "initializer", .AddrLabel => "address of a label", .Choose => "choose", .Null => "nothing", .TypeNode => "type", _ => "other" } }
@@ -623,7 +677,7 @@ pub fn G.offset_of(mut g: G, n: u32) -> i64 {
     let comma = text.find(",") catch { NotFound => { g.trouble(n, "offsetof"); return 0i64 } }
     let tname = text[open + 1u64..comma].trim()
     let rest = text[comma + 1u64..text.len()].clone()
-    let ty = g.y.read(tname)
+    let ty = g.y.read(g.t, tname)
     let off: u32 = 0u32
     let word = ""
     for ch in std.bytes.of_str(rest) {
@@ -646,19 +700,7 @@ pub fn G.offset_of(mut g: G, n: u32) -> i64 {
 
 /// A member by name, also inside unnamed structs and unions.
 fn G.find_member(mut g: G, rec: u32, name: str) -> Option<Member> {
-    let count = g.y.recs[rec.to_u64()].members.len()
-    for i in 0u64..count {
-        let m = g.y.recs[rec.to_u64()].members[i]
-        if m.anon {
-            let q = g.y.at(m.ty)
-            if q.shape == .Rec {
-                let _ = g.y.size(g.t, m.ty)
-                let f = g.find_member(q.of, name)
-                if f is .Some(v) { return .Some(Member { off: v.off + m.off, ..v }) }
-            }
-        } else if g.t.text(m.name) == name { return .Some(m) }
-    }
-    .None
+    g.y.find_member(g.t, rec, name)
 }
 
 /// Clang writes `1.0E+3`, `0.5`, `100`.
@@ -1092,7 +1134,7 @@ pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
         let step = if k is .Some(v) { let sv = (v * size.to_i64()).to_u32(); E { s: "$sv", rank: 0u8, lit: true, ty: T_U32, cv: .Some(sv.to_i64()) } } else { let u = g.convert(e, T_U32); if size == 1u32 { move u } else { ranked("${u.within(2u8)} * $size", 2u8, T_U32) } }
         if p is .Var { name, .. } { line = "$name $sign= ${step.s}" } else { let now = g.load(p); line = g.store(p, ranked("${now.within(3u8)} $sign ${step.within(2u8)}", 3u8, lt)) }
     } else {
-        let calc = if x.ty2.len > 0u32 { g.y.read(g.t.text(x.ty2)) } else { lt }
+        let calc = if x.ty2.len > 0u32 { g.y.read(g.t, g.t.text(x.ty2)) } else { lt }
         let shift = sign == "<<" || sign == ">>"
         let narrow_ok = q.shape == .Int && g.y.at(calc).shape == .Int && (sign == "+" || sign == "-" || sign == "*" || sign == "&" || sign == "|" || sign == "^")
         if p is .Var { name, .. } {
@@ -1198,6 +1240,11 @@ pub fn G.effect(mut g: G, n: u32) -> str {
             s
         }
         .Ref | .Int | .Char | .Str | .Float | .SizeOf | .NullPtr | .ImplicitInit => ""
+        .Atomic => {
+            let ty = g.type_of(n)
+            let e = g.atomic_op(n, ty)
+            if g.y.at(ty).shape == .Void { e.s.clone() } else { "let _ = ${e.typed(g.y)}" }
+        }
         .StmtExpr => { let ty = g.type_of(n); let e = g.statement_value(n, ty); "let _ = ${e.s}" }
         _ => { let e = g.value(n); "let _ = ${e.typed(g.y)}" }
     }

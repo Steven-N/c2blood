@@ -185,7 +185,10 @@ class Recipe(Source):
             label = key
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support layouts", label)
+               "patches notices extra support layouts single_threaded_atomics", label)
+        require(type(m.get("single_threaded_atomics", False)) is bool,
+                "single_threaded_atomics must be boolean")
+        self.single_threaded_atomics = m.get("single_threaded_atomics", False)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:

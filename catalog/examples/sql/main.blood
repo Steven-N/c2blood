@@ -1,0 +1,22 @@
+namespace sql
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { sqlite.Error, std.sys.IoError } {
+    let db = sqlite.Database.open()?
+    db.exec("CREATE TABLE metrics(name TEXT PRIMARY KEY, val INT) STRICT")?
+    let _ = db.query_params("INSERT INTO metrics VALUES (?, ?), (?, ?), (?, ?)",
+        [.Text("a"), .Integer(10i64), .Text("b"), .Integer(25i64), .Text("c"), .Integer(7i64)])?
+    let res = db.query("""
+        SELECT name, val, SUM(val) OVER (ORDER BY val DESC) AS running
+        FROM metrics ORDER BY val DESC
+    """)?
+    let summary = ""
+    for row in res.rows {
+        if !summary.is_empty() { summary.push(", ") }
+        if row.values[0] is .Text(n) && row.values[1] is .Integer(v) && row.values[2] is .Integer(r) {
+            summary.push("$n=$v($r)")
+        }
+    }
+    db.close()?
+    std.sys.Stdio.write_out("SQLite ${sqlite.version()}: $summary\n")?
+    0u8
+}
