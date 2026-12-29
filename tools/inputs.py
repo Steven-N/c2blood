@@ -19,10 +19,12 @@ SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-std=gnu17", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
-MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"],
+MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "marshal", "ops", "world"],
            "text": ["strings", "ctype", "format", "number", "real_text"],
            "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"],
-           "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"]}
+           "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"],
+           "os_clock": ["os_clock"], "os_random": ["os_random"], "os_env": ["os_env"],
+           "os_fs": ["os_fd", "os_fs"], "os_stdio": ["os_fd", "os_fs", "os_stdio"]}
 
 
 def require(ok, message):
@@ -186,10 +188,17 @@ class Recipe(Source):
             label = key
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support layouts single_threaded_atomics", label)
+               "patches notices extra support layouts single_threaded_atomics compact_memory "
+               "prune_unexported", label)
         require(type(m.get("single_threaded_atomics", False)) is bool,
                 "single_threaded_atomics must be boolean")
+        require(type(m.get("compact_memory", False)) is bool,
+                "compact_memory must be boolean")
+        require(type(m.get("prune_unexported", False)) is bool,
+                "prune_unexported must be boolean")
         self.single_threaded_atomics = m.get("single_threaded_atomics", False)
+        self.compact_memory = m.get("compact_memory", False)
+        self.prune_unexported = m.get("prune_unexported", False)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:
@@ -219,8 +228,16 @@ class Recipe(Source):
             require(isinstance(module, str) and module in MODULES, f"unknown runtime {module!r}")
         require(not ("capture" in self.modules and "stdio" in self.modules),
                 "runtime cannot include both capture and stdio")
+        require(not ("capture" in self.modules and "os_stdio" in self.modules),
+                "runtime cannot include both capture and os_stdio")
+        require(not ("stdio" in self.modules and "os_stdio" in self.modules),
+                "runtime cannot include both stdio and os_stdio")
+        require(not ("time" in self.modules and "os_clock" in self.modules),
+                "runtime cannot include both time and os_clock")
         require("stdio" not in self.modules or "text" in self.modules,
                 "runtime module stdio requires text")
+        require("os_stdio" not in self.modules or "text" in self.modules,
+                "runtime module os_stdio requires text")
 
     def stage(self, dest, *, translated):
         """Copy a closed set of regular files. An oracle never sees patches or overlays."""

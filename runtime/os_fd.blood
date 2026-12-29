@@ -1,0 +1,135 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Shared guest file descriptor table in RT_LO (64 slots, 0xba00..0xc3ff)
+// ============================================================================
+//
+// RT_LO 0xba00..0xc3ff:
+//   0xba00..0xba03  lazy init flag (registers stdin/stdout/stderr in slots 0..2)
+//   0xba10..0xc20f  64 x 32-byte fd table entries:
+//                     +0  kind: u32    (0=unused, 1=file, 2=stdin, 3=stdout, 4=stderr)
+//                     +4  raw_fd: i32  (host descriptor via std.os.into_raw / from_raw)
+//                     +8  offset: u64  (logical byte offset for sequential read/write/lseek)
+//                     +16 flags: u32   (guest open flags + OS_FD_HOST_APPEND)
+//                     +20 reserved: u32
+//                     +24 reserved: u64
+
+pub const OS_FD_MAX: u32 = 64u32
+
+pub const OS_FD_NONE: u32 = 0u32
+pub const OS_FD_FILE: u32 = 1u32
+pub const OS_FD_STDIN: u32 = 2u32
+pub const OS_FD_STDOUT: u32 = 3u32
+pub const OS_FD_STDERR: u32 = 4u32
+
+// Open flags matching include/fcntl.h (macOS values).
+pub const OS_O_RDONLY: u32 = 0x0000u32
+pub const OS_O_WRONLY: u32 = 0x0001u32
+pub const OS_O_RDWR: u32 = 0x0002u32
+pub const OS_O_ACCMODE: u32 = 0x0003u32
+pub const OS_O_NONBLOCK: u32 = 0x0004u32
+pub const OS_O_APPEND: u32 = 0x0008u32
+pub const OS_O_NOFOLLOW: u32 = 0x0100u32
+pub const OS_O_CREAT: u32 = 0x0200u32
+pub const OS_O_TRUNC: u32 = 0x0400u32
+pub const OS_O_EXCL: u32 = 0x0800u32
+pub const OS_O_CLOEXEC: u32 = 0x1000000u32
+
+/// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
+pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
+
+priv const OS_FD_READY: u32 = 0xba00u32
+priv const OS_FD_TABLE: u32 = 0xba10u32
+priv const OS_FD_STRIDE: u32 = 32u32
+
+priv const FD_OFF_KIND: u32 = 0u32
+priv const FD_OFF_RAW: u32 = 4u32
+priv const FD_OFF_POS: u32 = 8u32
+priv const FD_OFF_FLAGS: u32 = 16u32
+
+@overflow(wrap) priv fn os_fd_slot_addr(fd: i32) -> u32 {
+    if fd < 0i32 { return 0u32 }
+    let idx = fd.to_u32()
+    if idx >= OS_FD_MAX { return 0u32 }
+    OS_FD_TABLE + idx * OS_FD_STRIDE
+}
+
+@overflow(wrap) priv fn os_fd_set_slot(mut c: Cx, slot: u32, kind: u32, raw_fd: i32, off: u64, flags: u32) {
+    c.set_u32(slot + FD_OFF_KIND, kind)
+    c.set_i32(slot + FD_OFF_RAW, raw_fd)
+    c.set_u64(slot + FD_OFF_POS, off)
+    c.set_u32(slot + FD_OFF_FLAGS, flags)
+}
+
+@overflow(wrap) pub fn os_fd_ensure(mut c: Cx) {
+    if c.u32(OS_FD_READY) != 0u32 { return }
+    c.set_u32(OS_FD_READY, 1u32)
+    fill(mut c, OS_FD_TABLE, 0u8, OS_FD_MAX * OS_FD_STRIDE)
+    os_fd_set_slot(mut c, OS_FD_TABLE, OS_FD_STDIN, 0i32, 0u64, OS_O_RDONLY)
+    os_fd_set_slot(mut c, OS_FD_TABLE + OS_FD_STRIDE, OS_FD_STDOUT, 1i32, 0u64, OS_O_WRONLY)
+    os_fd_set_slot(mut c, OS_FD_TABLE + 2u32 * OS_FD_STRIDE, OS_FD_STDERR, 2i32, 0u64, OS_O_WRONLY)
+}
+
+@overflow(wrap) pub fn os_fd_alloc(mut c: Cx, kind: u32, raw_fd: i32, flags: u32) -> i32 {
+    os_fd_ensure(mut c)
+    for i in 0u32..OS_FD_MAX {
+        let slot = OS_FD_TABLE + i * OS_FD_STRIDE
+        if c.u32(slot + FD_OFF_KIND) == OS_FD_NONE {
+            os_fd_set_slot(mut c, slot, kind, raw_fd, 0u64, flags)
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn os_fd_kind(mut c: Cx, fd: i32) -> u32 {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return OS_FD_NONE }
+    c.u32(slot + FD_OFF_KIND)
+}
+
+pub fn os_fd_raw(mut c: Cx, fd: i32) -> i32 {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return -1i32 }
+    c.i32(slot + FD_OFF_RAW)
+}
+
+pub fn os_fd_offset(mut c: Cx, fd: i32) -> u64 {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return 0u64 }
+    c.u64(slot + FD_OFF_POS)
+}
+
+pub fn os_fd_set_offset(mut c: Cx, fd: i32, off: u64) {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return }
+    c.set_u64(slot + FD_OFF_POS, off)
+}
+
+pub fn os_fd_flags(mut c: Cx, fd: i32) -> u32 {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return 0u32 }
+    c.u32(slot + FD_OFF_FLAGS)
+}
+
+pub fn os_fd_clear(mut c: Cx, fd: i32) {
+    os_fd_ensure(mut c)
+    let slot = os_fd_slot_addr(fd)
+    if slot == 0u32 { return }
+    os_fd_set_slot(mut c, slot, OS_FD_NONE, -1i32, 0u64, 0u32)
+}
+
+/// Borrows a host `std.os.Fd` from a raw descriptor stored in the guest fd table.
+/// Caller MUST return it via `os_fd_release` (or close it via `std.sys.Fs.close`).
+@inline pub fn os_fd_borrow(raw: i32) -> std.os.Fd { std.os.from_raw(raw) }
+
+/// Releases a borrowed `std.os.Fd` back to its raw descriptor without closing it.
+@inline pub fn os_fd_release(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }

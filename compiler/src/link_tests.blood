@@ -4,6 +4,13 @@
 /// Unit tests for incremental `port link` cache fingerprinting, invalidation, and summary diffing.
 namespace port
 
+priv fn structural_sig(mut y: Types, t: Tree, ty: u32) -> str {
+    let (sig, _) = structural_sig_checked(mut y, t, ty)
+    sig
+}
+
+priv fn thunk_without_qmark(t: str) -> str { settle_thunk(t, false) }
+
 // Adapted for standalone c2blood.
 
 test "Node flags are distinct u32 bits without collision" {
@@ -146,4 +153,254 @@ test "failing_method_calls_in pins only calls with trailing ?" {
     assert calls.len() == 2u64
     assert calls[0] == "release"
     assert calls[1] == "close_table"
+}
+
+priv fn make_fn_ty(mut y: Types, ret: u32, ps: Vec<u32>, variadic: bool) -> u32 {
+    let first = y.params.len().to_u32()
+    let count = ps.len().to_u32()
+    for p in ps { y.params.push(p) }
+    y.add(Ty { shape: .Fun, size: 1u32, align: 1u32, signed: false, of: ret, count, first, variadic })
+}
+
+priv fn set_complete_rec(mut y: Types, rec_ty: u32, is_union: bool, size: u32, align: u32, move members: Vec<Member>) {
+    let r = y.at(rec_ty).of.to_u64()
+    y.recs[r].is_union = is_union
+    y.recs[r].size = size
+    y.recs[r].align = align
+    y.recs[r].members = move members
+    y.recs[r].done = true
+}
+
+priv fn plain_member(ty: u32, off: u32) -> Member {
+    Member { id: 0u64, name: NONE, ty, off, bit: 0u32, width: 0u32, is_bits: false, anon: false }
+}
+
+priv fn bit_member(ty: u32, off: u32, bit: u32, width: u32) -> Member {
+    Member { id: 0u64, name: NONE, ty, off, bit, width, is_bits: true, anon: false }
+}
+
+test "structural linker checks reject mismatched pointed-to complete record layouts" {
+    let t = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+
+    let ya = Types.new()
+    let rec_a = ya.new_record("A")
+    set_complete_rec(mut ya, rec_a, false, 4u32, 4u32, [plain_member(T_I32, 0u32)])
+    let ptr_a = ya.ptr_to(rec_a)
+    let fn_a = make_fn_ty(mut ya, T_I32, [ptr_a], false)
+    let sig_a = structural_sig(mut ya, t, fn_a)
+
+    let yb = Types.new()
+    let rec_b = yb.new_record("B")
+    set_complete_rec(mut yb, rec_b, false, 8u32, 4u32, [plain_member(T_I32, 0u32), plain_member(T_I32, 4u32)])
+    let ptr_b = yb.ptr_to(rec_b)
+    let fn_b = make_fn_ty(mut yb, T_I32, [ptr_b], false)
+    let sig_b = structural_sig(mut yb, t, fn_b)
+
+    assert sig_a != sig_b
+    assert !sig_compatible(sig_a, sig_b)
+
+    let k = Linker.new()
+    k.read("unit u1\nsize 0 0 0\ntype f $sig_a\n")
+    k.read("unit u2\nsize 0 0 0\ntype f $sig_b\n")
+    assert k.double.len() == 1u64
+    assert k.double[0].contains("incompatible signatures for f")
+
+    // Union vs struct and bitfield offset/width mismatches also fail.
+    let yc = Types.new()
+    let rec_c = yc.new_record("")
+    set_complete_rec(mut yc, rec_c, true, 4u32, 4u32, [plain_member(T_I32, 0u32)])
+    let ptr_c = yc.ptr_to(rec_c)
+    let fn_c = make_fn_ty(mut yc, T_I32, [ptr_c], false)
+    let sig_c = structural_sig(mut yc, t, fn_c)
+    assert !sig_compatible(sig_a, sig_c)
+
+    let yd = Types.new()
+    let rec_d = yd.new_record("")
+    set_complete_rec(mut yd, rec_d, false, 4u32, 4u32, [bit_member(T_U32, 0u32, 0u32, 3u32), bit_member(T_U32, 0u32, 3u32, 5u32)])
+    let ptr_d = yd.ptr_to(rec_d)
+    let sig_d = structural_sig(mut yd, t, ptr_d)
+    let ye = Types.new()
+    let rec_e = ye.new_record("")
+    set_complete_rec(mut ye, rec_e, false, 4u32, 4u32, [bit_member(T_U32, 0u32, 0u32, 4u32), bit_member(T_U32, 0u32, 4u32, 4u32)])
+    let ptr_e = ye.ptr_to(rec_e)
+    let sig_e = structural_sig(mut ye, t, ptr_e)
+    assert !sig_compatible(sig_d, sig_e)
+}
+
+test "structural linker checks reject mismatched by-value record return layouts" {
+    let t = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+
+    let ya = Types.new()
+    let ret_a = ya.new_record("")
+    set_complete_rec(mut ya, ret_a, false, 4u32, 4u32, [plain_member(T_I32, 0u32)])
+    let fn_a = make_fn_ty(mut ya, ret_a, [], false)
+    let sig_a = structural_sig(mut ya, t, fn_a)
+
+    let yb = Types.new()
+    let ret_b = yb.new_record("")
+    set_complete_rec(mut yb, ret_b, false, 8u32, 4u32, [plain_member(T_I32, 0u32), plain_member(T_I32, 4u32)])
+    let fn_b = make_fn_ty(mut yb, ret_b, [], false)
+    let sig_b = structural_sig(mut yb, t, fn_b)
+
+    assert !sig_compatible(sig_a, sig_b)
+    let k = Linker.new()
+    k.read("unit u1\nsize 0 0 0\ntype make_val $sig_a\n")
+    k.read("unit u2\nsize 0 0 0\ntype make_val $sig_b\n")
+    assert k.double.len() == 1u64
+    assert k.double[0].contains("incompatible signatures for make_val")
+
+    // Identical anonymous by-value record returns match structurally.
+    let yc = Types.new()
+    let ret_c = yc.new_record("")
+    set_complete_rec(mut yc, ret_c, false, 4u32, 4u32, [plain_member(T_I32, 0u32)])
+    let fn_c = make_fn_ty(mut yc, ret_c, [], false)
+    let sig_c = structural_sig(mut yc, t, fn_c)
+    assert sig_compatible(sig_a, sig_c)
+    let k_ok = Linker.new()
+    k_ok.read("unit u1\nsize 0 0 0\ntype make_val $sig_a\n")
+    k_ok.read("unit u2\nsize 0 0 0\ntype make_val $sig_c\n")
+    assert k_ok.double.is_empty()
+}
+
+test "opaque struct Cell* matches complete struct Cell* and catches conflicting complete definitions" {
+    let t = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+
+    let y_opaque = Types.new()
+    let cell_opaque = y_opaque.new_record("Cell")
+    let opaque_ptr = y_opaque.ptr_to(cell_opaque)
+    let fn_opaque = make_fn_ty(mut y_opaque, T_I32, [opaque_ptr], false)
+    let sig_opaque = structural_sig(mut y_opaque, t, fn_opaque)
+    assert sig_opaque == "fn(i32;ptr(opaque(Cell)))"
+
+    let y_full = Types.new()
+    let cell_full = y_full.new_record("Cell")
+    let cell_ptr = y_full.ptr_to(cell_full)
+    set_complete_rec(mut y_full, cell_full, false, 8u32, 4u32, [plain_member(T_I32, 0u32), plain_member(cell_ptr, 4u32)])
+    let fn_full = make_fn_ty(mut y_full, T_I32, [cell_ptr], false)
+    let sig_full = structural_sig(mut y_full, t, fn_full)
+
+    assert sig_compatible(sig_opaque, sig_full)
+    assert sig_compatible(sig_full, sig_opaque)
+
+    let k = Linker.new()
+    k.read("unit consumer\nsize 0 0 0\ntype cell_value $sig_opaque\n")
+    k.read("unit provider\nsize 0 0 0\ntype cell_value $sig_full\n")
+    assert k.double.is_empty()
+
+    // A third unit with a conflicting complete `struct Cell` layout must still fail against `provider`.
+    let y_bad = Types.new()
+    let cell_bad = y_bad.new_record("Cell")
+    let cell_bad_ptr = y_bad.ptr_to(cell_bad)
+    set_complete_rec(mut y_bad, cell_bad, false, 16u32, 8u32, [plain_member(T_F64, 0u32), plain_member(cell_bad_ptr, 8u32)])
+    let fn_bad = make_fn_ty(mut y_bad, T_I32, [cell_bad_ptr], false)
+    let sig_bad = structural_sig(mut y_bad, t, fn_bad)
+    k.read("unit conflict\nsize 0 0 0\ntype cell_value $sig_bad\n")
+    assert k.double.len() == 1u64
+    assert k.double[0].contains("incompatible signatures for cell_value")
+
+    // Opaque `struct Cell*` must not match a scalar pointer `int*`.
+    assert !sig_compatible(sig_opaque, "fn(i32;ptr(i32))")
+}
+
+test "recursive struct Node matches itself cleanly across units and rejects field drift" {
+    let t = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+
+    let y1 = Types.new()
+    let node1 = y1.new_record("Node")
+    let ptr1 = y1.ptr_to(node1)
+    set_complete_rec(mut y1, node1, false, 8u32, 4u32, [plain_member(ptr1, 0u32), plain_member(T_I32, 4u32)])
+    let fn1 = make_fn_ty(mut y1, T_I32, [ptr1], false)
+    let sig1 = structural_sig(mut y1, t, fn1)
+    assert sig1 == "fn(i32;ptr(def(0,s,Node,8,4;0:ptr(ref(0)),4:i32)))"
+
+    let y2 = Types.new()
+    let node2 = y2.new_record("Node")
+    let ptr2 = y2.ptr_to(node2)
+    set_complete_rec(mut y2, node2, false, 8u32, 4u32, [plain_member(ptr2, 0u32), plain_member(T_I32, 4u32)])
+    let fn2 = make_fn_ty(mut y2, T_I32, [ptr2], false)
+    let sig2 = structural_sig(mut y2, t, fn2)
+    assert sig_compatible(sig1, sig2)
+
+    let k = Linker.new()
+    k.read("unit u1\nsize 0 0 0\ntype walk $sig1\n")
+    k.read("unit u2\nsize 0 0 0\ntype walk $sig2\n")
+    assert k.double.is_empty()
+
+    // Renumbered recursive def IDs (due to an earlier opaque vs complete param) still match co-inductively.
+    let renum_a = "fn(i32;ptr(opaque(Ctx)),ptr(def(0,s,Node,8,4;0:ptr(ref(0)),4:i32)))"
+    let renum_b = "fn(i32;ptr(def(0,s,Ctx,4,4;0:i32)),ptr(def(1,s,Node,8,4;0:ptr(ref(1)),4:i32)))"
+    assert sig_compatible(renum_a, renum_b)
+
+    // Same-size field type drift (`i32` vs `f32`) inside recursive struct fails to link.
+    let y_drift = Types.new()
+    let node_d = y_drift.new_record("Node")
+    let ptr_d = y_drift.ptr_to(node_d)
+    set_complete_rec(mut y_drift, node_d, false, 8u32, 4u32, [plain_member(ptr_d, 0u32), plain_member(T_F32, 4u32)])
+    let fn_drift = make_fn_ty(mut y_drift, T_I32, [ptr_d], false)
+    let sig_drift = structural_sig(mut y_drift, t, fn_drift)
+    assert !sig_compatible(sig1, sig_drift)
+
+    // Arrays (open vs sized vs mismatched) and variadic function pointers.
+    assert sig_compatible("data(arr(0,i32))", "data(arr(4,i32))")
+    assert !sig_compatible("data(arr(2,i32))", "data(arr(1,i32))")
+    assert !sig_compatible("ptr(fn(i32;i32,...))", "ptr(fn(i32;i32))")
+}
+
+test "settle_thunk and thunk_without_qmark handle markers and exact suffixes without global replace" {
+    assert settle_thunk("c.foo(rt.arg(a, 0).to_u32())\x03.to_u64()", true) == "c.foo(rt.arg(a, 0).to_u32())?.to_u64()"
+    assert settle_thunk("c.foo(rt.arg(a, 0).to_u32())\x03.to_u64()", false) == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
+    assert settle_thunk("{ c.bar()\x03; 0u64 }", false) == "{ c.bar(); 0u64 }"
+    assert thunk_without_qmark("rt.int(c.flag()?).to_u64()") == "rt.int(c.flag()).to_u64()"
+    assert thunk_without_qmark("std.f64.to_bits(c.real()?)") == "std.f64.to_bits(c.real())"
+    assert thunk_without_qmark("std.f64.to_bits(c.real32()?.to_f64())") == "std.f64.to_bits(c.real32().to_f64())"
+    assert thunk_without_qmark("c.wide()?") == "c.wide()"
+    // Inner `)?` inside an argument expression is preserved untouched.
+    assert thunk_without_qmark("c.foo(c.helper()?)?.to_u64()") == "c.foo(c.helper()?).to_u64()"
+}
+
+test "C2BLOOD_NEEDS helpers preserve pure defaults and format extra service clauses" {
+    let empty = parse_needs("")
+    assert empty.is_empty()
+    assert layer_needs_clause(empty) == ""
+    assert world_needs_clause(empty) == "needs { rt.World }"
+
+    let extra = parse_needs(" std.sys.Fs , std.sys.Clock, std.sys.Fs , ")
+    assert extra.len() == 2u64
+    assert extra[0] == "std.sys.Fs"
+    assert extra[1] == "std.sys.Clock"
+    assert layer_needs_clause(extra) == " needs { std.sys.Fs, std.sys.Clock }"
+    assert world_needs_clause(extra) == "needs { rt.World, std.sys.Fs, std.sys.Clock }"
+}
+
+test "reachability-scoped validation skips dead static inline helpers and honors C2BLOOD_ROOTS" {
+    let dead_static_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    dead_static_json.push("{\"id\":\"0x10\",\"kind\":\"TypedefDecl\",\"name\":\"dead_i128\",\"type\":{\"qualType\":\"__int128\"}},")
+    dead_static_json.push("{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"dead_asm\",\"storageClass\":\"static\",\"inline\":true,\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x13\",\"kind\":\"GCCAsmStmt\"}]}]},")
+    dead_static_json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"answer\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x24\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x25\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}")
+    dead_static_json.push("]}")
+    let t1 = Tree.read(std.bytes.of_str(dead_static_json))?
+    let g1 = G.new(move t1, "u", "u.c", Map.new<str, Native>())
+    let d1 = g1.run_unit_with_roots("u.c", Set.new<str>())
+    assert d1.troubles.is_empty()
+    assert d1.code.contains("pub fn rt.Cx.answer")
+    assert !d1.code.contains("dead_asm")
+
+    // With an exported non-static function containing inline asm: default mode rejects it,
+    // while `C2BLOOD_ROOTS="answer"` skips it and emits only `answer`.
+    let with_other_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    with_other_json.push("{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"other_asm\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x13\",\"kind\":\"GCCAsmStmt\"}]}]},")
+    with_other_json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"answer\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x24\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x25\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}")
+    with_other_json.push("]}")
+    let t2 = Tree.read(std.bytes.of_str(with_other_json))?
+    let g2 = G.new(move t2, "u", "u.c", Map.new<str, Native>())
+    let d2 = g2.run_unit_with_roots("u.c", Set.new<str>())
+    assert !d2.troubles.is_empty()
+    assert d2.troubles[0].contains("inline assembly")
+
+    let t3 = Tree.read(std.bytes.of_str(with_other_json))?
+    let g3 = G.new(move t3, "u", "u.c", Map.new<str, Native>())
+    let d3 = g3.run_unit_with_roots("u.c", parse_roots("answer"))
+    assert d3.troubles.is_empty()
+    assert d3.code.contains("pub fn rt.Cx.answer")
+    assert !d3.code.contains("other_asm")
 }

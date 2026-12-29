@@ -1,0 +1,1069 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Compilation database importer (`c2blood import <compile_commands.json>`)
+// ============================================================================
+
+priv struct RawDbEntry {
+    dir: str
+    file: str
+    args: Vec<str>
+}
+
+priv struct ImportedUnit {
+    rel_path: str
+    abs_path: str
+    name: str
+    explicit_name: bool
+    flags: Vec<str>
+    includes: Vec<str>
+    defines: Map<str, str>
+}
+
+priv struct SkippedEntry {
+    file: str
+    reason: str
+}
+
+/// Tokenizes a POSIX-style compilation database `command` string into argv tokens.
+pub fn tokenize_shell_command(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_tok = false
+    let i = 0u64
+    let n = cmd.len()
+    while i < n {
+        let b = cmd.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if in_tok {
+                out.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+                in_tok = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            in_tok = true
+            i += 1u64
+            while i < n && cmd.byte(i) != '\'' {
+                cur.push_byte(cmd.byte(i))
+                i += 1u64
+            }
+            if i < n { i += 1u64 }
+            continue
+        }
+        if b == '"' {
+            in_tok = true
+            i += 1u64
+            while i < n {
+                let c = cmd.byte(i)
+                if c == '"' {
+                    i += 1u64
+                    break
+                }
+                if c == '\\' && i + 1u64 < n {
+                    let nxt = cmd.byte(i + 1u64)
+                    if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+                        cur.push_byte(nxt)
+                        i += 2u64
+                        continue
+                    }
+                    if nxt == '\n' {
+                        i += 2u64
+                        continue
+                    }
+                }
+                cur.push_byte(c)
+                i += 1u64
+            }
+            continue
+        }
+        if b == '\\' && i + 1u64 < n {
+            let nxt = cmd.byte(i + 1u64)
+            if nxt == '\n' {
+                i += 2u64
+                continue
+            }
+            in_tok = true
+            cur.push_byte(nxt)
+            i += 2u64
+            continue
+        }
+        in_tok = true
+        cur.push_byte(b)
+        i += 1u64
+    }
+    if in_tok {
+        out.push(cur.into_str_lossy())
+    }
+    out
+}
+
+priv fn import_valid_define_val(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) ||
+            b == '_' || b == '(' || b == ')' || b == '+' || b == ' ' || b == '.' ||
+            b == '*' || b == '/' || b == '"' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_plain_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let neg = false
+    let start = 0u64
+    if s.byte(0u64) == '-' {
+        neg = true
+        start = 1u64
+    }
+    if start >= s.len() { return .None }
+    if s.len() - start > 1u64 && s.byte(start) == '0' { return .None }
+    for i in start..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let mag = std.num.parse_u64(s[start..s.len()]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None }
+    }
+    if neg {
+        if mag > 9223372036854775807u64 { return .None }
+        .Some(0i64 - mag.to_i64())
+    } else {
+        if mag > 9223372036854775807u64 { return .None }
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn define_json_value(val: str) -> std.json.Value {
+    match parse_plain_i64(val) {
+        .Some(n) => std.json.Value.from_i64(n)
+        .None => std.json.Value.Str { value: val.clone() }
+    }
+}
+
+priv fn is_system_include(p: str) -> bool {
+    if p == "/usr" || p == "/include" || p == "/lib" { return true }
+    p.starts_with("/usr/") ||
+        p.starts_with("/System/") ||
+        p.starts_with("/Library/") ||
+        p.contains(".sdk/") ||
+        p.contains(".app/Contents/") ||
+        p.starts_with("/opt/homebrew/") ||
+        p.starts_with("/opt/local/") ||
+        p.starts_with("/lib/") ||
+        p.starts_with("/lib64/") ||
+        p.starts_with("/include/") ||
+        p.starts_with("/nix/store/")
+}
+
+priv fn is_cpp_ext(ext: str) -> bool {
+    if ext == ".C" { return true }
+    let lo = std.text.ascii_lower_str(ext)
+    lo == ".cc" || lo == ".cpp" || lo == ".cxx" || lo == ".c++" || lo == ".cp" || lo == ".mm" || lo == ".m"
+}
+
+priv fn takes_separate_arg(flag: str) -> bool {
+    match flag {
+        "-o" | "-MF" | "-MT" | "-MQ" | "-x" | "-target" | "--target" | "-arch" |
+        "-isysroot" | "--sysroot" | "-include" | "-imacros" | "-idirafter" |
+        "-iprefix" | "-iwithprefix" | "-iwithprefixbefore" | "-B" | "-L" | "-l" |
+        "-param" | "--param" | "-Xclang" | "-mllvm" | "-dumpbase" | "-aux-info" |
+        "-dependency-file" | "-serialize-diagnostics" | "-framework" | "-F" |
+        "-iframework" | "-gcc-toolchain" | "-resource-dir" => true
+        _ => false
+    }
+}
+
+priv fn resolve_db_dir(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "/" }
+    let norm = std.path.normalize(dir)
+    if path_exists_nofollow(norm) {
+        std.sys.Fs.resolve(norm) catch { std.sys.IoError { .. } => norm }
+    } else {
+        norm
+    }
+}
+
+priv fn resolve_db_path(dir: str, raw: str) -> str needs { std.sys.Fs } {
+    let combined = if raw.starts_with("/") {
+        std.path.normalize(raw)
+    } else {
+        let base = resolve_db_dir(dir)
+        std.path.normalize(path_join(base, raw))
+    }
+    if path_exists_nofollow(combined) {
+        std.sys.Fs.resolve(combined) catch { std.sys.IoError { .. } => combined }
+    } else {
+        combined
+    }
+}
+
+/// Computes the longest common directory ancestor across normalized absolute directory paths.
+pub fn common_ancestor_dir(dirs: Vec<str>) -> Option<str> {
+    if dirs.is_empty() { return .None }
+    let prefix = split_segments(dirs[0])
+    for i in 1u64..dirs.len() {
+        let segs = split_segments(dirs[i])
+        let keep = 0u64
+        let lim = std.num.min<u64>(prefix.len(), segs.len())
+        while keep < lim && prefix[keep] == segs[keep] {
+            keep += 1u64
+        }
+        let next: Vec<str> = []
+        for k in 0u64..keep { next.push(prefix[k].clone()) }
+        prefix = next
+    }
+    if prefix.is_empty() {
+        .Some("/")
+    } else {
+        .Some("/${std.text.join(prefix, "/")}")
+    }
+}
+
+priv fn sanitize_unit_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { return "unit" }
+    let b0 = s.byte(0u64)
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') {
+        "u_$s"
+    } else {
+        s
+    }
+}
+
+priv fn validate_recipe_out_dir(ws: Workspace, raw: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let dest = external_path(raw)?
+    for seg in raw.split("/") {
+        require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
+    }
+    if ws.root is .Some(r) {
+        if relative_under(r, dest) is .Some(parts) {
+            let ok = parts.len() >= 3u64 && parts[0] == ".local" && (parts[1] == "exports" || parts[1] == "tmp")
+            require(ok, "refusing to target c2blood repository path $dest")?
+        }
+    } else if relative_under(ws.state, dest) is .Some(parts) {
+        let ok = parts.len() >= 2u64 && (parts[0] == "exports" || parts[0] == "tmp")
+        require(ok, "refusing to target c2blood state path $dest")?
+    }
+    if path_exists_nofollow(dest) {
+        require(is_dir_nofollow(dest), "invalid recipe directory $dest")?
+        require(!is_symlink(dest), "unsafe symlink at $dest")?
+    }
+    dest
+}
+
+priv fn add_note_unique(mut notes: Vec<str>, mut seen: Set<str>, msg: str) {
+    if seen.insert(msg.clone()) {
+        notes.push(msg.clone())
+    }
+}
+
+priv fn parse_exports_flag(raw: str) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for part in raw.split(",") {
+        let sym = part.trim()
+        require(!sym.is_empty(), "invalid empty symbol in --exports")?
+        let valid = check_ident_str(sym, "ident")?
+        if seen.insert(valid.clone()) {
+            out.push(valid)
+        }
+    }
+    require(!out.is_empty(), "--exports must specify at least one C symbol")?
+    out
+}
+
+priv fn is_skipped_walk_dir(name: str) -> bool {
+    name.starts_with(".") ||
+        name == "build" ||
+        name == "CMakeFiles" ||
+        name == "node_modules" ||
+        name == "target" ||
+        name == "__pycache__"
+}
+
+priv fn discover_headers_walk(
+    src_root: str,
+    rel: str,
+    skip_dirs: Vec<str>,
+    keep_dirs: Set<str>,
+    mut out: Set<str>
+) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { src_root } else { path_join(src_root, rel) }
+    for sd in skip_dirs {
+        if dir == sd { return }
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = path_join(dir, name)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if st.kind == .Dir {
+            if is_skipped_walk_dir(name) && !keep_dirs.contains(child_rel) { continue }
+            discover_headers_walk(src_root, child_rel, skip_dirs, keep_dirs, mut out)
+        } else if st.kind == .File {
+            if std.text.ascii_lower_str(path_ext(name)) == ".h" {
+                let ok = try {
+                    let _ = relative_path(child_rel, false)?
+                    true
+                } catch { CliError { .. } => false }
+                if ok { out.insert(child_rel) }
+            }
+        }
+    }
+}
+
+/// Scans `#include "..."` directives in an imported C file to catch local `.inc`/`.def`/`.h` includes.
+priv fn collect_local_includes(
+    c_abs: str,
+    c_rel: str,
+    src_root: str,
+    inc_dirs: Vec<str>,
+    mut out: Set<str>
+) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(c_abs) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return }
+    }
+    let c_dir_rel = if c_rel.contains("/") { path_parent(c_rel) } else { "" }
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("#") { continue }
+        let rest = t[1u64..t.len()].trim()
+        if !rest.starts_with("include") { continue }
+        let after = rest[7u64..rest.len()].trim()
+        if after.len() < 3u64 || after.byte(0u64) != '"' { continue }
+        let end_idx = 1u64
+        while end_idx < after.len() && after.byte(end_idx) != '"' { end_idx += 1u64 }
+        if end_idx >= after.len() || end_idx <= 1u64 { continue }
+        let inc = after[1u64..end_idx].clone()
+        let bases: Vec<str> = []
+        if !c_dir_rel.is_empty() { bases.push(path_join(src_root, c_dir_rel)) }
+        bases.push(src_root.clone())
+        for d in inc_dirs { bases.push(path_join(src_root, d)) }
+        for b in bases {
+            let cand = std.path.normalize(path_join(b, inc))
+            if is_file_nofollow(cand) {
+                if relative_under(src_root, cand) is .Some(parts) && !parts.is_empty() {
+                    let rel = std.text.join(parts, "/")
+                    let ok = try {
+                        let _ = relative_path(rel, false)?
+                        true
+                    } catch { CliError { .. } => false }
+                    if ok { out.insert(rel) }
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Builds deterministic `files` globs combining exact unit `.c` paths and grouped header globs.
+pub fn build_files_patterns(unit_paths: Vec<str>, header_paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+
+    // Group `.h` headers by parent directory so directories with 3+ headers use `dir/*.h`.
+    let dir_headers = Map.new<str, Vec<str>>()
+    let other_includes: Vec<str> = []
+    for h in header_paths {
+        if std.text.ascii_lower_str(path_ext(h)) == ".h" {
+            let dir = if h.contains("/") { path_parent(h) } else { "" }
+            let list = dir_headers.get_cloned(dir) ?? []
+            list.push(h.clone())
+            dir_headers.insert(dir, move list)
+        } else {
+            other_includes.push(h.clone())
+        }
+    }
+    let dirs = dir_headers.keys()
+    dirs.sort()
+    for d in dirs {
+        let hs = dir_headers.get_cloned(d) ?? []
+        hs.sort()
+        if !d.is_empty() && hs.len() >= 3u64 {
+            let pat = "$d/*.h"
+            if seen.insert(pat.clone()) { out.push(pat) }
+        } else if d.is_empty() && hs.len() >= 4u64 && dirs.len() == 1u64 {
+            let pat = "*.h"
+            if seen.insert(pat.clone()) { out.push(pat) }
+        } else {
+            for h in hs {
+                if seen.insert(h.clone()) { out.push(h.clone()) }
+            }
+        }
+    }
+    other_includes.sort()
+    for o in other_includes {
+        if seen.insert(o.clone()) { out.push(o.clone()) }
+    }
+    let sorted_units = unit_paths.clone()
+    sorted_units.sort()
+    for u in sorted_units {
+        if seen.insert(u.clone()) { out.push(u.clone()) }
+    }
+    out
+}
+
+priv fn add_parent_chain(rel: str, mut keep_dirs: Set<str>) {
+    let cur = rel.clone()
+    while !cur.is_empty() && cur != "/" && cur != "." {
+        keep_dirs.insert(cur.clone())
+        if !cur.contains("/") { break }
+        cur = path_parent(cur)
+    }
+}
+
+priv fn extract_unit_options(
+    entry: RawDbEntry,
+    src_root: str,
+    mut notes: Vec<str>,
+    mut note_seen: Set<str>
+) -> (Vec<str>, Vec<str>, Map<str, str>) needs { std.sys.Fs } {
+    let flags: Vec<str> = []
+    let flag_seen = Set.new<str>()
+    let includes: Vec<str> = []
+    let inc_seen = Set.new<str>()
+    let defines = Map.new<str, str>()
+
+    let i = 1u64
+    let n = entry.args.len()
+    while i < n {
+        let tok = entry.args[i]
+        if tok == "-I" || tok == "-isystem" || tok == "-iquote" {
+            if i + 1u64 < n {
+                record_include(entry.dir, entry.args[i + 1u64], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-I") && tok.len() > 2u64 {
+            record_include(entry.dir, tok[2u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-isystem") && tok.len() > 8u64 {
+            record_include(entry.dir, tok[8u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-iquote") && tok.len() > 7u64 {
+            record_include(entry.dir, tok[7u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
+            i += 1u64
+            continue
+        }
+        if tok == "-D" {
+            if i + 1u64 < n {
+                record_define(entry.args[i + 1u64], mut defines, mut notes, mut note_seen)
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-D") && tok.len() > 2u64 {
+            record_define(tok[2u64..tok.len()], mut defines, mut notes, mut note_seen)
+            i += 1u64
+            continue
+        }
+        if tok == "-U" {
+            if i + 1u64 < n {
+                let _ = defines.remove(entry.args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-U") && tok.len() > 2u64 {
+            let _ = defines.remove(tok[2u64..tok.len()])
+            i += 1u64
+            continue
+        }
+        if takes_separate_arg(tok) {
+            i += 2u64
+            continue
+        }
+        let norm_flag = if tok.starts_with("--std=") {
+            "-std=${tok[6u64..tok.len()]}"
+        } else {
+            tok.clone()
+        }
+        if is_allowed_flag(norm_flag) {
+            if flag_seen.insert(norm_flag.clone()) {
+                flags.push(norm_flag)
+            }
+        } else if norm_flag == "-funsigned-char" || norm_flag == "-fsigned-char" {
+            add_note_unique(mut notes, mut note_seen,
+                "compiler flag '$norm_flag' was present in compile_commands.json but is not yet in recipe.blood allowlist")
+        }
+        i += 1u64
+    }
+    (flags, includes, defines)
+}
+
+priv fn record_include(
+    entry_dir: str,
+    raw_dir: str,
+    src_root: str,
+    mut includes: Vec<str>,
+    mut inc_seen: Set<str>,
+    mut notes: Vec<str>,
+    mut note_seen: Set<str>
+) needs { std.sys.Fs } {
+    if raw_dir.is_empty() { return }
+    let resolved = resolve_db_path(entry_dir, raw_dir)
+    if is_system_include(resolved) {
+        add_note_unique(mut notes, mut note_seen, "skipped system include $resolved")
+        return
+    }
+    let .Some(parts) = relative_under(src_root, resolved) else {
+        add_note_unique(mut notes, mut note_seen, "skipped out-of-tree include $resolved")
+        return
+    }
+    if parts.is_empty() {
+        // c2blood relative_path forbids "."; top-level headers are resolved relative to root units.
+        return
+    }
+    let rel = std.text.join(parts, "/")
+    let ok = try {
+        let _ = relative_path(rel, false)?
+        true
+    } catch { CliError { .. } => false }
+    if !ok {
+        add_note_unique(mut notes, mut note_seen, "skipped unsafe include path $rel")
+        return
+    }
+    if inc_seen.insert(rel.clone()) {
+        includes.push(rel)
+    }
+}
+
+priv fn record_define(
+    spec: str,
+    mut defines: Map<str, str>,
+    mut notes: Vec<str>,
+    mut note_seen: Set<str>
+) {
+    if spec.is_empty() { return }
+    let eq = spec.find("=") catch { NotFound => spec.len() }
+    let key = spec[0u64..eq].clone()
+    let val = if eq < spec.len() { spec[eq + 1u64..spec.len()].clone() } else { "1" }
+    if !is_valid_ident(key) {
+        add_note_unique(mut notes, mut note_seen, "skipped non-identifier define -D$spec")
+        return
+    }
+    if !import_valid_define_val(val) {
+        add_note_unique(mut notes, mut note_seen, "skipped define with unsupported characters: -D$key=$val")
+        return
+    }
+    defines.insert(key, val)
+}
+
+priv fn defines_to_json(defs: Map<str, str>) -> std.json.Value {
+    let keys = defs.keys()
+    keys.sort()
+    let pairs: Vec<(str, std.json.Value)> = []
+    for k in keys {
+        if defs.get_view(k) is .Some(v) {
+            pairs.push((k.clone(), define_json_value(v.to_owned())))
+        }
+    }
+    json_obj(pairs)
+}
+
+priv fn make_unit_json(
+    u: ImportedUnit,
+    common_flags: Set<str>,
+    common_includes: Set<str>,
+    common_defines: Map<str, str>
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if u.explicit_name {
+        fields.push(("name", std.json.Value.Str { value: u.name.clone() }))
+    }
+    fields.push(("path", std.json.Value.Str { value: u.rel_path.clone() }))
+
+    let extra_flags: Vec<str> = []
+    for f in u.flags {
+        if !common_flags.contains(f) { extra_flags.push(f.clone()) }
+    }
+    if !extra_flags.is_empty() {
+        fields.push(("flags", json_str_list(extra_flags)))
+    }
+
+    let extra_incs: Vec<str> = []
+    for inc in u.includes {
+        if !common_includes.contains(inc) { extra_incs.push(inc.clone()) }
+    }
+    if !extra_incs.is_empty() {
+        fields.push(("includes", json_str_list(extra_incs)))
+    }
+
+    let extra_defs = Map.new<str, str>()
+    for k in u.defines.keys_view() {
+        let .Some(v) = u.defines.get_view(k) else { continue }
+        let is_common = match common_defines.get_view(k) {
+            .Some(cv) => cv == v
+            .None => false
+        }
+        if !is_common {
+            extra_defs.insert(k.clone(), v.to_owned())
+        }
+    }
+    if extra_defs.len() > 0u64 {
+        fields.push(("defines", defines_to_json(extra_defs)))
+    }
+    json_obj(fields)
+}
+
+/// Imports a Clang/CMake/Meson/Bear `compile_commands.json` into a c2blood `recipe.json`.
+pub fn import_compile_commands(
+    ws: Workspace,
+    db_path: str,
+    name: str,
+    root_opt: Option<str>,
+    recipe_opt: Option<str>,
+    dest_opt: Option<str>,
+    exports_opt: Option<str>,
+    force: bool
+) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let pkg = check_ident_str(name, "name")?
+    let db_file = external_path(db_path)?
+    require(is_file_nofollow(db_file), "compile database not found: $db_file")?
+
+    let recipe_dir = validate_recipe_out_dir(ws, recipe_opt ?? "ports/$pkg")?
+    let recipe_file = checked_in(recipe_dir, "recipe.json")?
+    require(force || !path_exists_nofollow(recipe_file),
+            "refusing to overwrite existing $recipe_file (pass --force to replace)")?
+
+    let dest_dir_opt: Option<str> = match dest_opt {
+        .Some(d) => {
+            let dd = external_dest(ws, d, true)?
+            require(recipe_dir != dd && relative_under(recipe_dir, dd).is_none() && relative_under(dd, recipe_dir).is_none(),
+                    "recipe and package destination must be disjoint directories")?
+            .Some(dd)
+        }
+        .None => .None
+    }
+
+    let exports_list: Vec<str> = []
+    let exports_placeholder = false
+    match exports_opt {
+        .Some(raw_exp) => {
+            exports_list = parse_exports_flag(raw_exp)?
+        }
+        .None => {
+            exports_list = ["TODO_SET_EXPORTS"]
+            exports_placeholder = true
+        }
+    }
+
+    let parsed = read_json_file(db_file)?
+    let .List { items } = parsed else {
+        fail CliError { msg: "$db_file: compile_commands.json must be a JSON array" }
+    }
+
+    let raw_c_entries: Vec<RawDbEntry> = []
+    let c_parent_dirs: Vec<str> = []
+    let skipped: Vec<SkippedEntry> = []
+    let notes: Vec<str> = []
+    let note_seen = Set.new<str>()
+
+    for idx in 0u64..items.len() {
+        let item = items.get(idx)
+        let dir_s = match json_get(item, "directory") {
+            .Some(.Str { value: s }) if !s.is_empty() => s
+            _ => {
+                skipped.push(SkippedEntry { file: "<entry #$idx>", reason: "missing directory field" })
+                continue
+            }
+        }
+        let file_s = match json_get(item, "file") {
+            .Some(.Str { value: s }) if !s.is_empty() => s
+            _ => {
+                skipped.push(SkippedEntry { file: "<entry #$idx>", reason: "missing file field" })
+                continue
+            }
+        }
+        let args: Vec<str> = []
+        if json_get(item, "arguments") is .Some(.List { items: a_items }) {
+            for ai in 0u64..a_items.len() {
+                if a_items.get(ai) is .Str { value: tok } {
+                    args.push(tok.clone())
+                }
+            }
+        } else if json_get(item, "command") is .Some(.Str { value: cmd_s }) {
+            args = tokenize_shell_command(cmd_s)
+        } else {
+            std.sys.Stdio.eprintln("warning: skipping $file_s (missing arguments/command)")
+            skipped.push(SkippedEntry { file: file_s, reason: "missing arguments or command" })
+            continue
+        }
+
+        let ext = path_ext(file_s)
+        if ext != ".c" {
+            if is_cpp_ext(ext) {
+                std.sys.Stdio.eprintln("warning: skipping C++ source $file_s (c2blood translates C only)")
+                skipped.push(SkippedEntry { file: file_s, reason: "C++ source file" })
+            } else {
+                std.sys.Stdio.eprintln("warning: skipping non-C source $file_s")
+                skipped.push(SkippedEntry { file: file_s, reason: "non-C source file" })
+            }
+            continue
+        }
+
+        let abs_file = resolve_db_path(dir_s, file_s)
+        c_parent_dirs.push(path_parent(abs_file))
+        raw_c_entries.push(RawDbEntry { dir: dir_s, file: abs_file, args })
+    }
+
+    require(!raw_c_entries.is_empty(), "no C (.c) translation units found in $db_file")?
+
+    let src_root = match root_opt {
+        .Some(r) => {
+            let resolved = external_path(r)?
+            require(is_dir_nofollow(resolved), "source root is not a directory: $resolved")?
+            resolved
+        }
+        .None => {
+            let .Some(inferred) = common_ancestor_dir(c_parent_dirs) else {
+                fail CliError { msg: "cannot infer source root (pass --root DIR)" }
+            }
+            require(inferred != "/", "cannot infer a common source root across unrelated paths (pass --root DIR)")?
+            // If all C files live under e.g. `<proj>/src` while `-I` points to a sibling `<proj>/include`,
+            // widen the inferred root by one parent level to include both.
+            let parent = path_parent(inferred)
+            if split_segments(parent).len() >= 2u64 && !is_system_include(parent) {
+                let has_sibling_inc = for entry in raw_c_entries {
+                    let hit = false
+                    let i = 1u64
+                    let n = entry.args.len()
+                    while i < n {
+                        let tok = entry.args[i]
+                        let inc_raw: Option<str> = if (tok == "-I" || tok == "-isystem" || tok == "-iquote") && i + 1u64 < n {
+                            i += 2u64
+                            .Some(entry.args[i - 1u64].clone())
+                        } else if tok.starts_with("-I") && tok.len() > 2u64 {
+                            i += 1u64
+                            .Some(tok[2u64..tok.len()].clone())
+                        } else if tok.starts_with("-isystem") && tok.len() > 8u64 {
+                            i += 1u64
+                            .Some(tok[8u64..tok.len()].clone())
+                        } else if tok.starts_with("-iquote") && tok.len() > 7u64 {
+                            i += 1u64
+                            .Some(tok[7u64..tok.len()].clone())
+                        } else {
+                            i += 1u64
+                            .None
+                        }
+                        if inc_raw is .Some(rinc) {
+                            let res = resolve_db_path(entry.dir, rinc)
+                            if !is_system_include(res) && relative_under(inferred, res).is_none() && relative_under(parent, res).is_some() {
+                                hit = true
+                                break
+                            }
+                        }
+                    }
+                    if hit { break true }
+                } else { false }
+                if has_sibling_inc { parent } else { inferred }
+            } else {
+                inferred
+            }
+        }
+    }
+
+    let units: Vec<ImportedUnit> = []
+    let seen_rel_paths = Set.new<str>()
+    let seen_unit_names = Set.new<str>()
+    let keep_dirs = Set.new<str>()
+
+    for entry in raw_c_entries {
+        let .Some(parts) = relative_under(src_root, entry.file) else {
+            std.sys.Stdio.eprintln("note: skipping ${entry.file} (outside source root $src_root)")
+            skipped.push(SkippedEntry { file: entry.file.clone(), reason: "outside source root" })
+            continue
+        }
+        if parts.is_empty() { continue }
+        let rel = std.text.join(parts, "/")
+        let safe_rel = try {
+            relative_path(rel, false)?
+        } catch {
+            CliError { .. } => {
+                std.sys.Stdio.eprintln("warning: skipping $rel (unsafe path characters for c2blood)")
+                skipped.push(SkippedEntry { file: rel, reason: "unsafe path characters" })
+                continue
+            }
+        }
+        if !seen_rel_paths.insert(safe_rel.clone()) {
+            skipped.push(SkippedEntry { file: safe_rel, reason: "duplicate compilation entry" })
+            continue
+        }
+
+        let (uflags, uincs, udefs) = extract_unit_options(entry, src_root, mut notes, mut note_seen)
+
+        // Ensure valid, unique (case-insensitive) unit identifier.
+        let default_stem = path_stem(safe_rel)
+        let default_ok = is_valid_ident(default_stem) && !seen_unit_names.contains(std.text.ascii_lower_str(default_stem))
+        let uname = ""
+        let explicit_name = false
+        if default_ok {
+            uname = default_stem
+        } else {
+            explicit_name = true
+            let base = if is_valid_ident(default_stem) {
+                let no_ext = if safe_rel.ends_with(".c") { safe_rel[0u64..safe_rel.len() - 2u64] } else { safe_rel }
+                sanitize_unit_name(no_ext)
+            } else {
+                sanitize_unit_name(default_stem)
+            }
+            let cand = base.clone()
+            let suffix = 2u64
+            while seen_unit_names.contains(std.text.ascii_lower_str(cand)) {
+                cand = "${base}_$suffix"
+                suffix += 1u64
+            }
+            uname = cand
+        }
+        seen_unit_names.insert(std.text.ascii_lower_str(uname))
+
+        if safe_rel.contains("/") { add_parent_chain(path_parent(safe_rel), mut keep_dirs) }
+        for inc in uincs { add_parent_chain(inc, mut keep_dirs) }
+
+        units.push(ImportedUnit {
+            rel_path: safe_rel,
+            abs_path: entry.file.clone(),
+            name: uname,
+            explicit_name,
+            flags: uflags,
+            includes: uincs,
+            defines: udefs
+        })
+    }
+
+    require(!units.is_empty(), "no C (.c) translation units found inside source root $src_root")?
+
+    // Sort units deterministically by relative path.
+    units.sort_by { a, b =>
+        if a.rel_path < b.rel_path { .Less } else if a.rel_path > b.rel_path { .Greater } else { .Equal }
+    }
+
+    // Lift flags, includes, and defines shared by ALL units into top-level recipe fields.
+    let common_flags_vec: Vec<str> = []
+    let common_flags_set = Set.new<str>()
+    for f in units[0].flags {
+        let in_all = for i in 1u64..units.len() {
+            if !units[i].flags.contains(f) { break false }
+        } else { true }
+        if in_all && common_flags_set.insert(f.clone()) {
+            common_flags_vec.push(f.clone())
+        }
+    }
+
+    let common_incs_vec: Vec<str> = []
+    let common_incs_set = Set.new<str>()
+    for inc in units[0].includes {
+        let in_all = for i in 1u64..units.len() {
+            if !units[i].includes.contains(inc) { break false }
+        } else { true }
+        if in_all && common_incs_set.insert(inc.clone()) {
+            common_incs_vec.push(inc.clone())
+        }
+    }
+
+    let common_defs = Map.new<str, str>()
+    let first_def_keys = units[0].defines.keys()
+    first_def_keys.sort()
+    for k in first_def_keys {
+        let .Some(val) = units[0].defines.get_view(k) else { continue }
+        let in_all = for i in 1u64..units.len() {
+            match units[i].defines.get_view(k) {
+                .Some(v2) if v2 == val => {}
+                _ => { break false }
+            }
+        } else { true }
+        if in_all {
+            common_defs.insert(k.clone(), val.to_owned())
+        }
+    }
+
+    // Discover headers under src_root and any local `#include "..."` files referenced by units.
+    let header_set = Set.new<str>()
+    let skip_walk: Vec<str> = [recipe_dir.clone()]
+    if dest_dir_opt is .Some(dd) { skip_walk.push(dd.clone()) }
+    if is_dir_nofollow(src_root) {
+        discover_headers_walk(src_root, "", skip_walk, keep_dirs, mut header_set)
+    }
+    let unit_rel_set = Set.new<str>()
+    for u in units { unit_rel_set.insert(u.rel_path.clone()) }
+    for u in units {
+        if is_file_nofollow(u.abs_path) {
+            collect_local_includes(u.abs_path, u.rel_path, src_root, u.includes, mut header_set)
+        }
+    }
+    let headers: Vec<str> = []
+    for h in header_set.items_view() {
+        if !unit_rel_set.contains(h) { headers.push(h.clone()) }
+    }
+    headers.sort()
+
+    let unit_paths: Vec<str> = []
+    for u in units { unit_paths.push(u.rel_path.clone()) }
+    let files_patterns = build_files_patterns(unit_paths, headers)
+
+    // Stage matched `.c` and header files into `<recipe>/src/` when src_root differs.
+    std.sys.Fs.make_dir_all(recipe_dir) catch { e => { fail io_err(e, "cannot create recipe directory") } }
+    let stage_src = path_join(recipe_dir, "src")
+    let stage_src_resolved = if path_exists_nofollow(stage_src) {
+        std.sys.Fs.resolve(stage_src) catch { std.sys.IoError { .. } => stage_src.clone() }
+    } else {
+        stage_src.clone()
+    }
+    let staged_count = 0u64
+    if stage_src_resolved != src_root {
+        std.sys.Fs.make_dir_all(stage_src) catch { e => { fail io_err(e, "cannot create recipe src directory") } }
+        let to_copy: Vec<str> = []
+        for u in units { to_copy.push(u.rel_path.clone()) }
+        for h in headers { to_copy.push(h.clone()) }
+        for rel in to_copy {
+            let src_f = path_join(src_root, rel)
+            if !is_file_nofollow(src_f) {
+                add_note_unique(mut notes, mut note_seen, "source file not found on disk (skipped staging): $rel")
+                continue
+            }
+            let dst_f = checked_in(stage_src, rel)?
+            std.sys.Fs.make_dir_all(path_parent(dst_f)) catch { e => { fail io_err(e, "cannot create staged parent dir") } }
+            let _ = std.sys.Fs.copy_file(src_f, dst_f) catch { e => { fail io_err(e, "cannot stage source file $rel") } }
+            staged_count += 1u64
+        }
+    }
+
+    // Build and write `recipe.json`.
+    let unit_json_items: Vec<std.json.Value> = []
+    for u in units {
+        unit_json_items.push(make_unit_json(u, common_flags_set, common_incs_set, common_defs))
+    }
+    let recipe_fields: Vec<(str, std.json.Value)> = [
+        ("package", std.json.Value.Str { value: pkg.clone() }),
+        ("namespace", std.json.Value.Str { value: pkg.clone() }),
+        ("files", json_str_list(files_patterns)),
+        ("units", json_arr(unit_json_items)),
+        ("exports", json_str_list(exports_list)),
+        ("runtime", json_str_list(["core", "text"]))
+    ]
+    if !common_flags_vec.is_empty() {
+        recipe_fields.push(("flags", json_str_list(common_flags_vec)))
+    }
+    if !common_incs_vec.is_empty() {
+        recipe_fields.push(("includes", json_str_list(common_incs_vec)))
+    }
+    if common_defs.len() > 0u64 {
+        recipe_fields.push(("defines", defines_to_json(common_defs)))
+    }
+    save_json(recipe_file, json_obj(recipe_fields))?
+
+    // Initialize `<dest>/package.blood` if `--dest` was given and does not already have one.
+    if dest_dir_opt is .Some(dd) {
+        std.sys.Fs.make_dir_all(dd) catch { e => { fail io_err(e, "cannot create destination directory") } }
+        let pkg_manifest = checked_in(dd, "package.blood")?
+        if !path_exists_nofollow(pkg_manifest) {
+            let pkg_blood = "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+            std.sys.Fs.write_atomic(pkg_manifest, std.bytes.of_str(pkg_blood)) catch {
+                e => { fail io_err(e, "cannot write package.blood") }
+            }
+        }
+    }
+
+    if exports_placeholder {
+        add_note_unique(mut notes, mut note_seen,
+            "--exports not provided; placeholder 'TODO_SET_EXPORTS' written to recipe.json (run 'c2blood analyze $recipe_dir --suggest' to list candidate exports)")
+    }
+    for note in notes {
+        std.sys.Stdio.eprintln("note: $note")
+    }
+
+    let skipped_json: Vec<std.json.Value> = []
+    for sk in skipped {
+        skipped_json.push(json_obj([
+            ("file", std.json.Value.Str { value: sk.file.clone() }),
+            ("reason", std.json.Value.Str { value: sk.reason.clone() })
+        ]))
+    }
+    let dest_hint = dest_dir_opt ?? "packages/$pkg"
+    let next_steps: Vec<str> = [
+        "c2blood analyze $recipe_dir --suggest",
+        "c2blood scaffold $recipe_dir --dest $dest_hint",
+        "c2blood build $recipe_dir --dest $dest_hint"
+    ]
+    let dest_json = match dest_dir_opt {
+        .Some(d) => std.json.Value.Str { value: d }
+        .None => std.json.Value.Null
+    }
+    json_obj([
+        ("package", std.json.Value.Str { value: pkg }),
+        ("recipe", std.json.Value.Str { value: recipe_dir }),
+        ("recipe_file", std.json.Value.Str { value: recipe_file }),
+        ("source_root", std.json.Value.Str { value: src_root }),
+        ("dest", dest_json),
+        ("staged_files", std.json.Value.from_i64(staged_count.to_i64())),
+        ("units", json_str_list(unit_paths)),
+        ("headers", json_str_list(headers)),
+        ("common_includes", json_str_list(common_incs_vec)),
+        ("common_defines", defines_to_json(common_defs)),
+        ("common_flags", json_str_list(common_flags_vec)),
+        ("exports", json_str_list(exports_list)),
+        ("exports_placeholder", std.json.Value.Bool { value: exports_placeholder }),
+        ("skipped", json_arr(skipped_json)),
+        ("notes", json_str_list(notes)),
+        ("next_steps", json_str_list(next_steps))
+    ])
+}
+
+test "shell command tokenizer handles quotes, escapes, and cmake defines" {
+    let toks = tokenize_shell_command("cc -I\"my dir/inc\" -DVER=\\\"1.2.3\\\" -DFOO='a b' -std=c11 src/main\\ file.c")
+    assert toks.len() == 6u64
+    assert toks[0] == "cc"
+    assert toks[1] == "-Imy dir/inc"
+    assert toks[2] == "-DVER=\"1.2.3\""
+    assert toks[3] == "-DFOO=a b"
+    assert toks[4] == "-std=c11"
+    assert toks[5] == "src/main file.c"
+}
+
+test "common ancestor dir infers deepest shared directory" {
+    assert common_ancestor_dir(["/a/b/src", "/a/b/src/sub", "/a/b/lib"]) == .Some("/a/b")
+    assert common_ancestor_dir(["/a/b/src"]) == .Some("/a/b/src")
+    assert common_ancestor_dir(["/x/a", "/y/b"]) == .Some("/")
+    assert common_ancestor_dir([]).is_none()
+}
+
+test "build_files_patterns groups multi-header dirs cleanly" {
+    let pats = build_files_patterns(
+        ["src/b.c", "src/a.c"],
+        ["include/a.h", "include/b.h", "include/c.h", "top.h"]
+    )
+    assert pats.contains("include/*.h")
+    assert pats.contains("top.h")
+    assert pats.contains("src/a.c")
+    assert pats.contains("src/b.c")
+    assert !pats.contains("include/a.h")
+}

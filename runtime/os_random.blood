@@ -1,0 +1,98 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Capability-gated OS randomness backed by `std.sys.Random`
+// ============================================================================
+
+priv const OS_ENTROPY_MAX: u32 = 256u32
+priv const OS_RAND_CHUNK: u32 = 256u32
+priv const OS_GRND_VALID_MASK: u32 = 7u32
+
+@overflow(wrap) priv fn os_random_fill(mut c: Cx, buf: u32, len: u32) -> bool needs { std.sys.Random } {
+    if len == 0u32 { return true }
+    if buf < RT_LO || !fits(c, buf, len) {
+        c.set_errno(EFAULT)
+        return false
+    }
+    let done = 0u32
+    while done < len {
+        let chunk = std.num.min(len - done, OS_RAND_CHUNK)
+        let got = try { std.sys.Random.bytes(chunk.to_u64())? } catch {
+            std.os.Errno { code } => {
+                c.set_errno(errno_from_os(code))
+                return false
+            }
+        }
+        let n = std.num.min(got.len(), chunk.to_u64())
+        if n > 0u64 {
+            if !put_bytes(mut c, buf + done, got.view_of()[0u64..n]) {
+                c.set_errno(EFAULT)
+                return false
+            }
+        }
+        if n < chunk.to_u64() {
+            c.set_errno(EIO)
+            return false
+        }
+        done = done + chunk
+    }
+    true
+}
+
+pub fn Cx.getentropy(mut c: Cx, buf: u32, len: u32) -> i32 needs { std.sys.Random } {
+    if len > OS_ENTROPY_MAX {
+        c.set_errno(EIO)
+        return -1i32
+    }
+    if len == 0u32 { return 0i32 }
+    if buf == 0u32 {
+        c.set_errno(EFAULT)
+        return -1i32
+    }
+    if os_random_fill(mut c, buf, len) { 0i32 } else { -1i32 }
+}
+
+pub fn Cx.getrandom(mut c: Cx, buf: u32, len: u32, flags: u32) -> i32 needs { std.sys.Random } {
+    if (flags & ~OS_GRND_VALID_MASK) != 0u32 {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    if len == 0u32 { return 0i32 }
+    if buf == 0u32 {
+        c.set_errno(EFAULT)
+        return -1i32
+    }
+    let want = std.num.min(len, 0x7fffffffu32)
+    if os_random_fill(mut c, buf, want) { want.to_i32() } else { -1i32 }
+}
+
+pub fn Cx.arc4random(mut c: Cx) -> u32 needs { std.sys.Random } {
+    let got = try { std.sys.Random.bytes(4u64)? } catch {
+        std.os.Errno { code } => {
+            c.set_errno(errno_from_os(code))
+            return 0u32
+        }
+    }
+    if got.len() < 4u64 { return 0u32 }
+    std.bytes.load_u32_le(got.view_of(), 0u64)
+}
+
+pub fn Cx.arc4random_buf(mut c: Cx, buf: u32, len: u32) needs { std.sys.Random } {
+    if buf == 0u32 || len == 0u32 { return }
+    let _ = os_random_fill(mut c, buf, len)
+}
+
+@overflow(wrap) pub fn Cx.arc4random_uniform(mut c: Cx, upper_bound: u32) -> u32 needs { std.sys.Random } {
+    if upper_bound < 2u32 { return 0u32 }
+    let min = (0u32 - upper_bound) % upper_bound
+    let last = 0u32
+    for _ in 0u32..64u32 {
+        let r = c.arc4random()
+        last = r
+        if r >= min { return r % upper_bound }
+    }
+    last % upper_bound
+}

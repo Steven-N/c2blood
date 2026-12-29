@@ -22,8 +22,7 @@ pub struct Linker {
     take_fn: Vec<str>
     take_seen: Map<str, u32>
     sites: Map<str, str>
-    types: Map<str, str>
-    type_unit: Map<str, str>
+    types: Map<str, Vec<(str, str)>>
     signatures: Map<str, str>
     double: Vec<str>
     /// Functions that run before `main`: the unit and the number there.
@@ -36,11 +35,54 @@ pub struct Linker {
     pinned_failing: Set<str>
 }
 
+pub fn Linker.new() -> Linker {
+    Linker {
+        units: [], vars: Map.new<str, Var>(), fns: Map.new<str, str>(), owner: Map.new<str, str>(),
+        want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
+        sites: Map.new<str, str>(), types: Map.new<str, Vec<(str, str)>>(), signatures: Map.new<str, str>(), double: [], starts: [], image: [],
+        ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>(),
+    }
+}
+
 priv const PER_SLOT: u32 = 16384u32
 priv const FN_BASE: u32 = 0xf0000000u32
 priv const DATA: u32 = 0x810000u32
 
+/// Parses a comma-separated list of service paths (e.g. `C2BLOOD_NEEDS="std.sys.Fs, std.sys.Clock"`).
+pub fn parse_needs(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for part in raw.split(",") {
+        let s = part.trim()
+        if !s.is_empty() && !seen.contains(s) {
+            seen.insert(s.clone())
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Formats the optional ` needs { ... }` clause on `pub layer All: rt.Calls`.
+pub fn layer_needs_clause(extra_needs: Vec<str>) -> str {
+    if extra_needs.is_empty() { return "" }
+    " needs { ${std.text.join(extra_needs, ", ")} }"
+}
+
+/// Formats the `needs { rt.World, ... }` clause on generated dispatch and constructor wrappers.
+pub fn world_needs_clause(extra_needs: Vec<str>) -> str {
+    let items: Vec<str> = ["rt.World"]
+    for s in extra_needs {
+        if s != "rt.World" { items.push(s.clone()) }
+    }
+    "needs { ${std.text.join(items, ", ")} }"
+}
+
 fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let extra_needs = parse_needs(std.sys.Env.var("C2BLOOD_NEEDS") ?? "")
+    link_with_needs(args, extra_needs)?
+}
+
+pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     // port link DIR UNITS [PACKAGE]: DIR has the parts of each unit, UNITS lists their names
     let dir = args[1].clone()
     let linked_dir = "$dir/linked"
@@ -55,12 +97,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         let trimmed = name.trim()
         if !trimmed.is_empty() { requested_units.push(trimmed) }
     }
-    let k = Linker {
-        units: [], vars: Map.new<str, Var>(), fns: Map.new<str, str>(), owner: Map.new<str, str>(),
-        want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
-        sites: Map.new<str, str>(), types: Map.new<str, str>(), type_unit: Map.new<str, str>(), signatures: Map.new<str, str>(), double: [], starts: [], image: [],
-        ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>()
-    }
+    let k = Linker.new()
     let texts: Vec<str> = []
     for name in requested_units {
         let got = std.sys.Fs.read("$dir/$name.link")?
@@ -130,18 +167,20 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
             if k.signatures.lookup(w) is .Some(sig) { thunk_of(sig, "c.${w}(", false, native.fails) }
             else { say("missing callback signature for $w"); return 1u8 }
         } else if k.fns.lookup(w) is .Some(t) {
-            if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t }
+            settle_thunk(t, !non_throwing.contains(w))
         } else { say("unresolved callback $w"); return 1u8 }
         if !thunk_fits_reg6(body) { outer_reg6 = false }
         outer_bodies.push(move body)
     }
 
+    let layer_needs = layer_needs_clause(extra_needs)
+    let world_needs = world_needs_clause(extra_needs)
     let call = std.bytes.Bytes.new()
-    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls {\n")
+    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls${layer_needs} {\n")
     call.push_str("    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n")
     call.push_str("    fn call6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { provide { All } { table6(mut c, f, a0, a1, a2, a3, a4, a5)? } }\n")
     call.push_str("}\n")
-    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
+    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
     let parts = (k.take_fn.len() + 999u64) / 1000u64
     let slots = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
     for s in 0u32..slots {
@@ -150,7 +189,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     }
     for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a0, a1, a2, a3, a4, a5)?\n") } } }
     call.push_str("        _ => c.bad_call()?\n    }\n}\n")
-    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
+    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
     for s in 0u32..slots {
         if outer_reg6 { call.push_str("        $s => outer6(mut c, d, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
         else { call.push_str("        $s => outer(mut c, d, a)?\n") }
@@ -158,15 +197,15 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
     call.push_str("        _ => c.bad_call()?\n    }\n}\n")
     if outer_reg6 {
-        call.push_str("\npriv fn outer6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
+        call.push_str("\npriv fn outer6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
         for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
         call.push_str("        _ => c.bad_call()?\n    }\n}\n")
     } else {
-        call.push_str("\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
+        call.push_str("\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
         for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
         call.push_str("        _ => c.bad_call()?\n    }\n}\n")
     }
-    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {\n")
+    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n")
     for s in k.starts {
         let (u, i) = s
         let own = i.byte(0u64) >= '0' && i.byte(0u64) <= '9'
@@ -178,9 +217,9 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     for p in 0u64..parts {
         let b = std.bytes.Bytes.new()
         if outer_reg6 {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k {\n")
         } else {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k {\n")
         }
         for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, k.take_fn.len()) {
             let body = if outer_reg6 { thunk_to_reg6(outer_bodies[i]) } else { outer_bodies[i].clone() }
@@ -215,7 +254,7 @@ fn read_native_vars(dir: str) -> Map<str, u32> needs { std.sys.Fs } fails { std.
     m
 }
 
-fn Linker.read(mut k: Linker, text: str) {
+pub fn Linker.read(mut k: Linker, text: str) {
     let me = k.units.len()
     let unit = ""
     for l in text.lines() {
@@ -236,16 +275,23 @@ fn Linker.read(mut k: Linker, text: str) {
             "start" => k.starts.push((me, w[1].clone()))
             "site" => { if !k.sites.contains(w[1]) { k.sites.insert(w[1].clone(), l[6u64 + w[1].len()..l.len()].clone()) } }
             "type" => {
-                let ty = l[6u64 + w[1].len()..l.len()].clone()
-                if k.types.lookup(w[1]) is .Some(old) {
-                    if old != ty {
-                        let prev = k.type_unit.lookup(w[1]) ?? "unknown"
-                        k.double.push("incompatible signatures for ${w[1]} in $prev and $unit ($old vs $ty)")
+                let sym = w[1].clone()
+                let ty = l[6u64 + sym.len()..l.len()].clone()
+                let list = k.types.remove(sym) ?? Vec.new<(str, str)>()
+                let exact = false
+                let ok = true
+                for (prev, old) in list {
+                    if old == ty { exact = true; break }
+                    if !sig_compatible(old, ty) {
+                        k.double.push("incompatible signatures for $sym in $prev and $unit ($old vs $ty)")
+                        ok = false
+                        break
                     }
-                } else {
-                    k.types.insert(w[1].clone(), ty)
-                    k.type_unit.insert(w[1].clone(), unit.clone())
                 }
+                if ok && !exact {
+                    list.push((unit.clone(), move ty))
+                }
+                k.types.insert(move sym, move list)
             }
             "sig" => { k.signatures.insert(w[1].clone(), w[2].clone()) }
             "reloc" => { if w[3] == "4" { k.take(w[5]) } else if w[3] == "3" { k.want_var.insert(w[5].clone()) } }
@@ -266,8 +312,303 @@ fn Linker.read(mut k: Linker, text: str) {
     }
 }
 
-/// Strips the trailing `?` from a generated call thunk when its target is proved non-throwing.
-pub fn thunk_without_qmark(t: str) -> str { t.replace(")?", ")") }
+@derive(Copy, Eq)
+priv enum SigTag { Atom, Data, Ptr, Arr, Fn, Opaque, RecDef, RecRef }
+
+@derive(Copy)
+priv struct SigField {
+    off: u32
+    is_bits: bool
+    bit: u32
+    width: u32
+    ty: u32
+}
+
+@derive(Copy)
+priv struct SigNode {
+    tag: SigTag
+    a: u32
+    b: u32
+    c: u32
+    size: u32
+    align: u32
+    flag: bool
+}
+
+priv struct SigTree {
+    nodes: Vec<SigNode>
+    texts: Vec<str>
+    params: Vec<u32>
+    fields: Vec<SigField>
+    defs: Map<u32, u32>
+}
+
+priv struct SigRd {
+    s: str
+    b: Vec<u8>
+    p: u64
+}
+
+priv fn SigTree.push_node(mut tr: SigTree, node: SigNode) -> u32 {
+    let idx = tr.nodes.len().to_u32()
+    tr.nodes.push(node)
+    idx
+}
+
+priv fn SigTree.push_text(mut tr: SigTree, move text: str) -> u32 {
+    let idx = tr.texts.len().to_u32()
+    tr.texts.push(move text)
+    idx
+}
+
+priv fn SigRd.at_end(r: SigRd) -> bool { r.p >= r.b.len() }
+
+priv fn SigRd.peek(r: SigRd) -> u8 { if r.p < r.b.len() { r.b[r.p] } else { 0u8 } }
+
+priv fn SigRd.eat(mut r: SigRd, ch: u8) -> bool {
+    if r.p < r.b.len() && r.b[r.p] == ch { r.p += 1u64; true } else { false }
+}
+
+priv fn SigRd.eat_str(mut r: SigRd, lit: [u8]) -> bool {
+    if r.p + lit.len() > r.b.len() { return false }
+    for i in 0u64..lit.len() {
+        if r.b[r.p + i] != lit[i] { return false }
+    }
+    r.p += lit.len()
+    true
+}
+
+priv fn SigRd.read_u32(mut r: SigRd) -> Option<u32> {
+    let start = r.p
+    let v: u64 = 0u64
+    while r.p < r.b.len() && r.b[r.p] >= '0' && r.b[r.p] <= '9' {
+        v = v * 10u64 + (r.b[r.p] - '0').to_u64()
+        if v > 4294967295u64 { return .None }
+        r.p += 1u64
+    }
+    if r.p == start { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn SigRd.read_until(mut r: SigRd, stop: u8) -> str {
+    let start = r.p
+    while r.p < r.b.len() && r.b[r.p] != stop { r.p += 1u64 }
+    r.s[start..r.p].clone()
+}
+
+priv fn SigRd.read_atom(mut r: SigRd) -> Option<str> {
+    let start = r.p
+    while r.p < r.b.len() {
+        let ch = r.b[r.p]
+        if ch == ',' || ch == ')' || ch == ';' || ch == ':' || ch == '(' || ch == ' ' { break }
+        r.p += 1u64
+    }
+    if r.p == start { return .None }
+    .Some(r.s[start..r.p].clone())
+}
+
+priv fn parse_sig_node(mut r: SigRd, mut tr: SigTree, depth: u32) -> Option<u32> {
+    if depth > 128u32 { return .None }
+    if r.eat_str(b"data(") {
+        let .Some(inner) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(tr.push_node(SigNode { tag: .Data, a: inner, b: 0u32, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+    }
+    if r.eat_str(b"ptr(") {
+        let .Some(to) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(tr.push_node(SigNode { tag: .Ptr, a: to, b: 0u32, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+    }
+    if r.eat_str(b"arr(") {
+        let .Some(cnt) = r.read_u32() else { return .None }
+        if !r.eat(',') { return .None }
+        let .Some(elem) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(tr.push_node(SigNode { tag: .Arr, a: elem, b: cnt, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+    }
+    if r.eat_str(b"fn(") {
+        let .Some(ret) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+        if !r.eat(';') { return .None }
+        let ps: Vec<u32> = []
+        let variadic = false
+        if !r.eat(')') {
+            while true {
+                if r.eat_str(b"...") {
+                    variadic = true
+                    if !r.eat(')') { return .None }
+                    break
+                }
+                let .Some(p) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+                ps.push(p)
+                if r.eat(')') { break }
+                if !r.eat(',') { return .None }
+            }
+        }
+        let first = tr.params.len().to_u32()
+        let count = ps.len().to_u32()
+        for p in ps { tr.params.push(p) }
+        return .Some(tr.push_node(SigNode { tag: .Fn, a: ret, b: first, c: count, size: 0u32, align: 0u32, flag: variadic }))
+    }
+    if r.eat_str(b"opaque(") {
+        let tag = r.read_until(')')
+        if !r.eat(')') { return .None }
+        let tid = tr.push_text(move tag)
+        return .Some(tr.push_node(SigNode { tag: .Opaque, a: tid, b: 0u32, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+    }
+    if r.eat_str(b"ref(") {
+        let .Some(id) = r.read_u32() else { return .None }
+        if !r.eat(')') { return .None }
+        return .Some(tr.push_node(SigNode { tag: .RecRef, a: id, b: 0u32, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+    }
+    if r.eat_str(b"def(") {
+        let .Some(id) = r.read_u32() else { return .None }
+        if !r.eat(',') { return .None }
+        let kch = r.peek()
+        if kch != 's' && kch != 'u' { return .None }
+        let is_union = kch == 'u'
+        r.p += 1u64
+        if !r.eat(',') { return .None }
+        let tag = r.read_until(',')
+        if !r.eat(',') { return .None }
+        let .Some(size) = r.read_u32() else { return .None }
+        if !r.eat(',') { return .None }
+        let .Some(align) = r.read_u32() else { return .None }
+        if !r.eat(';') { return .None }
+        let tid = tr.push_text(move tag)
+        let idx = tr.push_node(SigNode { tag: .RecDef, a: tid, b: 0u32, c: 0u32, size, align, flag: is_union })
+        tr.defs.insert(id, idx)
+        let fs: Vec<SigField> = []
+        if !r.eat(')') {
+            while true {
+                let .Some(off) = r.read_u32() else { return .None }
+                let is_bits = false
+                let bit: u32 = 0u32
+                let width: u32 = 0u32
+                if r.eat('.') {
+                    is_bits = true
+                    let .Some(bv) = r.read_u32() else { return .None }
+                    if !r.eat('.') { return .None }
+                    let .Some(wv) = r.read_u32() else { return .None }
+                    bit = bv
+                    width = wv
+                }
+                if !r.eat(':') { return .None }
+                let .Some(fty) = parse_sig_node(mut r, mut tr, depth + 1u32) else { return .None }
+                fs.push(SigField { off, is_bits, bit, width, ty: fty })
+                if r.eat(')') { break }
+                if !r.eat(',') { return .None }
+            }
+        }
+        let first = tr.fields.len().to_u32()
+        let count = fs.len().to_u32()
+        for f in fs { tr.fields.push(f) }
+        tr.nodes[idx.to_u64()] = SigNode { tag: .RecDef, a: tid, b: first, c: count, size, align, flag: is_union }
+        return .Some(idx)
+    }
+    let .Some(atom) = r.read_atom() else { return .None }
+    let tid = tr.push_text(move atom)
+    .Some(tr.push_node(SigNode { tag: .Atom, a: tid, b: 0u32, c: 0u32, size: 0u32, align: 0u32, flag: false }))
+}
+
+priv fn parse_sig(s: str) -> Option<(SigTree, u32)> {
+    let r = SigRd { s: s.clone(), b: std.bytes.of_str(s), p: 0u64 }
+    let tr = SigTree { nodes: [], texts: [], params: [], fields: [], defs: Map.new<u32, u32>() }
+    let .Some(root) = parse_sig_node(mut r, mut tr, 0u32) else { return .None }
+    if !r.at_end() { return .None }
+    .Some((move tr, root))
+}
+
+priv fn resolve_sig(tr: SigTree, idx: u32) -> Option<u32> {
+    let cur = idx
+    let hops: u32 = 0u32
+    while tr.nodes[cur.to_u64()].tag == .RecRef {
+        if hops > 16u32 { return .None }
+        let .Some(target) = tr.defs.lookup(tr.nodes[cur.to_u64()].a) else { return .None }
+        cur = target
+        hops += 1u32
+    }
+    .Some(cur)
+}
+
+priv fn sig_nodes_compat(ta: SigTree, ia: u32, tb: SigTree, ib: u32, mut seen: Set<u64>) -> bool {
+    let .Some(ra) = resolve_sig(ta, ia) else { return false }
+    let .Some(rb) = resolve_sig(tb, ib) else { return false }
+    let key = (ra.to_u64() << 32u64) | rb.to_u64()
+    if seen.contains(key) { return true }
+    seen.insert(key)
+    let na = ta.nodes[ra.to_u64()]
+    let nb = tb.nodes[rb.to_u64()]
+    if (na.tag == .Opaque && nb.tag == .Opaque) ||
+        (na.tag == .Opaque && nb.tag == .RecDef) ||
+        (na.tag == .RecDef && nb.tag == .Opaque) {
+        let sa = ta.texts[na.a.to_u64()]
+        let sb = tb.texts[nb.a.to_u64()]
+        return sa.is_empty() || sb.is_empty() || sa == sb
+    }
+    if na.tag != nb.tag { return false }
+    match na.tag {
+        .Atom => ta.texts[na.a.to_u64()] == tb.texts[nb.a.to_u64()]
+        .Data | .Ptr => sig_nodes_compat(ta, na.a, tb, nb.a, mut seen)
+        .Arr => {
+            if na.b != 0u32 && nb.b != 0u32 && na.b != nb.b { return false }
+            sig_nodes_compat(ta, na.a, tb, nb.a, mut seen)
+        }
+        .Fn => {
+            if na.flag != nb.flag || na.c != nb.c { return false }
+            if !sig_nodes_compat(ta, na.a, tb, nb.a, mut seen) { return false }
+            for i in 0u32..na.c {
+                let pa = ta.params[(na.b + i).to_u64()]
+                let pb = tb.params[(nb.b + i).to_u64()]
+                if !sig_nodes_compat(ta, pa, tb, pb, mut seen) { return false }
+            }
+            true
+        }
+        .RecDef => {
+            if na.flag != nb.flag || na.size != nb.size || na.align != nb.align || na.c != nb.c { return false }
+            for i in 0u32..na.c {
+                let fa = ta.fields[(na.b + i).to_u64()]
+                let fb = tb.fields[(nb.b + i).to_u64()]
+                if fa.off != fb.off || fa.is_bits != fb.is_bits || fa.bit != fb.bit || fa.width != fb.width { return false }
+                if !sig_nodes_compat(ta, fa.ty, tb, fb.ty, mut seen) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Checks canonical structural C type compatibility across units, allowing opaque forward
+/// declarations to match compatible complete records, open arrays (`arr(0, T)`) to match
+/// sized arrays (`arr(N, T)`), and recursive structs to match co-inductively.
+pub fn sig_compatible(a: str, b: str) -> bool {
+    if a == b { return true }
+    let .Some((ta, ra)) = parse_sig(a) else { return false }
+    let .Some((tb, rb)) = parse_sig(b) else { return false }
+    let seen = Set.new<u64>()
+    sig_nodes_compat(ta, ra, tb, rb, mut seen)
+}
+
+/// Settles the call-result `?` marker (`\x03`) or trailing call-result `?` suffix on a generated
+/// callback thunk, avoiding brittle global substring replacement.
+pub fn settle_thunk(t: str, fails: bool) -> str {
+    let mark = t.find("\x03") catch { NotFound => t.len() }
+    if mark < t.len() {
+        let rep = if fails { "?" } else { "" }
+        return "${t[0u64..mark]}$rep${t[mark + 1u64..t.len()]}"
+    }
+    if fails { return t.clone() }
+    thunk_strip_suffix_qmark(t)
+}
+
+priv fn thunk_strip_suffix_qmark(t: str) -> str {
+    if t.ends_with("?; 0u64 }") { return "${t[0u64..t.len() - 9u64]}; 0u64 }" }
+    if t.ends_with("?).to_u64()") { return "${t[0u64..t.len() - 11u64]}).to_u64()" }
+    if t.ends_with("?.to_f64())") { return "${t[0u64..t.len() - 11u64]}.to_f64())" }
+    if t.ends_with("?.to_u64()") { return "${t[0u64..t.len() - 10u64]}.to_u64()" }
+    if t.ends_with("?)") { return "${t[0u64..t.len() - 2u64]})" }
+    if t.ends_with("?") { return t[0u64..t.len() - 1u64].clone() }
+    t.clone()
+}
 
 /// Whether a generated callback thunk references only argument indices `0..5`.
 priv fn thunk_fits_reg6(t: str) -> bool {

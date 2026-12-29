@@ -1,0 +1,937 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Symbol & runtime-module analyzer (`c2blood analyze --suggest`)
+// ============================================================================
+
+pub struct RuntimeOption {
+    pub module: str
+    pub mode: str
+    pub deps: Vec<str>
+    pub conflicts: Vec<str>
+}
+
+pub struct UnresolvedSym {
+    pub name: str
+    pub kind: str
+    pub site: str
+}
+
+pub struct LinkInspect {
+    pub defined_fns: Vec<str>
+    pub defined_vars: Vec<str>
+    pub unresolved: Vec<UnresolvedSym>
+    pub constructors: bool
+    pub fn_types: Map<str, str>
+}
+
+priv fn runtime_module_meta(mod_name: str) -> RuntimeOption {
+    let mode = if mod_name.starts_with("os_") { "os" } else { "pure" }
+    match mod_name {
+        "stdio" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: ["capture", "os_stdio"] }
+        "os_stdio" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text", "os_fs"], conflicts: ["capture", "stdio"] }
+        "capture" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: ["stdio", "os_stdio"] }
+        "scan" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: [] }
+        "time" => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: ["os_clock"] }
+        "os_clock" => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: ["time"] }
+        _ => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: [] }
+    }
+}
+
+/// Loads all runtime `.blood` sources from checkout `runtime/` or embedded assets.
+priv fn all_runtime_sources(ws: Workspace) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    match ws.root {
+        .Some(r) => {
+            let rdir = path_join(r, "runtime")
+            let entries = std.sys.Fs.list(rdir) catch { std.sys.IoError { .. } => { return out } }
+            let names: Vec<str> = []
+            for e in entries {
+                if e.name.ends_with(".blood") { names.push(e.name.clone()) }
+            }
+            names.sort()
+            for name in names {
+                let text = std.sys.Fs.read_text(path_join(rdir, name)) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+                }
+                out.push((path_stem(name), text))
+            }
+        }
+        .None => {
+            for name in embedded_runtime_names() {
+                if !name.ends_with(".blood") { continue }
+                if embedded_runtime_file(name) is .Some(text) {
+                    out.push((path_stem(name), text))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts C function and global variable names implemented by a runtime `.blood` file,
+/// mirroring `main.blood:read_natives` and `link.blood:read_native_vars`.
+pub fn extract_runtime_symbols_from_text(text: str, mut fn_syms: Vec<str>, mut var_syms: Vec<str>) {
+    for l in text.replace("\n(", "(").lines() {
+        let trimmed = l.trim()
+        if trimmed.starts_with("//") { continue }
+        if l.starts_with("pub const var_") {
+            let colon = l.find(":") catch { NotFound => 0u64 }
+            if colon > 14u64 {
+                var_syms.push(l[14u64..colon].clone())
+            }
+            continue
+        }
+        if !l.contains("pub fn ") { continue }
+        let at = l.find("fn Cx.") catch {
+            NotFound => { l.find("fn rt.Cx.") catch { NotFound => { continue } } }
+        }
+        let dot = l.find_from("Cx.", at) catch { NotFound => { continue } }
+        let open = l.find_from("(", dot) catch { NotFound => { continue } }
+        let name = l[dot + 3u64..open].clone()
+        if name.is_empty() || machine_own(name) { continue }
+        fn_syms.push(name.clone())
+        if name.ends_with("_") && name.len() > 1u64 {
+            let base = name[0u64..name.len() - 1u64].clone()
+            if method(base) == name {
+                fn_syms.push(base)
+            }
+        }
+    }
+}
+
+priv fn push_runtime_option_unique(mut table: Map<str, Vec<RuntimeOption>>, sym: str, opt: RuntimeOption) {
+    let list = table.get_cloned(sym) ?? []
+    for existing in list {
+        if existing.module == opt.module { return }
+    }
+    list.push(opt.clone())
+    table.insert(sym.clone(), move list)
+}
+
+/// Dynamically scans all available runtime modules so suggestions stay synchronized
+/// as new runtime modules (e.g. `stdio`, `time`, `wchar`, `os_stdio`, `os_clock`, `os_fs`) are added.
+priv fn build_runtime_symbol_index(
+    ws: Workspace
+) -> (Vec<str>, Map<str, Vec<RuntimeOption>>, Map<str, Vec<RuntimeOption>>) needs { std.sys.Fs } {
+    let sources = all_runtime_sources(ws)
+    let stem_to_mods = Map.new<str, Vec<str>>()
+    let avail_set = Set.new<str>()
+
+    let probe_mods: Vec<str> = [
+        "core", "text", "scan", "math", "sort", "control", "capture",
+        "stdio", "time", "wchar", "os_stdio", "os_clock", "os_fs",
+        "os_env", "os_random", "os_net"
+    ]
+    for (stem, _) in sources {
+        if stem != "host" && !probe_mods.contains(stem) {
+            probe_mods.push(stem.clone())
+        }
+    }
+    for mod_name in probe_mods {
+        if runtime_module_files(mod_name) is .Some(stems) {
+            avail_set.insert(mod_name.clone())
+            for stem in stems {
+                let list = stem_to_mods.get_cloned(stem) ?? []
+                if !list.contains(mod_name) { list.push(mod_name.clone()) }
+                stem_to_mods.insert(stem.clone(), move list)
+            }
+        }
+    }
+
+    let fn_index = Map.new<str, Vec<RuntimeOption>>()
+    let var_index = Map.new<str, Vec<RuntimeOption>>()
+    for (stem, text) in sources {
+        let .Some(mods) = stem_to_mods.get_cloned(stem) else { continue }
+        let fns: Vec<str> = []
+        let vars: Vec<str> = []
+        extract_runtime_symbols_from_text(text, mut fns, mut vars)
+        for mod_name in mods {
+            let meta = runtime_module_meta(mod_name)
+            for s in fns { push_runtime_option_unique(mut fn_index, s, meta) }
+            for v in vars { push_runtime_option_unique(mut var_index, v, meta) }
+        }
+    }
+
+    let avail: Vec<str> = []
+    for m in avail_set.items_view() { avail.push(m.clone()) }
+    avail.sort()
+    (avail, fn_index, var_index)
+}
+
+/// Parses unresolved symbol lines emitted by `port link` stderr output.
+pub fn parse_unresolved_from_linker(msg: str) -> Vec<UnresolvedSym> {
+    let out: Vec<UnresolvedSym> = []
+    let seen = Set.new<str>()
+    for raw in msg.lines() {
+        let line = raw.trim()
+        let markers: Vec<(str, str)> = [
+            (": unresolved function ", "function"),
+            (": unresolved global ", "global"),
+            (": unresolved callback ", "callback")
+        ]
+        let matched = for (mark, kind) in markers {
+            let at = line.find(mark) catch { NotFound => { continue } }
+            let site = line[0u64..at].trim()
+            let rest = line[at + mark.len()..line.len()].trim()
+            let end = 0u64
+            while end < rest.len() && is_word(rest.byte(end)) { end += 1u64 }
+            if end == 0u64 { continue }
+            let name = rest[0u64..end].clone()
+            let key = "$kind:$name"
+            if seen.insert(key) {
+                out.push(UnresolvedSym { name, kind: kind.clone(), site })
+            }
+            break true
+        } else { false }
+        if !matched && line.starts_with("unresolved ") {
+            let parts = line.split(" ")
+            if parts.len() >= 3u64 {
+                let kind = parts[1].clone()
+                let name = parts[2].clone()
+                if (kind == "function" || kind == "global" || kind == "callback") && seen.insert("$kind:$name") {
+                    out.push(UnresolvedSym { name, kind, site: "link" })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Inspects compiled unit `.link` files against staged runtime natives without aborting on unresolved symbols.
+pub fn inspect_link_files(
+    objects_dir: str,
+    unit_names: Vec<str>,
+    rt_dir: str
+) -> LinkInspect needs { std.sys.Fs } fails { CliError } {
+    let natives = read_natives(rt_dir) catch { e => { fail io_err(e, "cannot read staged runtime natives") } }
+    let native_vars = read_native_vars(rt_dir) catch { e => { fail io_err(e, "cannot read staged runtime globals") } }
+
+    let defined_fn_set = Set.new<str>()
+    let defined_var_set = Set.new<str>()
+    let want_fn = Set.new<str>()
+    let want_var = Set.new<str>()
+    let take_fn = Set.new<str>()
+    let sites = Map.new<str, str>()
+    let fn_types = Map.new<str, str>()
+    let constructors = false
+
+    for uname in unit_names {
+        let link_path = path_join(objects_dir, "$uname.link")
+        let text = std.sys.Fs.read_text(link_path) catch {
+            std.sys.IoError { .. } => { fail CliError { msg: "missing link file for $uname" } }
+            std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in link file for $uname" } }
+        }
+        for l in text.lines() {
+            let w = l.split(" ")
+            if w.is_empty() { continue }
+            match w[0] {
+                "var" => {
+                    if w.len() >= 2u64 { defined_var_set.insert(w[1].clone()) }
+                }
+                "fn" => {
+                    if w.len() >= 2u64 { defined_fn_set.insert(w[1].clone()) }
+                }
+                "want" => {
+                    if w.len() >= 3u64 {
+                        if w[1] == "var" { want_var.insert(w[2].clone()) }
+                        else { want_fn.insert(w[2].clone()) }
+                    }
+                }
+                "take" => {
+                    if w.len() >= 3u64 { take_fn.insert(w[2].clone()) }
+                }
+                "reloc" => {
+                    if w.len() >= 6u64 {
+                        if w[3] == "4" { take_fn.insert(w[5].clone()) }
+                        else if w[3] == "3" { want_var.insert(w[5].clone()) }
+                    }
+                }
+                "start" => { constructors = true }
+                "site" => {
+                    if w.len() >= 3u64 && !sites.contains(w[1]) {
+                        let off = 6u64 + w[1].len()
+                        if off <= l.len() {
+                            sites.insert(w[1].clone(), l[off..l.len()].clone())
+                        }
+                    }
+                }
+                "type" => {
+                    if w.len() >= 3u64 && !w[1].contains(".") {
+                        let off = 6u64 + w[1].len()
+                        if off <= l.len() && !fn_types.contains(w[1]) {
+                            fn_types.insert(w[1].clone(), l[off..l.len()].clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let unresolved: Vec<UnresolvedSym> = []
+    let seen_unres = Set.new<str>()
+    for w in want_var.items_view() {
+        if !defined_var_set.contains(w) && !native_vars.contains(w) {
+            if seen_unres.insert("global:$w") {
+                unresolved.push(UnresolvedSym { name: w.clone(), kind: "global", site: sites.lookup(w) ?? "link" })
+            }
+        }
+    }
+    for w in want_fn.items_view() {
+        if !defined_fn_set.contains(w) && !natives.contains(w) {
+            if seen_unres.insert("function:$w") {
+                unresolved.push(UnresolvedSym { name: w.clone(), kind: "function", site: sites.lookup(w) ?? "link" })
+            }
+        }
+    }
+    for w in take_fn.items_view() {
+        if !defined_fn_set.contains(w) && !natives.contains(w) {
+            if !seen_unres.contains("function:$w") && seen_unres.insert("callback:$w") {
+                unresolved.push(UnresolvedSym { name: w.clone(), kind: "callback", site: sites.lookup(w) ?? "link" })
+            }
+        }
+    }
+    unresolved.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+
+    let defined_fns: Vec<str> = []
+    for f in defined_fn_set.items_view() { defined_fns.push(f.clone()) }
+    defined_fns.sort()
+    let defined_vars: Vec<str> = []
+    for v in defined_var_set.items_view() { defined_vars.push(v.clone()) }
+    defined_vars.sort()
+
+    LinkInspect { defined_fns, defined_vars, unresolved, constructors, fn_types }
+}
+
+priv fn is_c_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Scans a C source string at brace depth 0 for non-static/non-extern definitions of symbols in `need_fns` or `need_vars`.
+pub fn c_file_defines_symbols(text: str, need_fns: Set<str>, need_vars: Set<str>) -> Vec<str> {
+    let found = Set.new<str>()
+    let quick_hit = for s in need_fns.items_view() {
+        if text.contains(s) { break true }
+    } else {
+        for s in need_vars.items_view() {
+            if text.contains(s) { break true }
+        } else { false }
+    }
+    if !quick_hit { return [] }
+
+    // Strip comments, string/char literals, and preprocessor lines into a flat token stream.
+    let n = text.len()
+    let i = 0u64
+    let brace_depth = 0i64
+    let paren_depth = 0i64
+    let stmt_has_static = false
+    let stmt_has_extern = false
+    let stmt_has_typedef = false
+    let at_line_start = true
+
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            at_line_start = true
+            i += 1u64
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if at_line_start && b == '#' {
+            // Skip preprocessor directive (including backslash-newline continuations).
+            while i < n {
+                if text.byte(i) == '\\' && i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                    i += 2u64
+                    continue
+                }
+                if text.byte(i) == '\n' { break }
+                i += 1u64
+            }
+            continue
+        }
+        at_line_start = false
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n { i += 1u64 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0i64 { brace_depth -= 1i64 }
+            if brace_depth == 0i64 {
+                stmt_has_static = false
+                stmt_has_extern = false
+                stmt_has_typedef = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '(' { paren_depth += 1i64; i += 1u64; continue }
+        if b == ')' { if paren_depth > 0i64 { paren_depth -= 1i64 }; i += 1u64; continue }
+        if b == ';' && brace_depth == 0i64 {
+            stmt_has_static = false
+            stmt_has_extern = false
+            stmt_has_typedef = false
+            i += 1u64
+            continue
+        }
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_c_ident_byte(text.byte(i)) { i += 1u64 }
+            if brace_depth == 0i64 && paren_depth == 0i64 {
+                let tok = text[start..i]
+                if tok == "static" { stmt_has_static = true; continue }
+                if tok == "extern" { stmt_has_extern = true; continue }
+                if tok == "typedef" { stmt_has_typedef = true; continue }
+                if !stmt_has_static && !stmt_has_extern && !stmt_has_typedef {
+                    if need_fns.contains(tok) && lookahead_fn_def(text, i) {
+                        found.insert(tok.clone())
+                    } else if need_vars.contains(tok) && lookahead_var_def(text, i) {
+                        found.insert(tok.clone())
+                    }
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+
+    let out: Vec<str> = []
+    for s in found.items_view() { out.push(s.clone()) }
+    out.sort()
+    out
+}
+
+priv fn skip_ws_comments(text: str, pos: u64) -> u64 {
+    let i = pos
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Returns true if `text[pos..]` begins with `( ... ) {` (a C function definition, not a prototype).
+priv fn lookahead_fn_def(text: str, pos: u64) -> bool {
+    let n = text.len()
+    let i = skip_ws_comments(text, pos)
+    if i >= n || text.byte(i) != '(' { return false }
+    let depth = 1i64
+    i += 1u64
+    while i < n && depth > 0i64 {
+        let b = text.byte(i)
+        if b == '(' { depth += 1i64; i += 1u64 }
+        else if b == ')' { depth -= 1i64; i += 1u64 }
+        else if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n { i += 1u64 }
+                else if c == q { break }
+            }
+        } else if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    if depth != 0i64 { return false }
+    i = skip_ws_comments(text, i)
+    i < n && text.byte(i) == '{'
+}
+
+/// Returns true if `text[pos..]` starts a C global variable definition (`=`, `[`, or `;`).
+priv fn lookahead_var_def(text: str, pos: u64) -> bool {
+    let i = skip_ws_comments(text, pos)
+    if i >= text.len() { return false }
+    let b = text.byte(i)
+    b == '=' || b == '[' || b == ';'
+}
+
+priv fn collect_c_files_under(base: str, rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { base } else { path_join(base, rel) }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = path_join(dir, name)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if st.kind == .Dir {
+            if name.starts_with(".") || name == "__c2include" { continue }
+            collect_c_files_under(base, child_rel, mut out)
+        } else if st.kind == .File && path_ext(name) == ".c" && st.len <= 16u64 * 1024u64 * 1024u64 {
+            out.push((child_rel, full))
+        }
+    }
+}
+
+/// Scans uncompiled `.c` files in `<recipe>/src` and staged `src/` for definitions of unresolved symbols.
+priv fn scan_uncompiled_c_files(
+    recipe: Recipe,
+    staged_src: str,
+    unresolved: Vec<UnresolvedSym>
+) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let out = Map.new<str, Vec<str>>()
+    if unresolved.is_empty() { return out }
+    let need_fns = Set.new<str>()
+    let need_vars = Set.new<str>()
+    for u in unresolved {
+        if u.kind == "global" { need_vars.insert(u.name.clone()) }
+        else { need_fns.insert(u.name.clone()) }
+    }
+    let compiled = Set.new<str>()
+    for unit in recipe.units { compiled.insert(unit.path.clone()) }
+
+    let candidates: Vec<(str, str)> = []
+    let seen_rel = Set.new<str>()
+    let local_src = path_join(recipe.path, "src")
+    if is_dir_nofollow(local_src) {
+        let found: Vec<(str, str)> = []
+        collect_c_files_under(local_src, "", mut found)
+        for (rel, full) in found {
+            if !compiled.contains(rel) && seen_rel.insert(rel.clone()) {
+                candidates.push((rel.clone(), full.clone()))
+            }
+        }
+    }
+    if !staged_src.is_empty() && is_dir_nofollow(staged_src) {
+        let found: Vec<(str, str)> = []
+        collect_c_files_under(staged_src, "", mut found)
+        for (rel, full) in found {
+            if rel.starts_with("__c2") { continue }
+            if !compiled.contains(rel) && seen_rel.insert(rel.clone()) {
+                candidates.push((rel.clone(), full.clone()))
+            }
+        }
+    }
+
+    for (rel, full) in candidates {
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+        }
+        let defs = c_file_defines_symbols(text, need_fns, need_vars)
+        for sym in defs {
+            let list = out.get_cloned(sym) ?? []
+            if !list.contains(rel) { list.push(rel.clone()) }
+            out.insert(sym.clone(), move list)
+        }
+    }
+    out
+}
+
+/// Returns a concise, actionable 1-line porting tip for an external or OS-only C symbol.
+pub fn external_symbol_tip(sym: str) -> str {
+    if sym.starts_with("pthread_") || sym.starts_with("thrd_") || sym.starts_with("mtx_") ||
+        sym.starts_with("cnd_") || sym.starts_with("tss_") || sym.starts_with("sem_") ||
+        sym == "sched_yield" {
+        return "c2blood runs single-threaded; disable threads via recipe defines (e.g., -DTHREADSAFE=0 or -DSQLITE_THREADSAFE=0) or stub locks in an extra C adapter"
+    }
+    if sym == "dlopen" || sym == "dlsym" || sym == "dlclose" || sym == "dlerror" ||
+        sym.starts_with("LoadLibrary") || sym == "GetProcAddress" {
+        return "dynamic loading is unavailable in the sandbox; disable loadable extensions via recipe defines (e.g., -DOMIT_LOAD_EXTENSION=1)"
+    }
+    if sym == "fork" || sym == "vfork" || sym.starts_with("exec") || sym.starts_with("posix_spawn") ||
+        sym == "wait" || sym == "waitpid" || sym == "kill" || sym == "raise" || sym == "signal" ||
+        sym == "sigaction" || sym == "sigprocmask" || sym == "alarm" || sym == "system" {
+        return "OS processes and signals are unavailable in pure Blood; disable subprocess/signal handling via defines or bridge through a host callback"
+    }
+    if sym == "mmap" || sym == "munmap" || sym == "mprotect" || sym == "mremap" || sym == "msync" ||
+        sym == "madvise" || sym == "brk" || sym == "sbrk" || sym.starts_with("shm_") ||
+        sym == "VirtualAlloc" || sym == "VirtualFree" {
+        return "virtual memory mapping is unavailable; disable mmap via defines (e.g., -DMAX_MMAP_SIZE=0) so the library uses malloc/read"
+    }
+    if sym == "open" || sym == "openat" || sym == "creat" || sym == "close" || sym == "read" ||
+        sym == "write" || sym == "pread" || sym == "pwrite" || sym == "lseek" || sym == "ftruncate" ||
+        sym == "fsync" || sym == "fdatasync" || sym == "stat" || sym == "fstat" || sym == "lstat" ||
+        sym == "access" || sym == "unlink" || sym == "rmdir" || sym == "mkdir" || sym == "opendir" ||
+        sym == "readdir" || sym == "closedir" || sym == "getcwd" || sym == "chdir" || sym == "realpath" ||
+        sym == "fcntl" || sym == "ioctl" || sym == "dup" || sym == "dup2" || sym == "pipe" ||
+        sym == "chmod" || sym == "fchmod" || sym == "chown" || sym == "flock" || sym == "lockf" {
+        return "POSIX filesystem I/O requires an OS filesystem module (e.g., \"os_fs\" if available) or an in-memory VFS/host callback adapter"
+    }
+    if sym == "socket" || sym == "connect" || sym == "bind" || sym == "listen" || sym == "accept" ||
+        sym == "send" || sym == "sendto" || sym == "sendmsg" || sym == "recv" || sym == "recvfrom" ||
+        sym == "recvmsg" || sym == "setsockopt" || sym == "getsockopt" || sym == "select" || sym == "poll" ||
+        sym.starts_with("epoll_") || sym == "kqueue" || sym == "kevent" || sym == "getaddrinfo" ||
+        sym == "freeaddrinfo" || sym == "gethostbyname" || sym.starts_with("inet_") || sym == "shutdown" {
+        return "networking/sockets are not provided by the pure runtime; inject I/O via a C callback or host.blood adapter"
+    }
+    if sym == "getenv" || sym == "setenv" || sym == "unsetenv" || sym == "putenv" || sym == "getpid" ||
+        sym == "getppid" || sym == "getuid" || sym == "geteuid" || sym == "getgid" || sym == "getegid" ||
+        sym == "getpwuid" || sym == "getpwnam" || sym == "uname" || sym == "gethostname" ||
+        sym == "sysconf" || sym == "isatty" || sym == "ttyname" || sym == "tcgetattr" || sym == "tcsetattr" {
+        return "host environment/process queries are sandboxed; disable via defines or provide deterministic values in an extra C file or host.blood"
+    }
+    if sym == "getrandom" || sym == "getentropy" || sym.starts_with("arc4random") ||
+        sym == "RAND_bytes" || sym == "CryptGenRandom" || sym == "BCryptGenRandom" {
+        return "host CSPRNG is not exposed by default; inject entropy via a host callback or deterministic PRNG seed"
+    }
+    if sym == "sleep" || sym == "usleep" || sym == "nanosleep" || sym == "clock_nanosleep" ||
+        sym == "setitimer" || sym.starts_with("timer_") {
+        return "blocking sleep/timers are unavailable in the pure guest; stub or delegate to Blood via a host callback"
+    }
+    if sym.starts_with("iconv") || sym == "nl_langinfo" || sym == "gettext" || sym == "dgettext" ||
+        sym == "bindtextdomain" || sym == "textdomain" || sym == "newlocale" || sym == "uselocale" ||
+        sym == "freelocale" {
+        return "extended locale/iconv APIs are unavailable; disable i18n/iconv via defines (e.g., -DNO_ICONV=1) or use C/UTF-8 paths"
+    }
+    if sym == "regcomp" || sym == "regexec" || sym == "regfree" || sym == "regerror" {
+        return "POSIX regex is not in the runtime; disable regex support via defines or add a portable C regex unit"
+    }
+    if sym.starts_with("__builtin_") || sym.starts_with("__sync_") || sym.starts_with("__atomic_") ||
+        sym == "__divti3" || sym == "__udivti3" || sym == "__muloti4" {
+        return "compiler intrinsic or 128-bit helper; enable portable C fallback defines or check single_threaded_atomics"
+    }
+    "not in c2blood runtime; add the defining .c file to \"units\", disable the feature via recipe defines, or supply an extra C/host.blood adapter"
+}
+
+priv fn pick_preferred_module(opts: Vec<RuntimeOption>, enabled: Set<str>) -> Option<RuntimeOption> {
+    if opts.is_empty() { return .None }
+    // Prefer pure non-conflicting modules, and prefer full `stdio` over test-only `capture`.
+    let best: Option<RuntimeOption> = .None
+    let best_score = -1i64
+    for opt in opts {
+        if enabled.contains(opt.module) { continue }
+        let score = 10i64
+        if opt.mode == "pure" { score += 100i64 }
+        if opt.module == "stdio" { score += 20i64 }
+        if opt.module == "capture" { score -= 10i64 }
+        let has_conflict = for c in opt.conflicts {
+            if enabled.contains(c) { break true }
+        } else { false }
+        if has_conflict { score -= 50i64 }
+        if score > best_score {
+            best_score = score
+            best = .Some(opt.clone())
+        }
+    }
+    best
+}
+
+priv fn runtime_opt_json(opt: RuntimeOption) -> std.json.Value {
+    json_obj([
+        ("module", std.json.Value.Str { value: opt.module.clone() }),
+        ("mode", std.json.Value.Str { value: opt.mode.clone() }),
+        ("requires", json_str_list(opt.deps)),
+        ("conflicts", json_str_list(opt.conflicts))
+    ])
+}
+
+/// Formats a concise multi-line `hint:` block for unresolved linker failures during `c2blood analyze`.
+pub fn suggest_link_failure_hint(
+    ws: Workspace,
+    recipe: Recipe,
+    staged_src: str,
+    linker_err: str
+) -> str needs { std.sys.Fs } {
+    let unresolved = parse_unresolved_from_linker(linker_err)
+    if unresolved.is_empty() { return "" }
+    let (_, fn_idx, var_idx) = build_runtime_symbol_index(ws)
+    let enabled = Set.new<str>()
+    for m in recipe.modules { enabled.insert(m.clone()) }
+
+    let add_mods = Set.new<str>()
+    let add_syms: Vec<str> = []
+    let remaining: Vec<UnresolvedSym> = []
+
+    for u in unresolved {
+        let lookup = if u.kind == "global" { var_idx.get_cloned(u.name) } else { fn_idx.get_cloned(u.name) }
+        if lookup is .Some(opts) && !opts.is_empty() {
+            if pick_preferred_module(opts, enabled) is .Some(pref) {
+                add_mods.insert(pref.module.clone())
+                for req in pref.deps {
+                    if !enabled.contains(req) { add_mods.insert(req.clone()) }
+                }
+                add_syms.push(u.name.clone())
+            }
+        } else {
+            remaining.push(u.clone())
+        }
+    }
+
+    let unit_hits = scan_uncompiled_c_files(recipe, staged_src, remaining)
+    let unit_files = Set.new<str>()
+    for k in unit_hits.keys_view() {
+        if unit_hits.get_cloned(k) is .Some(fs) {
+            for f in fs { unit_files.insert(f.clone()) }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if add_mods.len() > 0u64 {
+        let ms: Vec<str> = []
+        for m in add_mods.items_view() { ms.push("\"$m\"") }
+        ms.sort()
+        out.push_str("hint: add runtime module(s) [${std.text.join(ms, ", ")}] for: ${std.text.join(add_syms, ", ")}\n")
+    }
+    if unit_files.len() > 0u64 {
+        let fs: Vec<str> = []
+        for f in unit_files.items_view() { fs.push(f.clone()) }
+        fs.sort()
+        out.push_str("hint: possible missing unit file(s) in recipe: ${std.text.join(fs, ", ")}\n")
+    }
+    let ext_shown = 0u64
+    for u in remaining {
+        if unit_hits.contains(u.name) { continue }
+        if ext_shown < 3u64 {
+            out.push_str("hint: ${u.name}: ${external_symbol_tip(u.name)}\n")
+            ext_shown += 1u64
+        }
+    }
+    out.push_str("hint: run 'c2blood analyze ${recipe.path} --suggest' for a full structured suggestion report")
+    out.into_str_lossy()
+}
+
+/// Builds the full structured JSON suggestion report for `c2blood analyze <recipe> --suggest`.
+pub fn build_suggest_report(
+    ws: Workspace,
+    recipe: Recipe,
+    staged_src: str,
+    inspect: LinkInspect,
+    link_ok: bool,
+    static_bytes: Option<u64>,
+    image_sha: Option<str>
+) -> std.json.Value needs { std.sys.Fs } {
+    let (avail_mods, fn_idx, var_idx) = build_runtime_symbol_index(ws)
+    let enabled_set = Set.new<str>()
+    for m in recipe.modules { enabled_set.insert(m.clone()) }
+
+    let rt_rows: Vec<std.json.Value> = []
+    let remaining: Vec<UnresolvedSym> = []
+    let add_mods_set = Set.new<str>()
+    let conflicts_noted: Vec<str> = []
+    let conflict_seen = Set.new<str>()
+
+    for u in inspect.unresolved {
+        let lookup = if u.kind == "global" { var_idx.get_cloned(u.name) } else { fn_idx.get_cloned(u.name) }
+        if lookup is .Some(opts) && !opts.is_empty() {
+            let sorted_opts = opts.clone()
+            sorted_opts.sort_by { a, b =>
+                if a.mode != b.mode {
+                    if a.mode == "pure" { .Less } else { .Greater }
+                } else if a.module < b.module { .Less }
+                else if a.module > b.module { .Greater }
+                else { .Equal }
+            }
+            let opt_vals: Vec<std.json.Value> = []
+            for opt in sorted_opts { opt_vals.push(runtime_opt_json(opt)) }
+            rt_rows.push(json_obj([
+                ("symbol", std.json.Value.Str { value: u.name.clone() }),
+                ("kind", std.json.Value.Str { value: u.kind.clone() }),
+                ("site", std.json.Value.Str { value: u.site.clone() }),
+                ("modules", json_arr(opt_vals))
+            ]))
+            if pick_preferred_module(sorted_opts, enabled_set) is .Some(pref) {
+                add_mods_set.insert(pref.module.clone())
+                for req in pref.deps {
+                    if !enabled_set.contains(req) { add_mods_set.insert(req.clone()) }
+                }
+                for conf in pref.conflicts {
+                    if enabled_set.contains(conf) && conflict_seen.insert("$conf:${pref.module}") {
+                        conflicts_noted.push("replace runtime \"$conf\" with \"${pref.module}\" (they cannot be enabled together)")
+                    }
+                }
+            }
+        } else {
+            remaining.push(u.clone())
+        }
+    }
+
+    let unit_hits = scan_uncompiled_c_files(recipe, staged_src, remaining)
+    let missing_unit_rows: Vec<std.json.Value> = []
+    let external_rows: Vec<std.json.Value> = []
+    let missing_unit_files = Set.new<str>()
+
+    for u in remaining {
+        if unit_hits.get_cloned(u.name) is .Some(cfiles) && !cfiles.is_empty() {
+            let sorted_files = cfiles.clone()
+            sorted_files.sort()
+            for f in sorted_files { missing_unit_files.insert(f.clone()) }
+            missing_unit_rows.push(json_obj([
+                ("symbol", std.json.Value.Str { value: u.name.clone() }),
+                ("kind", std.json.Value.Str { value: u.kind.clone() }),
+                ("site", std.json.Value.Str { value: u.site.clone() }),
+                ("candidate_files", json_str_list(sorted_files)),
+                ("tip", std.json.Value.Str { value: "add ${std.text.join(sorted_files, " or ")} to \"units\" and \"files\" in recipe.json" })
+            ]))
+        } else {
+            external_rows.push(json_obj([
+                ("symbol", std.json.Value.Str { value: u.name.clone() }),
+                ("kind", std.json.Value.Str { value: u.kind.clone() }),
+                ("site", std.json.Value.Str { value: u.site.clone() }),
+                ("tip", std.json.Value.Str { value: external_symbol_tip(u.name) })
+            ]))
+        }
+    }
+
+    let suggested_add: Vec<str> = []
+    for m in add_mods_set.items_view() { suggested_add.push(m.clone()) }
+    suggested_add.sort()
+
+    // Merge enabled runtime + suggested additions, dropping any enabled module replaced by a conflicting addition.
+    let drop_enabled = Set.new<str>()
+    for m in suggested_add {
+        let meta = runtime_module_meta(m)
+        for c in meta.conflicts {
+            if enabled_set.contains(c) { drop_enabled.insert(c.clone()) }
+        }
+    }
+    let suggested_runtime: Vec<str> = []
+    let merged_seen = Set.new<str>()
+    for m in recipe.modules {
+        if !drop_enabled.contains(m) && merged_seen.insert(m.clone()) {
+            suggested_runtime.push(m.clone())
+        }
+    }
+    for m in suggested_add {
+        if merged_seen.insert(m.clone()) {
+            suggested_runtime.push(m.clone())
+        }
+    }
+
+    let defined_all = Set.new<str>()
+    for f in inspect.defined_fns { defined_all.insert(f.clone()) }
+    for v in inspect.defined_vars { defined_all.insert(v.clone()) }
+    let missing_exports: Vec<str> = []
+    for sym in recipe.exports {
+        if !defined_all.contains(sym) { missing_exports.push(sym.clone()) }
+    }
+    missing_exports.sort()
+
+    let hints: Vec<str> = []
+    if !suggested_add.is_empty() {
+        let quoted_add: Vec<str> = []
+        for m in suggested_add { quoted_add.push("\"$m\"") }
+        let quoted_full: Vec<str> = []
+        for m in suggested_runtime { quoted_full.push("\"$m\"") }
+        hints.push("Add runtime module(s) [${std.text.join(quoted_add, ", ")}] -> \"runtime\": [${std.text.join(quoted_full, ", ")}]")
+    }
+    for cnote in conflicts_noted { hints.push(cnote.clone()) }
+    if missing_unit_files.len() > 0u64 {
+        let fs: Vec<str> = []
+        for f in missing_unit_files.items_view() { fs.push(f.clone()) }
+        fs.sort()
+        hints.push("Add missing C translation unit(s) to recipe.json: ${std.text.join(fs, ", ")}")
+    }
+    if !external_rows.is_empty() {
+        hints.push("Resolve ${external_rows.len()} external/OS symbol(s) via recipe defines, extra C shims, or support/host.blood (see external_or_os)")
+    }
+    if !missing_exports.is_empty() {
+        hints.push("Update \"exports\" in recipe.json (missing: ${std.text.join(missing_exports, ", ")}; ${inspect.defined_fns.len()} candidate export(s) found)")
+    }
+    if link_ok && missing_exports.is_empty() {
+        hints.push("All symbols resolved and exports verified; run 'c2blood scaffold ${recipe.path}' or 'c2blood build ${recipe.path}'")
+    }
+
+    let fields: Vec<(str, std.json.Value)> = [
+        ("package", std.json.Value.Str { value: recipe.package.clone() }),
+        ("recipe", std.json.Value.Str { value: recipe.file.clone() }),
+        ("link_ok", std.json.Value.Bool { value: link_ok }),
+        ("enabled_runtime", json_str_list(recipe.modules)),
+        ("available_runtime", json_str_list(avail_mods)),
+        ("suggested_add_runtime", json_str_list(suggested_add)),
+        ("suggested_runtime", json_str_list(suggested_runtime)),
+        ("unresolved_count", std.json.Value.from_i64(inspect.unresolved.len().to_i64())),
+        ("add_runtime_modules", json_arr(rt_rows)),
+        ("missing_units", json_arr(missing_unit_rows)),
+        ("external_or_os", json_arr(external_rows)),
+        ("declared_exports", json_str_list(recipe.exports)),
+        ("missing_exports", json_str_list(missing_exports)),
+        ("candidate_exports", json_str_list(inspect.defined_fns)),
+        ("hints", json_str_list(hints))
+    ]
+    if static_bytes is .Some(sb) {
+        fields.push(("static_bytes", std.json.Value.from_i64(sb.to_i64())))
+    }
+    if image_sha is .Some(sha) {
+        fields.push(("image_sha256", std.json.Value.Str { value: sha.clone() }))
+    }
+    json_obj(fields)
+}
+
+test "parse_unresolved_from_linker extracts functions, globals, and callbacks" {
+    let err = "a.c:10:5: unresolved function sin\na.c:12:3: unresolved global stderr\nb.c:4:1: unresolved callback cmp_fn\n"
+    let got = parse_unresolved_from_linker(err)
+    assert got.len() == 3u64
+    assert got[0].name == "sin" && got[0].kind == "function" && got[0].site == "a.c:10:5"
+    assert got[1].name == "stderr" && got[1].kind == "global" && got[1].site == "a.c:12:3"
+    assert got[2].name == "cmp_fn" && got[2].kind == "callback" && got[2].site == "b.c:4:1"
+}
+
+test "extract_runtime_symbols_from_text finds Cx methods and var_ globals" {
+    let sample = "// pub fn Cx.commented(mut c: Cx)\npub const var_stderr: u32 = 0x92c8u32\npub fn Cx.fprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 {\n}\n@inline pub fn Cx.u32(c: Cx, p: u32) -> u32 { 0 }\n"
+    let fns: Vec<str> = []
+    let vars: Vec<str> = []
+    extract_runtime_symbols_from_text(sample, mut fns, mut vars)
+    assert fns.contains("fprintf")
+    assert !fns.contains("commented")
+    assert !fns.contains("u32")
+    assert vars.contains("stderr")
+}
+
+test "c_file_defines_symbols distinguishes definitions from prototypes and statics" {
+    let code = "extern int proto_fn(int x);\nstatic int hidden_fn(void) { return 1; }\nint helper_fn(int a) { return a + 1; }\nint shared_var = 42;\nextern int ext_var;\n"
+    let nf = Set.new<str>()
+    nf.insert("proto_fn")
+    nf.insert("hidden_fn")
+    nf.insert("helper_fn")
+    let nv = Set.new<str>()
+    nv.insert("shared_var")
+    nv.insert("ext_var")
+    let found = c_file_defines_symbols(code, nf, nv)
+    assert found.contains("helper_fn")
+    assert found.contains("shared_var")
+    assert !found.contains("proto_fn")
+    assert !found.contains("hidden_fn")
+    assert !found.contains("ext_var")
+}

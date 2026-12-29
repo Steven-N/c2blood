@@ -117,7 +117,7 @@ pub fn is_allowed_flag(flag: str) -> bool {
 
 pub fn runtime_module_files(name: str) -> Option<Vec<str>> {
     match name {
-        "core" => .Some(["alloc", "bytes", "calls", "cx", "errno", "ops"])
+        "core" => .Some(["alloc", "bytes", "calls", "cx", "errno", "marshal", "ops", "world"])
         "text" => .Some(["strings", "ctype", "format", "number", "real_text"])
         "scan" => .Some(["scan"])
         "math" => .Some(["math"])
@@ -127,8 +127,36 @@ pub fn runtime_module_files(name: str) -> Option<Vec<str>> {
         "stdio" => .Some(["stdio"])
         "time" => .Some(["time"])
         "wchar" => .Some(["wchar"])
+        "os_clock" => .Some(["os_clock"])
+        "os_random" => .Some(["os_random"])
+        "os_env" => .Some(["os_env"])
+        "os_fs" => .Some(["os_fd", "os_fs"])
+        "os_stdio" => .Some(["os_fd", "os_fs", "os_stdio"])
         _ => .None
     }
+}
+
+/// Deterministic list of `std.sys.*` services required by the selected runtime modules.
+pub fn recipe_world_services(runtime: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if runtime.contains("os_clock") { out.push("std.sys.Clock") }
+    if runtime.contains("os_env") { out.push("std.sys.Env") }
+    if runtime.contains("os_fs") || runtime.contains("os_stdio") { out.push("std.sys.Fs") }
+    if runtime.contains("os_random") { out.push("std.sys.Random") }
+    if runtime.contains("os_stdio") { out.push("std.sys.Stdio") }
+    out
+}
+
+/// Deterministic list of Blood package capability tokens (`.Clock`, `.Env`, `.Fs`, `.Random`, `.Stdio`)
+/// required by the selected runtime modules for `package.blood` generation.
+pub fn recipe_package_caps(runtime: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if runtime.contains("os_clock") { out.push(".Clock") }
+    if runtime.contains("os_env") { out.push(".Env") }
+    if runtime.contains("os_fs") || runtime.contains("os_stdio") { out.push(".Fs") }
+    if runtime.contains("os_random") { out.push(".Random") }
+    if runtime.contains("os_stdio") { out.push(".Stdio") }
+    out
 }
 
 priv fn is_valid_define_val(s: str) -> bool {
@@ -315,6 +343,8 @@ pub struct Recipe {
     pub patches: Vec<str>
     pub layouts: Vec<str>
     pub single_threaded_atomics: bool
+    pub compact_memory: bool
+    pub prune_unexported: bool
 }
 
 priv fn str_list_relative(node: std.json.Value, key: str, mandatory: bool, allow_glob: bool) -> Vec<str> fails { CliError } {
@@ -368,7 +398,7 @@ pub fn load_recipe_at(
     check_fields(m, [
         "package", "namespace", "source", "files", "units", "includes", "defines",
         "flags", "exports", "runtime", "patches", "notices", "extra", "support", "layouts",
-        "single_threaded_atomics"
+        "single_threaded_atomics", "compact_memory", "prune_unexported"
     ], label)?
     let package = check_ident(json_get(m, "package"), "name")?
     let ns = match json_get(m, "namespace") {
@@ -397,6 +427,16 @@ pub fn load_recipe_at(
         .None => false
         .Some(.Bool { value: b }) => b
         .Some(_) => { fail CliError { msg: "single_threaded_atomics must be boolean" } }
+    }
+    let compact_memory = match json_get(m, "compact_memory") {
+        .None => false
+        .Some(.Bool { value: b }) => b
+        .Some(_) => { fail CliError { msg: "compact_memory must be boolean" } }
+    }
+    let prune_unexported = match json_get(m, "prune_unexported") {
+        .None => false
+        .Some(.Bool { value: b }) => b
+        .Some(_) => { fail CliError { msg: "prune_unexported must be boolean" } }
     }
 
     let common_opts = parse_options(m)?
@@ -435,6 +475,9 @@ pub fn load_recipe_at(
     let has_text = false
     let has_capture = false
     let has_stdio = false
+    let has_time = false
+    let has_os_clock = false
+    let has_os_stdio = false
     for mv in get_array(m, "runtime", true)? {
         let .Str { value: mod_name } = mv else { fail CliError { msg: "unknown runtime" } }
         require(runtime_module_files(mod_name).is_some(), "unknown runtime '$mod_name'")?
@@ -442,16 +485,24 @@ pub fn load_recipe_at(
         else if mod_name == "text" { has_text = true }
         else if mod_name == "capture" { has_capture = true }
         else if mod_name == "stdio" { has_stdio = true }
+        else if mod_name == "time" { has_time = true }
+        else if mod_name == "os_clock" { has_os_clock = true }
+        else if mod_name == "os_stdio" { has_os_stdio = true }
         modules.push(mod_name.clone())
     }
     require(has_core, "runtime must include core")?
     require(!(has_capture && has_stdio), "runtime cannot include both capture and stdio")?
+    require(!(has_capture && has_os_stdio), "runtime cannot include both capture and os_stdio")?
+    require(!(has_stdio && has_os_stdio), "runtime cannot include both stdio and os_stdio")?
+    require(!(has_time && has_os_clock), "runtime cannot include both time and os_clock")?
     require(!has_stdio || has_text, "runtime module stdio requires text")?
+    require(!has_os_stdio || has_text, "runtime module os_stdio requires text")?
 
     Recipe {
         external, path: rpath, file: rfile, data: m, package, ns,
         source_name: effective_source, pin, files, units, exports, modules,
-        notices, extra, support, patches, layouts, single_threaded_atomics
+        notices, extra, support, patches, layouts, single_threaded_atomics,
+        compact_memory, prune_unexported
     }
 }
 

@@ -1,0 +1,122 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace sqlite.mem
+
+// ============================================================================
+// Host/guest boundary marshaling helpers for generated wrapper packages
+// ============================================================================
+//
+// Free functions (not `Cx.*` methods) so `read_natives` never treats them as C
+// standard library symbols.
+
+priv const ADDR_SPACE: u64 = 0x100000000u64
+
+@inline priv fn guest_bound(c: Cx) -> u64 {
+    std.num.min(c.mem_len(), ADDR_SPACE)
+}
+
+/// Bounds-checked write of host bytes into guest memory at `addr`.
+/// Returns `false` without modifying memory if `addr < RT_LO` (for non-empty writes)
+/// or `addr + data.len()` exceeds guest memory.
+pub fn put_bytes(mut c: Cx, addr: u32, data: [u8]) -> bool {
+    if data.is_empty() { return true }
+    if addr < RT_LO { return false }
+    let start = addr.to_u64()
+    let n = data.len()
+    let cap = guest_bound(c)
+    if n > cap || start > cap - n { return false }
+    c.m.copy_from_slice(start, data, 0u64, n)
+    true
+}
+
+/// Allocates `max(1, data.len())` bytes in guest memory via `c.malloc` and copies `data`.
+/// Returns `.None` on allocation failure, oversized input, or machine fault.
+pub fn alloc_bytes(mut c: Cx, data: [u8]) -> Option<u32> {
+    if c.fault || data.len() > 0xffffffffu64 { return .None }
+    let alloc_len = if data.is_empty() { 1u32 } else { data.len().to_u32() }
+    let p = c.malloc(alloc_len)
+    if p == 0u32 || c.fault { return .None }
+    if !put_bytes(mut c, p, data) {
+        c.free(p)
+        return .None
+    }
+    if c.fault { return .None }
+    .Some(p)
+}
+
+/// Allocates a NUL-terminated byte string in guest memory (`data.len() + 1` bytes).
+/// Rejects embedded NUL bytes and returns `.None` on invalid input, OOM, or machine fault.
+pub fn alloc_cstr(mut c: Cx, data: [u8]) -> Option<u32> {
+    if c.fault || data.len() >= 0xffffffffu64 { return .None }
+    if std.bytes.find_byte(data, 0u64, data.len(), 0u8) != data.len() { return .None }
+    let n = data.len().to_u32()
+    let p = c.malloc(n + 1u32)
+    if p == 0u32 || c.fault { return .None }
+    if !put_bytes(mut c, p, data) {
+        c.free(p)
+        return .None
+    }
+    c.set_u8(p + n, 0u8)
+    if c.fault { return .None }
+    .Some(p)
+}
+
+/// Allocates a NUL-terminated copy of `s` in guest memory, rejecting embedded NUL bytes.
+pub fn alloc_str(mut c: Cx, s: str) -> Option<u32> {
+    alloc_cstr(mut c, std.bytes.of_str(s))
+}
+
+/// Allocates zero-initialized guest memory for `count` items of `size` bytes via `c.calloc`.
+/// Returns `.None` on allocation failure or machine fault.
+pub fn alloc_zeroed(mut c: Cx, count: u32, size: u32) -> Option<u32> {
+    if c.fault { return .None }
+    let p = c.calloc(count, size)
+    if p == 0u32 || c.fault { return .None }
+    .Some(p)
+}
+
+/// Bounds-checked copy of `len` bytes from guest memory at `addr` into an owned `Vec<u8>`.
+/// Returns `.None` if `c.fault` is set, `len > max_len`, `addr == 0` when `len > 0`,
+/// or `addr + len` exceeds guest memory.
+pub fn read_bytes(c: Cx, addr: u32, len: u64, max_len: u64) -> Option<Vec<u8>> {
+    if c.fault || len > max_len { return .None }
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u32 { return .None }
+    let start = addr.to_u64()
+    let cap = guest_bound(c)
+    if len > cap || start > cap - len { return .None }
+    .Some(c.m[start..start + len].to_vec())
+}
+
+priv fn find_cstr_end(c: Cx, addr: u32, max_len: u64) -> Option<u64> {
+    if c.fault || addr == 0u32 { return .None }
+    let start = addr.to_u64()
+    let cap = guest_bound(c)
+    if start >= cap { return .None }
+    let avail = cap - start
+    let scan_len = if max_len < avail { max_len + 1u64 } else { avail }
+    let scan_end = start + scan_len
+    let nul = std.bytes.find_byte(c.m, start, scan_end, 0u8)
+    if nul == scan_end { return .None }
+    .Some(nul)
+}
+
+/// Scans for a NUL-terminated byte sequence at `addr` of length at most `max_len`.
+/// Returns `.None` if `c.fault` is set, `addr == 0`, or no NUL is found within `max_len` bytes.
+pub fn read_cstr_bytes(c: Cx, addr: u32, max_len: u64) -> Option<Vec<u8>> {
+    let .Some(nul) = find_cstr_end(c, addr, max_len) else { return .None }
+    .Some(c.m[addr.to_u64()..nul].to_vec())
+}
+
+/// Scans for a NUL-terminated string at `addr` of length at most `max_len` and decodes it
+/// as UTF-8 (replacing invalid sequences with U+FFFD).
+pub fn read_cstr(c: Cx, addr: u32, max_len: u64) -> Option<str> {
+    let .Some(nul) = find_cstr_end(c, addr, max_len) else { return .None }
+    .Some(std.text.from_utf8_lossy(c.m[addr.to_u64()..nul]))
+}
+
+/// Returns `true` when the machine has not faulted and its shadow stack pointer equals `expected_sp`.
+@inline pub fn is_healthy(c: Cx, expected_sp: u32) -> bool {
+    !c.fault && c.sp == expected_sp
+}

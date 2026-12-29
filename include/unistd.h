@@ -20,6 +20,8 @@
 #define _SC_NPROCESSORS_ONLN 58
 ssize_t read(int, void *, size_t);
 ssize_t write(int, const void *, size_t);
+ssize_t pread(int, void *, size_t, off_t);
+ssize_t pwrite(int, const void *, size_t, off_t);
 int close(int);
 off_t lseek(int, off_t, int);
 int access(const char *, int);
@@ -32,6 +34,8 @@ int pipe(int[2]);
 int ftruncate(int, off_t);
 int truncate(const char *, off_t);
 int fsync(int);
+int fdatasync(int);
+int getentropy(void *, size_t);
 char *getcwd(char *, size_t);
 int chdir(const char *);
 pid_t getpid(void);

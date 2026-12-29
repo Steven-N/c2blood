@@ -154,9 +154,13 @@ priv const S_KEY: u32 = 28u32
     let more = (std.num.max(need, step) + 65535u64) & ~65535u64
     if end + more > cap { more = (need + 65535u64) & ~65535u64 }
     if end + more > cap { return 0u32 }
-    if std.os.target() is .Windows && end + more + 16u64 > c.m.len() {
+    if (DYN_MEM || std.os.target() is .Windows) && end + more + DYN_PAD > c.m.len() {
         let doubled = if c.m.len() > MEMORY / 2u64 { MEMORY } else { c.m.len() * 2u64 }
         let want = std.num.min(std.num.max(end + more + 65536u64, doubled), MEMORY)
+        if c.limit != 0u64 {
+            let max_backing = std.num.min(cap + 65536u64, MEMORY)
+            want = std.num.min(want, max_backing)
+        }
         c.m.resize_u8(want, 0u8)
     }
     c.brk = end + more
@@ -599,7 +603,8 @@ pub const IMAGE_MAX_SIZE: u64 = HEAP_MAX - 65536u64 - 8u64 - DATA_LO.to_u64()
 
 /// The same from data that is in memory already.
 pub fn Cx.new_machine(data: [u8]) -> Cx {
-    let c = empty_machine_sized(DATA_LO.to_u64() + data.len() + WIN_HEADROOM)
+    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
+    let c = empty_machine_sized(DATA_LO.to_u64() + data.len() + headroom)
     c.m.copy_from_slice(DATA_LO.to_u64(), data, 0u64, data.len())
     start_machine(mut c, data.len())
     c
@@ -609,7 +614,7 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 @overflow(wrap) priv fn start_machine(mut c: Cx, size: u64) {
     let heap = (DATA_LO.to_u64() + size + 8u64 + 15u64) & ~15u64
     c.brk = (heap + 65536u64 + 65535u64) & ~65535u64
-    if std.os.target() is .Windows && c.brk + 16u64 > c.m.len() {
+    if (DYN_MEM || std.os.target() is .Windows) && c.brk + DYN_PAD > c.m.len() {
         c.m.resize_u8(win_round_mem(c.brk), 0u8)
     }
     let p = heap.to_u32()
@@ -618,14 +623,14 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
     c.set_u32(end - 4u32, 0u32)
     release_block(mut c, p, end - p, false)
 }
-@inline priv fn win_round_mem(need: u64) -> u64 {
-    let padded = std.num.max(need + 65536u64, WIN_INITIAL_MEM)
+@inline @overflow(trap) priv fn win_round_mem(need: u64) -> u64 {
+    let padded = std.num.max(need + std.num.max(65536u64, DYN_PAD), INIT_MEM)
     let rounded = (padded + 0xfffffu64) & ~0xfffffu64
     std.num.min(rounded, MEMORY)
 }
 
 priv fn empty_machine_sized(win_min: u64) -> Cx {
-    let size = if std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
+    let size = if DYN_MEM || std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
         m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32,
         fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,

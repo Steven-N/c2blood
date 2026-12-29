@@ -1552,61 +1552,438 @@ const PART: u64 = 512u64
 /// Everything a unit becomes.
 pub struct Done { code: str, link: str, ro: Vec<u8>, rw: Vec<u8>, troubles: Vec<str> }
 
-/// Reject representations the memory model does not implement, even in dead code.
-/// A declaration in a system header may mention a type that the program never uses.
-priv fn G.validate_input(mut g: G) {
-    let owner = ""
-    for i in 1u64..g.t.nodes.len() {
-        let x = g.t.nodes[i]
-        let n = i.to_u32()
-        if x.kind == .Function || x.kind == .Record || x.kind == .Var { owner = g.t.text(x.name) }
-        if x.has(F_THREAD_LOCAL) { g.trouble(n, "thread-local storage is unsupported") }
-        if x.has(F_UNSUPPORTED_ATTR) {
-            let attr = g.t.text(x.val)
-            let detail = if attr.is_empty() { "" } else { " ($attr)" }
-            g.trouble(n, "$owner: unsupported declaration or attribute$detail")
-        }
-        if x.kind == .Constructor && (x.at != x.end || x.has(F_MACRO)) {
-            g.trouble(n, "$owner: constructor priorities and macro attributes are unsupported")
-        }
-        if x.kind == .Call {
-            let callee = g.callee(n)
-            if callee.starts_with("__sync_") || callee.starts_with("__atomic_") ||
-                callee.starts_with("__c11_atomic_") || callee.starts_with("__builtin___") ||
-                callee == "__builtin_constant_p" || callee == "__builtin_object_size" ||
-                callee == "__builtin_dynamic_object_size" {
-                g.trouble(n, "$owner: unsupported builtin $callee")
-            }
-        }
-        if x.kind == .MaxAlign { g.trouble(n, "$owner: unsupported pragma pack layout") }
-        if x.kind == .Asm { g.trouble(n, "$owner: inline assembly is unsupported") }
-        if x.kind == .Aligned && attribute_value(g.t, n) > 16u32 {
-            g.trouble(n, "$owner: required alignment exceeds 16 bytes")
-        }
-        if x.kind == .Atomic {
-            let aname = g.t.text(x.name)
-            if !(g.single_threaded_atomics && (aname == "__atomic_load_n" || aname == "__atomic_store_n")) {
-                g.trouble(n, "$owner: atomic operations are unsupported")
-            }
-        }
-        if x.file == 0u16 || g.t.files[x.file.to_u64()].starts_with("__c2include/") { continue }
-        if x.kind == .Var || x.kind == .Parm || x.kind == .Field || x.kind == .Typedef ||
-            x.kind == .Function || x.kind == .SizeOf || x.kind == .Cast || x.kind == .Float ||
-            x.kind == .Member || x.kind == .Implicit || x.kind == .ImplicitInit {
-            let ty = g.t.text(x.ty)
-            let raw = g.t.text(x.dty)
-            // A bare long double field may supply alignment. Reject any use as a value.
-            if x.kind == .Field && ty == "long double" { continue }
-            if unsupported_type(ty) || unsupported_type(raw) || (x.kind == .SizeOf && unsupported_type(g.t.text(x.ty2))) {
-                g.trouble(n, "$owner: unsupported type $ty $raw")
-            }
-            if x.kind == .Var || x.kind == .Parm {
-                for a in g.children(n) {
-                    if g.t.at(a).kind == .Aligned { g.trouble(n, "unsupported explicit variable alignment") }
-                }
+/// Parses a comma-separated list of root export names (from `C2BLOOD_ROOTS`).
+pub fn parse_roots(raw: str) -> Set<str> {
+    let out = Set.new<str>()
+    for part in raw.split(",") {
+        let name = part.trim()
+        if !name.is_empty() { out.insert(move name) }
+    }
+    out
+}
+
+priv struct DeclIndex {
+    func_decls: Map<str, Vec<u32>>
+    var_decls: Map<str, Vec<u32>>
+    rec_by_name: Map<str, Vec<u32>>
+    rec_by_id: Map<u64, u32>
+    rec_by_place: Map<str, Vec<u32>>
+    enum_by_name: Map<str, Vec<u32>>
+    enum_by_id: Map<u64, u32>
+    enum_const_owner: Map<u64, u32>
+    typedef_decls: Map<str, Vec<u32>>
+    other_decls: Vec<u32>
+    decl_odd: Map<u32, Vec<str>>
+    decl_troubles: Map<u32, Vec<str>>
+}
+
+priv struct Reach {
+    decls: Set<u32>
+    funcs: Set<str>
+    vars: Set<str>
+    recs: Set<str>
+    enums: Set<str>
+    typedefs: Set<str>
+    work: Vec<u32>
+}
+
+priv fn map_push_u32(mut m: Map<str, Vec<u32>>, key: str, val: u32) {
+    let list = m.remove(key) ?? Vec.new<u32>()
+    list.push(val)
+    m.insert(key.clone(), move list)
+}
+
+priv fn pop_tail(mut v: Vec<str>, keep: u64) -> Vec<str> {
+    let rev: Vec<str> = []
+    while v.len() > keep {
+        let item = v.pop() catch { NotFound => { break } }
+        rev.push(move item)
+    }
+    let out: Vec<str> = []
+    while !rev.is_empty() {
+        let item = rev.pop() catch { NotFound => { break } }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn Reach.mark_decl(mut r: Reach, n: u32) {
+    if n != 0u32 && !r.decls.contains(n) {
+        r.decls.insert(n)
+        r.work.push(n)
+    }
+}
+
+priv fn Reach.mark_func(mut r: Reach, idx: DeclIndex, name: str) {
+    if name.is_empty() || r.funcs.contains(name) { return }
+    r.funcs.insert(name.clone())
+    if idx.func_decls.get_view(name) is .Some(ns) {
+        for n in ns { r.mark_decl(n) }
+    }
+}
+
+priv fn Reach.mark_var(mut r: Reach, idx: DeclIndex, name: str) {
+    if name.is_empty() || r.vars.contains(name) { return }
+    r.vars.insert(name.clone())
+    if idx.var_decls.get_view(name) is .Some(ns) {
+        for n in ns { r.mark_decl(n) }
+    }
+}
+
+priv fn Reach.mark_rec_name(mut r: Reach, idx: DeclIndex, move name: str) {
+    if name.is_empty() || r.recs.contains(name) { return }
+    if idx.rec_by_name.get_view(name) is .Some(ns) {
+        for n in ns { r.mark_decl(n) }
+    }
+    let _ = r.recs.insert(move name)
+}
+
+priv fn Reach.mark_enum_name(mut r: Reach, idx: DeclIndex, move name: str) {
+    if name.is_empty() || r.enums.contains(name) { return }
+    if idx.enum_by_name.get_view(name) is .Some(ns) {
+        for n in ns { r.mark_decl(n) }
+    }
+    let _ = r.enums.insert(move name)
+}
+
+priv fn Reach.mark_typedef(mut r: Reach, idx: DeclIndex, move name: str) {
+    if name.is_empty() || r.typedefs.contains(name) { return }
+    if idx.typedef_decls.get_view(name) is .Some(ns) {
+        for n in ns { r.mark_decl(n) }
+    }
+    let _ = r.typedefs.insert(move name)
+}
+
+priv fn G.index_nested_tags(g: G, n: u32, owner_top: u32, mut idx: DeclIndex) {
+    for k in g.children(n) {
+        let x = g.t.at(k)
+        if x.kind == .Record {
+            if x.id != 0u64 { idx.rec_by_id.insert(x.id, owner_top) }
+            if x.name.len > 0u32 { map_push_u32(mut idx.rec_by_name, g.t.text(x.name), owner_top) }
+            else { map_push_u32(mut idx.rec_by_place, g.place_name(x), owner_top) }
+            g.index_nested_tags(k, owner_top, mut idx)
+        } else if x.kind == .Enum {
+            if x.id != 0u64 { idx.enum_by_id.insert(x.id, owner_top) }
+            if x.name.len > 0u32 { map_push_u32(mut idx.enum_by_name, g.t.text(x.name), owner_top) }
+            for ec in g.children(k) {
+                let ex = g.t.at(ec)
+                if ex.kind == .EnumConst && ex.id != 0u64 { idx.enum_const_owner.insert(ex.id, owner_top) }
             }
         }
     }
+}
+
+/// Collects all top-level declarations tolerantly, capturing per-declaration `Types.odd` and
+/// collection troubles so unused declarations (e.g. dead `static inline` helpers) do not fail builds.
+priv fn G.collect_all_tolerant(mut g: G) -> DeclIndex {
+    let idx = DeclIndex {
+        func_decls: Map.new<str, Vec<u32>>(),
+        var_decls: Map.new<str, Vec<u32>>(),
+        rec_by_name: Map.new<str, Vec<u32>>(),
+        rec_by_id: Map.new<u64, u32>(),
+        rec_by_place: Map.new<str, Vec<u32>>(),
+        enum_by_name: Map.new<str, Vec<u32>>(),
+        enum_by_id: Map.new<u64, u32>(),
+        enum_const_owner: Map.new<u64, u32>(),
+        typedef_decls: Map.new<str, Vec<u32>>(),
+        other_decls: [],
+        decl_odd: Map.new<u32, Vec<str>>(),
+        decl_troubles: Map.new<u32, Vec<str>>(),
+    }
+    for n in g.children(1u32) {
+        let odd_before = g.y.odd.len()
+        let trouble_before = g.troubles.len()
+        g.collect(n)
+        if g.y.odd.len() > odd_before {
+            let saved = pop_tail(mut g.y.odd, odd_before)
+            idx.decl_odd.insert(n, move saved)
+            g.y.known = Map.new<str, u32>()
+        }
+        if g.troubles.len() > trouble_before {
+            let saved = pop_tail(mut g.troubles, trouble_before)
+            idx.decl_troubles.insert(n, move saved)
+        }
+        let x = g.t.at(n)
+        match x.kind {
+            .Function => {
+                let name = g.t.text(x.name)
+                if !name.is_empty() { map_push_u32(mut idx.func_decls, name, n) }
+            }
+            .Var => {
+                let name = g.t.text(x.name)
+                if !name.is_empty() { map_push_u32(mut idx.var_decls, name, n) }
+            }
+            .Record => {
+                if x.id != 0u64 { idx.rec_by_id.insert(x.id, n) }
+                if x.name.len > 0u32 { map_push_u32(mut idx.rec_by_name, g.t.text(x.name), n) }
+                else { map_push_u32(mut idx.rec_by_place, g.place_name(x), n) }
+                g.index_nested_tags(n, n, mut idx)
+            }
+            .Enum => {
+                if x.id != 0u64 { idx.enum_by_id.insert(x.id, n) }
+                if x.name.len > 0u32 { map_push_u32(mut idx.enum_by_name, g.t.text(x.name), n) }
+                for ec in g.children(n) {
+                    let ex = g.t.at(ec)
+                    if ex.kind == .EnumConst && ex.id != 0u64 { idx.enum_const_owner.insert(ex.id, n) }
+                }
+            }
+            .Typedef => {
+                let name = g.t.text(x.name)
+                if !name.is_empty() && name != "__int128_t" && name != "__uint128_t" {
+                    map_push_u32(mut idx.typedef_decls, name, n)
+                }
+            }
+            _ => idx.other_decls.push(n)
+        }
+    }
+    idx
+}
+
+priv fn G.has_attr_named(g: G, n: u32, attr: [u8]) -> bool {
+    let k = g.t.at(n).child
+    while k != 0u32 {
+        let x = g.t.at(k)
+        if x.has(F_UNSUPPORTED_ATTR) && g.t.raw(x.val) == attr { return true }
+        k = x.next
+    }
+    false
+}
+
+priv fn scan_type_refs(s: str, idx: DeclIndex, mut r: Reach) {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch == '_' || ch == '$') {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < n && is_word(b[i]) { i += 1u64 }
+        let w = s[start..i]
+        if w == "struct" || w == "union" || w == "enum" {
+            let is_enum = w == "enum"
+            while i < n && b[i] == ' ' { i += 1u64 }
+            let mark = i
+            while i < n && is_word(b[i]) { i += 1u64 }
+            while i + 1u64 < n && b[i] == ':' && b[i + 1u64] == ':' {
+                i += 2u64
+                mark = i
+                while i < n && is_word(b[i]) { i += 1u64 }
+            }
+            i = mark
+            if i < n && b[i] == '(' {
+                let p0 = i
+                let depth: u32 = 0u32
+                while i < n {
+                    if b[i] == '(' { depth += 1u32 }
+                    else if b[i] == ')' {
+                        depth -= 1u32
+                        if depth == 0u32 { i += 1u64; break }
+                    }
+                    i += 1u64
+                }
+                let inner = s[p0..i]
+                let at_pos = inner.find(" at ") catch { NotFound => 0u64 }
+                if at_pos > 0u64 && inner.len() > at_pos + 5u64 {
+                    let place = inner[at_pos + 4u64..inner.len() - 1u64]
+                    if idx.rec_by_place.get_view(place) is .Some(ns) {
+                        for rn in ns { r.mark_decl(rn) }
+                    }
+                }
+            } else if i < n && is_word(b[i]) {
+                let ts = i
+                while i < n && is_word(b[i]) { i += 1u64 }
+                let tag = s[ts..i].clone()
+                if is_enum { r.mark_enum_name(idx, move tag) } else { r.mark_rec_name(idx, move tag) }
+            }
+            continue
+        }
+        if idx.typedef_decls.contains(w) { r.mark_typedef(idx, w.clone()) }
+    }
+}
+
+priv fn G.scan_reach_subtree(g: G, top: u32, idx: DeclIndex, mut r: Reach) {
+    let stack: Vec<u32> = [top]
+    while !stack.is_empty() {
+        let k = stack.pop() catch { NotFound => { break } }
+        let x = g.t.at(k)
+        if x.kind == .Ref {
+            if x.to_kind == .Function {
+                r.mark_func(idx, g.t.text(x.name))
+            } else if x.to_kind == .Var {
+                if g.global_of.lookup(x.to) is .Some(gi) { r.mark_var(idx, g.globals[gi.to_u64()].name) }
+            } else if x.to_kind == .EnumConst {
+                if idx.enum_const_owner.lookup(x.to) is .Some(en) { r.mark_decl(en) }
+            }
+        } else if x.kind == .Var && x.has(F_EXTERN) {
+            r.mark_var(idx, g.t.text(x.name))
+        } else if x.kind == .Function && k != top {
+            r.mark_func(idx, g.t.text(x.name))
+        }
+        if x.to != 0u64 {
+            if x.to_kind == .Record {
+                if idx.rec_by_id.lookup(x.to) is .Some(rn) { r.mark_decl(rn) }
+            } else if x.to_kind == .Enum {
+                if idx.enum_by_id.lookup(x.to) is .Some(en) { r.mark_decl(en) }
+            }
+        }
+        if x.ty.len > 0u32 { scan_type_refs(g.t.text(x.ty), idx, mut r) }
+        if x.dty.len > 0u32 && x.dty.at != x.ty.at { scan_type_refs(g.t.text(x.dty), idx, mut r) }
+        if x.ty2.len > 0u32 { scan_type_refs(g.t.text(x.ty2), idx, mut r) }
+        if x.to_ty.len > 0u32 { scan_type_refs(g.t.text(x.to_ty), idx, mut r) }
+        let c = x.child
+        while c != 0u32 {
+            stack.push(c)
+            c = g.t.at(c).next
+        }
+    }
+}
+
+/// Computes all top-level declarations reachable from roots (exported functions/globals when `roots`
+/// is empty, or only named `roots` when non-empty, plus constructors/destructors/file-scope asm).
+priv fn G.compute_reachable(g: G, idx: DeclIndex, roots: Set<str>) -> Reach {
+    let r = Reach {
+        decls: Set.new<u32>(),
+        funcs: Set.new<str>(),
+        vars: Set.new<str>(),
+        recs: Set.new<str>(),
+        enums: Set.new<str>(),
+        typedefs: Set.new<str>(),
+        work: [],
+    }
+    for n in g.children(1u32) {
+        let x = g.t.at(n)
+        if x.kind == .Function {
+            let name = g.t.text(x.name)
+            if x.has(F_STARTS) || g.has_attr_named(n, b"DestructorAttr") {
+                r.mark_func(idx, name)
+            } else if !x.has(F_STATIC) && (g.has_attr_named(n, b"AliasAttr") || g.has_attr_named(n, b"IFuncAttr")) {
+                if roots.is_empty() || roots.contains(name) { r.mark_func(idx, name) }
+            }
+        } else if x.kind == .Var && !x.has(F_STATIC) && g.has_attr_named(n, b"AliasAttr") {
+            let name = g.t.text(x.name)
+            if roots.is_empty() || roots.contains(name) { r.mark_var(idx, name) }
+        }
+    }
+    for i in 0u64..g.funcs.len() {
+        if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
+        if !roots.is_empty() && !roots.contains(g.funcs[i].name) { continue }
+        r.mark_func(idx, g.funcs[i].name)
+    }
+    for i in 0u64..g.globals.len() {
+        if !g.globals[i].defined || g.globals[i].is_static { continue }
+        if !roots.is_empty() && !roots.contains(g.globals[i].name) { continue }
+        r.mark_var(idx, g.globals[i].name)
+    }
+    for n in idx.other_decls {
+        if g.t.at(n).has(F_UNSUPPORTED_ATTR) { r.mark_decl(n) }
+    }
+    let qh: u64 = 0u64
+    while qh < r.work.len() {
+        let top = r.work[qh]
+        qh += 1u64
+        g.scan_reach_subtree(top, idx, mut r)
+    }
+    r
+}
+
+/// Validates a single AST node against the memory-model and language restrictions.
+priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
+    if x.has(F_THREAD_LOCAL) { g.trouble(n, "thread-local storage is unsupported") }
+    if x.has(F_UNSUPPORTED_ATTR) {
+        let attr = g.t.text(x.val)
+        let detail = if attr.is_empty() { "" } else { " ($attr)" }
+        g.trouble(n, "$owner: unsupported declaration or attribute$detail")
+    }
+    if x.kind == .Constructor && (x.at != x.end || x.has(F_MACRO)) {
+        g.trouble(n, "$owner: constructor priorities and macro attributes are unsupported")
+    }
+    if x.kind == .Call {
+        let callee = g.callee(n)
+        if callee.starts_with("__sync_") || callee.starts_with("__atomic_") ||
+            callee.starts_with("__c11_atomic_") || callee.starts_with("__builtin___") ||
+            callee == "__builtin_constant_p" || callee == "__builtin_object_size" ||
+            callee == "__builtin_dynamic_object_size" {
+            g.trouble(n, "$owner: unsupported builtin $callee")
+        }
+    }
+    if x.kind == .MaxAlign { g.trouble(n, "$owner: unsupported pragma pack layout") }
+    if x.kind == .Asm { g.trouble(n, "$owner: inline assembly is unsupported") }
+    if x.kind == .Aligned && attribute_value(g.t, n) > 16u32 {
+        g.trouble(n, "$owner: required alignment exceeds 16 bytes")
+    }
+    if x.kind == .Atomic {
+        let aname = g.t.text(x.name)
+        if !(g.single_threaded_atomics && (aname == "__atomic_load_n" || aname == "__atomic_store_n")) {
+            g.trouble(n, "$owner: atomic operations are unsupported")
+        }
+    }
+    if x.file == 0u16 || g.t.files[x.file.to_u64()].starts_with("__c2include/") { return }
+    if x.kind == .Var || x.kind == .Parm || x.kind == .Field || x.kind == .Typedef ||
+        x.kind == .Function || x.kind == .SizeOf || x.kind == .Cast || x.kind == .Float ||
+        x.kind == .Member || x.kind == .Implicit || x.kind == .ImplicitInit {
+        let ty = g.t.text(x.ty)
+        let raw = g.t.text(x.dty)
+        // A bare long double field may supply alignment. Reject any use as a value.
+        if x.kind == .Field && ty == "long double" { return }
+        if unsupported_type(ty) || unsupported_type(raw) || (x.kind == .SizeOf && unsupported_type(g.t.text(x.ty2))) {
+            g.trouble(n, "$owner: unsupported type $ty $raw")
+        }
+        if x.kind == .Var || x.kind == .Parm {
+            for a in g.children(n) {
+                if g.t.at(a).kind == .Aligned { g.trouble(n, "unsupported explicit variable alignment") }
+            }
+        }
+    }
+}
+
+priv fn G.validate_subtree(mut g: G, n: u32, owner: str) {
+    let x = g.t.at(n)
+    let cur_owner = if x.kind == .Function || x.kind == .Record || x.kind == .Var || x.kind == .Typedef || x.kind == .Enum {
+        g.t.text(x.name)
+    } else {
+        owner.clone()
+    }
+    g.validate_node(n, x, cur_owner)
+    let c = x.child
+    while c != 0u32 {
+        g.validate_subtree(c, cur_owner)
+        c = g.t.at(c).next
+    }
+}
+
+/// Validates only declarations reachable from the unit's roots, skipping dead `static` / `static inline`
+/// helpers, unused `static` globals, and unused typedefs/tags.
+priv fn G.validate_reachable(mut g: G, idx: DeclIndex, reach: Reach) {
+    for n in g.children(1u32) {
+        if !reach.decls.contains(n) { continue }
+        if idx.decl_troubles.get_view(n) is .Some(ts) {
+            for msg in ts { g.troubles.push(msg.clone()) }
+        }
+        if idx.decl_odd.get_view(n) is .Some(ws) {
+            for w in ws { g.troubles.push("${g.path}: $w") }
+        }
+        g.validate_subtree(n, "")
+    }
+}
+
+priv fn G.enqueue_same_unit_outer(mut g: G) {
+    let extra: Vec<u32> = []
+    for w in g.outer.items_view() {
+        if g.func_named.lookup(w) is .Some(fk) {
+            let fi = fk.to_u64()
+            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used { extra.push(fk) }
+        }
+    }
+    for w in g.taken.items_view() {
+        if g.func_named.lookup(w) is .Some(fk) {
+            let fi = fk.to_u64()
+            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used { extra.push(fk) }
+        }
+    }
+    for fk in extra { g.use_function(fk) }
 }
 
 priv fn unsupported_type(s: str) -> bool {
@@ -1618,15 +1995,22 @@ priv fn unsupported_type(s: str) -> bool {
     s.contains("_Decimal128")
 }
 
-pub fn G.run_unit(mut g: G, main: str) -> Done {
+pub fn G.run_unit(mut g: G, main: str) -> Done needs { std.sys.Env } {
+    let roots = parse_roots(std.sys.Env.var("C2BLOOD_ROOTS") ?? "")
+    g.run_unit_with_roots(main, roots)
+}
+
+pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     // the number of the main file among the tree's
     for i in 0u64..g.t.files.len() { if g.t.files[i] == main { g.main_file = i.to_u16() } }
-    g.validate_input()
+    let idx = g.collect_all_tolerant()
+    let reach = g.compute_reachable(idx, roots)
+    g.validate_reachable(idx, reach)
     if !g.troubles.is_empty() { return Done { code: "", link: "", ro: [], rw: [], troubles: std.mem.take(mut g.troubles) } }
-    for n in g.children(1u32) { g.collect(n) }
-    // extern functions first, and whatever they lead to
+    // extern functions first (or named roots when `C2BLOOD_ROOTS` is set), and whatever they lead to
     for i in 0u64..g.funcs.len() {
         if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
+        if !roots.is_empty() && !roots.contains(g.funcs[i].name) { continue }
         g.use_function(i.to_u32())
     }
     let starts: Vec<str> = []
@@ -1640,8 +2024,15 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
         let _ = g.take_function(name)
         starts.push(name)
     }
-    // extern variables may be used from anywhere
-    for i in 0u64..g.globals.len() { if g.globals[i].defined && !g.globals[i].is_static { g.fname = ""; g.use_global(i.to_u32()) } }
+    // extern variables may be used from anywhere (scoped to `roots` when set)
+    for i in 0u64..g.globals.len() {
+        if g.globals[i].defined && !g.globals[i].is_static {
+            if !roots.is_empty() && !roots.contains(g.globals[i].name) { continue }
+            g.fname = ""
+            g.use_global(i.to_u32())
+        }
+    }
+    if !roots.is_empty() { g.enqueue_same_unit_outer() }
     let texts: Map<u32, str> = Map.new<u32, str>()
     let next: u64 = 0u64
     while next < g.todo.len() {
@@ -1650,6 +2041,7 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
         g.note = 0u64
         let s = g.function(k)
         texts.insert(k, s)
+        if !roots.is_empty() { g.enqueue_same_unit_outer() }
     }
     let o = std.bytes.Bytes.new()
     let first_note = if g.notes.is_empty() { "" } else { g.notes[0].text.clone() }
@@ -1737,14 +2129,16 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     // what the linker has to know
     let l = std.bytes.Bytes.new()
     l.push_str("unit ${g.unit}\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()}\n")
-    g.external_data(mut l)
+    g.emit_external_data_types(mut l)
     for i in 0u64..g.globals.len() { if g.globals[i].placed && !g.globals[i].is_static { l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())}\n") } }
+    let bad_ext_types = false
     for i in 0u64..g.funcs.len() {
         if texts.contains(i.to_u32()) && !g.is_ours(i.to_u32()) {
             let name = g.funcs[i].name.clone()
             let ty = g.funcs[i].ty
-            let sig = g.link_type(name, ty, mut l)
-            l.push_str("type $name $sig\nfn $name ${thunk(g.y, ty, "c.${method(name)}(", false)}\n")
+            let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
+            if bad { bad_ext_types = true }
+            l.push_str("type $name $sig\nfn $name ${thunk_deferred(g.y, ty, "c.${method(name)}(", false)}\n")
         }
     }
     // Conservative effect edges for candidate non-throwing functions (direct-throwing ones are omitted).
@@ -1777,20 +2171,174 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     for w in odd { g.trouble(0u32, "type of function $w") }
     for w in g.outer.items_view() {
         if g.func_named.lookup(w) is .Some(k) {
-            let sig = g.link_type(w, g.funcs[k.to_u64()].ty, mut l)
+            let (sig, bad) = structural_sig_checked(mut g.y, g.t, g.funcs[k.to_u64()].ty)
+            if bad { bad_ext_types = true }
             l.push_str("type $w $sig\n")
         }
     }
     for w in g.taken.items_view() {
         if g.func_named.lookup(w) is .Some(k) {
             let ty = g.funcs[k.to_u64()].ty
-            let sig = g.link_type(w, ty, mut l)
+            let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
+            if bad { bad_ext_types = true }
             l.push_str("type $w $sig\nsig $w ${signature(g.y, ty)}\n")
         }
     }
+    if bad_ext_types { g.trouble(0u32, "unknown external type") }
     for r in g.relocs { l.push_str("reloc ${if r.ro { "ro" } else { "rw" }} ${r.off} ${r.kind} ${r.add} ${r.name}\n") }
     for w in std.mem.take(mut g.y.odd) { g.troubles.push("${g.path}: $w") }
     Done { code: o.to_str() ?? std.text.from_utf8_lossy(o.view_of()), link: l.to_str() ?? "", ro: std.mem.take(mut g.ro), rw: std.mem.take(mut g.rw), troubles: std.mem.take(mut g.troubles) }
+}
+
+/// Emits canonical structural type lines for used non-static globals.
+priv fn G.emit_external_data_types(mut g: G, mut out: std.bytes.Bytes) {
+    for i in 0u64..g.globals.len() {
+        if g.globals[i].is_static || !g.globals[i].used { continue }
+        let name = g.globals[i].name.clone()
+        let ty = g.globals[i].ty
+        let q = g.y.at(ty)
+        if q.shape == .Arr && q.count == 0u32 && g.globals[i].init != 0u32 {
+            let it = g.type_of(g.globals[i].init)
+            if g.y.at(it).shape == .Arr && g.y.at(it).count > 0u32 { ty = it }
+        }
+        let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
+        if bad { g.trouble(0u32, "unknown external type") }
+        out.push_str("type $name data($sig)\n")
+    }
+}
+
+/// Canonical structural C type fingerprint for cross-unit linker checking.
+/// Encodes scalar shape/signedness/size, pointers recursively (with cycle detection via
+/// visited record indices), arrays (length + element), complete records (struct vs union,
+/// total byte size, alignment, field byte offsets, bitfield bit-offset/width, field types),
+/// opaque forward-declared records, and function signatures (return + params + variadic).
+fn structural_sig_checked(mut y: Types, t: Tree, ty: u32) -> (str, bool) {
+    let defined = Map.new<u32, u32>()
+    let next_id: u32 = 0u32
+    let bad = false
+    let out = std.bytes.Bytes.new()
+    write_structural_sig(mut y, t, ty, mut defined, mut next_id, mut bad, mut out)
+    (out.into_str_lossy(), bad)
+}
+
+priv fn write_structural_sig(
+    mut y: Types,
+    t: Tree,
+    ty: u32,
+    mut defined: Map<u32, u32>,
+    mut next_id: u32,
+    mut bad: bool,
+    mut out: std.bytes.Bytes
+) {
+    if ty == T_WIDE_STORAGE {
+        out.push_str("wide16")
+        return
+    }
+    let q = y.at(ty)
+    match q.shape {
+        .Void => out.push_str("void")
+        .Bool => out.push_str("bool")
+        .Int => {
+            out.push_byte(if q.signed { 'i' } else { 'u' })
+            out.push_u64((q.size * 8u32).to_u64())
+        }
+        .Float => {
+            out.push_byte('f')
+            out.push_u64((q.size * 8u32).to_u64())
+        }
+        .Ptr => {
+            out.push_str("ptr(")
+            write_structural_sig(mut y, t, q.of, mut defined, mut next_id, mut bad, mut out)
+            out.push_byte(')')
+        }
+        .Arr => {
+            out.push_str("arr(")
+            out.push_u64(q.count.to_u64())
+            out.push_byte(',')
+            write_structural_sig(mut y, t, q.of, mut defined, mut next_id, mut bad, mut out)
+            out.push_byte(')')
+        }
+        .Fun => {
+            out.push_str("fn(")
+            write_structural_sig(mut y, t, q.of, mut defined, mut next_id, mut bad, mut out)
+            out.push_byte(';')
+            let first_item = true
+            for i in 0u32..q.count {
+                if !first_item { out.push_byte(',') }
+                first_item = false
+                let pty = y.params[(q.first + i).to_u64()]
+                let pq = y.at(pty)
+                if pq.shape == .Arr {
+                    out.push_str("ptr(")
+                    write_structural_sig(mut y, t, pq.of, mut defined, mut next_id, mut bad, mut out)
+                    out.push_byte(')')
+                } else if pq.shape == .Fun {
+                    out.push_str("ptr(")
+                    write_structural_sig(mut y, t, pty, mut defined, mut next_id, mut bad, mut out)
+                    out.push_byte(')')
+                } else {
+                    write_structural_sig(mut y, t, pty, mut defined, mut next_id, mut bad, mut out)
+                }
+            }
+            if q.variadic {
+                if !first_item { out.push_byte(',') }
+                out.push_str("...")
+            }
+            out.push_byte(')')
+        }
+        .Rec => {
+            let rec = q.of
+            let r = rec.to_u64()
+            if y.recs[r].node == 0u32 && !y.recs[r].done {
+                out.push_str("opaque(")
+                out.push_str(y.recs[r].name)
+                out.push_byte(')')
+                return
+            }
+            if defined.lookup(rec) is .Some(id) {
+                out.push_str("ref(")
+                out.push_u64(id.to_u64())
+                out.push_byte(')')
+                return
+            }
+            let id = next_id
+            next_id += 1u32
+            defined.insert(rec, id)
+            let size = y.size(t, ty)
+            let align = y.alignment(t, ty)
+            let kind_ch: u8 = if y.recs[r].is_union { 'u' } else { 's' }
+            out.push_str("def(")
+            out.push_u64(id.to_u64())
+            out.push_byte(',')
+            out.push_byte(kind_ch)
+            out.push_byte(',')
+            out.push_str(y.recs[r].name)
+            out.push_byte(',')
+            out.push_u64(size.to_u64())
+            out.push_byte(',')
+            out.push_u64(align.to_u64())
+            out.push_byte(';')
+            let count = y.recs[r].members.len()
+            for i in 0u64..count {
+                if i > 0u64 { out.push_byte(',') }
+                let m = y.recs[r].members[i]
+                out.push_u64(m.off.to_u64())
+                if m.is_bits {
+                    out.push_byte('.')
+                    out.push_u64(m.bit.to_u64())
+                    out.push_byte('.')
+                    out.push_u64(m.width.to_u64())
+                }
+                out.push_byte(':')
+                write_structural_sig(mut y, t, m.ty, mut defined, mut next_id, mut bad, mut out)
+            }
+            out.push_byte(')')
+        }
+        .Bad => {
+            bad = true
+            out.push_byte('?')
+        }
+    }
 }
 
 /// The comment right before a line, for the function that begins there.
@@ -1823,6 +2371,11 @@ pub fn signature(y: Types, ty: u32) -> str {
 
 /// A call with its arguments from slots and its result as one.
 pub fn thunk(y: Types, ty: u32, start: str, comma: bool) -> str { thunk_of(signature(y, ty), start, comma, true) }
+
+/// Like `thunk`, emitting a single `\x03` marker at the call-result `?` site for the linker to settle.
+pub fn thunk_deferred(y: Types, ty: u32, start: str, comma: bool) -> str {
+    thunk_with(signature(y, ty), start, comma, "\x03", false)
+}
 
 /// Like `thunk`, emitting a `\x03KEY\x04` marker instead of `?` so delivery settles it.
 pub fn thunk_marked(y: Types, ty: u32, start: str, comma: bool, key: str) -> str {

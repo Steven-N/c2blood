@@ -1,0 +1,503 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Wrapper API scaffolder (`c2blood scaffold <recipe>`)
+// ============================================================================
+
+pub struct ExportedFnSig {
+    pub c_name: str
+    pub blood_method: str
+    pub params: Vec<(str, str)>
+    pub ret_type: Option<str>
+    pub fails: bool
+    pub abi_sig: str
+    pub docs: Vec<str>
+}
+
+pub struct LayoutConst {
+    pub name: str
+    pub ty: str
+    pub value: str
+    pub doc: str
+    pub category: str
+}
+
+pub struct ScaffoldModel {
+    pub fns: Vec<ExportedFnSig>
+    pub globals: Vec<str>
+    pub layouts: Vec<LayoutConst>
+    pub constructors: bool
+}
+
+/// Parses settled `pub fn rt.Cx.<method>(mut c: rt.Cx, ...)` declarations from a linked unit `.blood` file.
+pub fn parse_linked_unit_sigs(text: str) -> Vec<ExportedFnSig> {
+    let out: Vec<ExportedFnSig> = []
+    let pending_docs: Vec<str> = []
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("///") {
+            let doc = trimmed[3u64..trimmed.len()].trim()
+            if !doc.is_empty() { pending_docs.push(doc) }
+            continue
+        }
+        if trimmed.starts_with("@") {
+            // Attributes like `@overflow(wrap)` or `@inline` sit between doc comments and `pub fn`.
+            continue
+        }
+        if !trimmed.starts_with("pub fn rt.Cx.") {
+            pending_docs = []
+            continue
+        }
+        let open = trimmed.find("(") catch { NotFound => { pending_docs = []; continue } }
+        let close = trimmed.find_from(")", open) catch { NotFound => { pending_docs = []; continue } }
+        let blood_method = trimmed[13u64..open].clone()
+
+        let params: Vec<(str, str)> = []
+        let param_str = trimmed[open + 1u64..close].clone()
+        let p_idx = 0u64
+        for part in param_str.split(",") {
+            let piece = part.trim()
+            if p_idx > 0u64 && !piece.is_empty() {
+                let colon = piece.find(":") catch { NotFound => { p_idx += 1u64; continue } }
+                let pname = piece[0u64..colon].trim()
+                let pty = piece[colon + 1u64..piece.len()].trim()
+                params.push((pname, pty))
+            }
+            p_idx += 1u64
+        }
+
+        let tail = trimmed[close + 1u64..trimmed.len()]
+        let ret_type: Option<str> = if tail.starts_with(" -> ") {
+            let rest = tail[4u64..tail.len()]
+            let end = rest.find(" ") catch { NotFound => rest.len() }
+            .Some(rest[0u64..end].clone())
+        } else {
+            .None
+        }
+        let fails = tail.contains("fails {")
+        out.push(ExportedFnSig {
+            c_name: blood_method.clone(),
+            blood_method,
+            params,
+            ret_type,
+            fails,
+            abi_sig: "",
+            docs: pending_docs
+        })
+        pending_docs = []
+    }
+    out
+}
+
+/// Parses generated `layout.blood` constants (`size_*`, `align_*`, field offsets, enum values).
+pub fn parse_layout_consts(text: str) -> Vec<LayoutConst> {
+    let out: Vec<LayoutConst> = []
+    let last_doc = ""
+    let in_enum = false
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            last_doc = ""
+            in_enum = false
+            continue
+        }
+        if trimmed.starts_with("///") {
+            let d = trimmed[3u64..trimmed.len()].trim()
+            if d == "enum" || d.starts_with("enum ") {
+                in_enum = true
+            }
+            last_doc = d
+            continue
+        }
+        if !trimmed.starts_with("pub const ") { continue }
+        let rest = trimmed[10u64..trimmed.len()]
+        let colon = rest.find(":") catch { NotFound => { continue } }
+        let eq = rest.find_from("=", colon) catch { NotFound => { continue } }
+        let name = rest[0u64..colon].trim()
+        let ty = rest[colon + 1u64..eq].trim()
+        let value = rest[eq + 1u64..rest.len()].trim()
+        let category = if name.starts_with("size_") || name.starts_with("align_") {
+            "record"
+        } else if in_enum {
+            "enum"
+        } else {
+            "field"
+        }
+        out.push(LayoutConst { name, ty, value, doc: last_doc.clone(), category })
+        if !in_enum { last_doc = "" }
+    }
+    out
+}
+
+/// Splits a `.link` ABI descriptor `fn(ret,arg0,arg1,...)` into `(ret, args, variadic)`.
+pub fn parse_abi_fn_parts(abi_sig: str) -> Option<(str, Vec<str>, bool)> {
+    if !abi_sig.starts_with("fn(") || !abi_sig.ends_with(")") { return .None }
+    let inner = abi_sig[3u64..abi_sig.len() - 1u64]
+    let parts: Vec<str> = []
+    let depth = 0i64
+    let start = 0u64
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if b == '(' || b == '[' { depth += 1i64 }
+        else if b == ')' || b == ']' { depth -= 1i64 }
+        else if b == ',' && depth == 0i64 {
+            parts.push(inner[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start <= inner.len() {
+        parts.push(inner[start..inner.len()].clone())
+    }
+    if parts.is_empty() { return .None }
+    let ret = parts[0].clone()
+    let args: Vec<str> = []
+    let variadic = false
+    for i in 1u64..parts.len() {
+        if parts[i] == "..." { variadic = true }
+        else { args.push(parts[i].clone()) }
+    }
+    .Some((ret, args, variadic))
+}
+
+priv fn extract_record_tag(abi_ty: str) -> Option<str> {
+    if abi_ty.starts_with("ptr(record:") && abi_ty.ends_with(")") {
+        let tag = abi_ty[11u64..abi_ty.len() - 1u64].clone()
+        if !tag.is_empty() { return .Some(tag) }
+    }
+    .None
+}
+
+priv fn abi_param_todo(ns: str, pname: str, abi_ty: str, layout_names: Set<str>) -> Option<str> {
+    if abi_ty == "ptr(i8)" {
+        return .Some("TODO(marshal): `$pname` is `ptr(i8)` (C string/char buffer) — copy `str`/`[u8]` with NUL terminator via `marshal` helpers (or `vm.malloc` + `defer vm.free`).")
+    }
+    if abi_ty == "ptr(u8)" || abi_ty == "ptr(())" {
+        return .Some("TODO(marshal): `$pname` is `$abi_ty` (byte buffer/opaque pointer) — marshal `[u8]` via `marshal` helpers and bound buffer lengths.")
+    }
+    if extract_record_tag(abi_ty) is .Some(tag) {
+        let size_const = safe("size_$tag")
+        if layout_names.contains(size_const) {
+            return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate `$ns.code.layout.$size_const` bytes, populate via layout offsets / `marshal` helpers, and document ownership.")
+        }
+        return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate/populate guest struct (add header to `layouts` for offsets) and document pointer ownership.")
+    }
+    if abi_ty.starts_with("ptr(fn(") {
+        return .Some("TODO(callback): `$pname` is function pointer `$abi_ty` — wire a `cb_*` callback or pass `0u32` if optional.")
+    }
+    if abi_ty.starts_with("ptr(") {
+        return .Some("TODO(marshal): `$pname` is `$abi_ty` — allocate guest slot/out-param via `marshal` helpers, read back after call, and clarify ownership.")
+    }
+    .None
+}
+
+priv fn abi_return_todo(ns: str, abi_ret: str, layout_names: Set<str>) -> Option<str> {
+    if abi_ret == "ptr(i8)" {
+        return .Some("TODO(ownership): returns `ptr(i8)` (C string) — check for `0u32` (NULL), bound against `vm.brk`, decode UTF-8 via `marshal` helpers, and free if caller-owned.")
+    }
+    if abi_ret == "ptr(u8)" || abi_ret == "ptr(())" {
+        return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate range against `vm.brk`, copy owned bytes out, and free if caller-owned.")
+    }
+    if extract_record_tag(abi_ret) is .Some(tag) {
+        let size_const = safe("size_$tag")
+        if layout_names.contains(size_const) {
+            return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate `p + $ns.code.layout.$size_const <= vm.brk`, read fields or wrap handle, and free/destroy cleanly.")
+        }
+        return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate bounds against `vm.brk`, and define lifetime/cleanup ownership.")
+    }
+    if abi_ret.starts_with("ptr(") {
+        return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate bounds against `vm.brk`, and clarify caller vs library ownership.")
+    }
+    if abi_ret == "i32" || abi_ret == "i64" || abi_ret == "u32" {
+        return .Some("TODO(error): map C status/error codes returned as `$abi_ret` to typed `Error` variants.")
+    }
+    .None
+}
+
+priv fn sanitize_param_name(name: str) -> str {
+    if name == "ctx" || name == "sp" || name == "out" {
+        "p_$name"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn sanitize_wrapper_method(c_name: str) -> str {
+    let m = safe(c_name)
+    if m == "new" { "c_new" } else { m }
+}
+
+/// Renders a clean, non-overwriting `api.scaffold.blood` starter wrapper file.
+pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
+    let fns = model.fns
+    let globals = model.globals
+    let layouts = model.layouts
+    let constructors = model.constructors
+    let ns = recipe.ns
+    let layout_names = Set.new<str>()
+    for lc in layouts { layout_names.insert(lc.name.clone()) }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Starter API wrapper generated by `c2blood scaffold` for package `${recipe.package}`.\n")
+    out.push_str("// Rename to `api.blood` (or merge into your existing wrapper) and replace the TODOs.\n")
+    out.push_str("// Note: Remove or rename this file before `blood check` if `api.blood` already defines `Error`/`Context` in `$ns`.\n\n")
+    out.push_str("namespace $ns\n\n")
+    out.push_str("/// Domain error type for `$ns` wrappers.\n")
+    out.push_str("// TODO(error): tailor variants to upstream C library error codes.\n")
+    out.push_str("@derive(Copy, Eq, Show)\n")
+    out.push_str("pub enum Error {\n")
+    out.push_str("    InvalidInput\n")
+    out.push_str("    TooLarge\n")
+    out.push_str("    NoMemory\n")
+    out.push_str("    Runtime\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Reusable guest VM context. Reuse one instance across calls to amortize allocation.\n")
+    out.push_str("pub struct Context {\n")
+    out.push_str("    priv vm: $ns.mem.Cx\n")
+    out.push_str("}\n\n")
+
+    if constructors {
+        out.push_str("pub fn Context.new() -> Context fails { Error } {\n")
+        out.push_str("    let vm = machine() catch {\n")
+        out.push_str("        $ns.mem.Thrown { .. } => { fail .Runtime }\n")
+        out.push_str("    }\n")
+        out.push_str("    Context { vm }\n")
+        out.push_str("}\n\n")
+    } else {
+        out.push_str("pub fn Context.new() -> Context {\n")
+        out.push_str("    Context { vm: machine() }\n")
+        out.push_str("}\n\n")
+    }
+
+    out.push_str("// Marshaling checklist:\n")
+    out.push_str("// - Use `marshal` helpers (or `vm.malloc`/`vm.free` + `vm.m.copy_from_slice`) to move `str` and `[u8]` across guest memory.\n")
+    out.push_str("// - Validate guest pointers and byte ranges against `vm.brk` and check `vm.fault` after every C call.\n")
+    out.push_str("// - Save `vm.sp` with `defer vm.leave(sp)` so shadow-stack frames unwind on early errors.\n\n")
+
+    for f in fns {
+        let abi_parts = parse_abi_fn_parts(f.abi_sig)
+        out.push_str("/// C symbol: `${f.c_name}`\n")
+        if !f.abi_sig.is_empty() {
+            out.push_str("/// C ABI: `${f.abi_sig}`\n")
+        }
+        for d in f.docs {
+            out.push_str("/// $d\n")
+        }
+
+        let safe_params: Vec<(str, str)> = []
+        let used_params = Set.new<str>()
+        used_params.insert("ctx")
+        used_params.insert("sp")
+        used_params.insert("out")
+        for (pn, pt) in f.params {
+            let base = sanitize_param_name(pn)
+            let cand = base.clone()
+            let suffix = 2u64
+            while !used_params.insert(cand.clone()) {
+                cand = "${base}_$suffix"
+                suffix += 1u64
+            }
+            safe_params.push((cand, pt.clone()))
+        }
+
+        let wrote_todo = false
+        if abi_parts is .Some((abi_ret, abi_args, variadic)) {
+            let arg_lim = std.num.min<u64>(safe_params.len(), abi_args.len())
+            for i in 0u64..arg_lim {
+                if abi_param_todo(ns, safe_params[i].0, abi_args[i], layout_names) is .Some(todo) {
+                    out.push_str("// $todo\n")
+                    wrote_todo = true
+                }
+            }
+            if variadic {
+                out.push_str("// TODO(va): variadic C function — pack variadic arguments with `ctx.vm.va([...])?`.\n")
+                wrote_todo = true
+            }
+            if abi_return_todo(ns, abi_ret, layout_names) is .Some(todo) {
+                out.push_str("// $todo\n")
+                wrote_todo = true
+            }
+        }
+        if !wrote_todo {
+            out.push_str("// TODO(error): review return value and guest fault handling for `${f.c_name}`.\n")
+        }
+
+        let wrapper_name = sanitize_wrapper_method(f.c_name)
+        let sig_params: Vec<str> = ["mut ctx: Context"]
+        let call_args: Vec<str> = []
+        for (pn, pt) in safe_params {
+            sig_params.push("$pn: $pt")
+            call_args.push(pn.clone())
+        }
+        let ret_clause = match f.ret_type {
+            .Some(rt) => " -> $rt"
+            .None => ""
+        }
+        out.push_str("pub fn Context.$wrapper_name(${std.text.join(sig_params, ", ")})$ret_clause fails { Error } {\n")
+        out.push_str("    provide { $ns.code.call.All } {\n")
+        out.push_str("        let sp = ctx.vm.sp\n")
+        out.push_str("        defer ctx.vm.leave(sp)\n")
+        let call_expr = "ctx.vm.${f.blood_method}(${std.text.join(call_args, ", ")})"
+        match f.ret_type {
+            .Some(_) => {
+                if f.fails {
+                    out.push_str("        let out = $call_expr catch {\n")
+                    out.push_str("            $ns.mem.Thrown { .. } => { fail .Runtime }\n")
+                    out.push_str("        }\n")
+                } else {
+                    out.push_str("        let out = $call_expr\n")
+                }
+                out.push_str("        if ctx.vm.fault { fail .Runtime }\n")
+                out.push_str("        out\n")
+            }
+            .None => {
+                if f.fails {
+                    out.push_str("        $call_expr catch {\n")
+                    out.push_str("            $ns.mem.Thrown { .. } => { fail .Runtime }\n")
+                    out.push_str("        }\n")
+                } else {
+                    out.push_str("        $call_expr\n")
+                }
+                out.push_str("        if ctx.vm.fault { fail .Runtime }\n")
+            }
+        }
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+    }
+
+    if !globals.is_empty() {
+        out.push_str("// ============================================================================\n")
+        out.push_str("// Exported C global variables\n")
+        out.push_str("// ============================================================================\n")
+        for g in globals {
+            out.push_str("// C global `$g` -> guest address `$ns.code.g.${safe(g)}` (read/write via `ctx.vm.*`)\n")
+        }
+        out.push_str("\n")
+    }
+
+    out.push_str("// ============================================================================\n")
+    out.push_str("// Available generated layout constants (`$ns.code.layout.*`)\n")
+    out.push_str("// ============================================================================\n")
+    if layouts.is_empty() {
+        out.push_str("// No layout constants generated. Add public C headers to \"layouts\" in recipe.json\n")
+        out.push_str("// to emit `$ns.code.layout.size_*`, `align_*`, field offsets, and enum values.\n")
+    } else {
+        let recs: Vec<LayoutConst> = []
+        let fields: Vec<LayoutConst> = []
+        let enums: Vec<LayoutConst> = []
+        for lc in layouts {
+            if lc.category == "record" { recs.push(lc.clone()) }
+            else if lc.category == "enum" { enums.push(lc.clone()) }
+            else { fields.push(lc.clone()) }
+        }
+        if !recs.is_empty() {
+            out.push_str("//\n// Record sizes & alignments:\n")
+            for lc in recs {
+                out.push_str("//   $ns.code.layout.${lc.name}: ${lc.ty} = ${lc.value}\n")
+            }
+        }
+        if !fields.is_empty() {
+            out.push_str("//\n// Struct/union field offsets:\n")
+            for lc in fields {
+                let note = if lc.doc.is_empty() { "" } else { "  // ${lc.doc}" }
+                out.push_str("//   $ns.code.layout.${lc.name}: ${lc.ty} = ${lc.value}$note\n")
+            }
+        }
+        if !enums.is_empty() {
+            out.push_str("//\n// Enum constants:\n")
+            for lc in enums {
+                out.push_str("//   $ns.code.layout.${lc.name}: ${lc.ty} = ${lc.value}\n")
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Validates the scaffold output directory and target `api.scaffold.blood` path without modifying disk.
+pub fn validate_scaffold_target(
+    ws: Workspace,
+    recipe: Recipe,
+    dest_opt: Option<str>,
+    force: bool
+) -> (str, str) needs { std.sys.Fs } fails { CliError } {
+    let dest_dir = match dest_opt {
+        .Some(d) => external_dest(ws, d, true)?
+        .None => if recipe.external {
+            external_dest(ws, "packages/${recipe.package}", true)?
+        } else {
+            output_for(ws, recipe, .None)?
+        }
+    }
+    require(!is_symlink(dest_dir), "unsafe symlink at $dest_dir")?
+    let out_file = checked_in(dest_dir, "api.scaffold.blood")?
+    require(!is_symlink(out_file), "unsafe symlink at $out_file")?
+    require(force || !path_exists_nofollow(out_file),
+            "refusing to overwrite existing $out_file (pass --force to replace; api.blood is never overwritten)")?
+    (dest_dir, out_file)
+}
+
+/// Resolves the scaffold output destination and writes `api.scaffold.blood` without touching `api.blood`.
+pub fn write_api_scaffold(
+    ws: Workspace,
+    recipe: Recipe,
+    dest_opt: Option<str>,
+    force: bool,
+    model: ScaffoldModel
+) -> std.json.Value needs { std.sys.Fs } fails { CliError } {
+    let (dest_dir, out_file) = validate_scaffold_target(ws, recipe, dest_opt, force)?
+
+    std.sys.Fs.make_dir_all(dest_dir) catch { e => { fail io_err(e, "cannot create destination directory") } }
+    let rendered = render_api_scaffold(recipe, model)
+    std.sys.Fs.write_atomic(out_file, std.bytes.of_str(rendered)) catch {
+        e => { fail io_err(e, "cannot write api.scaffold.blood") }
+    }
+
+    json_obj([
+        ("package", std.json.Value.Str { value: recipe.package.clone() }),
+        ("namespace", std.json.Value.Str { value: recipe.ns.clone() }),
+        ("file", std.json.Value.Str { value: out_file }),
+        ("exported_functions", std.json.Value.from_i64(model.fns.len().to_i64())),
+        ("exported_globals", std.json.Value.from_i64(model.globals.len().to_i64())),
+        ("layout_constants", std.json.Value.from_i64(model.layouts.len().to_i64())),
+        ("constructors", std.json.Value.Bool { value: model.constructors })
+    ])
+}
+
+test "parse_linked_unit_sigs parses parameters, return types, docs, and fails clause" {
+    let sample = "/// Parse JSON text\n@overflow(wrap)\npub fn rt.Cx.cJSON_Parse(mut c: rt.Cx, value: u32) -> u32 needs { rt.World } fails { rt.Thrown } {\n}\n@overflow(wrap)\npub fn rt.Cx.cJSON_InitHooks(mut c: rt.Cx, hooks: u32) needs { rt.World } {\n}\n"
+    let sigs = parse_linked_unit_sigs(sample)
+    assert sigs.len() == 2u64
+    assert sigs[0].blood_method == "cJSON_Parse"
+    assert sigs[0].params.len() == 1u64 && sigs[0].params[0].0 == "value" && sigs[0].params[0].1 == "u32"
+    assert sigs[0].ret_type == .Some("u32")
+    assert sigs[0].fails
+    assert sigs[0].docs.len() == 1u64 && sigs[0].docs[0] == "Parse JSON text"
+    assert sigs[1].blood_method == "cJSON_InitHooks"
+    assert sigs[1].ret_type.is_none()
+    assert !sigs[1].fails
+}
+
+test "parse_abi_fn_parts splits nested pointer and callback types" {
+    let .Some((ret, args, va)) = parse_abi_fn_parts("fn(ptr(record:cJSON),ptr(i8),ptr(fn(i32,u32)),...)") else {
+        assert false
+        return
+    }
+    assert ret == "ptr(record:cJSON)"
+    assert args.len() == 2u64
+    assert args[0] == "ptr(i8)"
+    assert args[1] == "ptr(fn(i32,u32))"
+    assert va
+}
+
+test "parse_layout_consts classifies records, fields, and enums" {
+    let sample = "namespace c2gen.layout\n\npub const size_Foo: u32 = 16\npub const align_Foo: u32 = 8\n/// i32\npub const Foo_x: u32 = 0\n\n/// enum Color\npub const COLOR_RED: i32 = 1\n"
+    let got = parse_layout_consts(sample)
+    assert got.len() == 4u64
+    assert got[0].name == "size_Foo" && got[0].category == "record"
+    assert got[1].name == "align_Foo" && got[1].category == "record"
+    assert got[2].name == "Foo_x" && got[2].category == "field" && got[2].doc == "i32"
+    assert got[3].name == "COLOR_RED" && got[3].category == "enum"
+}

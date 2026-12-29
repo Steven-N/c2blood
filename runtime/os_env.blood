@@ -1,0 +1,67 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Capability-gated OS environment variables backed by `std.sys.Env`
+// ============================================================================
+//
+// RT_LO 0x9a00..0xb9ff:
+//   0x9a00..0x9a03  bump cursor within the 8176-byte ring scratch buffer
+//   0x9a04..0x9a07  heap overflow pointer (for values exceeding 8175 bytes)
+//   0x9a08..0x9a0b  heap overflow capacity
+//   0x9a10..0xb9ff  8176-byte bounded guest ring buffer for `getenv` results
+
+priv const OS_ENV_CURSOR: u32 = 0x9a00u32
+priv const OS_ENV_OVER_PTR: u32 = 0x9a04u32
+priv const OS_ENV_OVER_CAP: u32 = 0x9a08u32
+priv const OS_ENV_DATA: u32 = 0x9a10u32
+priv const OS_ENV_DATA_CAP: u32 = 8176u32
+priv const OS_ENV_NAME_MAX: u32 = 4096u32
+
+@overflow(wrap) priv fn os_env_read_name(c: Cx, p: u32) -> Option<str> {
+    if p == 0u32 { return .None }
+    let start = p.to_u64()
+    let mlen = c.mem_len()
+    if start >= mlen { return .None }
+    let max_scan = std.num.min(mlen - start, OS_ENV_NAME_MAX.to_u64())
+    let n = 0u64
+    while n < max_scan && c.m[start + n] != 0u8 { n += 1u64 }
+    if n == 0u64 || (n == max_scan && (start + n >= mlen || c.m[start + n] != 0u8)) { return .None }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch { std.Malformed { .. } => .None }
+}
+
+@overflow(wrap) pub fn Cx.getenv(mut c: Cx, name: u32) -> u32 needs { std.sys.Env } {
+    let .Some(key) = os_env_read_name(c, name) else { return 0u32 }
+    let .Some(val) = std.sys.Env.var(key) else { return 0u32 }
+    let raw = std.bytes.of_str(val)
+    let len = raw.len()
+    if len > 0x7ffffffeu64 {
+        c.set_errno(ENOMEM)
+        return 0u32
+    }
+    let need = len.to_u32() + 1u32
+    if need <= OS_ENV_DATA_CAP {
+        let cur = c.u32(OS_ENV_CURSOR)
+        if cur > OS_ENV_DATA_CAP || OS_ENV_DATA_CAP - cur < need { cur = 0u32 }
+        let dst = OS_ENV_DATA + cur
+        if len > 0u64 && !put_bytes(mut c, dst, raw.view_of()) { c.set_errno(EFAULT); return 0u32 }
+        c.set_u8(dst + len.to_u32(), 0u8)
+        c.set_u32(OS_ENV_CURSOR, cur + need)
+        return dst
+    }
+    let old_ptr = c.u32(OS_ENV_OVER_PTR)
+    let old_cap = c.u32(OS_ENV_OVER_CAP)
+    let dst = old_ptr
+    if dst == 0u32 || old_cap < need {
+        let nb = if old_ptr == 0u32 { c.malloc(need) } else { c.realloc(old_ptr, need) }
+        if nb == 0u32 { return 0u32 }
+        dst = nb
+        c.set_u32(OS_ENV_OVER_PTR, dst)
+        c.set_u32(OS_ENV_OVER_CAP, need)
+    }
+    if len > 0u64 && !put_bytes(mut c, dst, raw.view_of()) { c.set_errno(EFAULT); return 0u32 }
+    c.set_u8(dst + len.to_u32(), 0u8)
+    dst
+}

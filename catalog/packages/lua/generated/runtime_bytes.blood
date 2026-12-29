@@ -60,7 +60,7 @@ namespace lua.mem
 /// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
 @inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
@@ -114,7 +114,7 @@ namespace lua.mem
 /// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
 @inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
         if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     }
@@ -128,18 +128,12 @@ namespace lua.mem
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
 }
 
-/// Copies bytes from outside into the memory.
-@overflow(wrap) priv fn put_bytes(mut c: Cx, to: u32, b: [u8]) {
-    if b.len() > 0xffffffffu64 || !fits(c, to, b.len().to_u32()) { c.trip(FAULT_OOB, to); return }
-    c.m.copy_from_slice(to.to_u64(), b, 0u64, b.len())
-}
-
 /// Copies bytes from outside to new memory, with a zero after them.
 @overflow(wrap) priv fn new_text(mut c: Cx, b: [u8]) -> u32 {
     if b.len() > 0x7fffffffu64 { return 0u32 }
     let p = c.malloc(b.len().to_u32() + 1u32)
     if p == 0u32 { return 0u32 }
-    put_bytes(mut c, p, b)
+    if !put_bytes(mut c, p, b) { c.free(p); return 0u32 }
     c.set_u8(p + b.len().to_u32(), 0u8)
     p
 }
@@ -151,7 +145,7 @@ namespace lua.mem
 
 /// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 1u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -161,7 +155,7 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 2u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -171,7 +165,7 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 4u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -181,7 +175,7 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 8u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -191,7 +185,7 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 16u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -201,7 +195,7 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
     }
@@ -213,41 +207,41 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 1u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 2u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 4u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 8u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 16u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
@@ -259,37 +253,37 @@ namespace lua.mem
 @inline(always) @overflow(wrap) priv fn fits_m(m: [u8], p: u32, n: u32) -> bool { p.to_u64() + n.to_u64() <= m.len() }
 
 @inline(always) @overflow(wrap) pub fn m_copy1(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 1u32) || !fits_m(m, from, 1u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 1u32) || !fits_m(m, from, 1u32)) { fault = true; return to }
     let v = m[from.to_u64()]
     m[to.to_u64()] = v
     to
 }
 @inline(always) @overflow(wrap) pub fn m_copy2(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 2u32) || !fits_m(m, from, 2u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 2u32) || !fits_m(m, from, 2u32)) { fault = true; return to }
     let v = m.load_u16_le(from.to_u64())
     std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn m_copy4(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 4u32) || !fits_m(m, from, 4u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 4u32) || !fits_m(m, from, 4u32)) { fault = true; return to }
     let v = m.load_u32_le(from.to_u64())
     std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn m_copy8(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 8u32) || !fits_m(m, from, 8u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 8u32) || !fits_m(m, from, 8u32)) { fault = true; return to }
     let v = m.load_u64_le(from.to_u64())
     std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn m_copy16(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 16u32) || !fits_m(m, from, 16u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 16u32) || !fits_m(m, from, 16u32)) { fault = true; return to }
     let a = std.simd.u8x16.load(m, from.to_u64())
     std.simd.u8x16.store(a, mut m, to.to_u64())
     to
 }
 @inline(always) @overflow(wrap) pub fn m_copy32(to: u32, from: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, 32u32) || !fits_m(m, from, 32u32)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, 32u32) || !fits_m(m, from, 32u32)) { fault = true; return to }
     let a = std.simd.u8x16.load(m, from.to_u64())
     let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
     std.simd.u8x16.store(a, mut m, to.to_u64())
@@ -297,43 +291,43 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn m_fill1(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 1u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 1u32) { fault = true; return p }
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn m_fill2(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 2u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 2u32) { fault = true; return p }
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn m_fill4(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 4u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 4u32) { fault = true; return p }
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn m_fill8(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 8u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 8u32) { fault = true; return p }
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn m_fill16(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 16u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 16u32) { fault = true; return p }
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn m_fill32(p: u32, v: u8, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, 32u32) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, 32u32) { fault = true; return p }
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     std.simd.u8x16.store(q, mut m, (p + 16u32).to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
         if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
     }
@@ -342,18 +336,18 @@ namespace lua.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
     p
 }
 @inline(always) @overflow(wrap) pub fn m_copy_const(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
     c2_copy_in(mut m, to, from, n)
     to
 }
 @inline(always) @overflow(wrap) pub fn m_fill_const(p: u32, v: u8, n: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, n) { fault = true; return p }
     c2_fill_in(mut m, p, v, n)
     p
 }
@@ -365,7 +359,7 @@ namespace lua.mem
 }
 @overflow(wrap) priv fn m_copy_dyn_body(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return to }
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
     } else if m.len() < MEMORY {
         fault = true
@@ -382,7 +376,7 @@ namespace lua.mem
 }
 @overflow(wrap) priv fn m_fill_dyn_body(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return p }
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         if !fits_m(m, p, n) { fault = true; return p }
     } else if m.len() < MEMORY {
         fault = true
@@ -400,6 +394,7 @@ namespace lua.mem
 @inline @overflow(wrap) priv fn compare(c: Cx, a: u32, b: u32, n: u32) -> i32 {
     if n == 0u32 { return 0i32 }
     if n > 16u32 { return compare_long(c, a, b, n) }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits(c, a, n) || !fits(c, b, n)) { return 0i32 }
     let m = c.all()
     if n >= 8u32 {
         let (v, w) = (m.load_u64_le(a.to_u64()), m.load_u64_le(b.to_u64()))

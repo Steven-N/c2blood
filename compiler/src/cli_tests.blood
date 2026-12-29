@@ -220,21 +220,48 @@ test "embedded assets match checkout runtime, include, and notices byte-for-byte
     provide { std.sys.Host } {
         let root = std.sys.Fs.resolve("..")?
         verify_embedded_assets(root)?
-        assert embedded_runtime_names().len() == 20u64
-        assert embedded_include_names().len() == 31u64
+        assert embedded_runtime_names().len() == 28u64
+        assert embedded_include_names().len() == 36u64
         assert embedded_notice_names().len() == 2u64
         assert embedded_headers_fingerprint()? == fingerprint(hashes(path_join(root, "include"))?)
     }
 }
 
-test "optional runtime modules register stdio, time, and wchar" {
+test "optional runtime modules register stdio, time, wchar, and os bridge modules" {
+    let .Some(core) = runtime_module_files("core") else { assert false; return }
+    assert core.contains("world")
     let .Some(s) = runtime_module_files("stdio") else { assert false; return }
     assert s.len() == 1u64 && s[0] == "stdio"
     let .Some(t) = runtime_module_files("time") else { assert false; return }
     assert t.len() == 1u64 && t[0] == "time"
     let .Some(w) = runtime_module_files("wchar") else { assert false; return }
     assert w.len() == 1u64 && w[0] == "wchar"
+    let .Some(oc) = runtime_module_files("os_clock") else { assert false; return }
+    assert oc.len() == 1u64 && oc[0] == "os_clock"
+    let .Some(ornd) = runtime_module_files("os_random") else { assert false; return }
+    assert ornd.len() == 1u64 && ornd[0] == "os_random"
+    let .Some(oe) = runtime_module_files("os_env") else { assert false; return }
+    assert oe.len() == 1u64 && oe[0] == "os_env"
+    let .Some(ofs) = runtime_module_files("os_fs") else { assert false; return }
+    assert ofs.len() == 2u64 && ofs[0] == "os_fd" && ofs[1] == "os_fs"
+    let .Some(ost) = runtime_module_files("os_stdio") else { assert false; return }
+    assert ost.len() == 3u64 && ost[0] == "os_fd" && ost[1] == "os_fs" && ost[2] == "os_stdio"
     assert runtime_module_files("unknown_mod").is_none()
+}
+
+test "recipe_world_services and recipe_package_caps map OS modules deterministically" {
+    assert recipe_world_services(["core", "text", "stdio", "time"]).is_empty()
+    assert recipe_package_caps(["core", "text", "stdio", "time"]).is_empty()
+
+    let svcs = recipe_world_services(["os_stdio", "os_random", "os_clock", "os_fs", "os_env", "core", "text"])
+    assert svcs == ["std.sys.Clock", "std.sys.Env", "std.sys.Fs", "std.sys.Random", "std.sys.Stdio"]
+
+    let caps = recipe_package_caps(["os_stdio", "os_random", "os_clock", "os_fs", "os_env", "core", "text"])
+    assert caps == [".Clock", ".Env", ".Fs", ".Random", ".Stdio"]
+
+    // os_stdio implies Fs + Stdio even without explicitly naming os_fs.
+    assert recipe_world_services(["core", "text", "os_stdio"]) == ["std.sys.Fs", "std.sys.Stdio"]
+    assert recipe_package_caps(["core", "text", "os_stdio"]) == [".Fs", ".Stdio"]
 }
 
 test "depfile parser handles line continuations, escaped spaces, hashes, and dollars" {

@@ -25,6 +25,17 @@ pub struct Thrown {}
 /// when something is written to it.
 pub const MEMORY: u64 = 0x100000010u64
 
+/// Opt-in compact, growable guest memory mode on POSIX targets (mirrors Windows dynamic backing).
+/// Rewritten to `true` by `driver.blood:specialize` when a recipe enables compact memory;
+/// when `false` on POSIX, LLVM constant-folds `DYN_MEM || std.os.target() is .Windows` to `false`.
+pub const DYN_MEM: bool = false
+/// Initial backing size (16 MiB) in compact/dynamic memory mode, avoiding 4 GiB upfront commit.
+pub const INIT_MEM: u64 = 0x1000000u64
+/// Minimum spare zero-filled padding kept past `c.brk` in compact/dynamic memory mode so
+/// unguarded 8-byte/16-byte SWAR/SIMD reads in `strings.blood` and `bytes.blood` never
+/// read past `c.m.len()`.
+pub const DYN_PAD: u64 = 64u64
+
 /// Initial backing size for tiny/test machines on Windows (16 MiB), avoiding 4 GiB upfront commit.
 pub const WIN_INITIAL_MEM: u64 = 0x1000000u64
 /// Extra headroom pre-allocated above static data or snapshot payload on Windows (64 MiB).
@@ -41,7 +52,8 @@ pub const FAULT_HEAP: u8 = 6u8
 
 pub struct Cx {
     pub host: Host = Host.new()
-    /// The memory: always `MEMORY` bytes on POSIX; dynamically grown up to `MEMORY` on Windows.
+    /// The memory: always `MEMORY` bytes on POSIX by default; dynamically grown up to `MEMORY`
+    /// when `DYN_MEM` is enabled or on Windows.
     pub m: Vec<u8>
     /// The end of the heap.
     pub brk: u64
@@ -79,24 +91,27 @@ pub struct Cx {
 // Reading and writing
 // ---------------------------------------------------------------------------
 
-/// Backing memory length: compile-time constant `MEMORY` on POSIX, dynamic `c.m.len()` on Windows.
+/// Backing memory length: compile-time constant `MEMORY` on default POSIX, dynamic `c.m.len()`
+/// when `DYN_MEM` is enabled or on Windows.
 @inline(always) pub fn Cx.mem_len(c: Cx) -> u64 {
-    if std.os.target() is .Windows { c.m.len() } else { MEMORY }
+    if DYN_MEM || std.os.target() is .Windows { c.m.len() } else { MEMORY }
 }
 
-/// All of the memory, with a length that the compiler knows on POSIX (`MEMORY`) and `c.m.len()` on Windows.
+/// All of the memory, with a length that the compiler knows on default POSIX (`MEMORY`) and
+/// `c.m.len()` when `DYN_MEM` is enabled or on Windows.
 @inline(always) pub fn Cx.all(c: Cx) -> [u8] from { c } {
-    if std.os.target() is .Windows { c.m[0u64..c.m.len()] } else { c.m[0u64..MEMORY] }
+    if DYN_MEM || std.os.target() is .Windows { c.m[0u64..c.m.len()] } else { c.m[0u64..MEMORY] }
 }
 
-/// Mutable view of all backing memory (`MEMORY` on POSIX, `c.m.len()` on Windows).
+/// Mutable view of all backing memory (`MEMORY` on default POSIX, `c.m.len()` when `DYN_MEM`
+/// is enabled or on Windows).
 @inline(always) pub fn Cx.all_mut(mut c: Cx) -> [u8] from { c } {
-    let n = if std.os.target() is .Windows { c.m.len() } else { MEMORY }
+    let n = if DYN_MEM || std.os.target() is .Windows { c.m.len() } else { MEMORY }
     c.m.slice_mut(0u64, n)
 }
 
 @inline(always) pub fn Cx.u8(c: Cx, p: u32) -> u8 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i < n { c.m[i] } else { 0u8 }
@@ -104,7 +119,7 @@ pub struct Cx {
     c.m[0u64..MEMORY][p.to_u64()]
 }
 @inline(always) @overflow(wrap) pub fn Cx.u16(c: Cx, p: u32) -> u16 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 2u64 <= n { std.bytes.load_u16_le(c.m[0u64..n], i) } else { 0u16 }
@@ -112,7 +127,7 @@ pub struct Cx {
     std.bytes.load_u16_le(c.m[0u64..MEMORY], p.to_u64())
 }
 @inline(always) @overflow(wrap) pub fn Cx.u32(c: Cx, p: u32) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 4u64 <= n { std.bytes.load_u32_le(c.m[0u64..n], i) } else { 0u32 }
@@ -120,7 +135,7 @@ pub struct Cx {
     std.bytes.load_u32_le(c.m[0u64..MEMORY], p.to_u64())
 }
 @inline(always) @overflow(wrap) pub fn Cx.u64(c: Cx, p: u32) -> u64 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 8u64 <= n { std.bytes.load_u64_le(c.m[0u64..n], i) } else { 0u64 }
@@ -137,7 +152,7 @@ pub struct Cx {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
@@ -146,7 +161,7 @@ pub struct Cx {
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
@@ -155,7 +170,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
@@ -164,7 +179,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
@@ -185,28 +200,28 @@ pub struct Cx {
 // ---------------------------------------------------------------------------
 
 @inline(always) pub fn m_u8(p: u32, m: [u8]) -> u8 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         return if i < m.len() { m[i] } else { 0u8 }
     }
     m[p.to_u64()]
 }
 @inline(always) @overflow(wrap) pub fn m_u16(p: u32, m: [u8]) -> u16 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         return if i + 2u64 <= m.len() { std.bytes.load_u16_le(m, i) } else { 0u16 }
     }
     std.bytes.load_u16_le(m, p.to_u64())
 }
 @inline(always) @overflow(wrap) pub fn m_u32(p: u32, m: [u8]) -> u32 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         return if i + 4u64 <= m.len() { std.bytes.load_u32_le(m, i) } else { 0u32 }
     }
     std.bytes.load_u32_le(m, p.to_u64())
 }
 @inline(always) @overflow(wrap) pub fn m_u64(p: u32, m: [u8]) -> u64 {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         return if i + 8u64 <= m.len() { std.bytes.load_u64_le(m, i) } else { 0u64 }
     }
@@ -221,7 +236,7 @@ pub struct Cx {
 @inline(always) pub fn m_f64(p: u32, m: [u8]) -> f64 { std.f64.from_bits(m_u64(p, m)) }
 
 @inline(always) pub fn m_set_u8(p: u32, v: u8, mut m: [u8], mut fault: bool) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i < m.len() { m[i] = v } else { fault = true }
         return
@@ -229,7 +244,7 @@ pub struct Cx {
     m[p.to_u64()] = v
 }
 @inline(always) @overflow(wrap) pub fn m_set_u16(p: u32, v: u16, mut m: [u8], mut fault: bool) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 2u64 <= m.len() { std.bytes.store_u16_le_slice(mut m, i, v) } else { fault = true }
         return
@@ -237,7 +252,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u32(p: u32, v: u32, mut m: [u8], mut fault: bool) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 4u64 <= m.len() { std.bytes.store_u32_le_slice(mut m, i, v) } else { fault = true }
         return
@@ -245,7 +260,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u64(p: u32, v: u64, mut m: [u8], mut fault: bool) {
-    if std.os.target() is .Windows {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 8u64 <= m.len() { std.bytes.store_u64_le_slice(mut m, i, v) } else { fault = true }
         return
