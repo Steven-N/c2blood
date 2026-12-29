@@ -149,6 +149,8 @@ def runtime(recipe, base):
         require(src.suffix == ".blood" and not (base / src.name).exists(),
                 f"invalid support source {extra}")
         shutil.copyfile(src, base / src.name)
+    if not (base / "host.blood").exists():
+        shutil.copyfile(ROOT / "runtime/host.blood", base / "host.blood")
     return base
 
 

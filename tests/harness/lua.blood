@@ -1,0 +1,47 @@
+namespace verify
+
+struct State { engine: lua.State }
+
+@overflow(wrap)
+priv fn transform(n: i64) -> i64 { n * 3 + 7 }
+
+fn State.new() -> Option<State> {
+    let engine = lua.State.with_callback(transform) catch { _ => { return .None } }
+    .Some(State { engine })
+}
+
+priv fn pack(status: u8, v: lua.Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(status)
+    match v {
+        .Nil => { out.push_byte(0) }
+        .Bool(b) => { out.push_byte(1); out.push_byte(if b { 1 } else { 0 }) }
+        .Integer(n) => { out.push_byte(9); out.push_u64_le(n.to_u64()) }
+        .Number(n) => { out.push_byte(3); out.push_u64_le(n.to_bits()) }
+        .String(s) => { out.push_byte(4); out.push_str(s) }
+        .Bytes(b) => { out.push_byte(4); out.push_bytes(b) }
+    }
+    out.into_vec()
+}
+
+fn State.invoke(mut s: State, op: u32, arg: u32, data: [u8]) -> Option<Vec<u8>> fails { lua.Error } {
+    let input = std.text.from_utf8_slice(data) catch { _ => { return .None } }
+    try {
+        if op == 3 || op == 4 {
+            s.engine.close()?
+            if op == 3 { s.engine = lua.State.with_callback(transform)? }
+            return .Some([])
+        }
+        if op == 0 { return .Some(pack(0, s.engine.eval(input)?)) }
+        let step = if op == 1 { s.engine.start(input)? } else { s.engine.resume(arg.to_i64())? }
+        match step {
+            .Yielded(v) => .Some(pack(1, v))
+            .Done(v) => .Some(pack(0, v))
+        }
+    } catch {
+        lua.Error.Syntax(s) => .Some(pack(3, .String(s.clone())))
+        lua.Error.Script(s) => .Some(pack(2, .String(s.clone())))
+        lua.Error.UnsupportedResult => .None
+        _ => ?
+    }
+}

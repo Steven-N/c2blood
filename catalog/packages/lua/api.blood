@@ -1,0 +1,150 @@
+namespace lua
+
+/// Single primitive return value. Non-UTF-8 Lua strings are returned byte for byte.
+pub enum Value { Nil, Bool(bool), Integer(i64), Number(f64), String(str), Bytes(Vec<u8>) }
+pub enum Step { Yielded(Value), Done(Value) }
+@derive(Show)
+pub enum Error {
+    Syntax(str), Script(str), UnsupportedResult, TooLarge, NoMemory,
+    Closed, Busy, NotSuspended, Runtime
+}
+
+pub const MAX_SCRIPT: u64 = 262144
+pub const MAX_STRING: u64 = 1048576
+
+/// One isolated Lua core for trusted scripts. No libraries are opened automatically.
+pub struct State {
+    priv vm: lua.mem.Cx
+    priv handle: u32
+    priv suspended: bool = false
+}
+
+pub fn State.new() -> State fails { Error } {
+    let c = machine()
+    let handle = provide { lua.code.call.All } {
+        c.embed_open() catch { _ => { fail .Runtime } }
+    }
+    if handle == 0 { fail .NoMemory }
+    if c.fault || c.sp != lua.mem.STACK_LO { fail .Runtime }
+    State { vm: c, handle }
+}
+
+/// The optional pure function is installed on just this state. Lua calls it as host(n).
+pub fn State.with_callback(transform: fn(i64) -> i64) -> State fails { Error } {
+    let state = State.new()?
+    state.vm.host.transform = transform
+    state
+}
+
+pub fn State.callback_count(state: State) -> u64 { state.vm.host.calls }
+
+priv fn State.check(state: State) fails { Error } {
+    if state.handle == 0 { fail .Closed }
+    if state.vm.fault || state.vm.sp != lua.mem.STACK_LO { fail .Runtime }
+}
+
+pub fn State.close(mut state: State) fails { Error } {
+    if state.handle == 0 { return }
+    let handle = state.handle
+    state.handle = 0
+    defer state.vm.m = []
+    if state.vm.fault { fail .Runtime }
+    provide { lua.code.call.All } {
+        state.vm.lua_close(handle) catch { _ => { fail .Runtime } }
+    }
+}
+
+pub fn State.eval(mut state: State, text: str) -> Value fails { Error } {
+    state.check()?
+    if state.suspended { fail .Busy }
+    state.run(text, false, 0)?
+}
+
+pub fn State.start(mut state: State, text: str) -> Step fails { Error } {
+    state.check()?
+    if state.suspended { fail .Busy }
+    let result = state.run(text, true, 0)?
+    if state.suspended { .Yielded(result) } else { .Done(result) }
+}
+
+pub fn State.resume(mut state: State, input: i64) -> Step fails { Error } {
+    state.check()?
+    if !state.suspended { fail .NotSuspended }
+    let result = state.run("", true, input)?
+    if state.suspended { .Yielded(result) } else { .Done(result) }
+}
+
+pub fn State.cancel(mut state: State) fails { Error } {
+    state.check()?
+    if !state.suspended { return }
+    provide { lua.code.call.All } {
+        state.vm.embed_cancel(state.handle) catch { _ => { fail .Runtime } }
+    }
+    state.suspended = false
+}
+
+/// Full GC, returning Lua's live allocation count in whole KiB.
+pub fn State.collect(mut state: State) -> u32 fails { Error } {
+    state.check()?
+    provide { lua.code.call.All } {
+        let _ = state.vm.embed_collect(state.handle) catch { _ => { fail .Runtime } }
+        let n = state.vm.embed_kib(state.handle) catch { _ => { fail .Runtime } }
+        if n < 0 { fail .Runtime }
+        n.to_u32()
+    }
+}
+
+priv fn State.run(mut state: State, text: str, thread: bool, input: i64) -> Value fails { Error } {
+    if text.len() > MAX_SCRIPT { fail .TooLarge }
+    provide { lua.code.call.All } {
+        try {
+            let code = invoke(mut state.vm, state.handle, text, thread, state.suspended, input)?
+            state.suspended = code == 1
+            state.check()?
+            result(mut state.vm, state.handle, code)?
+        } catch {
+            lua.mem.Thrown { .. } => { state.vm.fault = true; fail .Runtime }
+            // If copying a yielded value fails, let the next evaluation start clean.
+            e => { if state.suspended { state.cancel()? }; fail e }
+        }
+    }
+}
+
+priv fn invoke(mut c: lua.mem.Cx, handle: u32, text: str, thread: bool, resume: bool, input: i64) -> i32
+    needs { lua.mem.World } fails { Error, lua.mem.Thrown } {
+    if resume { return c.embed_resume(handle, input)? }
+    let p = c.malloc(text.len().to_u32()+1)
+    if p == 0 { fail .NoMemory }
+    defer c.free(p)
+    c.m.copy_from_slice(p.to_u64(), text, 0, text.len())
+    if thread { c.embed_start(handle, p, text.len().to_u32())? }
+    else { c.embed_eval(handle, p, text.len().to_u32())? }
+}
+
+priv fn result(mut c: lua.mem.Cx, handle: u32, code: i32) -> Value
+    needs { lua.mem.World } fails { Error, lua.mem.Thrown } {
+    let tag = c.embed_tag(handle)
+    if code == 4 { fail .NoMemory }
+    if tag == 4 {
+        let len = c.malloc(4)
+        if len == 0 { fail .NoMemory }
+        defer c.free(len)
+        let p = c.embed_string(handle, len)?
+        let n = c.u32(len).to_u64()
+        if n > MAX_STRING { fail .TooLarge }
+        if p == 0 || p.to_u64()+n > c.brk { fail .Runtime }
+        let bytes = c.m[p.to_u64()..p.to_u64()+n]
+        if code == 3 { fail .Syntax(std.text.from_utf8_lossy(bytes)) }
+        if code > 1 { fail .Script(std.text.from_utf8_lossy(bytes)) }
+        let s = std.text.from_utf8_slice(bytes) catch { _ => { return .Bytes(bytes.to_vec()) } }
+        return .String(s)
+    }
+    if code > 1 { fail .Script("non-string Lua error") }
+    match tag {
+        0 => .Nil
+        1 => .Bool(c.embed_integer(handle)? != 0)
+        3 => .Number(c.embed_number(handle)?)
+        9 => .Integer(c.embed_integer(handle)?)
+        _ => { fail .UnsupportedResult }
+    }
+}

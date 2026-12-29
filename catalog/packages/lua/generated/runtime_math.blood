@@ -1,0 +1,66 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace lua.mem
+
+// ============================================================================
+// math.h and fenv.h
+// ============================================================================
+
+@inline pub fn Cx.fabs(mut c: Cx, x: f64) -> f64 { x.abs() }
+@inline pub fn Cx.floor(mut c: Cx, x: f64) -> f64 { x.floor() }
+@inline pub fn Cx.ceil(mut c: Cx, x: f64) -> f64 { x.ceil() }
+@inline pub fn Cx.trunc(mut c: Cx, x: f64) -> f64 { x.trunc() }
+@inline pub fn Cx.sqrt(mut c: Cx, x: f64) -> f64 { x.sqrt() }
+pub fn Cx.fmod(mut c: Cx, x: f64, y: f64) -> f64 { x % y }
+pub fn Cx.fmin(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x < y { x } else { y } }
+pub fn Cx.fmax(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x > y { x } else { y } }
+@inline pub fn Cx.__isnand(mut c: Cx, x: f64) -> i32 { if x != x { 1 } else { 0 } }
+@inline pub fn Cx.__isinfd(mut c: Cx, x: f64) -> i32 { if x.abs() == INFINITY { 1 } else { 0 } }
+@inline pub fn Cx.__isfinited(mut c: Cx, x: f64) -> i32 { if x - x == 0.0 { 1 } else { 0 } }
+@inline pub fn Cx.__signbitd(mut c: Cx, x: f64) -> i32 { (x.to_bits() >> 63).to_i32() }
+
+@inline @overflow(wrap) pub fn Cx.abs(mut c: Cx, n: i32) -> i32 { if n < 0 { -n } else { n } }
+pub fn Cx.pow(mut c: Cx, x: f64, n: f64) -> f64 { x.pow(n) }
+
+/// What `fetestexcept` tells: only `ldexp` and its like keep it.
+const FP_FLAGS: u32 = 0x1194u32
+priv const FE_OVERFLOW: u32 = 4
+priv const FE_UNDERFLOW: u32 = 8
+
+priv const TWO_1023: f64 = 8.98846567431158e307
+/// x * 2^n, rounded once.
+@overflow(wrap) priv fn scale(mut c: Cx, x: f64, n: i32) -> f64 {
+    let y = x
+    let left = n
+    let i: u32 = 0
+    while left > 1023 && i < 2 { y = y * TWO_1023; left = left - 1023; i = i + 1 }
+    if left > 1023 { left = 1023 }
+    i = 0
+    while left < -1022 && i < 2 { y = y * std.f64.from_bits(0x0360000000000000); left = left + 969; i = i + 1 }
+    if left < -1022 { left = -1022 }
+    y = y * std.f64.from_bits((left.to_i64() + 1023).to_u64() << 52)
+    if x - x == 0.0 && x != 0.0 {
+        if y.abs() == INFINITY { c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) | FE_OVERFLOW) }
+        else if y.abs() < 2.2250738585072014e-308 {
+            // Tiny; it only counts if bits were lost.
+            let (m, e) = split(x)
+            let (k, f) = split(y)
+            if y == 0.0 || k != m || f != e + n { c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) | FE_UNDERFLOW) }
+        }
+    }
+    y
+}
+pub fn Cx.ldexp(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.scalbn(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+
+/// A number from a half up to one and the power of two that goes with it.
+@overflow(wrap) priv fn split(x: f64) -> (f64, i32) {
+    if x == 0.0 || x - x != 0.0 { return (x, 0) }
+    let b = x.to_bits()
+    let e = ((b >> 52) & 0x7ff).to_i32()
+    if e == 0 { b = (x * 18014398509481984.0).to_bits(); e = ((b >> 52) & 0x7ff).to_i32() - 54 }
+    (std.f64.from_bits((b & 0x800fffffffffffff) | 0x3fe0000000000000), e - 1022)
+}
+pub fn Cx.frexp(mut c: Cx, x: f64, e: u32) -> f64 { let (m, n) = split(x); c.set_i32(e, n); m }

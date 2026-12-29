@@ -1,0 +1,88 @@
+namespace lua
+
+test "basic language execution" {
+    let state = State.new()?
+    assert state.eval("return 21 * 2")? is .Integer(42)
+    assert state.eval("return _VERSION")? is .String("Lua 5.5")
+    state.close()?
+}
+
+priv fn twice(n: i64) -> i64 { n * 2 }
+priv fn adjust(n: i64) -> i64 { n + 10 }
+
+test "independent globals, closures, callbacks and errors" {
+    let a = State.with_callback(twice)?
+    let b = State.with_callback(adjust)?
+    assert a.eval("local n=2; function next_value() n=n+3; return host(n) end; return next_value()")? is .Integer(10)
+    assert b.eval("return next_value")? is .Nil
+    assert b.eval("return host(5)")? is .Integer(15)
+    assert (try b.eval("return +")) is .Err(.Syntax(_))
+    assert (try a.eval("error('stop')")) is .Err(.Script("stop"))
+    assert a.eval("local ok,v=pcall(function() error('inner') end); return not ok and v == 'inner'")? is .Bool(true)
+    let _ = a.collect()?
+    assert a.eval("return next_value()")? is .Integer(16)
+    assert b.eval("return host(-11)")? is .Integer(-1)
+    assert a.callback_count() == 2 && b.callback_count() == 2
+    assert (try b.eval("return {}")) is .Err(.UnsupportedResult)
+    assert a.eval("return 'one\\0two'")? is .String("one\x00two")
+    assert b.eval("return '\\255'")? is .Bytes(_)
+    a.close()?
+    a.close()?
+    assert (try a.eval("return 1")) is .Err(.Closed)
+    assert b.eval("return host(4)")? is .Integer(14)
+    b.close()?
+}
+
+test "yield, collect, resume, fail and cancel" {
+    let s = State.with_callback(twice)?
+    assert (try s.resume(0)) is .Err(.NotSuspended)
+    assert s.start("local x=yield(17); local y=yield(host(x)); return x+y")? is .Yielded(.Integer(17))
+    let _ = s.collect()?
+    assert (try s.eval("return 1")) is .Err(.Busy)
+    assert s.resume(5)? is .Yielded(.Integer(10))
+    assert s.resume(9)? is .Done(.Integer(14))
+    assert s.start("yield(false); error('caught')")? is .Yielded(.Bool(false))
+    assert (try s.resume(2)) is .Err(.Script("caught"))
+    assert (try s.start("return +")) is .Err(.Syntax(_))
+    assert s.start("yield('pause')")? is .Yielded(.String("pause"))
+    s.cancel()?
+    assert s.start("return 'done'")? is .Done(.String("done"))
+    assert (try s.eval("yield(1)")) is .Err(.Script(_))
+    assert s.eval("return 7")? is .Integer(7)
+    s.close()?
+}
+
+test "only explicitly registered functions, text input and primitive results" {
+    let s = State.new()?
+    assert s.eval("return not (io or os or package or require or debug or load or loadfile or dofile)")? is .Bool(true)
+    assert (try s.eval("\x1bLua")) is .Err(.Syntax(_))
+    let value = s.eval("return 0x1.8p1 + 0.125")?
+    if value is .Number(n) { assert n == 3.125 } else { assert false }
+    assert (try s.eval("return host(0.1)")) is .Err(.Script(_))
+    s.close()?
+}
+
+test "reclaim tables, closures and error frames in a reusable state" {
+    let s = State.new()?
+    let limit = 0u32
+    let heap = 0u64
+    for i in 0..250 {
+        assert (try s.eval("local a={}; a[1]=a; error('failed')")) is .Err(.Script(_))
+        assert s.eval("local a={}; for i=1,256 do a[i]=function() return i end end; return a[121]()")? is .Integer(121)
+        let live = s.collect()?
+        if i == 30 { limit = live; heap = s.vm.brk }
+        if i > 30 { assert live <= limit+2 && s.vm.brk <= heap+65536 }
+    }
+    s.close()?
+    assert s.vm.m.len() == 0
+}
+
+test "a rejected yield releases the thread, and states can be recreated" {
+    for i in 0..64 {
+        let s = State.new()?
+        assert (try s.start("yield({}); error('never')")) is .Err(.UnsupportedResult)
+        assert s.eval("local x=host(97); return x")? is .Integer(97)
+        assert s.callback_count() == 1
+        s.close()?
+    }
+}
