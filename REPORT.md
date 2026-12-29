@@ -25,7 +25,7 @@ All measurements and verifications were executed on a single host configuration;
 | **M3 — New library (QOI)** | **Passed** | Pinned QOI (`ffb2d2c`) with `QOI_IMPLEMENTATION=1`, `QOI_NO_STDIO=1`, `-std=c99`, zero patches; ~1 min from recipe to round-trip; 2,200 valid + 1,650 malformed + 550 truncated cases, 0 mismatches; combined `image` consumer (QOI + LZ4). |
 | **M4 — Evidence & repeatability** | **Passed** | 20 standalone C fixtures (1 excluded); LZ4 1.10.0→1.9.4 and cJSON 1.7.19→1.7.18 update trials with unchanged wrappers; paired native/Blood benchmarks; clean-room offline README rehearsal in an unrelated directory with spaces. |
 | **M5 — Breadth & composition** | **Passed** | Five independent upstream libraries (`lz4` blocks+frames, `qoi`, `cjson`, `lua`, `atlas`); four composed simultaneously in `job` (wrong callback layer rejected at compile time); fifth port (`stb_rect_pack` 1.02) completed from frozen `four-ports` (`b056412`) in 2m07s with zero patches and zero tool changes. |
-| **M6 — Local RC verification** | **Passed** | 2,048 generated C programs (6,144 comparisons) + 201/220 public `c-testsuite` + 20 standalone + 8 ABI + 8 compiler tests; 45,039 library differential cases (0 mismatches); 16,384-cycle five-library stress test; profiled translation (-35.6%), emitted-constant inlining (`1,336` → `540` catalog `const`s), and app (-13.0%) optimizations; 13 maintainer review findings closed; reproducible MIT-licensed archive rehearsed offline. |
+| **M6 — Local RC verification** | **Passed** | 2,048 generated C programs (6,144 comparisons) + 201/220 public `c-testsuite` + 20 standalone + 8 ABI + 9 compiler tests; 45,039 library differential cases (0 mismatches); 16,384-cycle five-library stress test; profiled translation (-35.6%), emitted-constant inlining (`1,336` → `540` catalog `const`s), and app (-13.0%) optimizations; 13 maintainer review findings closed; reproducible MIT-licensed archive rehearsed offline. |
 
 ## Exact commands and outcomes
 
@@ -61,7 +61,7 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 
 | Suite | Passed | Failed | Skipped / Excluded | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Compiler unit tests (`compiler/`) | 8 | 0 | 0 | `blood test` with verdict cache disabled |
+| Compiler unit tests (`compiler/`) | 9 | 0 | 0 | `blood test` with verdict cache disabled (includes `failing_method_calls_in` non-throwing pinning check) |
 | Target ABI probe (`recipes/abi`) | 8 | 0 | 0 | Cross-unit layout, constructors, varargs, stack sentinel, disjoint 5 MiB VLAs, packed/wide enums, opaque forward declarations, and generated `<ns>.code.layout` sizes/alignments/offsets/keyword-safe enums |
 | Catalog package Blood tests (`answer` 1, `lz4` 8, `qoi` 3, `cjson` 5, `lua` 7, `atlas` 3) | 27 | 0 | 0 | Plus 2 tests in `catalog/examples/job` (29/29 across `catalog/` workspace) |
 | Isolated consumer builds (`blocks`, `image`, `tree`, `script`, `sprites`, `job`) | 6 | 0 | 0 | 59 total test executions across isolated builds; every binary links only `/usr/lib/libSystem.B.dylib`; wrong callback layer rejected in `job` |
@@ -91,8 +91,8 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 Three independent process trials each execute 128, 4,096, and 16,384 interleaved create/call/failure/recovery/close cycles across all five packages (`atlas`, `cjson`, `lua`, `qoi`, `lz4`), asserting 0 mismatches and a maximum RSS delta of 2 MiB between 4,096 and 16,384 cycles. In [evidence/full.json](evidence/full.json):
 
 - 128 cycles: median peak RSS `4,145,152` bytes (3.95 MiB)
-- 4,096 cycles: median peak RSS `7,749,632` bytes (7.39 MiB)
-- 16,384 cycles: median peak RSS `7,880,704` bytes (7.52 MiB)
+- 4,096 cycles: median peak RSS `7,700,480` bytes (7.34 MiB)
+- 16,384 cycles: median peak RSS `7,831,552` bytes (7.47 MiB)
 - Delta (4,096 → 16,384 cycles): `+131,072` bytes (+128 KiB; well below the 2 MiB limit)
 
 ## Catalog effort, footprint, and upstream changes
