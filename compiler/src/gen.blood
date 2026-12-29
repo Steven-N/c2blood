@@ -118,6 +118,8 @@ pub struct G {
     local_ids: Vec<u64>
     /// Static data is being filled in: constant variables count with their value, as in clang.
     folding: bool
+    /// Speculatively building a copy template for an automatic aggregate.
+    automatic_init: bool = false
     /// Lines for the top of the function.
     tops: Vec<str>
     out: std.bytes.Bytes
@@ -273,6 +275,15 @@ pub fn G.constant(mut g: G, n: u32) -> Option<i64> {
             if kind == b"LValueToRValue" && g.folding { return g.constant_variable(x.child) }
             if kind == b"LValueToRValue" || kind == b"ArrayToPointerDecay" || kind == b"FunctionToPointerDecay" || kind == b"ToVoid" { return .None }
             let child = x.child
+            if g.folding && kind == b"PointerToBoolean" {
+                // A resolved data or function address is non-null. Its truth
+                // value occupies one byte, independent of the address bits.
+                if g.address_constant(child) is .Some(_) { return .Some(1i64) }
+            }
+            if g.folding && kind == b"FloatingToBoolean" {
+                if g.float_constant(child) is .Some(v) { return yes(v != 0.0) }
+                return .None
+            }
             if kind == b"FloatingToIntegral" {
                 if !g.folding { return .None }
                 let f = g.float_constant(child)

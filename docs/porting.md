@@ -95,11 +95,11 @@ Paths are relative to the staged source root unless indicated. Absolute paths, t
 
 | Field | Meaning |
 | --- | --- |
-| package, namespace | Package name and Blood prefix. Use lowercase identifiers. Namespace defaults to the package name. |
+| package, namespace | Package name and Blood prefix. Both must match [a-z][a-z0-9_]*. Namespace defaults to the package name. Keep both unique in a consuming workspace. |
 | source | Optional archive lock key. Omit for local src files. |
-| files | Nonempty list of relative paths or glob patterns. Each must match. Only regular files are copied. |
+| files | Nonempty list of relative paths or patterns. The * wildcard matches any characters, including directory separators. Each pattern must match a regular file. |
 | units | Objects with path and optional name (defaults to file stem), flags, includes, defines and isolate. The latter prefixes the definitions of a standalone test program. Use a unique name for each unit. |
-| defines, includes, flags | Macro object, list of include directories and list of flags. Common options precede unit options. Supported flags include C99, C11, C17, GNU variants, -fwrapv, -fno-strict-aliasing, -fno-math-errno and selected warnings listed in [inputs.py](../tools/inputs.py). |
+| defines, includes, flags | Macro object, list of include directories and list of flags. Common options precede unit options. Use the allowlist below. The implementation is in [inputs.py](../tools/inputs.py). |
 | exports | Nonempty list of C definitions required at link time. This field asserts the expected API. External definitions and reachable static functions are translated. |
 | runtime | Always include core. Add text for string and numeric conversions, C locale and printf formatting, scan for sscanf with text, math for the implemented math subset, sort for qsort, control for structured longjmp and assertions, or capture with text for test-only in-memory output. |
 | notices | Paths to upstream license and notice texts copied into the package. |
@@ -107,6 +107,27 @@ Paths are relative to the staged source root unless indicated. Absolute paths, t
 | support | Portable Blood runtime files relative to the recipe. Use namespace rt. A host.blood file may provide per-context Host state and its pure Host.new() constructor. See [Lua's callback](../recipes/lua/host.blood). |
 | patches | Recipe-relative JSON files. Each is an ordered list of objects with file, before, after and reason. Exact byte matches must occur once. Only scratch copies change. |
 
+### Flags and substitutions
+
+The default dialect is GNU C11. Use one of `-std=c99`, `-std=c11`, `-std=c17`, `-std=gnu99`, `-std=gnu11` or `-std=gnu17`. Additional accepted options are `-fwrapv`, `-fno-strict-aliasing`, `-fno-math-errno`, `-Wno-deprecated-declarations` and `-Wno-unknown-pragmas`. These are frontend flags. They do not request native optimization. Use ordinary C identifiers for macros. Values can be JSON integers or strings containing letters, digits, underscores, spaces, quotes, dots, arithmetic signs and parentheses. Paths may contain spaces. No path segment can be empty, begin with a dash or be a dot or double dot.
+
+In a disposable copy of the `answer` recipe, add `"patches": ["values.json"]`. Give `values.json` these contents.
+
+~~~json
+[
+  {
+    "file": "answer.c",
+    "before": "{4, 7}",
+    "after": "{5, 7}",
+    "reason": "exercise patch staging"
+  }
+]
+~~~
+
+This changes `calculate(2)` from 42 to 49 in the translated copy. The [negative suite](../tools/negative.py) actually builds that separate output and tests the changed result. It also verifies that the original C file, unrelated files and installed package remain intact. No catalog port uses this mechanism.
+
+A successful build returns one JSON line per recipe. Compare `image_sha256` for linked data and `tree_sha256` for the generated tree, including its ledger. The ledger covers the recipe, each staged input after patches, patch files, compiler sources, driver, runtime, headers, versions and emitted files. Hashes exclude the handwritten wrapper. A new `--out` directory copies that wrapper from the installed package. A pre-existing output keeps its own wrapper. Choose a new destination after editing wrappers.
+
 ## Update a pin
 
-Keep the old lock entry and add the new one. Stage via ./c2blood fetch myport --source NEWKEY and use ./c2blood update myport NEWKEY. This creates a separate trial and runs the existing tests with the same wrappers. Inspect the new sources and notices, then change source in recipe.json and repeat build, test and verify to adopt it. A change in a patch's context requires review. Existing generated folders have an ownership ledger and hashes. Preserve handwritten files outside that folder.
+Keep the old lock entry and add the new one. Stage via `./c2blood fetch myport --source NEWKEY` and use `./c2blood update myport NEWKEY --full`. This creates a separate trial and runs the existing tests with the same wrappers. Inspect the new sources and notices, then change source in recipe.json and repeat build, test and verify to adopt it. A change in a patch's context requires review. Existing generated folders have an ownership ledger and hashes. Preserve handwritten files outside that folder.

@@ -266,7 +266,9 @@ priv fn G.use_global(mut g: G, k: u32) {
     g.globals[i].placed = true
     if init != 0u32 {
         let old = std.mem.replace(mut g.fname, g.globals[i].name.clone())
-        if !g.fill(ro, at, ty, init) { g.trouble(init, "initializer") }
+        let temporary = std.mem.replace(mut g.automatic_init, false)
+        if !g.fill(ro, at, ty, init) { g.trouble(init, "unsupported static initializer") }
+        g.automatic_init = temporary
         g.fname = move old
     }
 }
@@ -476,6 +478,9 @@ fn G.fill_in(mut g: G, ro: bool, at: u32, ty: u32, init: u32) -> bool {
             let c = g.constant(k)
             if c is .Some(v) { g.put(ro, at, q.size, v); return true }
             if g.difference(k) is .Some(v) { g.put(ro, at, q.size, v); return true }
+            // Every relocation writes exactly one target pointer. A conversion
+            // to a smaller object must have produced its scalar value above.
+            if q.size != 4 || (q.shape != .Ptr && q.shape != .Int) { return false }
             let r = g.address_constant(k)
             if r is .Some(a) {
                 let (kind, name, add) = a
@@ -624,15 +629,18 @@ pub fn G.difference(mut g: G, n: u32) -> Option<i64> {
 }
 
 /// An address known when linking: what it is relative to, the name for that, and an offset.
-priv fn G.address_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
+fn G.address_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
     let x = g.t.at(n)
     match x.kind {
         .Paren | .Const | .Generic => g.address_constant(g.chosen(n))
         .Implicit | .Cast => {
             let kind = g.t.raw(x.val)
             if kind == b"ArrayToPointerDecay" || kind == b"FunctionToPointerDecay" { return g.place_constant(x.child) }
-            if kind == b"LValueToRValue" { return .None }
-            g.address_constant(x.child)
+            if kind == b"NoOp" || kind == b"BitCast" ||
+                (kind == b"PointerToIntegral" && g.y.at(g.type_of(n)).size == 4) {
+                return g.address_constant(x.child)
+            }
+            .None
         }
         .Unary => {
             let op = g.t.raw(x.val)
@@ -645,7 +653,10 @@ priv fn G.address_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
             let l = x.child
             let r = g.t.at(l).next
             let ty = g.type_of(n)
-            if g.y.at(ty).shape != .Ptr { return .None }
+            if g.y.at(ty).shape != .Ptr || (op != b"+" && op != b"-") { return .None }
+            if op == b"+" && g.y.at(g.type_of(r)).shape == .Ptr {
+                let tmp = l; l = r; r = tmp
+            }
             let of = g.y.at(ty).of
             let size = g.y.size(g.t, of)
             let k = g.constant(r)
@@ -696,16 +707,23 @@ priv fn G.place_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
             .None
         }
         .Index => {
-            let i = g.constant(g.t.at(x.child).next)
+            let array = x.child
+            let subscript = g.t.at(array).next
+            if g.y.at(g.type_of(subscript)).shape == .Ptr {
+                let tmp = array; array = subscript; subscript = tmp
+            }
+            let i = g.constant(subscript)
             let ty = g.type_of(n)
             let size = g.y.size(g.t, ty)
-            let base = g.address_constant(x.child)
+            let base = g.address_constant(array)
             if i is .Some(v) { if base is .Some(b) { let (kind, name, add) = b; return .Some((kind, name, add.wrapping_add((v * size.to_i64()).to_u32()))) } }
             .None
         }
         .Unary => if g.t.raw(x.val) == b"*" { g.address_constant(x.child) } else { .None }
         .Compound2 => {
-            // a value without a name in static data
+            // An addressed block-scope compound literal must be initialized
+            // on each evaluation in the function frame.
+            if g.automatic_init { return .None }
             let ty = g.type_of(n)
             let size = g.y.size(g.t, ty)
             let align = g.y.alignment(g.t, ty)

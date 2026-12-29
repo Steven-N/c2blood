@@ -1019,7 +1019,10 @@ priv fn G.init_text_in(mut g: G, base: str, off: u32, ty: u32, init: u32, zeroed
     let mark = g.ro.len()
     let relocs = g.relocs.len()
     let at = g.place_ro(size, 4u32)
-    if g.fill(true, at, ty, init) {
+    let prior = std.mem.replace(mut g.automatic_init, true)
+    let constant = g.fill(true, at, ty, init)
+    g.automatic_init = prior
+    if constant {
         let zero = g.relocs.len() == relocs
         if zero { for i in at.to_u64()..at.to_u64() + size.to_u64() { if g.ro[i] != 0u8 { zero = false; break } } }
         if zero {
@@ -1030,7 +1033,16 @@ priv fn G.init_text_in(mut g: G, base: str, off: u32, ty: u32, init: u32, zeroed
         return "c.copy_to(${address(base, 0u8, off).s}, S + $at, $size)"
     }
     g.take_back(mark, at + size)
-    g.relocs.truncate(relocs)
+    // Folding may have placed previously unreferenced globals. Keep their
+    // fixups even when a later dynamic member invalidates the copy template.
+    let kept = relocs
+    for i in relocs..g.relocs.len() {
+        let r = g.relocs[i]
+        if r.ro && r.off >= at && r.off < at + size { continue }
+        if kept != i { g.relocs[kept] = r.clone() }
+        kept += 1
+    }
+    g.relocs.truncate(kept)
     let o = if zeroed { "" } else { "c.zero(${address(base, 0u8, off).s}, $size)" }
     let k = x.child
     if q.shape == .Arr {

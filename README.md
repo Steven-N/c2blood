@@ -1,41 +1,72 @@
-# c2blood
+# c2blood 0.1.0-rc.1
 
-Translate small C libraries into standalone Blood packages. The compiler and portable runtime are written in Blood. A Python driver stages checked inputs, runs Clang, validates a candidate and swaps in its generated files. Each package carries its own address space, callback table, static data and in-memory runtime. The catalog is a private v0.1 candidate in development.
+Translate reviewed C libraries into self-contained Blood packages. This private candidate includes LZ4, QOI, cJSON, Lua and stb_rect_pack. The compiler and in-memory runtime are Blood. A Python driver stages pinned files, runs Clang's JSON frontend, checks the result and installs the generated code.
 
-## Try the checked-in code
+## Start here
 
-On the tested host (Apple Silicon, macOS 15.4.1), use Blood 0.0.24, Xcode Command Line Tools with Clang 17, and Python 3.9 or later. The driver looks for `blood` on PATH or in the standard per-user Blood installation. Set `C2BLOOD_BLOOD` and `C2BLOOD_CLANG` to absolute executables to override detection. No Python packages are needed.
+From this directory, run
 
-```sh
+~~~sh
 ./c2blood job
-./c2blood demo
-```
+~~~
 
-The first command runs [a trusted JSON image job](catalog/examples/job/main.blood) using cJSON, Lua, QOI and LZ4 frames. It checks the recovered bytes, pixel metadata and isolated callback state. The second builds the [block consumer](catalog/examples/blocks/main.blood) from checked-in Blood and reports a verified 65 → 16 → 65 byte round trip. It requires no downloads or translation step. The [image example](catalog/examples/image/main.blood) combines two packages. To consume one package in a different workspace, copy its whole directory under `catalog/packages`, add it to your workspace members and declare a path dependency as in the example's package.blood. Keep `caps: []` on the dependency.
+The [application](catalog/examples/job/main.blood) reads a JSON job, runs trusted Lua with a Blood callback, paints and encodes a QOI image, then transfers it through checksummed LZ4 frames. A successful run rebuilds the app as needed and prints
 
-## Rebuild and verify
+~~~text
+320x192 RGBA, Lua seed 131. 245760 bytes -> QOI 92886 -> LZ4 frame 34336. Pixels and metadata verified.
+~~~
 
-Fetch uses curl and HTTPS. It verifies SHA-256 before accepting a source archive. If the locked archives already exist in `.local/inputs`, the same command checks them offline.
+The package sources and static images are already here. The demo works offline without a C source archive or translator build. Use `./c2blood demo` for a [tiny block consumer](catalog/examples/blocks/main.blood). It passes the original length to the decoder because raw LZ4 omits it.
 
-```sh
+**Tested prerequisites** are macOS 15.4.1 on Apple Silicon, Blood 0.0.24, Xcode Command Line Tools with Apple Clang 17.0.0 and Python 3.9.6. No Python packages are needed. Use the system tools including `otool` and `time`. The driver looks for `blood` on PATH and in `~/.blood/bin`. Set `C2BLOOD_BLOOD` and `C2BLOOD_CLANG` to absolute executable paths to override discovery. The CLI finds the project from its own path and puts private state under `.local/`. Use a writable checkout or extracted archive.
+
+## Take one package
+
+Copy a complete directory from [catalog/packages](catalog/packages) into your Blood workspace. Include it in your workspace members and add a path dependency with `caps: []` as in [blocks/package.blood](catalog/examples/blocks/package.blood). Keep the generated directory, handwritten wrapper and notices together. The examples show the public interfaces.
+
+| [Raw blocks](catalog/examples/blocks) | [Image](catalog/examples/image) | [JSON tree](catalog/examples/tree) | [Lua coroutine](catalog/examples/script) | [Sprite placement](catalog/examples/sprites) |
+| --- | --- | --- | --- | --- |
+| LZ4 | QOI + LZ4 | cJSON | Lua | stb_rect_pack |
+
+To build the combined example in an empty temporary workspace, inspect its linkage and run the package tests, use
+
+~~~sh
+./c2blood consumer job cjson lua qoi lz4
+~~~
+
+## Regenerate and verify
+
+The [smallest recipe](recipes/answer/recipe.json) works with no downloads. Follow the [porting guide](docs/porting.md) to add another library.
+
+~~~sh
+./c2blood analyze answer
+./c2blood build answer
+./c2blood test answer
+./c2blood verify answer
+~~~
+
+For the upstream catalog, `fetch` is the only command that uses the network. It uses curl over HTTPS to download missing [locked archives](sources.lock.json), then checks SHA-256. For an offline run, place each archive at `.local/inputs/<lock-key>.tar.gz` first. Existing files are rechecked. The full suite uses all nine pins.
+
+~~~sh
 ./c2blood fetch --all
-./c2blood analyze lz4
+./c2blood analyze lz4 qoi
 ./c2blood build answer lz4 qoi cjson lua atlas
 ./c2blood verify answer lz4 qoi cjson lua atlas
+./c2blood test lz4 qoi
 ./ci smoke
-```
-
-`build` checks a complete candidate before replacing only `generated/`. `verify` compares fresh output without replacing anything. `test` runs Blood tests and the catalog's native comparisons. `./ci negative` exercises failures in a disposable project. The larger suite uses the alternate releases and Lua test archive staged by fetch --all.
-
-```sh
-./c2blood consumer job cjson lua qoi lz4
-./c2blood update lz4 lz4-1.9.4
-./c2blood update cjson cjson-1.7.18
 ./ci full
+~~~
+
+`analyze` runs through linking. `build` checks a fresh candidate before swapping its `generated/` directory. `verify` compares freshly generated hashes with installed files. `test` first verifies freshness, then runs Blood and native differential tests where configured. `./ci smoke` covers the catalog and examples. `./ci full` adds conformance, deliberate failures, larger native comparisons, stress and both update trials. Results go to `.local/smoke.json` or `.local/full.json` on success.
+
+Run either update trial without changing your installed packages, or reproduce the performance measurements.
+
+~~~sh
+./c2blood update lz4 lz4-1.9.4 --full
+./c2blood update cjson cjson-1.7.18 --full
+./c2blood bench blocks
 ./c2blood bench job
-./c2blood bench
-```
+./c2blood bench build
+~~~
 
-Update is a trial in `.local/exports`. Review it, change the recipe source pin to adopt the new release, then rebuild and verify. No command automatically changes your pins. Benchmarking builds native test code from the original release and translated code from the catalog. Consumer builds exclude native references.
-
-Start with [the tiny recipe](recipes/answer/recipe.json), [its C source](recipes/answer/src/answer.c) and [the wrapper](catalog/packages/answer/api.blood). Read [the porting guide](docs/porting.md) before accepting new C code. Use only reviewed local inputs and trusted scripts. The tool offers no security boundary.
+Read [the report](REPORT.md) for test counts, limitations, costs and the release procedure. See [compatibility](docs/compatibility.md), [troubleshooting](docs/troubleshooting.md) and [source and license provenance](PROVENANCE.md) before adopting a package. Use trusted inputs and bounded scripts. Each guest reserves just over 4 GiB of virtual address space. The runtime provides no hostile-code isolation. Keep the candidate private pending a licensing review.
