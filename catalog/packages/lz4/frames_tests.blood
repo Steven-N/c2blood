@@ -1,0 +1,46 @@
+namespace lz4
+
+test "checksummed frame, empty payload and bounds" {
+    let empty = frame(b"")?
+    assert unframe(empty, 0)?.is_empty()
+    let block = frame(b"abcdefgh")?
+    assert block[4] & 0x14 == 0x14
+    assert unframe(block, 8)?.view_of() == b"abcdefgh"
+    assert (try unframe(block, 7)) is .Err(.TooLarge)
+    assert (try unframe(block[..block.len()-1], 8)) is .Err(.Truncated)
+    block[block.len()-1] ^= 1
+    assert (try unframe(block, 8)) is .Err(.InvalidFrame)
+    assert (try unframe(block, LIMIT+1)) is .Err(.TooLarge)
+}
+
+test "fragmented frame, state lifecycle and trailing data" {
+    let enc = FrameEncoder.new()?
+    let input = b"abcdefghabcdefgh"
+    let want = std.bytes.Bytes.new()
+    for i in 0u32..10240u32 {
+        let _ = i
+        enc.push(input)?
+        want.push_bytes(input)
+    }
+    let block = enc.finish()?
+    assert (try enc.finish()) is .Err(.Closed)
+    assert (try enc.push(input)) is .Err(.Closed)
+    enc.close()
+    let dec = FrameDecoder.new(want.len())?
+    for i in 0u64..block.len() { dec.push(block[i..i+1])? }
+    assert dec.finish()?.view_of() == want.view_of()
+    assert (try dec.finish()) is .Err(.Closed)
+    block.push(0)
+    assert (try unframe(block, want.len())) is .Err(.TrailingData)
+}
+
+test "decoder failure closes only its own stream" {
+    let a = FrameDecoder.new(256)?
+    let b = FrameDecoder.new(256)?
+    let chunk = frame(b"abcdefgh")?
+    b.push(chunk[..3])?
+    assert (try a.push(b"abcdefgh")) is .Err(.InvalidFrame)
+    assert (try a.push(chunk)) is .Err(.Closed)
+    b.push(chunk[3..])?
+    assert b.finish()?.view_of() == b"abcdefgh"
+}

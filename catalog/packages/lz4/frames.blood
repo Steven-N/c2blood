@@ -1,0 +1,186 @@
+namespace lz4
+
+/// One frame per stream. An unfinished stream can be closed or dropped at any point.
+/// The encoder writes both content and block checksums. The decoder honors the frame flags.
+pub struct FrameEncoder { priv stream: Stream }
+pub struct FrameDecoder { priv stream: Stream }
+
+priv const MAX_FRAME: u64 = LIMIT + 1048576
+priv const FRAME_VERSION: u32 = 100
+
+priv struct Stream {
+    vm: lz4.mem.Cx
+    handle: u32
+    control: u32
+    encoding: bool
+    done: bool
+    limit: u64
+    received: u64
+    result: Vec<u8>
+}
+
+pub fn FrameEncoder.new() -> FrameEncoder fails { Error } {
+    FrameEncoder { stream: open_stream(true, MAX_FRAME)? }
+}
+
+pub fn FrameDecoder.new(limit: u64) -> FrameDecoder fails { Error } {
+    if limit > LIMIT { fail .TooLarge }
+    FrameDecoder { stream: open_stream(false, limit)? }
+}
+
+priv fn open_stream(encoding: bool, limit: u64) -> Stream fails { Error } {
+    let s = Stream {
+        vm: machine(), handle: 0, control: 0, encoding, done: false,
+        limit, received: 0, result: []
+    }
+    provide { lz4.code.call.All } {
+        // One status word, one source length and a zeroed LZ4F_preferences_t.
+        let p = s.vm.calloc(1, 64)
+        if p == 0 { fail .NoMemory }
+        s.control = p
+        let code = try {
+            if encoding { s.vm.LZ4F_createCompressionContext(p, FRAME_VERSION)? }
+            else { s.vm.LZ4F_createDecompressionContext(p, FRAME_VERSION)? }
+        } catch { lz4.mem.Thrown { .. } => { fail .Runtime } }
+        s.handle = s.vm.u32(p)
+        if s.vm.LZ4F_isError(code) != 0 || s.handle == 0 { fail .NoMemory }
+        if encoding {
+            // Frame info is first. Both flags are 32-bit enums at offsets 8 and 28.
+            let prefs = p + 8
+            s.vm.set_u32(prefs+8, 1)
+            s.vm.set_u32(prefs+28, 1)
+            let header = s.vm.malloc(19)
+            if header == 0 { fail .NoMemory }
+            let n = s.vm.LZ4F_compressBegin(s.handle, header, 19, prefs) catch {
+                lz4.mem.Thrown { .. } => { fail .Runtime }
+            }
+            if n > 19 || s.vm.fault { fail .Runtime }
+            s.result.push_bytes(s.vm.m[header.to_u64()..(header+n).to_u64()])
+            s.vm.free(header)
+        }
+    }
+    s
+}
+
+/// A failed operation closes the stream. Free even when the decoder still expected input.
+priv fn close_stream(mut s: Stream) {
+    if s.handle == 0 { return }
+    provide { lz4.code.call.All } {
+        let p = s.handle
+        s.handle = 0
+        let _ = try {
+            if s.encoding { s.vm.LZ4F_freeCompressionContext(p)? }
+            else { s.vm.LZ4F_freeDecompressionContext(p)? }
+        } catch { lz4.mem.Thrown { .. } => { s.vm.fault = true; 0u32 } }
+        s.vm.free(s.control)
+        s.control = 0
+        s.vm.leave(lz4.mem.STACK_LO)
+    }
+}
+
+pub fn FrameEncoder.close(mut encoder: FrameEncoder) { close_stream(mut encoder.stream) }
+pub fn FrameDecoder.close(mut decoder: FrameDecoder) { close_stream(mut decoder.stream) }
+
+priv fn write_chunk(mut s: Stream, src: u32, n: u32, end: bool)
+    needs { lz4.mem.World } fails { Error, lz4.mem.Thrown } {
+    let bound = s.vm.LZ4F_compressBound(n, s.control+8)?
+    if bound == 0 || bound.to_u64() > MAX_FRAME { fail Error.TooLarge }
+    let dst = s.vm.malloc(bound)
+    if dst == 0 { fail Error.NoMemory }
+    defer s.vm.free(dst)
+    let wrote = if end { s.vm.LZ4F_compressEnd(s.handle, dst, bound, 0)? }
+        else { s.vm.LZ4F_compressUpdate(s.handle, dst, bound, src, n, 0)? }
+    if wrote > bound || s.vm.fault { fail Error.Runtime }
+    if s.result.len() + wrote.to_u64() > s.limit { fail Error.TooLarge }
+    s.result.push_bytes(s.vm.m[dst.to_u64()..(dst+wrote).to_u64()])
+}
+
+priv fn read_chunk(mut s: Stream, src: u32, n: u32)
+    needs { lz4.mem.World } fails { Error, lz4.mem.Thrown } {
+    if s.done { fail Error.TrailingData }
+    let dst = s.vm.malloc(65536)
+    if dst == 0 { fail Error.NoMemory }
+    defer s.vm.free(dst)
+    let at: u32 = 0
+    loop {
+        // One byte of headroom distinguishes an exact fit from output still pending.
+        let cap = std.num.min(65536u64, s.limit - s.result.len() + 1).to_u32()
+        let p = s.control
+        s.vm.set_u32(p, cap)
+        s.vm.set_u32(p+4, n-at)
+        let hint = s.vm.LZ4F_decompress(s.handle, dst, p, src+at, p+4, 0)?
+        if s.vm.LZ4F_isError(hint) != 0 { fail Error.InvalidFrame }
+        let used = s.vm.u32(p+4)
+        let wrote = s.vm.u32(p)
+        if used > n-at || wrote > cap || s.vm.fault { fail Error.Runtime }
+        if s.result.len() + wrote.to_u64() > s.limit { fail Error.TooLarge }
+        s.result.push_bytes(s.vm.m[dst.to_u64()..(dst+wrote).to_u64()])
+        at += used
+        if hint == 0 {
+            if at != n { fail Error.TrailingData }
+            s.done = true
+            return
+        }
+        if at == n && wrote < cap { return }
+        if used == 0 && wrote == 0 { fail Error.InvalidFrame }
+    }
+}
+
+priv fn feed(mut s: Stream, bytes: [u8]) fails { Error } {
+    if s.handle == 0 { fail .Closed }
+    if bytes.is_empty() { return }
+    errdefer close_stream(mut s)
+    let max = if s.encoding { LIMIT } else { MAX_FRAME }
+    if bytes.len() > max - s.received { fail .TooLarge }
+    s.received += bytes.len()
+    let src = s.vm.malloc(bytes.len().to_u32())
+    if src == 0 { fail .NoMemory }
+    defer s.vm.free(src)
+    s.vm.m.copy_from_slice(src.to_u64(), bytes, 0, bytes.len())
+    provide { lz4.code.call.All } {
+        try {
+            if s.encoding { write_chunk(mut s, src, bytes.len().to_u32(), false)? }
+            else { read_chunk(mut s, src, bytes.len().to_u32())? }
+        } catch { lz4.mem.Thrown { .. } => { fail .Runtime }, _ => ? }
+    }
+}
+
+pub fn FrameEncoder.push(mut encoder: FrameEncoder, data: [u8]) fails { Error } {
+    feed(mut encoder.stream, data)?
+}
+pub fn FrameDecoder.push(mut decoder: FrameDecoder, chunk: [u8]) fails { Error } {
+    feed(mut decoder.stream, chunk)?
+}
+
+pub fn FrameEncoder.finish(mut encoder: FrameEncoder) -> Vec<u8> fails { Error } {
+    if encoder.stream.handle == 0 { fail .Closed }
+    errdefer encoder.close()
+    provide { lz4.code.call.All } {
+        write_chunk(mut encoder.stream, 0, 0, true) catch {
+            lz4.mem.Thrown { .. } => { fail .Runtime }, _ => ?
+        }
+    }
+    encoder.close()
+    if encoder.stream.vm.fault { fail .Runtime }
+    std.mem.take(mut encoder.stream.result)
+}
+
+pub fn FrameDecoder.finish(mut decoder: FrameDecoder) -> Vec<u8> fails { Error } {
+    if decoder.stream.handle == 0 { fail .Closed }
+    decoder.close()
+    if decoder.stream.vm.fault { fail .Runtime }
+    if !decoder.stream.done { fail .Truncated }
+    std.mem.take(mut decoder.stream.result)
+}
+
+pub fn frame(data: [u8]) -> Vec<u8> fails { Error } {
+    let writer = FrameEncoder.new()?
+    writer.push(data)?
+    writer.finish()?
+}
+
+pub fn unframe(data: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let reader = FrameDecoder.new(limit)?
+    reader.push(data)?
+    reader.finish()?
+}

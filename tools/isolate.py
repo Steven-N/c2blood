@@ -4,7 +4,7 @@ import shutil
 import tempfile
 from common import BUILD, PACKAGES, ROOT, Problem, hashes, run, save_json
 from inputs import Recipe, require
-from build import Builder, output_for
+from build import Builder, output_for, fingerprint
 
 
 def consumer(example, packages):
@@ -52,7 +52,7 @@ def update(key, pin, full=False):
     require(r.source != original.source, "select a different source pin")
     current = output_for(r)
     before = hashes(current)
-    trial_name = f"trial-{key}-{pin}"
+    trial_name = f"trial-{key}-{pin}-{fingerprint(wrappers(current))[:12]}"
     trial = output_for(r, trial_name)
     require(not trial.exists() or wrappers(current) == wrappers(trial),
             "previous trial wrappers differ from current package")

@@ -7,11 +7,37 @@ fn State.invoke(mut s: State, op: u32, arg: u32, data: [u8]) -> Option<Vec<u8>> 
             0 => s.codec.compress(data)?
             1 => s.codec.decompress_bounded(data, arg.to_u64())?
             2 => s.codec.decompress(data, arg.to_u64())?
+            3 => encode_frame(data, arg.to_u64())?
+            4 => read_frame(data, arg.to_u64())?
             _ => { fail lz4.Error.Runtime }
         }
         .Some(move x)
     } catch {
-        lz4.Error.InvalidBlock | lz4.Error.WrongSize => .None
+        lz4.Error.InvalidBlock | lz4.Error.WrongSize | lz4.Error.InvalidFrame |
+        lz4.Error.Truncated | lz4.Error.TooLarge | lz4.Error.TrailingData => .None
         _ => ?
     }
+}
+
+fn encode_frame(data: [u8], size: u64) -> Vec<u8> fails { lz4.Error } {
+    let encoder = lz4.FrameEncoder.new()?
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.num.min(data.len(), pos+size)
+        encoder.push(data[pos..end])?
+        pos = end
+    }
+    encoder.finish()?
+}
+
+fn read_frame(data: [u8], cap: u64) -> Vec<u8> fails { lz4.Error } {
+    let decoder = lz4.FrameDecoder.new(cap)?
+    let pos = 0u64
+    while pos < data.len() {
+        let n = if pos < 20 { 1u64 } else { 113u64 }
+        let end = std.num.min(pos+n, data.len())
+        decoder.push(data[pos..end])?
+        pos = end
+    }
+    decoder.finish()?
 }
