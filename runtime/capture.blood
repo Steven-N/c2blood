@@ -1,0 +1,44 @@
+namespace rt
+
+// Optional test support. Guest stdout never leaves the address space.
+priv const RESULT_BASE: u32 = 0x1050
+priv const RESULT_N: u32 = 0x1054
+priv const RESULT_CAP: u32 = 1048576
+
+priv fn reserve_output(mut c: Cx) -> u32 {
+    if c.u32(RESULT_BASE) == 0 {
+        let p = c.malloc(RESULT_CAP + 1)
+        if p == 0 { c.fault = true; return 0 }
+        c.set_u32(RESULT_BASE, p)
+    }
+    c.u32(RESULT_BASE) + c.u32(RESULT_N)
+}
+
+pub fn Cx.captured(c: Cx) -> Vec<u8> {
+    let p = c.u32(RESULT_BASE).to_u64()
+    c.m[p..p+c.u32(RESULT_N).to_u64()].to_vec()
+}
+
+pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
+    let at = reserve_output(mut c)
+    let used = c.u32(RESULT_N)
+    if at == 0 { return -1 }
+    let n = c.vsnprintf(at, RESULT_CAP - used + 1, fmt, va)
+    if n < 0 || n.to_u32() > RESULT_CAP - used { c.fault = true; return -1 }
+    c.set_u32(RESULT_N, used + n.to_u32())
+    n
+}
+pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
+pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
+    let at = reserve_output(mut c)
+    let used = c.u32(RESULT_N)
+    if at == 0 || used == RESULT_CAP { c.fault = true; return -1 }
+    c.set_u8(at, ch.to_u8())
+    c.set_u32(RESULT_N, used + 1)
+    ch.to_u8().to_i32()
+}
+pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
+    let n = c.strlen(p)
+    for i in 0u32..n { let ch = c.u8(p+i); let _ = c.putchar(ch.to_i32()) }
+    c.putchar(10)
+}

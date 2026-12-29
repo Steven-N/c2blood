@@ -1,0 +1,66 @@
+"""Consumer-only workspace creation and pin trials."""
+from pathlib import Path
+import shutil
+import tempfile
+from common import BUILD, PACKAGES, ROOT, Problem, hashes, run, save_json
+from inputs import Recipe, require
+from build import Builder, output_for
+
+
+def consumer(example, packages):
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="offline workspace ") as path:
+        workspace = Path(path)
+        shutil.copyfile(ROOT / "catalog/workspace.blood", workspace / "workspace.blood")
+        shutil.copytree(ROOT / "catalog/examples" / example, workspace / "examples" / example)
+        for name, src in packages.items():
+            shutil.copytree(src, workspace / "packages" / name)
+        inputs = hashes(workspace)
+        for relative in inputs:
+            require(Path(relative).suffix in {".blood", ".txt", ".json"},
+                    f"undeclared consumer dependency {relative}")
+            p = workspace / relative
+            if p.suffix == ".blood":
+                s = p.read_text()
+                require(str(ROOT) not in s and "allow_ffi" not in s and "extern service" not in s,
+                        f"unexpected host reference in {relative}")
+        db = workspace.parent / (workspace.name + "-db")
+        try:
+            blood = ["blood", "--db", db]
+            run([*blood, "check"], cwd=workspace)
+            verdict = run([*blood, "test"], cwd=workspace,
+                          env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+            binary = workspace / "app"
+            run([*blood, "build", example + ".main", "--opt", "3", "-o", binary], cwd=workspace)
+            libs = [s.strip().split(" (")[0] for s in run(["otool", "-L", binary]).decode().splitlines()[1:]]
+            require(libs == ["/usr/lib/libSystem.B.dylib"], f"unexpected consumer linkage {libs}")
+            output = run([binary], cwd=BUILD).decode().strip()
+            return dict(output=output, libraries=libs, binary_bytes=binary.stat().st_size,
+                        input_count=len(inputs), tests=verdict)
+        finally:
+            if db.is_dir():
+                shutil.rmtree(db)
+
+
+def wrappers(pkg):
+    return {k: v for k, v in hashes(pkg).items() if not k.startswith("generated/")}
+
+
+def update(key, pin, full=False):
+    from checks import check
+    r = Recipe(key, pin)
+    original = Recipe(key)
+    require(r.source != original.source, "select a different source pin")
+    current = output_for(r)
+    before = hashes(current)
+    trial_name = f"trial-{key}-{pin}"
+    trial = output_for(r, trial_name)
+    require(not trial.exists() or wrappers(current) == wrappers(trial),
+            "previous trial wrappers differ from current package")
+    generated = Builder().translate(r, out=trial_name)
+    require(wrappers(current) == wrappers(trial), "trial changed wrappers")
+    results = check(r, trial, full)
+    if key == "lz4":
+        results["example"] = consumer("blocks", {"lz4": trial})
+    require(hashes(current) == before, "trial modified the installed package")
+    return dict(previous=original.source, candidate=pin, wrappers_unchanged=True,
+                patches=r.data.get("patches", []), generation=generated, tests=results)

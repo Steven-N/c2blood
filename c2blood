@@ -26,11 +26,20 @@ def main():
     ]:
         sub = commands.add_parser(cmd, help=helptext)
         sub.add_argument("recipes", nargs="+", metavar="RECIPE")
+        if cmd == "fetch":
+            sub.add_argument("--source", help="select an alternate source pin for one recipe")
         if cmd == "build":
             sub.add_argument("--out", help="private destination relative to .local/exports")
+    trial = commands.add_parser("update", help="stage and test another locked release without changing the catalog")
+    trial.add_argument("key")
+    trial.add_argument("pin")
     commands.add_parser("demo", help="build and run the standalone block consumer")
     args = parser.parse_args()
     with exclusive():
+        if args.command == "update":
+            from isolate import update
+            print(json.dumps(update(args.key, args.pin), sort_keys=True))
+            return
         if args.command == "demo":
             binary = BUILD / "blocks"
             run(["blood", "build", "blocks.main", "--opt", "2", "-o", binary], cwd=ROOT / "catalog")
@@ -38,7 +47,10 @@ def main():
             return
         builder = Builder()
         for key in args.recipes:
-            r = Recipe(key)
+            alt = getattr(args, "source", None)
+            if alt and len(args.recipes) != 1:
+                parser.error("--source needs a single recipe")
+            r = Recipe(key, alt)
             if args.command == "fetch":
                 r.fetch()
                 print(key, r.source or "local", "verified")

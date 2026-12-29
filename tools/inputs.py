@@ -17,7 +17,9 @@ SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-std=gnu17", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
-MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"]}
+MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"],
+           "text": ["strings", "ctype", "format", "number", "real_text"],
+           "sort": ["sort"], "control": ["control"], "capture": ["capture"]}
 
 
 def require(ok, message):
