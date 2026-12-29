@@ -148,7 +148,7 @@ Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, 
 | LZ4 `random64k` (enc / dec) | 36,813 / 68,867 MiB/s | 18,678 / 72,893 MiB/s | Guest buffers (public API: 11,664 / 16,376) |
 | LZ4 `mixed256k` (enc / dec) | 29,448 / 55,375 MiB/s | 14,714 / 26,156 MiB/s | Guest buffers (public API: 11,917 / 18,252) |
 | 4-library `job` (320×192 RGBA) | — | 1.19 ms steady-state | 4.75 MiB peak RSS across 5 guests, 750 KiB binary |
-| Lua (21 C files) rebuild | — | 1.99 s wall | 4-worker parallel parse/lower + link + Blood check |
+| Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; pass `--no-cache` to bypass) |
 
 Throughput ratios depend heavily on compressibility and buffer-copy overhead (roughly 0.27×–1.06× of native on preallocated LZ4 guest buffers), so don't extrapolate one codec benchmark to general C code. Full tables, optimization notes, and the offline release rehearsal procedure are in [REPORT.md](REPORT.md).
 

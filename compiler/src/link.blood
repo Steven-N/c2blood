@@ -100,12 +100,12 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         k.lay(k.units[i].rw, rw)
     }
     for i in 0u64..texts.len() { if !k.relocate(i, texts[i], native_vars) { return 1u8 } }
-    std.sys.Fs.write("$linked_dir/image.bin", k.image)?
+    write_scratch("$linked_dir/image.bin", k.image.view_of())?
 
     let o = std.bytes.Bytes.new()
     o.push_str("$NOTICE\n/// Where the static data of each unit is, and the numbers of its functions.\nnamespace c2gen.at\n\n")
     for u in k.units { o.push_str("pub const ${u.name}_ro: u32 = ${u.ro}\npub const ${u.name}_rw: u32 = ${u.rw}\npub const ${u.name}_fn: u32 = ${FN_BASE + u.slot * PER_SLOT}\n") }
-    std.sys.Fs.write("$linked_dir/at.blood", o.into_vec())?
+    write_scratch("$linked_dir/at.blood", o.view_of())?
 
     let g = std.bytes.Bytes.new()
     g.push_str("$NOTICE\n/// Variables that several C files share.\nnamespace c2gen.g\n\n")
@@ -114,13 +114,13 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         if v is .Some(x) { let u = k.units[x.unit].name.clone(); g.push_str("pub const ${safe(w)}: u32 = c2gen.at.${u}_${if x.ro { "ro" } else { "rw" }} + ${x.off}\n"); continue }
         if native_vars.contains(w) { g.push_str("pub const ${safe(w)}: u32 = rt.var_$w\n"); continue }
     }
-    std.sys.Fs.write("$linked_dir/g.blood", g.into_vec())?
+    write_scratch("$linked_dir/g.blood", g.view_of())?
 
     // functions of other units (and `rt`) that pointers point to, 1000 to a file
     let f = std.bytes.Bytes.new()
     f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
     for i in 0u64..k.take_fn.len() { f.push_str("pub const ${safe(k.take_fn[i])}: u32 = ${FN_BASE + i.to_u32()}\n") }
-    std.sys.Fs.write("$linked_dir/f.blood", f.into_vec())?
+    write_scratch("$linked_dir/f.blood", f.view_of())?
     let call = std.bytes.Bytes.new()
     call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls {\n    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n}\n")
     call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = f & 16383\n    if f < 4026531840 { return c.bad_call()? }\n    match (f - 4026531840) >> 14 {\n")
@@ -138,7 +138,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         call.push_str(if own { "    let _ = c.call(c2gen.at.${k.units[u].name}_fn + $i, rt.NO_ARGS)?\n" } else { "    let _ = c.call(c2gen.f.$i, rt.NO_ARGS)?\n" })
     }
     call.push_str("}\n")
-    std.sys.Fs.write("$linked_dir/call.blood", call.into_vec())?
+    write_scratch("$linked_dir/call.blood", call.view_of())?
 
     for p in 0u64..parts {
         let b = std.bytes.Bytes.new()
@@ -155,7 +155,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         }
         b.push_str("        _ => c.bad_call()?\n    }\n}\n")
         let cname = "call$p.blood"
-        std.sys.Fs.write("$linked_dir/$cname", b.into_vec())?
+        write_scratch("$linked_dir/$cname", b.view_of())?
     }
     std.sys.Stdio.eprintln("${k.units.len()} units, ${k.fns.len()} shared functions, ${k.take_fn.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
     if args.len() > 3u64 {

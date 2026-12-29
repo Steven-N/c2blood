@@ -358,6 +358,61 @@ def check():
             cwd=solo_work, env=solo_env)
         run([str(solo_bin), "verify", str(mini_recipe), "--dest", str(solo_work / "packages/mini")],
             cwd=solo_work, env=solo_env)
+        # Exercise per-unit incremental cache: hit/miss, single-unit edit, #if macro-only header
+        # invalidation, flag invalidation, shadowing header invalidation, and corruption recovery.
+        cache_recipe = solo_work / "cache_recipe"
+        (cache_recipe / "src/inc1").mkdir(parents=True)
+        (cache_recipe / "src/inc2").mkdir(parents=True)
+        (cache_recipe / "src/inc2/cfg.h").write_text("#define MODE 0\n")
+        (cache_recipe / "src/u1.c").write_text('#include "cfg.h"\n#if MODE\nint u1(void) { return 10; }\n#else\nint u1(void) { return 1; }\n#endif\n')
+        (cache_recipe / "src/u2.c").write_text('#include "cfg.h"\nint u2(void) { return 2; }\n')
+        cache_manifest = {
+            "package": "cached",
+            "namespace": "cached",
+            "files": ["u1.c", "u2.c", "inc1/*", "inc2/*"],
+            "includes": ["inc1", "inc2"],
+            "units": [{"path": "u1.c"}, {"path": "u2.c"}],
+            "exports": ["u1", "u2"],
+            "runtime": ["core"],
+        }
+        (cache_recipe / "src/inc1/keep.h").write_text("/* placeholder */\n")
+        save_json(cache_recipe / "recipe.json", cache_manifest)
+        cache_dest = solo_work / "packages/cached"
+        c_cold = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                                cwd=solo_work, env=solo_env).decode())
+        require(c_cold["cache"] == {"hits": 0, "misses": 2}, f"expected cold cache 0/2: {c_cold['cache']}")
+        cold_tree = c_cold["result"]["tree_sha256"]
+        c_warm = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                                cwd=solo_work, env=solo_env).decode())
+        require(c_warm["cache"] == {"hits": 2, "misses": 0} and c_warm["result"]["tree_sha256"] == cold_tree,
+                f"warm cache mismatch: {c_warm}")
+        # Edit only u2.c -> 1 hit (u1.c), 1 miss (u2.c).
+        (cache_recipe / "src/u2.c").write_text('#include "cfg.h"\nint u2(void) { return 22; }\n')
+        c_one = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                               cwd=solo_work, env=solo_env).decode())
+        require(c_one["cache"] == {"hits": 1, "misses": 1} and c_one["result"]["tree_sha256"] != cold_tree,
+                f"single-unit edit cache mismatch: {c_one}")
+        # Edit #if macro-only header cfg.h -> 0 hits, 2 misses.
+        (cache_recipe / "src/inc2/cfg.h").write_text("#define MODE 1\n")
+        c_hdr = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                               cwd=solo_work, env=solo_env).decode())
+        require(c_hdr["cache"] == {"hits": 0, "misses": 2} and "10" in (cache_dest / "generated/code_unit_u1.blood").read_text(),
+                f"macro-only header invalidation failed: {c_hdr}")
+        # Add shadowing header in earlier -I dir inc1/ -> 0 hits, 2 misses.
+        (cache_recipe / "src/inc1/cfg.h").write_text("#define MODE 0\n")
+        c_shd = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                               cwd=solo_work, env=solo_env).decode())
+        require(c_shd["cache"] == {"hits": 0, "misses": 2}, f"shadowing header invalidation failed: {c_shd}")
+        # Corrupt every cached unit.blood -> automatic recovery, matches --no-cache build.
+        for f in (solo_state / "cache/units").rglob("unit.blood"):
+            f.write_text("CORRUPTED CACHE ENTRY")
+        c_rec = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--phases"],
+                               cwd=solo_work, env=solo_env).decode())
+        c_nc = json.loads(run([str(solo_bin), "build", str(cache_recipe), "--dest", str(cache_dest), "--no-cache", "--phases"],
+                              cwd=solo_work, env=solo_env).decode())
+        require(c_rec["cache"] == {"hits": 0, "misses": 2} and c_nc["cache"] == {"hits": 0, "misses": 2}
+                and c_rec["result"]["tree_sha256"] == c_nc["result"]["tree_sha256"],
+                f"corrupted cache recovery failed: {c_rec} vs {c_nc}")
         # Checkout-only command fails cleanly in standalone mode.
         job_fail = subprocess.run([str(solo_bin), "job"], cwd=solo_work, env=solo_env,
                                   capture_output=True, text=True, timeout=30)
@@ -366,7 +421,8 @@ def check():
         passes.append("standalone-checkout-only")
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
                 "isolated_patch_test": "passed", "nested_wildcard_test": "passed",
-                "external_init_test": "passed", "standalone_binary_test": "passed"}
+                "external_init_test": "passed", "standalone_binary_test": "passed",
+                "unit_cache_test": "passed"}
 
 
 if __name__ == "__main__":

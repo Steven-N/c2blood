@@ -29,6 +29,13 @@ pub enum TranslateMode {
     Verify,
 }
 
+@derive(Copy, Eq)
+pub enum CacheMode {
+    Enabled,
+    Refresh,
+    Disabled,
+}
+
 @derive(Copy)
 pub struct BuildPhases {
     pub clang_ns: u64
@@ -38,6 +45,8 @@ pub struct BuildPhases {
     pub emit_ns: u64
     pub check_ns: u64
     pub total_ns: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
 }
 
 pub struct BuildResult {
@@ -391,7 +400,7 @@ priv fn make_candidate_package(
     let meta = path_join(package, "package.blood")
     if !path_exists_nofollow(meta) {
         let text = "Package {\n    name: \"${recipe.package}\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
-        std.sys.write_text(meta, text) catch { e => { fail io_err(e, "cannot write package.blood") } }
+        write_scratch_text(meta, text) catch { e => { fail io_err(e, "cannot write package.blood") } }
     }
     let gen = path_join(package, "generated")
     std.sys.Fs.make_dir_all(gen) catch { e => { fail io_err(e, "cannot create generated dir") } }
@@ -408,7 +417,7 @@ priv fn write_runtime_asset(ws: Workspace, name: str, dst: str) needs { std.sys.
             let .Some(text) = embedded_runtime_file(name) else {
                 fail CliError { msg: "missing embedded runtime asset $name" }
             }
-            std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write runtime file") } }
+            write_scratch_text(dst, text) catch { e => { fail io_err(e, "cannot write runtime file") } }
         }
     }
 }
@@ -424,7 +433,7 @@ priv fn stage_includes(ws: Workspace, dest: str) needs { std.sys.Fs } fails { Cl
                 }
                 let dst = checked_in(dest, name)?
                 std.sys.Fs.make_dir_all(path_parent(dst)) catch { e => { fail io_err(e, "cannot create include subdir") } }
-                std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write include file") } }
+                write_scratch_text(dst, text) catch { e => { fail io_err(e, "cannot write include file") } }
             }
         }
     }
@@ -441,7 +450,7 @@ priv fn write_notice_asset(ws: Workspace, name: str, dst: str) needs { std.sys.F
             let .Some(text) = embedded_notice_file(name) else {
                 fail CliError { msg: "missing embedded notice $name" }
             }
-            std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write notice $name") } }
+            write_scratch_text(dst, text) catch { e => { fail io_err(e, "cannot write notice $name") } }
         }
     }
 }
@@ -505,12 +514,12 @@ priv fn emit_generated(
                 std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $dir/$name" } }
             }
             let out_text = specialize(text, recipe.ns)
-            std.sys.write_text(path_join(gen, "${prefix}_$name"), out_text) catch {
+            write_scratch_text(path_join(gen, "${prefix}_$name"), out_text) catch {
                 e => { fail io_err(e, "cannot write emitted Blood file") }
             }
         }
     }
-    std.sys.write_text(path_join(gen, "image.blood"), embed_image(image, recipe.ns, constructors)) catch {
+    write_scratch_text(path_join(gen, "image.blood"), embed_image(image, recipe.ns, constructors)) catch {
         e => { fail io_err(e, "cannot write image.blood") }
     }
     write_notice_asset(ws, NOTICE_MIT, path_join(gen, NOTICE_MIT))?
@@ -527,7 +536,7 @@ priv fn emit_generated(
 priv fn driver_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
     match ws.root {
         .Some(r) => {
-            let stems = ["bundle.blood", "cli.blood", "driver.blood", "env.blood", "json.blood", "main.blood", "recipe.blood", "tar.blood"]
+            let stems = ["bundle.blood", "cache.blood", "cli.blood", "driver.blood", "env.blood", "json.blood", "main.blood", "recipe.blood", "tar.blood"]
             let entries: Vec<(str, str)> = []
             for s in stems {
                 let p = path_join(r, "compiler/src/$s")
@@ -602,7 +611,8 @@ pub fn translate_recipe(
     recipe: Recipe,
     out: Option<str>,
     dest: Option<str>,
-    mode: TranslateMode
+    mode: TranslateMode,
+    cache_mode: CacheMode
 ) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     require(!(out.is_some() && dest.is_some()), "cannot combine --out and --dest")?
     let external = dest.is_some()
@@ -639,7 +649,16 @@ pub fn translate_recipe(
     let total_start = std.perf.now_ns()
     let src = recipe.stage(path_join(work, "src"), true)?
     let sources = hashes(src)?
+    let src_hash_map = Map.new<str, str>()
+    let staged_src_names: Vec<str> = []
+    for (rel, sha) in sources {
+        src_hash_map.insert(rel.clone(), sha.clone())
+        staged_src_names.push(rel.clone())
+    }
     let rt = stage_runtime(ws, recipe, path_join(work, "runtime"))?
+    let rt_hashes = hashes(rt)?
+    let comp_fp = compiler_fingerprint(ws)?
+    let hdr_fp = headers_fingerprint(ws)?
     let rt_env: Vec<str> = ["C2BLOOD_RUNTIME=$rt"]
     stage_includes(ws, path_join(src, "__c2include"))?
 
@@ -651,7 +670,7 @@ pub fn translate_recipe(
             buf.push_str("#include \"$hdr\"\n")
         }
         let lu = path_join(src, "__c2layout.c")
-        std.sys.write_text(lu, buf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write layout unit") } }
+        write_scratch_text(lu, buf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write layout unit") } }
         .Some(lu)
     } else { .None }
 
@@ -681,32 +700,73 @@ pub fn translate_recipe(
 
     for u in recipe.units { ensure_unit_inputs(src, u)? }
 
-    // Schedule largest C files first, then check results in manifest order.
-    let order: Vec<u64> = []
-    for i in 0u64..recipe.units.len() { order.push(i) }
-    if order.len() > 1u64 {
-        let sizes: Vec<u64> = []
-        for u in recipe.units {
-            let sz = try { std.sys.Fs.lstat(path_join(src, u.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
-            sizes.push(sz)
-        }
-        order.sort_by { a, b =>
-            if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
-        }
-    }
-
     let units_start = std.perf.now_ns()
     let clang_ns = 0u64
     let unit_ns = 0u64
+    let cache_hits = 0u64
+    let cache_misses = 0u64
 
-    if recipe.units.len() == 1u64 {
-        let u = recipe.units[0]
+    // Compute per-unit cache keys and restore any verified hits directly into `objects/`.
+    let unit_keys: Vec<str> = []
+    let misses: Vec<u64> = []
+    for i in 0u64..recipe.units.len() {
+        let u = recipe.units[i]
+        let u_flags = base_flags.clone()
+        for f in u.flags { u_flags.push(f.clone()) }
+        let key = if cache_mode == .Disabled {
+            ""
+        } else {
+            unit_base_key(
+                u.name, u.path, u.isolate, u_flags, clang_ver,
+                comp_fp, hdr_fp, rt_hashes, staged_src_names
+            )
+        }
+        let hit = cache_mode == .Enabled &&
+            unit_cache_restore(ws, key, src_hash_map, path_join(objects, u.name))
+        unit_keys.push(move key)
+        if hit {
+            cache_hits += 1u64
+        } else {
+            cache_misses += 1u64
+            misses.push(i)
+        }
+    }
+
+    // Schedule largest missed C files first, then check results in manifest order.
+    let order = misses.clone()
+    if order.len() > 1u64 {
+        let sizes: Vec<u64> = []
+        for idx in order {
+            let sz = try { std.sys.Fs.lstat(path_join(src, recipe.units[idx].path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+            sizes.push(sz)
+        }
+        let rank: Vec<u64> = []
+        for k in 0u64..order.len() { rank.push(k) }
+        rank.sort_by { a, b =>
+            if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
+        }
+        let sorted_order: Vec<u64> = []
+        for k in rank { sorted_order.push(order[k]) }
+        order = sorted_order
+    }
+
+    if misses.len() == 1u64 {
+        let idx = misses[0]
+        let u = recipe.units[idx]
         let tree = path_join(objects, "${u.name}.json")
+        let depfile = path_join(objects, "${u.name}.d")
         let clang_argv: Vec<str> = ["clang"]
         for f in base_flags { clang_argv.push(f.clone()) }
         for f in u.flags { clang_argv.push(f.clone()) }
         clang_argv.push("-ivfsoverlay")
         clang_argv.push(overlay.clone())
+        if cache_mode != .Disabled {
+            clang_argv.push("-MD")
+            clang_argv.push("-MF")
+            clang_argv.push(depfile.clone())
+            clang_argv.push("-MT")
+            clang_argv.push("unit")
+        }
         clang_argv.push("-Xclang")
         clang_argv.push("-ast-dump=json")
         clang_argv.push(u.path.clone())
@@ -714,12 +774,17 @@ pub fn translate_recipe(
         let _ = run_cmd(ws, clang_argv, src, [], 180u64, .Some(tree.clone()))?
         let t1 = std.perf.now_ns()
         clang_ns = t1 - t0
-        let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree.clone(), u.name.clone(), u.path.clone(), path_join(objects, u.name)]
+        let obj_prefix = path_join(objects, u.name)
+        let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree.clone(), u.name.clone(), u.path.clone(), obj_prefix.clone()]
         if u.isolate { unit_argv.push("alone") }
         let _ = run_cmd(ws, unit_argv, src, rt_env, 180u64, .None)?
         unit_ns = std.perf.now_ns() - t1
         std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
-    } else {
+        if cache_mode != .Disabled {
+            let _ = unit_cache_store(ws, unit_keys[idx], depfile, src, src_hash_map, obj_prefix)
+            std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
+        }
+    } else if misses.len() > 1u64 {
         // Phase A: parallel Clang AST dumps (up to 4 workers, largest first).
         let clang_cmds: Vec<std.sys.Command> = []
         let clang_progs: Vec<str> = []
@@ -727,11 +792,19 @@ pub fn translate_recipe(
         for idx in order {
             let u = recipe.units[idx]
             let tree = path_join(objects, "${u.name}.json")
+            let depfile = path_join(objects, "${u.name}.d")
             let argv: Vec<str> = ["clang"]
             for f in base_flags { argv.push(f.clone()) }
             for f in u.flags { argv.push(f.clone()) }
             argv.push("-ivfsoverlay")
             argv.push(overlay.clone())
+            if cache_mode != .Disabled {
+                argv.push("-MD")
+                argv.push("-MF")
+                argv.push(depfile)
+                argv.push("-MT")
+                argv.push("unit")
+            }
             argv.push("-Xclang")
             argv.push("-ast-dump=json")
             argv.push(u.path.clone())
@@ -740,15 +813,15 @@ pub fn translate_recipe(
             clang_arg_lists.push(cmd.args.clone())
             clang_cmds.push(move cmd)
         }
-        let width = if recipe.units.len() < 4u64 { recipe.units.len() } else { 4u64 }
+        let width = if misses.len() < 4u64 { misses.len() } else { 4u64 }
         let clang_outs = std.sys.run_batch(clang_cmds, width) catch {
             e => { fail io_err(e, "missing tool or failed to launch clang") }
         }
         // Map back to manifest order for deterministic diagnostics.
-        let pos_of = Vec.filled<u64>(recipe.units.len(), 0u64)
-        for k in 0u64..order.len() { pos_of[order[k]] = k }
-        for i in 0u64..recipe.units.len() {
-            let k = pos_of[i]
+        let pos_of = Map.new<u64, u64>()
+        for k in 0u64..order.len() { pos_of.insert(order[k], k) }
+        for idx in misses {
+            let k = pos_of.lookup(idx) ?? 0u64
             let out_k = clang_outs[k]
             clang_ns += out_k.elapsed_ms * 1_000_000u64
             if out_k.timed_out { fail CliError { msg: "clang exceeded 180s" } }
@@ -774,16 +847,22 @@ pub fn translate_recipe(
         let unit_outs = std.sys.run_batch(unit_cmds, width) catch {
             e => { fail io_err(e, "failed to launch translator worker") }
         }
-        for i in 0u64..recipe.units.len() {
-            let k = pos_of[i]
+        for idx in misses {
+            let k = pos_of.lookup(idx) ?? 0u64
             let out_k = unit_outs[k]
             unit_ns += out_k.elapsed_ms * 1_000_000u64
             if out_k.timed_out { fail CliError { msg: "translator exceeded 180s" } }
             if !(out_k.status is .Code { code: 0u8 }) {
                 fail format_cmd_failure(unit_progs[k], unit_arg_lists[k], out_k)
             }
-            let tree = path_join(objects, "${recipe.units[i].name}.json")
+            let u = recipe.units[idx]
+            let tree = path_join(objects, "${u.name}.json")
             std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
+            if cache_mode != .Disabled {
+                let depfile = path_join(objects, "${u.name}.d")
+                let _ = unit_cache_store(ws, unit_keys[idx], depfile, src, src_hash_map, path_join(objects, u.name))
+                std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
+            }
         }
     }
     let units_wall_ns = std.perf.now_ns() - units_start
@@ -811,7 +890,7 @@ pub fn translate_recipe(
     let units_file = path_join(objects, "units")
     let ubuf = std.bytes.Bytes.new()
     for n in names { ubuf.push_str("$n\n") }
-    std.sys.write_text(units_file, ubuf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write units list") } }
+    write_scratch_text(units_file, ubuf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write units list") } }
 
     let link_start = std.perf.now_ns()
     let _ = run_cmd(ws, [ws.self_bin.clone(), "link", objects.clone(), units_file, linked.clone()], src, rt_env, 180u64, .None) catch {
@@ -865,7 +944,7 @@ pub fn translate_recipe(
         let total_ns = std.perf.now_ns() - total_start
         return BuildResult {
             summary: json_obj(summary_fields),
-            phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns: 0u64, check_ns: 0u64, total_ns },
+            phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns: 0u64, check_ns: 0u64, total_ns, cache_hits, cache_misses },
             blood_version: blood_ver,
             clang_version: clang_ver
         }
@@ -893,10 +972,10 @@ pub fn translate_recipe(
     record_fields.push(("manifest", std.json.Value.Str { value: sha256_file(recipe.file)? }))
     record_fields.push(("inputs", json_str_map(sources)))
     record_fields.push(("source_pin", pin_json))
-    record_fields.push(("runtime", json_str_map(hashes(rt)?)))
+    record_fields.push(("runtime", json_str_map(rt_hashes)))
     record_fields.push(("flags", json_str_list(base_flags)))
-    record_fields.push(("compiler", std.json.Value.Str { value: compiler_fingerprint(ws)? }))
-    record_fields.push(("headers", std.json.Value.Str { value: headers_fingerprint(ws)? }))
+    record_fields.push(("compiler", std.json.Value.Str { value: comp_fp }))
+    record_fields.push(("headers", std.json.Value.Str { value: hdr_fp }))
     record_fields.push(("driver", std.json.Value.Str { value: driver_fingerprint(ws)? }))
     record_fields.push(("patches", json_str_map(patch_hashes)))
     record_fields.push(("generated", json_str_map(hashes(gen)?)))
@@ -921,7 +1000,7 @@ pub fn translate_recipe(
     summary_fields.push(("tree_sha256", std.json.Value.Str { value: tree_sha }))
     BuildResult {
         summary: json_obj(summary_fields),
-        phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns, check_ns, total_ns },
+        phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns, check_ns, total_ns, cache_hits, cache_misses },
         blood_version: blood_ver,
         clang_version: clang_ver
     }

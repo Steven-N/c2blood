@@ -61,6 +61,8 @@ priv enum Subcmd {
         /// Override the source pin from sources.lock.json
         @cli.Command(value_name: "PIN")
         source: Option<str>
+        /// Bypass the per-unit incremental build cache
+        no_cache: bool = false
         /// Recipe names or paths to analyze
         @cli.Command(positional: true, value_name: "RECIPE")
         recipes: Vec<str>
@@ -76,6 +78,8 @@ priv enum Subcmd {
         /// Write into an external package directory
         @cli.Command(value_name: "DIR")
         dest: Option<str>
+        /// Bypass the per-unit incremental build cache
+        no_cache: bool = false
         /// Emit phase timings and toolchain versions as JSON (internal)
         @cli.Command(hidden: true)
         phases: bool = false
@@ -91,6 +95,8 @@ priv enum Subcmd {
         /// External package directory to verify against
         @cli.Command(value_name: "DIR")
         dest: Option<str>
+        /// Bypass the per-unit incremental build cache
+        no_cache: bool = false
         /// Recipe names or paths to verify
         @cli.Command(positional: true, value_name: "RECIPE")
         recipes: Vec<str>
@@ -105,6 +111,8 @@ priv enum Subcmd {
         /// External package directory to test
         @cli.Command(value_name: "DIR")
         dest: Option<str>
+        /// Bypass the per-unit incremental build cache
+        no_cache: bool = false
         /// Recipe names or paths to test
         @cli.Command(positional: true, value_name: "RECIPE")
         recipes: Vec<str>
@@ -291,7 +299,7 @@ pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Val
         require(hashes_equal(w_cur.clone(), wrapper_hashes(trial)?),
                 "previous trial wrappers differ from current package")?
     }
-    let built = translate_recipe(ws, r, .Some(trial_name), .None, .Build)?
+    let built = translate_recipe(ws, r, .Some(trial_name), .None, .Build, .Enabled)?
     require(hashes_equal(w_cur, wrapper_hashes(trial)?), "trial changed wrappers")?
     let results = check_package(ws, r, .Some(trial.clone()), full)?
     let .Object { keys: rk, values: rv } = results else { fail CliError { msg: "unexpected test result" } }
@@ -381,7 +389,7 @@ pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys
     let unit_file = path_join(installed, "code_unit_embed.blood")
 
     let w0 = std.perf.now_ns()
-    let warm = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build)?
+    let warm = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build, .Refresh)?
     let warm_wall = std.perf.now_ns() - w0
     let prev_unit_sha = sha256_file(unit_file)?
     let base_defs = match json_get(warm.summary, "definitions") {
@@ -412,6 +420,7 @@ pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys
     let s_sig = ""
     let p_fp_json = std.json.Value.Null
     let s_fp_json = std.json.Value.Null
+    let expected_units = recipe.units.len()
 
     for _ in 0u64..trials {
         for mode in 0u64..2u64 {
@@ -423,9 +432,17 @@ pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys
                 }
             }
             std.sys.Fs.write(embed_path, variant) catch { e => { fail io_err(e, "cannot write embed.c") } }
+            let cmode = if is_single { CacheMode.Enabled } else { CacheMode.Refresh }
             let t0 = std.perf.now_ns()
-            let res = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build)?
+            let res = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build, cmode)?
             let wall = std.perf.now_ns() - t0
+            if is_single {
+                require(res.phases.cache_hits == expected_units - 1u64 && res.phases.cache_misses == 1u64,
+                        "expected ${expected_units - 1u64} cache hits and 1 miss on single-unit edit, got ${res.phases.cache_hits}/${res.phases.cache_misses}")?
+            } else {
+                require(res.phases.cache_hits == 0u64 && res.phases.cache_misses == expected_units,
+                        "expected cold pristine rebuild, got ${res.phases.cache_hits} hits")?
+            }
 
             let tree_entries: Vec<(str, str)> = []
             for (k, v) in hashes(installed)? {
@@ -494,9 +511,21 @@ pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys
             ("single_unit", median_phases(s_clangs, s_units, s_uwalls, s_links, s_emits, s_checks, s_totals, s_walls))
         ])),
         ("fingerprints", json_obj([("pristine", p_fp_json), ("single_unit", s_fp_json)])),
+        ("cache", json_obj([
+            ("pristine", json_obj([("hits", std.json.Value.from_i64(0i64)), ("misses", std.json.Value.from_i64(expected_units.to_i64()))])),
+            ("single_unit", json_obj([("hits", std.json.Value.from_i64((expected_units - 1u64).to_i64())), ("misses", std.json.Value.from_i64(1i64))]))
+        ])),
         ("change", std.json.Value.Str { value: "add one exported function to a temporary copy of embed.c" }),
-        ("timing", std.json.Value.Str { value: "wall includes staging, linking, checking and publication. clang and unit sum child durations." })
+        ("timing", std.json.Value.Str { value: "pristine is a cold full rebuild; single_unit reuses cached untouched units. wall includes staging, linking, checking and publication." })
     ])
+}
+
+priv fn resolve_cache_mode(no_cache_flag: bool) -> CacheMode needs { std.sys.Env } {
+    if no_cache_flag { return .Disabled }
+    match std.sys.Env.var("C2BLOOD_NO_CACHE") {
+        .Some(v) if v == "1" || v == "true" => .Disabled
+        _ => .Enabled
+    }
 }
 
 priv fn parse_cli(raw_args: Vec<str>) -> Cli fails { cli.Usage } {
@@ -526,6 +555,7 @@ priv fn run_translate_batch(
     out: Option<str>,
     dest: Option<str>,
     mode: TranslateMode,
+    cache_mode: CacheMode,
     phases: bool
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     require(!recipes.is_empty(), "$label requires at least one RECIPE")?
@@ -537,11 +567,15 @@ priv fn run_translate_batch(
     }
     for key in recipes {
         let r = load_recipe(ws, key, source)?
-        let built = translate_recipe(ws, r, out, dest, mode)?
+        let built = translate_recipe(ws, r, out, dest, mode, cache_mode)?
         if phases {
             let wrapped = json_obj([
                 ("result", built.summary),
                 ("phases", phases_json(built.phases, built.phases.total_ns)),
+                ("cache", json_obj([
+                    ("hits", std.json.Value.from_i64(built.phases.cache_hits.to_i64())),
+                    ("misses", std.json.Value.from_i64(built.phases.cache_misses.to_i64()))
+                ])),
                 ("blood", std.json.Value.Str { value: built.blood_version }),
                 ("clang", std.json.Value.Str { value: built.clang_version })
             ])
@@ -627,16 +661,16 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std
                 write_stdout("$key $src_label verified\n")?
             }
         }
-        .Analyze { source, recipes } => {
-            run_translate_batch(ws, "analyze", recipes, source, .None, .None, .Analyze, false)?
+        .Analyze { source, no_cache, recipes } => {
+            run_translate_batch(ws, "analyze", recipes, source, .None, .None, .Analyze, resolve_cache_mode(no_cache), false)?
         }
-        .Build { source, out, dest, phases, recipes } => {
-            run_translate_batch(ws, "build", recipes, source, out, dest, .Build, phases)?
+        .Build { source, out, dest, no_cache, phases, recipes } => {
+            run_translate_batch(ws, "build", recipes, source, out, dest, .Build, resolve_cache_mode(no_cache), phases)?
         }
-        .Verify { source, dest, recipes } => {
-            run_translate_batch(ws, "verify", recipes, source, .None, dest, .Verify, false)?
+        .Verify { source, dest, no_cache, recipes } => {
+            run_translate_batch(ws, "verify", recipes, source, .None, dest, .Verify, resolve_cache_mode(no_cache), false)?
         }
-        .Test { full, source, dest, recipes } => {
+        .Test { full, source, dest, no_cache, recipes } => {
             require(!recipes.is_empty(), "test requires at least one RECIPE")?
             if dest.is_some() && recipes.len() != 1u64 {
                 fail CliError { msg: "--dest and --out require a single recipe" }
@@ -644,9 +678,10 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std
             if source.is_some() && recipes.len() != 1u64 {
                 fail CliError { msg: "--source needs a single recipe" }
             }
+            let cmode = resolve_cache_mode(no_cache)
             for key in recipes {
                 let r = load_recipe(ws, key, source)?
-                let _ = translate_recipe(ws, r, .None, dest, .Verify)?
+                let _ = translate_recipe(ws, r, .None, dest, .Verify, cmode)?
                 let pkg_dir: Option<str> = match dest {
                     .Some(d) => .Some(external_dest(ws, d, true)?)
                     .None => .None

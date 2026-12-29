@@ -226,3 +226,58 @@ test "embedded assets match checkout runtime, include, and notices byte-for-byte
         assert embedded_headers_fingerprint()? == fingerprint(hashes(path_join(root, "include"))?)
     }
 }
+
+test "depfile parser handles line continuations, escaped spaces, hashes, and dollars" {
+    let sample = "unit: \\\n  src/a.c \\\n  sub\\ dir/my\\ header.h \\\n  weird\\#name.h \\\n  cost$$1.h\n"
+    let .Some(deps) = parse_depfile(sample) else {
+        assert false
+        return
+    }
+    assert deps.len() == 4u64
+    assert deps[0] == "src/a.c"
+    assert deps[1] == "sub dir/my header.h"
+    assert deps[2] == "weird#name.h"
+    assert deps[3] == "cost$1.h"
+    assert parse_depfile("no colon here").is_none()
+}
+
+test "unit_base_key invalidates on flags, isolate, staged files, compiler, headers, and runtime" {
+    let base = unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base == unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", true, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", false, ["-std=c11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp2", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp1", "hdr2",
+        [("cx.blood", "h1")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h2")], ["a.c", "cfg.h"]
+    )
+    assert base != unit_base_key(
+        "unit_a", "a.c", false, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
+        [("cx.blood", "h1")], ["a.c", "cfg.h", "shadow/cfg.h"]
+    )
+
+    let nc = parse_cli(["build", "answer", "--no-cache"])?
+    match nc.cmd {
+        .Build { no_cache, .. } => { assert no_cache }
+        _ => { assert false }
+    }
+}

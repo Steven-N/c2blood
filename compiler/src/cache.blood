@@ -1,0 +1,228 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Content-addressed per-unit AST/lowering cache with strict invalidation
+// ============================================================================
+
+/// Parses a GNU Make / Clang `-MD -MF` depfile (`target: dep1 dep2 ...`) into
+/// unescaped dependency paths. Handles `\` line continuations, `\ `, `\#`, `$$`.
+pub fn parse_depfile(text: str) -> Option<Vec<str>> {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    // Find the first unescaped ':' separating the target from its prerequisites.
+    let i = 0u64
+    let colon = n
+    while i < n {
+        if b[i] == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b[i] == ':' {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    if colon >= n { return .None }
+    i = colon + 1u64
+
+    let deps: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    while i < n {
+        let ch = b[i]
+        // Line continuation: backslash followed by LF or CRLF
+        if ch == '\\' && i + 1u64 < n && b[i + 1u64] == '\n' {
+            if !cur.is_empty() {
+                deps.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+            i += 2u64
+            continue
+        }
+        if ch == '\\' && i + 2u64 < n && b[i + 1u64] == '\r' && b[i + 2u64] == '\n' {
+            if !cur.is_empty() {
+                deps.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+            i += 3u64
+            continue
+        }
+        // Whitespace separates dependency paths
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if !cur.is_empty() {
+                deps.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+            i += 1u64
+            continue
+        }
+        // Escaped space, hash, or backslash preceding space/hash
+        if ch == '\\' && i + 1u64 < n {
+            let next = b[i + 1u64]
+            if next == ' ' || next == '#' || next == '\\' {
+                cur.push_byte(next)
+                i += 2u64
+                continue
+            }
+        }
+        // Make escapes literal '$' as '$$'
+        if ch == '$' && i + 1u64 < n && b[i + 1u64] == '$' {
+            cur.push_byte('$')
+            i += 2u64
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        deps.push(cur.into_str_lossy())
+    }
+    .Some(move deps)
+}
+
+/// Computes the base cache key for a single translation unit from all inputs
+/// outside the dependency file contents themselves. Including `staged_files`
+/// guarantees newly added shadowing headers invalidate the key immediately.
+pub fn unit_base_key(
+    unit_name: str,
+    unit_path: str,
+    isolate: bool,
+    flags: Vec<str>,
+    clang_ver: str,
+    compiler_fp: str,
+    headers_fp: str,
+    runtime_hashes: Vec<(str, str)>,
+    staged_files: Vec<str>
+) -> str {
+    let payload = json_obj([
+        ("schema", std.json.Value.Str { value: "unit-cache-v1" }),
+        ("unit_name", std.json.Value.Str { value: unit_name.clone() }),
+        ("unit_path", std.json.Value.Str { value: unit_path.clone() }),
+        ("isolate", std.json.Value.Bool { value: isolate }),
+        ("flags", json_str_list(flags)),
+        ("clang", std.json.Value.Str { value: clang_ver.clone() }),
+        ("compiler", std.json.Value.Str { value: compiler_fp.clone() }),
+        ("headers", std.json.Value.Str { value: headers_fp.clone() }),
+        ("runtime", json_str_map(runtime_hashes)),
+        ("staged_files", json_str_list(staged_files))
+    ])
+    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
+}
+
+priv fn unit_cache_dir(ws: Workspace, base_key: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let units_root = checked_in(ws.cache, "units")?
+    checked_in(units_root, base_key)?
+}
+
+priv fn normalize_dep_rel(raw: str, src_root: str) -> str {
+    let stripped = if raw.starts_with("$src_root/") {
+        raw[src_root.len() + 1u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let norm = std.path.normalize(stripped)
+    if norm.starts_with("./") { norm[2u64..norm.len()].clone() } else { norm }
+}
+
+/// Attempts to restore a unit's four lowered outputs (`.blood`, `.link`, `.ro`, `.rw`)
+/// from `<ws.cache>/units/<base_key>/` after verifying every dependency hash and
+/// every cached artifact's SHA-256. Any missing, stale, or corrupted entry returns `false`.
+pub fn unit_cache_restore(
+    ws: Workspace,
+    base_key: str,
+    src_hashes: Map<str, str>,
+    dest_prefix: str
+) -> bool needs { std.sys.Fs } {
+    let dir = unit_cache_dir(ws, base_key) catch { CliError { .. } => { return false } }
+    let manifest_path = path_join(dir, "manifest.json")
+    if !is_file_nofollow(manifest_path) { return false }
+    let manifest = read_json_file(manifest_path) catch { CliError { .. } => { return false } }
+
+    // Verify every recorded source/header dependency matches the current staged bytes.
+    let .Some(.Object { keys: dk, values: dv }) = json_get(manifest, "deps") else { return false }
+    let dn = std.num.min<u64>(dk.len(), dv.len())
+    if dn == 0u64 { return false }
+    for i in 0u64..dn {
+        let dep = dk.get(i)
+        let .Str { value: want_sha } = dv.get(i) else { return false }
+        let .Some(cur_sha) = src_hashes.get_view(dep) else { return false }
+        if cur_sha != want_sha { return false }
+    }
+
+    // Verify all four cached artifact files exist and match their recorded SHA-256s.
+    let .Some(.Object { keys: ak, values: av }) = json_get(manifest, "artifacts") else { return false }
+    let exts = ["blood", "link", "ro", "rw"]
+    let want_art = Map.new<str, str>()
+    let an = std.num.min<u64>(ak.len(), av.len())
+    for i in 0u64..an {
+        let .Str { value: sha } = av.get(i) else { return false }
+        want_art.insert(ak.get(i).clone(), sha.clone())
+    }
+    let blobs: Vec<(str, Vec<u8>)> = []
+    for ext in exts {
+        let .Some(want_sha) = want_art.get_view(ext) else { return false }
+        let cached_file = path_join(dir, "unit.$ext")
+        if !is_file_nofollow(cached_file) { return false }
+        let data = std.sys.Fs.read(cached_file) catch { std.sys.IoError { .. } => { return false } }
+        if sha256_bytes(data.view_of()) != want_sha { return false }
+        blobs.push((ext.clone(), move data))
+    }
+    for (ext, data) in move blobs {
+        write_scratch("$dest_prefix.$ext", data.view_of()) catch {
+            std.sys.IoError { .. } => { return false }
+        }
+    }
+    true
+}
+
+/// Stores a freshly lowered unit's four artifacts and depfile-derived dependency hashes
+/// atomically into `<ws.cache>/units/<base_key>/`. Returns `false` (leaving cache clean)
+/// if any dependency path is outside the staged source tree or freestanding headers.
+pub fn unit_cache_store(
+    ws: Workspace,
+    base_key: str,
+    depfile_path: str,
+    src_root: str,
+    src_hashes: Map<str, str>,
+    obj_prefix: str
+) -> bool needs { std.sys.Fs } {
+    let dep_text = std.sys.Fs.read_text(depfile_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
+    }
+    let .Some(raw_deps) = parse_depfile(dep_text) else { return false }
+    let deps_seen = Set.new<str>()
+    let dep_pairs: Vec<(str, str)> = []
+    for raw in raw_deps {
+        let rel = normalize_dep_rel(raw, src_root)
+        if rel == "__c2include" || rel.starts_with("__c2include/") { continue }
+        let .Some(sha) = src_hashes.get_cloned(rel) else { return false }
+        if deps_seen.insert(rel.clone()) {
+            dep_pairs.push((rel, sha))
+        }
+    }
+    if dep_pairs.is_empty() { return false }
+
+    let dir = unit_cache_dir(ws, base_key) catch { CliError { .. } => { return false } }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return false } }
+
+    let exts = ["blood", "link", "ro", "rw"]
+    let art_pairs: Vec<(str, str)> = []
+    for ext in exts {
+        let data = std.sys.Fs.read("$obj_prefix.$ext") catch { std.sys.IoError { .. } => { return false } }
+        let sha = sha256_bytes(data.view_of())
+        std.sys.Fs.write_atomic(path_join(dir, "unit.$ext"), data.view_of()) catch {
+            std.sys.IoError { .. } => { return false }
+        }
+        art_pairs.push((ext.clone(), sha))
+    }
+
+    let manifest = json_obj([
+        ("deps", json_str_map(dep_pairs)),
+        ("artifacts", json_str_map(art_pairs))
+    ])
+    save_json(path_join(dir, "manifest.json"), manifest) catch { CliError { .. } => { return false } }
+    true
+}
