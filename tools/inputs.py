@@ -21,7 +21,8 @@ FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
 MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"],
            "text": ["strings", "ctype", "format", "number", "real_text"],
-           "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"], "capture": ["capture"]}
+           "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"],
+           "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"]}
 
 
 def require(ok, message):
@@ -216,6 +217,10 @@ class Recipe(Source):
         require("core" in self.modules, "runtime must include core")
         for module in self.modules:
             require(isinstance(module, str) and module in MODULES, f"unknown runtime {module!r}")
+        require(not ("capture" in self.modules and "stdio" in self.modules),
+                "runtime cannot include both capture and stdio")
+        require("stdio" not in self.modules or "text" in self.modules,
+                "runtime module stdio requires text")
 
     def stage(self, dest, *, translated):
         """Copy a closed set of regular files. An oracle never sees patches or overlays."""

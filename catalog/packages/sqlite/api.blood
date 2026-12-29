@@ -20,6 +20,13 @@ pub struct QueryResult {
     pub rows: Vec<Row>,
 }
 
+/// A reusable prepared statement handle owned by the `Database` that created it.
+@derive(Copy, Eq)
+pub struct Stmt {
+    priv id: u64
+    priv ptr: u32
+}
+
 @derive(Show)
 pub enum Error {
     Sql { code: i32, message: str },
@@ -31,11 +38,14 @@ pub enum Error {
 
 pub const MAX_SQL: u64 = 4194304
 pub const MAX_CELL: u64 = 16777216
+pub const MAX_DB_BYTES: u64 = 268435456
 pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
 pub const SQLITE_NOMEM: i32 = 7
 priv const SQLITE_TRANSIENT: u32 = 0xffffffffu32
+priv const SQLITE_DESERIALIZE_FREEONCLOSE: u32 = 1u32
+priv const SQLITE_DESERIALIZE_RESIZEABLE: u32 = 2u32
 
 /// Returns the upstream SQLite version string (e.g. "3.55.0").
 pub fn version() -> str {
@@ -50,6 +60,8 @@ pub fn version() -> str {
 pub struct Database {
     priv vm: sqlite.mem.Cx
     priv handle: u32
+    priv stmts: Vec<(u64, u32)>
+    priv next_stmt_id: u64
 }
 
 /// Opens a fresh in-memory SQLite database.
@@ -60,6 +72,17 @@ pub fn Database.open() -> Database fails { Error } {
 /// Opens a fresh in-memory SQLite database capped to `max_bytes` of guest memory.
 pub fn Database.open_with_memory_limit(max_bytes: u64) -> Database fails { Error } {
     open_internal(.Some(max_bytes))?
+}
+
+/// Opens an in-memory SQLite database initialized from a serialized `.db` image.
+pub fn Database.from_bytes(bytes: [u8]) -> Database fails { Error } {
+    from_bytes_internal(bytes, .None)?
+}
+
+/// Opens an in-memory SQLite database initialized from a serialized `.db` image,
+/// capped to `max_bytes` of guest memory.
+pub fn Database.from_bytes_with_memory_limit(bytes: [u8], max_bytes: u64) -> Database fails { Error } {
+    from_bytes_internal(bytes, .Some(max_bytes))?
 }
 
 priv fn open_internal(limit: Option<u64>) -> Database fails { Error } {
@@ -90,7 +113,56 @@ priv fn open_internal(limit: Option<u64>) -> Database fails { Error } {
             if handle == 0u32 { fail .Runtime }
         }
     }
-    Database { vm: c, handle }
+    Database { vm: c, handle, stmts: [], next_stmt_id: 0u64 }
+}
+
+priv fn from_bytes_internal(bytes: [u8], limit: Option<u64>) -> Database fails { Error } {
+    if bytes.len() > MAX_DB_BYTES { fail .TooLarge }
+    let db = open_internal(limit)?
+    if bytes.is_empty() { return db }
+    try {
+        let sp = db.vm.sp
+        defer db.vm.leave(sp)
+        provide { sqlite.code.call.All } {
+            let n = bytes.len()
+            let buf = db.vm.sqlite3_malloc64(n) catch {
+                _ => { db.vm.fault = true; fail .Runtime }
+            }
+            if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+            if buf == 0u32 { fail .NoMemory }
+            if buf.to_u64() + n > db.vm.mem_len() {
+                free_sqlite(mut db.vm, buf)
+                fail .Runtime
+            }
+            db.vm.m.copy_from_slice(buf.to_u64(), bytes, 0u64, n)
+            let main_name = alloc_cstr(mut db.vm, b"main") catch {
+                e => {
+                    free_sqlite(mut db.vm, buf)
+                    fail e
+                }
+            }
+            defer db.vm.free(main_name)
+            let flags = SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE
+            // With FREEONCLOSE set, SQLite owns `buf` from this call onward (including on error).
+            let rc = db.vm.sqlite3_deserialize(
+                db.handle, main_name, buf, n.to_i64(), n.to_i64(), flags
+            ) catch {
+                _ => { db.vm.fault = true; fail .Runtime }
+            }
+            if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+            if rc != SQLITE_OK {
+                let msg = read_errmsg(mut db.vm, db.handle)
+                if rc == SQLITE_NOMEM { fail .NoMemory }
+                fail .Sql { code: rc, message: msg }
+            }
+        }
+    } catch {
+        e => {
+            let _ = try db.close()
+            fail e
+        }
+    }
+    db
 }
 
 priv fn Database.check(db: Database) fails { Error } {
@@ -98,18 +170,70 @@ priv fn Database.check(db: Database) fails { Error } {
     if db.vm.fault || db.vm.sp != sqlite.mem.STACK_LO { fail .Runtime }
 }
 
-/// Closes the database and releases its guest address space.
+priv fn Database.check_stmt(db: Database, stmt: Stmt) -> u32 fails { Error } {
+    db.check()?
+    if stmt.ptr == 0u32 { fail .Closed }
+    for (id, ptr) in db.stmts {
+        if id == stmt.id && ptr == stmt.ptr { return ptr }
+    }
+    fail .Closed
+}
+
+/// Closes the database, finalizes any remaining prepared statements, and releases guest memory.
 pub fn Database.close(mut db: Database) fails { Error } {
     if db.handle == 0u32 { return }
     let handle = db.handle
     db.handle = 0u32
+    let open_stmts = std.mem.take(mut db.stmts)
     defer db.vm.m = []
     defer db.vm.leave(sqlite.mem.STACK_LO)
     if db.vm.fault { fail .Runtime }
     provide { sqlite.code.call.All } {
+        for (_, ptr) in open_stmts {
+            let _ = try db.vm.sqlite3_finalize(ptr)
+            if db.vm.fault { fail .Runtime }
+        }
         let rc = db.vm.sqlite3_close(handle) catch { _ => { fail .Runtime } }
         if db.vm.fault || db.vm.sp != sqlite.mem.STACK_LO { fail .Runtime }
         if rc != SQLITE_OK { fail .Sql { code: rc, message: "sqlite3_close failed" } }
+    }
+}
+
+/// Serializes `schema` (default `"main"`) into a standard SQLite `.db` binary image.
+pub fn Database.serialize(mut db: Database, schema: str = "main") -> Vec<u8> fails { Error } {
+    db.check()?
+    if schema.len() > MAX_SQL { fail .TooLarge }
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let schema_cstr = alloc_cstr(mut db.vm, std.bytes.of_str(schema))?
+        defer db.vm.free(schema_cstr)
+        let sz_slot = db.vm.calloc(1u32, 8u32)
+        if sz_slot == 0u32 { fail .NoMemory }
+        defer db.vm.free(sz_slot)
+
+        let p = db.vm.sqlite3_serialize(db.handle, schema_cstr, sz_slot, 0u32) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        let sz = db.vm.i64(sz_slot)
+        if p == 0u32 {
+            if sz == 0i64 { return [] }
+            if sz > 0i64 { fail .NoMemory }
+            let msg = read_errmsg(mut db.vm, db.handle)
+            let message = if msg.is_empty() { "sqlite3_serialize failed" } else { msg }
+            fail .Sql { code: 1i32, message }
+        }
+        let out: Vec<u8> = {
+            defer free_sqlite(mut db.vm, p)
+            if sz < 0i64 { fail .Runtime }
+            let n = sz.to_u64()
+            if n > MAX_DB_BYTES { fail .TooLarge }
+            if p.to_u64() + n > db.vm.mem_len() { fail .Runtime }
+            if n == 0u64 { [] } else { db.vm.m[p.to_u64()..p.to_u64() + n].to_vec() }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        out
     }
 }
 
@@ -130,6 +254,29 @@ pub fn Database.exec(mut db: Database, sql: str) fails { Error } {
             let msg = read_errmsg(mut db.vm, db.handle)
             fail .Sql { code: rc, message: msg }
         }
+    }
+}
+
+/// Begins a transaction (`BEGIN`).
+pub fn Database.begin(mut db: Database) fails { Error } {
+    db.exec("BEGIN")?
+}
+
+/// Commits the active transaction (`COMMIT`).
+pub fn Database.commit(mut db: Database) fails { Error } {
+    db.exec("COMMIT")?
+}
+
+/// Rolls back the active transaction (`ROLLBACK`).
+pub fn Database.rollback(mut db: Database) fails { Error } {
+    db.exec("ROLLBACK")?
+}
+
+/// Returns `true` when the database connection is inside an explicit transaction.
+pub fn Database.in_transaction(mut db: Database) -> bool fails { Error } {
+    db.check()?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_get_autocommit(db.handle) == 0i32
     }
 }
 
@@ -185,11 +332,319 @@ pub fn Database.query_params(mut db: Database, sql: str, params: [Value]) -> Que
     }
 }
 
+/// Prepares, binds positional `?` parameters (1-based), and streams each row to `on_row`.
+/// Return `true` from `on_row` to continue iterating, or `false` to stop early.
+pub fn Database.query_each(
+    mut db: Database,
+    sql: str,
+    params: [Value],
+    on_row: |Row| -> bool
+) fails { Error } {
+    db.check()?
+    if sql.len() > MAX_SQL { fail .TooLarge }
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let raw = alloc_cstr(mut db.vm, std.bytes.of_str(sql))?
+        defer db.vm.free(raw)
+        let stmt_slot = db.vm.calloc(1u32, 8u32)
+        if stmt_slot == 0u32 { fail .NoMemory }
+        defer db.vm.free(stmt_slot)
+
+        let rc = db.vm.sqlite3_prepare_v2(db.handle, raw, sql.len().to_i32(), stmt_slot, 0u32) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: rc, message: msg }
+        }
+        let stmt = db.vm.u32(stmt_slot)
+        if stmt == 0u32 { return }
+
+        try {
+            bind_all(mut db.vm, db.handle, stmt, params)?
+            let ncols = db.vm.sqlite3_column_count(stmt)
+            while true {
+                let step_rc = db.vm.sqlite3_step(stmt) catch {
+                    _ => { db.vm.fault = true; fail .Runtime }
+                }
+                if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+                if step_rc == SQLITE_ROW {
+                    let row = read_row(mut db.vm, stmt, ncols)?
+                    if !on_row(row) { break }
+                    continue
+                }
+                if step_rc == SQLITE_DONE { break }
+                let msg = read_errmsg(mut db.vm, db.handle)
+                fail .Sql { code: step_rc, message: msg }
+            }
+        } catch {
+            e => {
+                let _ = try db.vm.sqlite3_finalize(stmt)
+                fail e
+            }
+        }
+        let fin = db.vm.sqlite3_finalize(stmt) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if fin != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: fin, message: msg }
+        }
+    }
+}
+
+/// Compiles a reusable SQL statement handle bound to this database.
+pub fn Database.prepare(mut db: Database, sql: str) -> Stmt fails { Error } {
+    db.check()?
+    if sql.len() > MAX_SQL { fail .TooLarge }
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    let ptr = 0u32
+    provide { sqlite.code.call.All } {
+        let raw = alloc_cstr(mut db.vm, std.bytes.of_str(sql))?
+        defer db.vm.free(raw)
+        let stmt_slot = db.vm.calloc(1u32, 8u32)
+        if stmt_slot == 0u32 { fail .NoMemory }
+        defer db.vm.free(stmt_slot)
+
+        let rc = db.vm.sqlite3_prepare_v2(db.handle, raw, sql.len().to_i32(), stmt_slot, 0u32) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: rc, message: msg }
+        }
+        ptr = db.vm.u32(stmt_slot)
+    }
+    if ptr == 0u32 {
+        fail .Sql { code: 1i32, message: "empty SQL statement" }
+    }
+    db.next_stmt_id += 1u64
+    let id = db.next_stmt_id
+    db.stmts.push((id, ptr))
+    Stmt { id, ptr }
+}
+
+/// Clears existing bindings and binds positional `?` parameters (1-based) on `stmt`.
+pub fn Database.bind(mut db: Database, stmt: Stmt, params: [Value]) fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let crc = db.vm.sqlite3_clear_bindings(ptr) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if crc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: crc, message: msg }
+        }
+        bind_all(mut db.vm, db.handle, ptr, params)?
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+    }
+}
+
+/// Binds a single 1-based parameter slot on `stmt` without clearing other bindings.
+pub fn Database.bind_param(mut db: Database, stmt: Stmt, index: i32, value: Value) fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        bind_one(mut db.vm, db.handle, ptr, index, value)?
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+    }
+}
+
+/// Resets all bound parameters on `stmt` back to `NULL`.
+pub fn Database.clear_bindings(mut db: Database, stmt: Stmt) fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let rc = db.vm.sqlite3_clear_bindings(ptr) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: rc, message: msg }
+        }
+    }
+}
+
+/// Advances a prepared statement by one step, returning `.Some(row)` or `.None` when done.
+pub fn Database.step(mut db: Database, stmt: Stmt) -> Option<Row> fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let rc = db.vm.sqlite3_step(ptr) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc == SQLITE_ROW {
+            let ncols = db.vm.sqlite3_column_count(ptr)
+            let row = read_row(mut db.vm, ptr, ncols)?
+            if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+            return .Some(row)
+        }
+        if rc == SQLITE_DONE { return .None }
+        let msg = read_errmsg(mut db.vm, db.handle)
+        fail .Sql { code: rc, message: msg }
+    }
+}
+
+/// Resets a prepared statement so it can be re-bound and stepped again.
+pub fn Database.reset(mut db: Database, stmt: Stmt) fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let rc = db.vm.sqlite3_reset(ptr) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: rc, message: msg }
+        }
+    }
+}
+
+/// Finalizes and releases a prepared statement handle. Calling finalize twice is a no-op.
+pub fn Database.finalize(mut db: Database, stmt: Stmt) fails { Error } {
+    db.check()?
+    if stmt.ptr == 0u32 { return }
+    let found = false
+    let found_idx = 0u64
+    for i in 0u64..db.stmts.len() {
+        let (id, ptr) = db.stmts[i]
+        if id == stmt.id && ptr == stmt.ptr {
+            found = true
+            found_idx = i
+            break
+        }
+    }
+    if !found { return }
+    let last = db.stmts.len() - 1u64
+    if found_idx != last {
+        db.stmts[found_idx] = db.stmts[last]
+    }
+    let _ = db.stmts.pop() catch { NotFound => (0u64, 0u32) }
+
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let rc = db.vm.sqlite3_finalize(stmt.ptr) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        if rc != SQLITE_OK {
+            let msg = read_errmsg(mut db.vm, db.handle)
+            fail .Sql { code: rc, message: msg }
+        }
+    }
+}
+
+/// Returns the result column names of a prepared statement.
+pub fn Database.stmt_columns(mut db: Database, stmt: Stmt) -> Vec<str> fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let ncols = db.vm.sqlite3_column_count(ptr)
+        let columns: Vec<str> = []
+        for col in 0i32..ncols {
+            let np = db.vm.sqlite3_column_name(ptr, col) catch {
+                _ => { db.vm.fault = true; fail .Runtime }
+            }
+            if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+            columns.push(read_cstr(db.vm, np))
+        }
+        columns
+    }
+}
+
+/// Returns `true` if `stmt` makes no direct changes to the database file.
+pub fn Database.stmt_readonly(mut db: Database, stmt: Stmt) -> bool fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_stmt_readonly(ptr) != 0i32
+    }
+}
+
+/// Returns `true` if `stmt` has been stepped at least once and has not finished or been reset.
+pub fn Database.stmt_busy(mut db: Database, stmt: Stmt) -> bool fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_stmt_busy(ptr) != 0i32
+    }
+}
+
+/// Returns the number of SQL parameters (`?`, `:name`, `@name`, `$name`) in `stmt`.
+pub fn Database.stmt_param_count(mut db: Database, stmt: Stmt) -> i32 fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_bind_parameter_count(ptr)
+    }
+}
+
+/// Returns the 1-based parameter index for a named SQL parameter (e.g. `":id"`), or `0` if absent.
+pub fn Database.stmt_param_index(mut db: Database, stmt: Stmt, name: str) -> i32 fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    if name.len() > MAX_SQL { fail .TooLarge }
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let raw = alloc_cstr(mut db.vm, std.bytes.of_str(name))?
+        defer db.vm.free(raw)
+        db.vm.sqlite3_bind_parameter_index(ptr, raw)
+    }
+}
+
+/// Returns the name of the 1-based SQL parameter at `index`, or `.None` if anonymous/out of range.
+pub fn Database.stmt_param_name(mut db: Database, stmt: Stmt, index: i32) -> Option<str> fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    provide { sqlite.code.call.All } {
+        let p = db.vm.sqlite3_bind_parameter_name(ptr, index)
+        if p == 0u32 { .None } else { .Some(read_cstr(db.vm, p)) }
+    }
+}
+
+/// Returns the original SQL text used to prepare `stmt`.
+pub fn Database.stmt_sql(mut db: Database, stmt: Stmt) -> str fails { Error } {
+    let ptr = db.check_stmt(stmt)?
+    provide { sqlite.code.call.All } {
+        let p = db.vm.sqlite3_sql(ptr)
+        read_cstr(db.vm, p)
+    }
+}
+
 /// Number of rows modified by the most recent INSERT, UPDATE, or DELETE statement.
 pub fn Database.changes(mut db: Database) -> i32 fails { Error } {
     db.check()?
     provide { sqlite.code.call.All } {
         db.vm.sqlite3_changes(db.handle)
+    }
+}
+
+/// 64-bit number of rows modified by the most recent INSERT, UPDATE, or DELETE statement.
+pub fn Database.changes64(mut db: Database) -> i64 fails { Error } {
+    db.check()?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_changes64(db.handle)
+    }
+}
+
+/// Total number of rows inserted, updated, or deleted since this database was opened.
+pub fn Database.total_changes(mut db: Database) -> i64 fails { Error } {
+    db.check()?
+    provide { sqlite.code.call.All } {
+        db.vm.sqlite3_total_changes64(db.handle)
     }
 }
 
@@ -201,38 +656,104 @@ pub fn Database.last_insert_rowid(mut db: Database) -> i64 fails { Error } {
     }
 }
 
-priv fn bind_all(mut c: sqlite.mem.Cx, db: u32, stmt: u32, params: [Value])
+/// Returns the extended SQLite error code for the most recent failed API call.
+pub fn Database.extended_errcode(mut db: Database) -> i32 fails { Error } {
+    db.check()?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let rc = db.vm.sqlite3_extended_errcode(db.handle) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        rc
+    }
+}
+
+/// Returns the 0-based byte offset in SQL text where the most recent error occurred, or `-1`.
+pub fn Database.error_offset(mut db: Database) -> i32 fails { Error } {
+    db.check()?
+    let sp = db.vm.sp
+    defer db.vm.leave(sp)
+    provide { sqlite.code.call.All } {
+        let off = db.vm.sqlite3_error_offset(db.handle) catch {
+            _ => { db.vm.fault = true; fail .Runtime }
+        }
+        if db.vm.fault || db.vm.sp != sp { fail .Runtime }
+        off
+    }
+}
+
+priv fn bind_one(mut c: sqlite.mem.Cx, db: u32, stmt: u32, idx: i32, value: Value)
     needs { sqlite.mem.World } fails { Error } {
-    for i in 0u64..params.len() {
-        let idx = (i + 1u64).to_i32()
-        let rc = match params[i] {
-            .Null => c.sqlite3_bind_null(stmt, idx) catch { _ => { c.fault = true; fail .Runtime } }
-            .Integer(v) => c.sqlite3_bind_int64(stmt, idx, v) catch { _ => { c.fault = true; fail .Runtime } }
-            .Real(v) => c.sqlite3_bind_double(stmt, idx, v) catch { _ => { c.fault = true; fail .Runtime } }
-            .Text(s) => {
-                let bytes = std.bytes.of_str(s)
-                if bytes.len() > MAX_CELL { fail .TooLarge }
-                let p = alloc_bytes(mut c, bytes)?
-                defer c.free(p)
-                c.sqlite3_bind_text(stmt, idx, p, bytes.len().to_i32(), SQLITE_TRANSIENT) catch {
-                    _ => { c.fault = true; fail .Runtime }
-                }
-            }
-            .Blob(b) => {
-                if b.len() > MAX_CELL { fail .TooLarge }
-                let p = alloc_bytes(mut c, b.view_of())?
-                defer c.free(p)
-                c.sqlite3_bind_blob(stmt, idx, p, b.len().to_i32(), SQLITE_TRANSIENT) catch {
-                    _ => { c.fault = true; fail .Runtime }
-                }
+    let rc = match value {
+        .Null => c.sqlite3_bind_null(stmt, idx) catch { _ => { c.fault = true; fail .Runtime } }
+        .Integer(v) => c.sqlite3_bind_int64(stmt, idx, v) catch { _ => { c.fault = true; fail .Runtime } }
+        .Real(v) => c.sqlite3_bind_double(stmt, idx, v) catch { _ => { c.fault = true; fail .Runtime } }
+        .Text(s) => {
+            let bytes = std.bytes.of_str(s)
+            if bytes.len() > MAX_CELL { fail .TooLarge }
+            let p = alloc_bytes(mut c, bytes)?
+            defer c.free(p)
+            c.sqlite3_bind_text(stmt, idx, p, bytes.len().to_i32(), SQLITE_TRANSIENT) catch {
+                _ => { c.fault = true; fail .Runtime }
             }
         }
-        if c.fault { fail .Runtime }
-        if rc != SQLITE_OK {
-            let msg = read_errmsg(mut c, db)
-            fail .Sql { code: rc, message: msg }
+        .Blob(b) => {
+            if b.len() > MAX_CELL { fail .TooLarge }
+            let p = alloc_bytes(mut c, b.view_of())?
+            defer c.free(p)
+            c.sqlite3_bind_blob(stmt, idx, p, b.len().to_i32(), SQLITE_TRANSIENT) catch {
+                _ => { c.fault = true; fail .Runtime }
+            }
         }
     }
+    if c.fault { fail .Runtime }
+    if rc != SQLITE_OK {
+        let msg = read_errmsg(mut c, db)
+        fail .Sql { code: rc, message: msg }
+    }
+}
+
+priv fn bind_all(mut c: sqlite.mem.Cx, db: u32, stmt: u32, params: [Value])
+    needs { sqlite.mem.World } fails { Error } {
+    if params.len() > 2147483647u64 { fail .TooLarge }
+    for i in 0u64..params.len() {
+        let idx = (i + 1u64).to_i32()
+        bind_one(mut c, db, stmt, idx, params[i])?
+    }
+}
+
+priv fn read_row(mut c: sqlite.mem.Cx, stmt: u32, ncols: i32) -> Row
+    needs { sqlite.mem.World } fails { Error } {
+    let values: Vec<Value> = []
+    for col in 0i32..ncols {
+        let ctype = c.sqlite3_column_type(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+        let cell = match ctype {
+            1i32 => {
+                let v = c.sqlite3_column_int64(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                Value.Integer(v)
+            }
+            2i32 => {
+                let v = c.sqlite3_column_double(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                Value.Real(v)
+            }
+            3i32 => {
+                let tp = c.sqlite3_column_text(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                let nb = c.sqlite3_column_bytes(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                let bytes = read_guest_bytes(c, tp, nb)?
+                Value.Text(std.text.from_utf8_lossy(bytes.view_of()))
+            }
+            4i32 => {
+                let tp = c.sqlite3_column_blob(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                let nb = c.sqlite3_column_bytes(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
+                Value.Blob(read_guest_bytes(c, tp, nb)?)
+            }
+            _ => Value.Null
+        }
+        values.push(move cell)
+    }
+    Row { values: move values }
 }
 
 priv fn collect_result(mut c: sqlite.mem.Cx, db: u32, stmt: u32) -> QueryResult
@@ -248,34 +769,7 @@ priv fn collect_result(mut c: sqlite.mem.Cx, db: u32, stmt: u32) -> QueryResult
         let rc = c.sqlite3_step(stmt) catch { _ => { c.fault = true; fail .Runtime } }
         if c.fault { fail .Runtime }
         if rc == SQLITE_ROW {
-            let values: Vec<Value> = []
-            for col in 0i32..ncols {
-                let ctype = c.sqlite3_column_type(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                let cell = match ctype {
-                    1i32 => {
-                        let v = c.sqlite3_column_int64(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        Value.Integer(v)
-                    }
-                    2i32 => {
-                        let v = c.sqlite3_column_double(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        Value.Real(v)
-                    }
-                    3i32 => {
-                        let tp = c.sqlite3_column_text(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        let nb = c.sqlite3_column_bytes(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        let bytes = read_guest_bytes(c, tp, nb)?
-                        Value.Text(std.text.from_utf8_lossy(bytes.view_of()))
-                    }
-                    4i32 => {
-                        let tp = c.sqlite3_column_blob(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        let nb = c.sqlite3_column_bytes(stmt, col) catch { _ => { c.fault = true; fail .Runtime } }
-                        Value.Blob(read_guest_bytes(c, tp, nb)?)
-                    }
-                    _ => Value.Null
-                }
-                values.push(move cell)
-            }
-            rows.push(Row { values: move values })
+            rows.push(read_row(mut c, stmt, ncols)?)
             continue
         }
         if rc == SQLITE_DONE { break }
@@ -283,6 +777,11 @@ priv fn collect_result(mut c: sqlite.mem.Cx, db: u32, stmt: u32) -> QueryResult
         fail .Sql { code: rc, message: msg }
     }
     QueryResult { columns: move columns, rows: move rows }
+}
+
+priv fn free_sqlite(mut c: sqlite.mem.Cx, p: u32) needs { sqlite.mem.World } {
+    if p == 0u32 { return }
+    c.sqlite3_free(p) catch { sqlite.mem.Thrown { .. } => { c.fault = true } }
 }
 
 priv fn alloc_cstr(mut c: sqlite.mem.Cx, data: [u8]) -> u32 fails { Error } {
@@ -324,6 +823,6 @@ priv fn read_cstr(c: sqlite.mem.Cx, p: u32) -> str {
 }
 
 priv fn read_errmsg(mut c: sqlite.mem.Cx, db: u32) -> str needs { sqlite.mem.World } {
-    let p = c.sqlite3_errmsg(db) catch { _ => 0u32 }
+    let p = c.sqlite3_errmsg(db) catch { sqlite.mem.Thrown { .. } => 0u32 }
     read_cstr(c, p)
 }

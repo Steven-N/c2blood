@@ -15,6 +15,9 @@ pub const NAN: f64 = 0.0 / 0.0
 /// A comparison as C's `int`.
 @inline(always) pub fn int(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
 
+/// Prevents LLVM from dead-code-eliminating a standalone volatile read.
+@inline(never) pub fn keep_volatile(v: u64) { let _ = v }
+
 /// Argument `k` of a call through a pointer; 0 when the caller passed fewer.
 @inline(always) pub fn arg(a: [u64], k: u64) -> u64 { if k < a.len() { a[k] } else { 0u64 } }
 
@@ -59,13 +62,14 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let base = p + (bit >> 3u32)
     let shift = bit & 7u32
     let span = (shift + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && base.to_u64() + span.to_u64() > m.len() { return 0u64 }
     let raw = if span == 1u32 {
         m[base.to_u64()].to_u64()
     } else if span == 2u32 {
         m.load_u16_le(base.to_u64()).to_u64()
     } else if span == 4u32 {
         m.load_u32_le(base.to_u64()).to_u64()
-    } else if span == 8u32 {
+    } else if span >= 8u32 {
         m.load_u64_le(base.to_u64())
     } else {
         let acc = 0u64
@@ -134,7 +138,7 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let _ = size
     let base = p + (bit >> 3u32)
     let span = ((bit & 7u32) + width + 7u32) >> 3u32
-    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > c.m.len()) { c.fault = true; return }
+    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > c.m.len()) { c.trip(FAULT_OOB, base); return }
     let m = c.all_mut()
     write_bits_in(mut m, p, bit, width, v)
 }
@@ -150,20 +154,13 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 1u32 { let _ = c.c2_copy1(to, from); return }
     if n == 2u32 { let _ = c.c2_copy2(to, from); return }
     if n == 4u32 { let _ = c.c2_copy4(to, from); return }
-    if n == 8u32 {
-        let m = c.all_mut()
-        let a = m.load_u64_le(from.to_u64())
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        return
-    }
-    if n == 16u32 {
-        let m = c.all_mut()
-        let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()))
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        std.bytes.store_u64_le_slice(mut m, (to + 8u32).to_u64(), b)
-        return
-    }
+    if n == 8u32 { let _ = c.c2_copy8(to, from); return }
+    if n == 16u32 { let _ = c.c2_copy16(to, from); return }
     if n == 24u32 {
+        if std.os.target() is .Windows {
+            if to.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, to); return }
+            if from.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, from); return }
+        }
         let m = c.all_mut()
         let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
@@ -178,32 +175,17 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 1u32 { let _ = c.c2_fill1(p, 0u8); return }
     if n == 2u32 { let _ = c.c2_fill2(p, 0u8); return }
     if n == 4u32 { let _ = c.c2_fill4(p, 0u8); return }
-    if n == 8u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        return
-    }
-    if n == 16u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
-        return
-    }
+    if n == 8u32 { let _ = c.c2_fill8(p, 0u8); return }
+    if n == 16u32 { let _ = c.c2_fill16(p, 0u8); return }
     if n == 24u32 {
+        if std.os.target() is .Windows && p.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, p); return }
         let m = c.all_mut()
         std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 16u32).to_u64(), 0u64)
         return
     }
-    if n == 32u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 16u32).to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 24u32).to_u64(), 0u64)
-        return
-    }
+    if n == 32u32 { let _ = c.c2_fill32(p, 0u8); return }
     let _ = c.memset(p, 0i32, n)
 }
 
@@ -212,13 +194,14 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let base = p + (bit >> 3u32)
     let shift = bit & 7u32
     let span = (shift + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && base.to_u64() + span.to_u64() > m.len() { return 0u64 }
     let raw = if span == 1u32 {
         m[base.to_u64()].to_u64()
     } else if span == 2u32 {
         m.load_u16_le(base.to_u64()).to_u64()
     } else if span == 4u32 {
         m.load_u32_le(base.to_u64()).to_u64()
-    } else if span == 8u32 {
+    } else if span >= 8u32 {
         m.load_u64_le(base.to_u64())
     } else {
         let acc = 0u64

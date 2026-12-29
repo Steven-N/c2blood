@@ -4,7 +4,18 @@
 namespace sqlite.mem
 
 /// A jump is a typed failure caught by the translated enclosing region.
-pub const JUMP_GROUP: u32 = 0x6a756d70
+pub const JUMP_GROUP: u32 = 0x6a756d70u32
+/// A clean process exit (`exit` / `_Exit`) is a typed failure caught by the host caller.
+pub const EXIT_GROUP: u32 = 0x65786974u32
+
+// RT_LO 0x9000..0x91ff: process exit and atexit state.
+priv const ATEXIT_COUNT: u32 = 0x9000u32
+priv const ATEXIT_RUNNING: u32 = 0x9004u32
+priv const EXIT_STATUS: u32 = 0x9008u32
+priv const EXIT_CALLED: u32 = 0x900cu32
+priv const ATEXIT_TABLE: u32 = 0x9010u32
+priv const ATEXIT_MAX: u32 = 64u32
+
 @derive(Copy)
 pub struct Mark { sp: u32, seq: u32 }
 
@@ -20,10 +31,10 @@ pub struct Mark { sp: u32, seq: u32 }
 pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
     c.sp = k.sp
-    c.exc_group = 0
-    c.exc_data = 0
-    c.exc_msg = 0
-    c.exc_code = 0
+    c.exc_group = 0u32
+    c.exc_data = 0u32
+    c.exc_msg = 0u32
+    c.exc_code = 0u32
 }
 
 @inline pub fn Cx.may_throw(c: Cx) fails { Thrown } {
@@ -32,7 +43,7 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
     c.exc_group = JUMP_GROUP
-    c.exc_code = if value == 0 { 1 } else { value.to_u32() }
+    c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
     c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
     fail Thrown {}
@@ -40,7 +51,52 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 @cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
+@overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
+    if f == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let n = c.u32(ATEXIT_COUNT)
+    if n >= ATEXIT_MAX { c.set_errno(ENOMEM); return -1i32 }
+    c.set_u32(ATEXIT_TABLE + n * 4u32, f)
+    c.set_u32(ATEXIT_COUNT, n + 1u32)
+    0i32
+}
+
+@cold @overflow(wrap) pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
+    if c.u32(ATEXIT_RUNNING) == 0u32 {
+        c.set_u32(ATEXIT_RUNNING, 1u32)
+        while c.u32(ATEXIT_COUNT) > 0u32 {
+            let n = c.u32(ATEXIT_COUNT) - 1u32
+            c.set_u32(ATEXIT_COUNT, n)
+            let f = c.u32(ATEXIT_TABLE + n * 4u32)
+            if f != 0u32 {
+                let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+            }
+        }
+        c.set_u32(ATEXIT_RUNNING, 0u32)
+    }
+    c._Exit(status)?
+}
+
+@cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } {
+    c.set_i32(EXIT_STATUS, status)
+    c.set_u32(EXIT_CALLED, 1u32)
+    c.exc_group = EXIT_GROUP
+    c.exc_code = status.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    fail Thrown {}
+}
+@cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { c._Exit(status)? }
+
+/// Returns the exit status if guest code terminated via `exit` or `_Exit`.
+pub fn Cx.c2_exit_status(c: Cx) -> Option<i32> {
+    if c.u32(EXIT_CALLED) != 0u32 { .Some(c.i32(EXIT_STATUS)) } else { .None }
+}
+
 @cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }
 @cold pub fn Cx.__assert_rtn(mut c: Cx, fun: u32, file: u32, line: i32, condition: u32) fails { Thrown } {
+    let _ = fun
+    let _ = file
+    let _ = line
+    let _ = condition
     c.unreachable()?
 }

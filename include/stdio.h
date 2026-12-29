@@ -4,12 +4,12 @@
 #include <stdarg.h>
 typedef struct __sFILE FILE;
 typedef off_t fpos_t;
-extern FILE *stdin;
-extern FILE *stdout;
-extern FILE *stderr;
-#define stdin stdin
-#define stdout stdout
-#define stderr stderr
+extern FILE __c2_stdin;
+extern FILE __c2_stdout;
+extern FILE __c2_stderr;
+#define stdin (&__c2_stdin)
+#define stdout (&__c2_stdout)
+#define stderr (&__c2_stderr)
 #define EOF (-1)
 #define BUFSIZ 1024
 #define FILENAME_MAX 1024
@@ -72,6 +72,7 @@ void setbuf(FILE *, char *);
 int setvbuf(FILE *, char *, int, size_t);
 void setlinebuf(FILE *);
 int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
+int snprintf_l(char *, size_t, locale_t, const char *, ...) __attribute__((format(printf, 4, 5)));
 int sprintf(char *, const char *, ...) __attribute__((format(printf, 2, 3)));
 int sscanf(const char *, const char *, ...) __attribute__((format(scanf, 2, 3)));
 FILE *tmpfile(void);

@@ -1,12 +1,12 @@
 namespace stress
 
-// Keep three codecs and an allocator-heavy parser alive. Create and destroy
-// fresh Lua and frame states each cycle, checking recovery in every package.
+// Keep codecs, an allocator-heavy parser, and a persistent SQLite database alive.
+// Create and destroy fresh Lua, frame, and capped SQLite states periodically, checking recovery in every package.
 @overflow(wrap)
 fn callback(n: i64) -> i64 { n*3+7 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails {
-    lua.Error, cjson.Error, qoi.Error, lz4.Error, atlas.Error, std.sys.IoError
+    lua.Error, cjson.Error, qoi.Error, lz4.Error, atlas.Error, sqlite.Error, std.sys.IoError
 } {
     let bytes = std.sys.Stdio.read_all_bytes(4)?
     if bytes.len() != 4 { return 1 }
@@ -16,6 +16,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails {
     let images = qoi.Codec.new()
     let blocks = lz4.Codec.new()
     let tiles = atlas.Packer.new()
+    let db = sqlite.Database.open()?
+    db.exec("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)")?
+    let ins_stmt = db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)")?
+    let sel_stmt = db.prepare("SELECT v FROM kv WHERE k = ?")?
     let info = qoi.Info { width: 32, height: 16, channels: 4 }
     let size = atlas.Size { width: 32, height: 16 }
     let scene = "{\"name\":\"example\",\"positions\":[2,null,true,-42.25]}"
@@ -54,8 +58,44 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails {
         if layout.complete || layout.positions.len() != 2 ||
             !(layout.positions[0] is .Some(atlas.Point { x: 0, y: 0 })) ||
             !(layout.positions[1] is .None) { return 15 }
+
+        // Reuse prepared statements on the persistent SQLite database every 16 cycles.
+        if i % 16u32 == 0u32 {
+            let slot = (i % 128u32).to_i64()
+            let val = "v_$i"
+            db.bind(ins_stmt, [.Integer(slot), .Text(val.clone())])?
+            if !(db.step(ins_stmt)? is .None) { return 16 }
+            db.reset(ins_stmt)?
+            db.bind(sel_stmt, [.Integer(slot)])?
+            let .Some(row) = db.step(sel_stmt)? else { return 17 }
+            if !(row.values[0] is .Text(got)) || got != val { return 18 }
+            db.reset(sel_stmt)?
+        }
+
+        // Open, populate, hit OOM recovery, serialize/deserialize, and close a fresh SQLite DB every 64 cycles.
+        if i % 64u32 == 0u32 {
+            let tmp_db = sqlite.Database.open_with_memory_limit(2097152u64)?
+            tmp_db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad BLOB); INSERT INTO t VALUES (1, X'01020304')")?
+            let oom = try tmp_db.exec("""
+                WITH RECURSIVE c(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM c WHERE n < 200)
+                INSERT INTO t SELECT n, zeroblob(65536) FROM c
+            """)
+            if !(oom is .Err(sqlite.Error.Sql { code: 7i32, .. })) { return 19 }
+            let kept = tmp_db.query("SELECT id, pad FROM t")?
+            if kept.rows.len() != 1u64 || !(kept.rows[0].values[0] is .Integer(1i64)) { return 20 }
+            let snap = tmp_db.serialize()?
+            tmp_db.close()?
+            if !((try tmp_db.exec("SELECT 1")) is .Err(sqlite.Error.Closed)) { return 21 }
+            let clone_db = sqlite.Database.from_bytes(snap.view_of())?
+            let chk = clone_db.query("PRAGMA integrity_check")?
+            if chk.rows.len() != 1u64 || !(chk.rows[0].values[0] is .Text("ok")) { return 22 }
+            clone_db.close()?
+        }
         checks += 1
     }
+    db.finalize(ins_stmt)?
+    db.finalize(sel_stmt)?
+    db.close()?
     std.sys.Stdio.write_out("$checks\n")?
     0
 }

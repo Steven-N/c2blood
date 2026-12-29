@@ -154,13 +154,135 @@ pub struct G {
 /// A comment of the C file.
 pub struct Note { at: u32, line: u32, end: u32, end_line: u32, own: bool, text: str }
 
+priv fn extract_source_line(raw: [u8], line: u32) -> Option<str> {
+    if line == 0u32 { return .None }
+    let cur = 1u32
+    let start = 0u64
+    let i = 0u64
+    let n = raw.len()
+    while i < n && cur < line {
+        if raw[i] == '\n' {
+            cur += 1u32
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur != line || start > n { return .None }
+    let end = start
+    while end < n && raw[end] != '\n' { end += 1u64 }
+    if end > start && raw[end - 1u64] == '\r' { end -= 1u64 }
+    .Some(std.text.from_utf8_lossy(raw[start..end]))
+}
+
+priv fn G.source_line_at(g: G, file: str, line: u32) -> Option<str> {
+    if line == 0u32 { return .None }
+    if g.sources.get_view(file) is .Some(s) {
+        return extract_source_line(s.view_of(), line)
+    }
+    let suffix = "/$file"
+    for k in g.sources.keys_view() {
+        if k.ends_with(suffix) {
+            if g.sources.get_view(k) is .Some(s) {
+                return extract_source_line(s.view_of(), line)
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_source_excerpt(mut out: std.bytes.Bytes, line_text: str, line: u32, col: u32) {
+    let caret_col = if col > 0u32 {
+        std.num.min((col - 1u32).to_u64(), line_text.len())
+    } else {
+        let lead = 0u64
+        while lead < line_text.len() && (line_text.byte(lead) == ' ' || line_text.byte(lead) == '\t') {
+            lead += 1u64
+        }
+        lead
+    }
+    let shown = line_text.clone()
+    let caret_pos = caret_col
+    if line_text.len() > 200u64 {
+        let win_start_raw = if caret_col > 60u64 { caret_col - 60u64 } else { 0u64 }
+        let win_start = line_text.floor_char_boundary(win_start_raw)
+        let win_end_raw = std.num.min(win_start + 160u64, line_text.len())
+        let win_end = line_text.floor_char_boundary(win_end_raw)
+        let pre = if win_start > 0u64 { "..." } else { "" }
+        let suf = if win_end < line_text.len() { "..." } else { "" }
+        shown = "$pre${line_text[win_start..win_end]}$suf"
+        let rel = if caret_col > win_start { caret_col - win_start } else { 0u64 }
+        caret_pos = std.num.min(pre.len() + rel, shown.len())
+    }
+    let num_s = std.text.show(line)
+    out.push_str("\n  $num_s | $shown\n  ")
+    for _ in 0u64..num_s.len() { out.push_byte(' ') }
+    out.push_str(" | ")
+    let caret_bound = shown.floor_char_boundary(caret_pos)
+    for ch in shown[0u64..caret_bound].chars() {
+        out.push_byte(if ch == 9u32 { '\t' } else { ' ' })
+    }
+    out.push_byte('^')
+}
+
+priv fn trouble_help(what: str, src_line: str, single_threaded_atomics: bool) -> Option<str> {
+    if what.contains("atomic") || what.contains("_Atomic") || (what.contains("unsupported type") && src_line.contains("_Atomic")) {
+        if !single_threaded_atomics {
+            if what.contains("_Atomic") || src_line.contains("_Atomic") {
+                return .Some("_Atomic types are unsupported; disable threading via recipe defines, or use scalar __atomic_load_n/__atomic_store_n with \"single_threaded_atomics\": true in recipe.json")
+            }
+            return .Some("for single-threaded scalar __atomic_load_n/__atomic_store_n, set \"single_threaded_atomics\": true in recipe.json (or disable threading via recipe defines)")
+        }
+        return .Some("\"single_threaded_atomics\": true only lowers scalar __atomic_load_n/__atomic_store_n; disable RMW/CAS or _Atomic via recipe defines or a patch")
+    }
+    if what.contains("inline assembly") || what.contains("Asm") {
+        return .Some("inline assembly cannot be translated; enable a portable C fallback macro in recipe.json defines")
+    }
+    if what.contains("thread-local") || what.contains("pthread") || (what.contains("unresolved") && src_line.contains("pthread")) {
+        return .Some("c2blood targets a single-threaded guest; disable threading via recipe.json defines (e.g., \"SQLITE_THREADSAFE\": 0)")
+    }
+    if what.contains("long double") || (what.contains("unsupported type") && src_line.contains("long double")) {
+        return .Some("long double arithmetic is unsupported; configure the library to use double or patch to double")
+    }
+    if what.contains("int128") || (what.contains("unsupported type") && src_line.contains("int128")) {
+        return .Some("128-bit integers are unsupported (c2blood passes -U__SIZEOF_INT128__); guard 128-bit paths behind #ifdef __SIZEOF_INT128__ or configure a 64-bit fallback")
+    }
+    if what.contains("address of a label") {
+        return .Some("computed goto (&&label) is unsupported; disable jump-table dispatch via recipe.json defines (e.g., \"LUA_USE_JUMPTABLE\": 0)")
+    }
+    if what.contains("pragma pack") {
+        return .Some("#pragma pack is unsupported; use standard-aligned structs or explicit byte serialization")
+    }
+    if what.contains("unsupported type") && (what.contains("vector") || src_line.contains("vector_size") || src_line.contains("ext_vector")) {
+        return .Some("SIMD vector types are unsupported; enable the library's portable scalar C fallback via recipe.json defines")
+    }
+    if what.contains("static frame exceeds") {
+        return .Some("function stack frame exceeds 8 MiB; allocate large buffers on the heap with malloc/calloc")
+    }
+    if what.contains("unsupported builtin") && (what.contains("__sync_") || src_line.contains("__sync_")) {
+        return .Some("legacy __sync_* atomics are unsupported; disable threading via recipe.json defines or use scalar __atomic_load_n/__atomic_store_n with \"single_threaded_atomics\": true")
+    }
+    .None
+}
+
 pub fn G.trouble(mut g: G, n: u32, what: str) {
     let x = g.t.at(n)
-    let file = if x.file == 0u16 { g.path.clone() } else { g.t.files[x.file.to_u64()].clone() }
+    let file = if x.file == 0u16 || x.file.to_u64() >= g.t.files.len() { g.path.clone() } else { g.t.files[x.file.to_u64()].clone() }
     let symbol = if g.fname.is_empty() { g.t.text(x.name) } else { g.fname.clone() }
     let where_ = if x.line == 0u32 { file.clone() } else { "$file:${x.line}:${x.col}" }
     let context = if symbol.is_empty() { "" } else { "$symbol: " }
-    g.troubles.push("$where_: $context$what")
+    let out = std.bytes.Bytes.new()
+    out.push_str("$where_: $context$what")
+    let src_line = ""
+    if x.line > 0u32 {
+        if g.source_line_at(file, x.line) is .Some(line_text) {
+            src_line = line_text.clone()
+            push_source_excerpt(mut out, line_text, x.line, x.col)
+        }
+    }
+    if trouble_help(what, src_line, g.single_threaded_atomics) is .Some(hint) {
+        out.push_str("\n  help: $hint")
+    }
+    g.troubles.push(out.into_str_lossy())
 }
 
 // ---------------------------------------------------------------------------

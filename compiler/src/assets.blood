@@ -22,7 +22,10 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "real_text.blood",
         "scan.blood",
         "sort.blood",
-        "strings.blood"
+        "stdio.blood",
+        "strings.blood",
+        "time.blood",
+        "wchar.blood"
     ]
 }
 
@@ -386,14 +389,23 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     alloc_small_slow(mut c, class)
 }
 
+@inline @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
+    slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
+        ((p - start) & (slot_sz - 1u32)) != 0u32
+    } else {
+        (p - start) % slot_sz != 0u32
+    })
+}
+
 @inline @overflow(wrap)
 pub fn Cx.free(mut c: Cx, p: u32) {
-    if p < DATA_LO { return }
+    if p == 0u32 { return }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return }
     let small = false
     let slab = 0u32
     let used = 0u32
     let slow = false
-    let bad = false
+    let fault_kind = FAULT_NONE
     {
         let m = c.all_mut()
         small = is_small_in(m, p)
@@ -403,17 +415,12 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
             let cur_used = m.load_u32_le((slab + S_USED).to_u64())
             let start = slab + SLAB_HEAD
-            let misaligned = slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
-                ((p - start) & (slot_sz - 1u32)) != 0u32
-            } else {
-                (p - start) % slot_sz != 0u32
-            })
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || misaligned {
-                bad = true
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+                fault_kind = FAULT_BAD_FREE
             } else {
                 let key = m.load_u32_le((slab + S_KEY).to_u64())
-                if m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p) {
-                    bad = true
+                if cur_used == 0u32 || (m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p)) {
+                    fault_kind = FAULT_DOUBLE_FREE
                 } else {
                     used = cur_used - 1u32
                     std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
@@ -425,19 +432,21 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             }
         }
     }
-    if bad { c.fault = true; return }
+    if fault_kind != FAULT_NONE { c.trip(fault_kind, p); return }
     if !small { free_block(mut c, p); return }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
 @cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
     let heap_lo = c.u32(HEAP_READY).to_u64()
-    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.fault = true; return }
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.trip(FAULT_BAD_FREE, p); return }
     let tag = c.u32(p - 4u32)
     // Not something malloc gave, or freed before.
-    if (tag & 13u32) != 0u32 || tag < 16u32 { c.fault = true; return }
+    if (tag & 1u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
+    if (tag & 12u32) != 0u32 || tag < 16u32 { c.trip(FAULT_BAD_FREE, p); return }
     let sz = tag & ~15u32
-    if p.to_u64() + sz.to_u64() > c.brk || (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.fault = true; return }
+    if p.to_u64() + sz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return }
+    if (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
     release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
@@ -480,10 +489,34 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
 /// How many bytes fit in what malloc gave.
 @inline @overflow(wrap)
 pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
-    if p < DATA_LO { return 0u32 }
-    let m = c.all()
-    if is_small_in(m, p) { return m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
-    (m.load_u32_le((p - 4u32).to_u64()) & ~15u32) - 8u32
+    if p == 0u32 { return 0u32 }
+    if p < DATA_LO { c.trip(FAULT_HEAP, p); return 0u32 }
+    let sz = 0u32
+    let ok = false
+    {
+        let m = c.all()
+        if is_small_in(m, p) {
+            let slab = p & ~(SLAB - 1u32)
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) == 0u32 && p >= start && p < bump && slot_sz != 0u32 && !slab_slot_misaligned(p, start, slot_sz) {
+                sz = slot_sz
+                ok = true
+            }
+        } else {
+            let heap_lo = m.load_u32_le(HEAP_READY.to_u64()).to_u64()
+            if (p & 15u32) == 0u32 && p.to_u64() >= heap_lo && p.to_u64() < c.brk {
+                let tag = m.load_u32_le((p - 4u32).to_u64())
+                if (tag & 13u32) == 0u32 && tag >= 16u32 {
+                    sz = (tag & ~15u32) - 8u32
+                    ok = true
+                }
+            }
+        }
+    }
+    if !ok { c.trip(FAULT_HEAP, p); return 0u32 }
+    sz
 }
 
 @inline(never) @overflow(wrap) priv fn realloc_move(mut c: Cx, p: u32, had: u32, n: u32) -> u32 {
@@ -495,7 +528,17 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 }
 
 @cold @overflow(wrap) priv fn realloc_large(mut c: Cx, p: u32, n: u32) -> u32 {
-    let had = if p < DATA_LO { 0u32 } else { (c.u32(p - 4u32) & ~15u32) - 8u32 }
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk {
+        c.trip(FAULT_BAD_FREE, p)
+        return 0u32
+    }
+    let hdr = c.u32(p - 4u32)
+    if (hdr & 1u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return 0u32 }
+    if (hdr & 12u32) != 0u32 || hdr < 16u32 { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+    let bsz = hdr & ~15u32
+    if p.to_u64() + bsz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return 0u32 }
+    let had = bsz - 8u32
     if n > SMALL_MAX {
         if n <= had {
             trim_block(mut c, p, (n + 23u32) & ~15u32)
@@ -525,14 +568,27 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
     if p == 0u32 { return c.malloc(n) }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if n == 0u32 { c.free(p); return c.malloc(0u32) }
     let small = false
     let had = 0u32
+    let bad = false
     {
         let m = c.all()
-        small = p >= DATA_LO && is_small_in(m, p)
-        if small { had = m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
+        small = is_small_in(m, p)
+        if small {
+            let slab = p & ~(SLAB - 1u32)
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+                bad = true
+            } else {
+                had = slot_sz
+            }
+        }
     }
+    if bad { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if small {
         if n <= had && (n > (had >> 1u32) || had <= 32u32) { return p }
         return realloc_move(mut c, p, had, n)
@@ -604,7 +660,8 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32, fault: false,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32,
+        fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
     }
 }
@@ -621,12 +678,12 @@ namespace rt
 /// Whether `n` bytes at `p` lie below the end of the heap, before the system gets them. If not, the machine notes a fault.
 @overflow(wrap) priv fn readable(mut c: Cx, p: u32, n: u32) -> bool {
     if p.to_u64() + n.to_u64() <= c.brk { return true }
-    c.fault = true
+    c.trip(FAULT_OOB, p)
     false
 }
 @overflow(wrap) priv fn writable(mut c: Cx, p: u32, n: u32) -> bool {
     if p >= RT_LO && p.to_u64() + n.to_u64() <= c.brk { return true }
-    c.fault = true
+    c.trip(FAULT_OOB, p)
     false
 }
 
@@ -671,13 +728,13 @@ namespace rt
 /// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
 @inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return }
+    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
 }
 @cold @overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
-    if !fits(c, p, n) { return }
+    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
     std.slice.fill(mut s, v)
 }
@@ -725,19 +782,23 @@ namespace rt
 /// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
 @inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return }
+    if std.os.target() is .Windows {
+        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
+    }
     if n > 64u32 { copy_long(mut c, to, from, n); return }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
 }
 @cold @overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
-    if !fits(c, to, n) || !fits(c, from, n) { return }
+    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+    if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
 }
 
 /// Copies bytes from outside into the memory.
 @overflow(wrap) priv fn put_bytes(mut c: Cx, to: u32, b: [u8]) {
-    if b.len() > 0xffffffffu64 || !fits(c, to, b.len().to_u32()) { return }
+    if b.len() > 0xffffffffu64 || !fits(c, to, b.len().to_u32()) { c.trip(FAULT_OOB, to); return }
     c.m.copy_from_slice(to.to_u64(), b, 0u64, b.len())
 }
 
@@ -758,42 +819,60 @@ namespace rt
 
 /// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 1u32) || !fits(c, from, 1u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 1u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m[from.to_u64()]
     m[to.to_u64()] = v
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 2u32) || !fits(c, from, 2u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 2u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u16_le(from.to_u64())
     std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 4u32) || !fits(c, from, 4u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 4u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u32_le(from.to_u64())
     std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 8u32) || !fits(c, from, 8u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 8u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u64_le(from.to_u64())
     std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 16u32) || !fits(c, from, 16u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 16u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     std.simd.u8x16.store(a, mut m, to.to_u64())
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 32u32) || !fits(c, from, 32u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
@@ -802,41 +881,41 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
@@ -922,13 +1001,16 @@ namespace rt
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
     p
@@ -954,10 +1036,11 @@ namespace rt
     if std.os.target() is .Windows {
         if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
     } else if m.len() < MEMORY {
+        fault = true
         return to
     }
     if n <= 64u32 { c2_copy_in(mut m, to, from, n); return to }
-    if !fits_m(m, to, n) || !fits_m(m, from, n) { return to }
+    if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
     std.slice.copy_within<u8>(mut m, to.to_u64(), from.to_u64(), n.to_u64())
     to
 }
@@ -967,10 +1050,15 @@ namespace rt
 }
 @overflow(wrap) priv fn m_fill_dyn_body(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return p }
-    if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
+    if std.os.target() is .Windows {
+        if !fits_m(m, p, n) { fault = true; return p }
+    } else if m.len() < MEMORY {
+        fault = true
+        return p
+    }
     let b = v.to_u8()
     if n <= 128u32 { c2_fill_in(mut m, p, b, n); return p }
-    if !fits_m(m, p, n) { return p }
+    if !fits_m(m, p, n) { fault = true; return p }
     let end = p.to_u64() + n.to_u64()
     std.slice.fill<u8>(mut m[p.to_u64()..end], b)
     p
@@ -1137,7 +1225,18 @@ pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
 namespace rt
 
 /// A jump is a typed failure caught by the translated enclosing region.
-pub const JUMP_GROUP: u32 = 0x6a756d70
+pub const JUMP_GROUP: u32 = 0x6a756d70u32
+/// A clean process exit (`exit` / `_Exit`) is a typed failure caught by the host caller.
+pub const EXIT_GROUP: u32 = 0x65786974u32
+
+// RT_LO 0x9000..0x91ff: process exit and atexit state.
+priv const ATEXIT_COUNT: u32 = 0x9000u32
+priv const ATEXIT_RUNNING: u32 = 0x9004u32
+priv const EXIT_STATUS: u32 = 0x9008u32
+priv const EXIT_CALLED: u32 = 0x900cu32
+priv const ATEXIT_TABLE: u32 = 0x9010u32
+priv const ATEXIT_MAX: u32 = 64u32
+
 @derive(Copy)
 pub struct Mark { sp: u32, seq: u32 }
 
@@ -1153,10 +1252,10 @@ pub struct Mark { sp: u32, seq: u32 }
 pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
     c.sp = k.sp
-    c.exc_group = 0
-    c.exc_data = 0
-    c.exc_msg = 0
-    c.exc_code = 0
+    c.exc_group = 0u32
+    c.exc_data = 0u32
+    c.exc_msg = 0u32
+    c.exc_code = 0u32
 }
 
 @inline pub fn Cx.may_throw(c: Cx) fails { Thrown } {
@@ -1165,7 +1264,7 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
     c.exc_group = JUMP_GROUP
-    c.exc_code = if value == 0 { 1 } else { value.to_u32() }
+    c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
     c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
     fail Thrown {}
@@ -1173,8 +1272,53 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 @cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
+@overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
+    if f == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let n = c.u32(ATEXIT_COUNT)
+    if n >= ATEXIT_MAX { c.set_errno(ENOMEM); return -1i32 }
+    c.set_u32(ATEXIT_TABLE + n * 4u32, f)
+    c.set_u32(ATEXIT_COUNT, n + 1u32)
+    0i32
+}
+
+@cold @overflow(wrap) pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
+    if c.u32(ATEXIT_RUNNING) == 0u32 {
+        c.set_u32(ATEXIT_RUNNING, 1u32)
+        while c.u32(ATEXIT_COUNT) > 0u32 {
+            let n = c.u32(ATEXIT_COUNT) - 1u32
+            c.set_u32(ATEXIT_COUNT, n)
+            let f = c.u32(ATEXIT_TABLE + n * 4u32)
+            if f != 0u32 {
+                let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+            }
+        }
+        c.set_u32(ATEXIT_RUNNING, 0u32)
+    }
+    c._Exit(status)?
+}
+
+@cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } {
+    c.set_i32(EXIT_STATUS, status)
+    c.set_u32(EXIT_CALLED, 1u32)
+    c.exc_group = EXIT_GROUP
+    c.exc_code = status.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    fail Thrown {}
+}
+@cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { c._Exit(status)? }
+
+/// Returns the exit status if guest code terminated via `exit` or `_Exit`.
+pub fn Cx.c2_exit_status(c: Cx) -> Option<i32> {
+    if c.u32(EXIT_CALLED) != 0u32 { .Some(c.i32(EXIT_STATUS)) } else { .None }
+}
+
 @cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }
 @cold pub fn Cx.__assert_rtn(mut c: Cx, fun: u32, file: u32, line: i32, condition: u32) fails { Thrown } {
+    let _ = fun
+    let _ = file
+    let _ = line
+    let _ = condition
     c.unreachable()?
 }
 "#)
@@ -1354,6 +1498,15 @@ pub const WIN_INITIAL_MEM: u64 = 0x1000000u64
 /// Extra headroom pre-allocated above static data or snapshot payload on Windows (64 MiB).
 pub const WIN_HEADROOM: u64 = 0x4000000u64
 
+/// Structured fault codes recorded by `Cx.trip`.
+pub const FAULT_NONE: u8 = 0u8
+pub const FAULT_OOB: u8 = 1u8
+pub const FAULT_STACK: u8 = 2u8
+pub const FAULT_CALL: u8 = 3u8
+pub const FAULT_BAD_FREE: u8 = 4u8
+pub const FAULT_DOUBLE_FREE: u8 = 5u8
+pub const FAULT_HEAP: u8 = 6u8
+
 pub struct Cx {
     pub host: Host = Host.new()
     /// The memory: always `MEMORY` bytes on POSIX; dynamically grown up to `MEMORY` on Windows.
@@ -1368,10 +1521,23 @@ pub struct Cx {
     pub jump_seq: u32
     /// Something read or wrote outside memory.
     pub fault: bool
+    /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
+    pub fault_code: u8
+    /// Guest address associated with the first fault.
+    pub fault_addr: u32
     pub exc_group: u32
     pub exc_code: u32
     pub exc_msg: u32
     pub exc_data: u32
+}
+
+/// Records a machine fault, preserving the first fault code and address.
+@cold pub fn Cx.trip(mut c: Cx, code: u8, addr: u32) {
+    c.fault = true
+    if c.fault_code == FAULT_NONE {
+        c.fault_code = code
+        c.fault_addr = addr
+    }
 }
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
@@ -1442,7 +1608,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -1451,7 +1617,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -1460,7 +1626,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -1469,7 +1635,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -1593,6 +1759,7 @@ pub struct Cx {
 
 /// Report shadow stack exhaustion to the embedding caller.
 @cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+    c.trip(FAULT_STACK, c.sp)
     c.exc_group = 1u32
     c.exc_code = 6u32
     c.exc_msg = 0u32
@@ -3048,6 +3215,9 @@ pub const NAN: f64 = 0.0 / 0.0
 /// A comparison as C's `int`.
 @inline(always) pub fn int(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
 
+/// Prevents LLVM from dead-code-eliminating a standalone volatile read.
+@inline(never) pub fn keep_volatile(v: u64) { let _ = v }
+
 /// Argument `k` of a call through a pointer; 0 when the caller passed fewer.
 @inline(always) pub fn arg(a: [u64], k: u64) -> u64 { if k < a.len() { a[k] } else { 0u64 } }
 
@@ -3092,13 +3262,14 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let base = p + (bit >> 3u32)
     let shift = bit & 7u32
     let span = (shift + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && base.to_u64() + span.to_u64() > m.len() { return 0u64 }
     let raw = if span == 1u32 {
         m[base.to_u64()].to_u64()
     } else if span == 2u32 {
         m.load_u16_le(base.to_u64()).to_u64()
     } else if span == 4u32 {
         m.load_u32_le(base.to_u64()).to_u64()
-    } else if span == 8u32 {
+    } else if span >= 8u32 {
         m.load_u64_le(base.to_u64())
     } else {
         let acc = 0u64
@@ -3167,7 +3338,7 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let _ = size
     let base = p + (bit >> 3u32)
     let span = ((bit & 7u32) + width + 7u32) >> 3u32
-    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > c.m.len()) { c.fault = true; return }
+    if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > c.m.len()) { c.trip(FAULT_OOB, base); return }
     let m = c.all_mut()
     write_bits_in(mut m, p, bit, width, v)
 }
@@ -3183,20 +3354,13 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 1u32 { let _ = c.c2_copy1(to, from); return }
     if n == 2u32 { let _ = c.c2_copy2(to, from); return }
     if n == 4u32 { let _ = c.c2_copy4(to, from); return }
-    if n == 8u32 {
-        let m = c.all_mut()
-        let a = m.load_u64_le(from.to_u64())
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        return
-    }
-    if n == 16u32 {
-        let m = c.all_mut()
-        let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()))
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        std.bytes.store_u64_le_slice(mut m, (to + 8u32).to_u64(), b)
-        return
-    }
+    if n == 8u32 { let _ = c.c2_copy8(to, from); return }
+    if n == 16u32 { let _ = c.c2_copy16(to, from); return }
     if n == 24u32 {
+        if std.os.target() is .Windows {
+            if to.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, to); return }
+            if from.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, from); return }
+        }
         let m = c.all_mut()
         let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
@@ -3211,32 +3375,17 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 1u32 { let _ = c.c2_fill1(p, 0u8); return }
     if n == 2u32 { let _ = c.c2_fill2(p, 0u8); return }
     if n == 4u32 { let _ = c.c2_fill4(p, 0u8); return }
-    if n == 8u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        return
-    }
-    if n == 16u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
-        return
-    }
+    if n == 8u32 { let _ = c.c2_fill8(p, 0u8); return }
+    if n == 16u32 { let _ = c.c2_fill16(p, 0u8); return }
     if n == 24u32 {
+        if std.os.target() is .Windows && p.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, p); return }
         let m = c.all_mut()
         std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 16u32).to_u64(), 0u64)
         return
     }
-    if n == 32u32 {
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 16u32).to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 24u32).to_u64(), 0u64)
-        return
-    }
+    if n == 32u32 { let _ = c.c2_fill32(p, 0u8); return }
     let _ = c.memset(p, 0i32, n)
 }
 
@@ -3245,13 +3394,14 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     let base = p + (bit >> 3u32)
     let shift = bit & 7u32
     let span = (shift + width + 7u32) >> 3u32
+    if std.os.target() is .Windows && base.to_u64() + span.to_u64() > m.len() { return 0u64 }
     let raw = if span == 1u32 {
         m[base.to_u64()].to_u64()
     } else if span == 2u32 {
         m.load_u16_le(base.to_u64()).to_u64()
     } else if span == 4u32 {
         m.load_u32_le(base.to_u64()).to_u64()
-    } else if span == 8u32 {
+    } else if span >= 8u32 {
         m.load_u64_le(base.to_u64())
     } else {
         let acc = 0u64
@@ -4403,6 +4553,852 @@ pub fn Cx.bsearch(mut c: Cx, key: u32, from: u32, count: u32, size: u32, by: u32
     0u32
 }
 "#)
+        "stdio.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Pure in-memory stdio.h streams (zero OS permissions)
+// ============================================================================
+//
+// RT_LO 0x9200..0x95ff:
+//   0x9200..0x923f  FILE struct for stdin  (fd 0)
+//   0x9240..0x927f  FILE struct for stdout (fd 1)
+//   0x9280..0x92bf  FILE struct for stderr (fd 2)
+//   0x92c0..0x92cb  stdin/stdout/stderr pointer slots (also __stdinp/__stdoutp/__stderrp)
+//   0x92cc..0x92cf  head of open dynamic FILE* list (for fflush(NULL))
+//   0x92d0..0x92d3  lazy initialization flag
+//   0x9300..0x95ff  768-byte scratch buffer for vfprintf fast path
+
+pub const var___c2_stdin: u32 = 0x9200u32
+pub const var___c2_stdout: u32 = 0x9240u32
+pub const var___c2_stderr: u32 = 0x9280u32
+pub const var_stdin: u32 = 0x92c0u32
+pub const var_stdout: u32 = 0x92c4u32
+pub const var_stderr: u32 = 0x92c8u32
+pub const var___stdinp: u32 = 0x92c0u32
+pub const var___stdoutp: u32 = 0x92c4u32
+pub const var___stderrp: u32 = 0x92c8u32
+
+priv const STDIO_HEAD: u32 = 0x92ccu32
+priv const STDIO_READY: u32 = 0x92d0u32
+priv const STDIO_FMT_BUF: u32 = 0x9300u32
+priv const STDIO_FMT_CAP: u32 = 768u32
+
+// Guest FILE struct layout (64 bytes).
+priv const FILE_SIZE: u32 = 64u32
+priv const FILE_MAGIC: u32 = 0x46494c45u32
+priv const F_MAGIC: u32 = 0u32
+priv const F_FLAGS: u32 = 4u32
+priv const F_BUF: u32 = 8u32
+priv const F_LEN: u32 = 12u32
+priv const F_CAP: u32 = 16u32
+priv const F_POS: u32 = 20u32
+priv const F_FD: u32 = 24u32
+priv const F_UNGET: u32 = 28u32
+priv const F_OUT_BUFP: u32 = 32u32
+priv const F_OUT_SIZEP: u32 = 36u32
+priv const F_NEXT: u32 = 40u32
+priv const F_PREV: u32 = 44u32
+
+// Stream flags.
+priv const FF_READ: u32 = 1u32
+priv const FF_WRITE: u32 = 2u32
+priv const FF_APPEND: u32 = 4u32
+priv const FF_GROW: u32 = 8u32
+priv const FF_OWN_BUF: u32 = 16u32
+priv const FF_MEMSTREAM: u32 = 32u32
+priv const FF_FMEMOPEN: u32 = 64u32
+priv const FF_BINARY: u32 = 128u32
+priv const FF_STD: u32 = 256u32
+priv const FF_EOF: u32 = 512u32
+priv const FF_ERR: u32 = 1024u32
+priv const FF_CLOSED: u32 = 2048u32
+
+@overflow(wrap) priv fn init_std_file(mut c: Cx, fp: u32, flags: u32, fd: i32) {
+    fill(mut c, fp, 0u8, FILE_SIZE)
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, flags)
+    c.set_i32(fp + F_FD, fd)
+    c.set_i32(fp + F_UNGET, -1i32)
+}
+
+priv fn ensure_stdio(mut c: Cx) {
+    if c.u32(STDIO_READY) != 0u32 { return }
+    c.set_u32(STDIO_READY, 1u32)
+    init_std_file(mut c, var___c2_stdin, FF_READ | FF_STD, 0i32)
+    init_std_file(mut c, var___c2_stdout, FF_WRITE | FF_GROW | FF_STD, 1i32)
+    init_std_file(mut c, var___c2_stderr, FF_WRITE | FF_GROW | FF_STD, 2i32)
+    c.set_u32(var_stdin, var___c2_stdin)
+    c.set_u32(var_stdout, var___c2_stdout)
+    c.set_u32(var_stderr, var___c2_stderr)
+}
+
+@overflow(wrap) priv fn resolve_file(mut c: Cx, fp: u32) -> u32 {
+    ensure_stdio(mut c)
+    if fp < RT_LO || fp.to_u64() + FILE_SIZE.to_u64() > c.mem_len() { return 0u32 }
+    if c.u32(fp + F_MAGIC) != FILE_MAGIC { return 0u32 }
+    if (c.u32(fp + F_FLAGS) & FF_CLOSED) != 0u32 { return 0u32 }
+    fp
+}
+
+@overflow(wrap) priv fn link_stream(mut c: Cx, fp: u32) {
+    let head = c.u32(STDIO_HEAD)
+    c.set_u32(fp + F_NEXT, head)
+    c.set_u32(fp + F_PREV, 0u32)
+    if head != 0u32 { c.set_u32(head + F_PREV, fp) }
+    c.set_u32(STDIO_HEAD, fp)
+}
+
+@overflow(wrap) priv fn unlink_stream(mut c: Cx, fp: u32) {
+    let prev = c.u32(fp + F_PREV)
+    let next = c.u32(fp + F_NEXT)
+    if prev != 0u32 { c.set_u32(prev + F_NEXT, next) }
+    else if c.u32(STDIO_HEAD) == fp { c.set_u32(STDIO_HEAD, next) }
+    if next != 0u32 { c.set_u32(next + F_PREV, prev) }
+    c.set_u32(fp + F_NEXT, 0u32)
+    c.set_u32(fp + F_PREV, 0u32)
+}
+
+@overflow(wrap) priv fn grow_stream(mut c: Cx, fp: u32, need_min: u64) -> bool {
+    if need_min > 0x7fffffffu64 { c.set_errno(ENOMEM); return false }
+    let buf = c.u32(fp + F_BUF)
+    let cap = c.u32(fp + F_CAP)
+    if buf != 0u32 && need_min <= cap.to_u64() { return true }
+    let new_cap = if cap == 0u32 { 256u64 } else { cap.to_u64() }
+    while new_cap < need_min {
+        if new_cap >= 0x40000000u64 { new_cap = need_min; break }
+        new_cap = new_cap * 2u64
+    }
+    let nb = if buf == 0u32 { c.malloc(new_cap.to_u32()) } else { c.realloc(buf, new_cap.to_u32()) }
+    if nb == 0u32 { c.set_errno(ENOMEM); return false }
+    c.set_u32(fp + F_BUF, nb)
+    c.set_u32(fp + F_CAP, new_cap.to_u32())
+    true
+}
+
+@overflow(wrap) priv fn stream_write(mut c: Cx, fp: u32, src: u32, n: u32) -> u32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    if n == 0u32 { return 0u32 }
+    c.set_i32(f + F_UNGET, -1i32)
+    let len = c.u32(f + F_LEN)
+    let pos = if (flags & FF_APPEND) != 0u32 { len } else { c.u32(f + F_POS) }
+    if (flags & FF_GROW) != 0u32 {
+        let end64 = pos.to_u64() + n.to_u64()
+        if !grow_stream(mut c, f, end64 + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return 0u32
+        }
+        let buf = c.u32(f + F_BUF)
+        if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+        copy(mut c, buf + pos, src, n)
+        let new_pos = end64.to_u32()
+        let new_len = if new_pos > len { new_pos } else { len }
+        c.set_u8(buf + new_len, 0u8)
+        c.set_u32(f + F_POS, new_pos)
+        c.set_u32(f + F_LEN, new_len)
+        return n
+    }
+    let cap = c.u32(f + F_CAP)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= cap {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+        return 0u32
+    }
+    let k = std.num.min(n, cap - pos)
+    if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+    copy(mut c, buf + pos, src, k)
+    let new_pos = pos + k
+    let new_len = if new_pos > len { new_pos } else { len }
+    if (flags & FF_BINARY) == 0u32 && new_pos < cap { c.set_u8(buf + new_pos, 0u8) }
+    c.set_u32(f + F_POS, new_pos)
+    c.set_u32(f + F_LEN, new_len)
+    if k < n {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+    }
+    k
+}
+
+@overflow(wrap) priv fn stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    c.set_i32(f + F_UNGET, -1i32)
+    let len = c.u32(f + F_LEN)
+    let pos = if (flags & FF_APPEND) != 0u32 { len } else { c.u32(f + F_POS) }
+    if (flags & FF_GROW) != 0u32 {
+        let end64 = pos.to_u64() + 1u64
+        if !grow_stream(mut c, f, end64 + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return -1i32
+        }
+        let buf = c.u32(f + F_BUF)
+        if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+        c.set_u8(buf + pos, b)
+        let new_pos = end64.to_u32()
+        let new_len = if new_pos > len { new_pos } else { len }
+        c.set_u8(buf + new_len, 0u8)
+        c.set_u32(f + F_POS, new_pos)
+        c.set_u32(f + F_LEN, new_len)
+        return b.to_i32()
+    }
+    let cap = c.u32(f + F_CAP)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= cap {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+        return -1i32
+    }
+    if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+    c.set_u8(buf + pos, b)
+    let new_pos = pos + 1u32
+    let new_len = if new_pos > len { new_pos } else { len }
+    if (flags & FF_BINARY) == 0u32 && new_pos < cap { c.set_u8(buf + new_pos, 0u8) }
+    c.set_u32(f + F_POS, new_pos)
+    c.set_u32(f + F_LEN, new_len)
+    b.to_i32()
+}
+
+@overflow(wrap) priv fn stream_write_str(mut c: Cx, fp: u32, s: str) {
+    for i in 0u64..s.len() { let _ = stream_write_byte(mut c, fp, s.byte(i)) }
+}
+
+@overflow(wrap) priv fn stream_read(mut c: Cx, fp: u32, dst: u32, n: u32) -> u32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    if n == 0u32 { return 0u32 }
+    let done = 0u32
+    let unget = c.i32(f + F_UNGET)
+    if unget >= 0i32 {
+        c.set_u8(dst, unget.to_u8())
+        c.set_i32(f + F_UNGET, -1i32)
+        done = 1u32
+    }
+    if done < n {
+        let pos = c.u32(f + F_POS)
+        let len = c.u32(f + F_LEN)
+        let buf = c.u32(f + F_BUF)
+        let avail = if buf != 0u32 && pos < len { len - pos } else { 0u32 }
+        let k = std.num.min(n - done, avail)
+        if k > 0u32 {
+            copy(mut c, dst + done, buf + pos, k)
+            c.set_u32(f + F_POS, pos + k)
+            done = done + k
+        }
+        if done < n { c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) | FF_EOF) }
+    }
+    done
+}
+
+@overflow(wrap) priv fn stream_flush_one(mut c: Cx, f: u32) -> i32 {
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_MEMSTREAM) != 0u32 {
+        let pos = c.u32(f + F_POS)
+        if !grow_stream(mut c, f, pos.to_u64() + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return -1i32
+        }
+        let buf = c.u32(f + F_BUF)
+        let len = c.u32(f + F_LEN)
+        if pos > len {
+            fill(mut c, buf + len, 0u8, pos - len)
+            c.set_u32(f + F_LEN, pos)
+        }
+        c.set_u8(buf + pos, 0u8)
+        let bufp = c.u32(f + F_OUT_BUFP)
+        let sizep = c.u32(f + F_OUT_SIZEP)
+        if bufp != 0u32 { c.set_u32(bufp, buf) }
+        if sizep != 0u32 { c.set_u32(sizep, pos) }
+    } else if (flags & FF_FMEMOPEN) != 0u32 && (flags & FF_WRITE) != 0u32 && (flags & FF_BINARY) == 0u32 {
+        let buf = c.u32(f + F_BUF)
+        let pos = c.u32(f + F_POS)
+        let cap = c.u32(f + F_CAP)
+        if buf != 0u32 && pos < cap { c.set_u8(buf + pos, 0u8) }
+    }
+    0i32
+}
+
+@overflow(wrap) priv fn parse_mode(c: Cx, mode: u32) -> (bool, u32, u8) {
+    if mode == 0u32 { return (false, 0u32, 0u8) }
+    let first = c.u8(mode)
+    let flags = 0u32
+    if first == 'r' { flags = FF_READ }
+    else if first == 'w' { flags = FF_WRITE }
+    else if first == 'a' { flags = FF_WRITE | FF_APPEND }
+    else { return (false, 0u32, 0u8) }
+    let i = 1u32
+    while true {
+        let ch = c.u8(mode + i)
+        if ch == 0u8 { break }
+        if ch == '+' { flags = flags | FF_READ | FF_WRITE }
+        else if ch == 'b' { flags = flags | FF_BINARY }
+        else if ch == 'e' || ch == 'x' {}
+        else { return (false, 0u32, 0u8) }
+        i = i + 1u32
+    }
+    (true, flags, first)
+}
+
+priv fn errno_msg(code: i32) -> str {
+    match code {
+        0i32 => "Undefined error: 0"
+        1i32 => "Operation not permitted"
+        2i32 => "No such file or directory"
+        4i32 => "Interrupted system call"
+        5i32 => "Input/output error"
+        9i32 => "Bad file descriptor"
+        12i32 => "Cannot allocate memory"
+        13i32 => "Permission denied"
+        14i32 => "Bad address"
+        17i32 => "File exists"
+        20i32 => "Not a directory"
+        21i32 => "Is a directory"
+        22i32 => "Invalid argument"
+        24i32 => "Too many open files"
+        28i32 => "No space left on device"
+        29i32 => "Illegal seek"
+        32i32 => "Broken pipe"
+        33i32 => "Numerical argument out of domain"
+        34i32 => "Result too large"
+        35i32 => "Resource temporarily unavailable"
+        45i32 => "Operation not supported"
+        78i32 => "Function not implemented"
+        84i32 => "Value too large to be stored in data type"
+        92i32 => "Illegal byte sequence"
+        _ => "Unknown error"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood-side inspection / setup helpers (zero OS permissions)
+// ---------------------------------------------------------------------------
+
+priv fn std_stream_bytes(c: Cx, fp: u32) -> Vec<u8> {
+    if c.u32(STDIO_READY) == 0u32 { return [] }
+    let buf = c.u32(fp + F_BUF)
+    let len = c.u32(fp + F_LEN)
+    if buf == 0u32 || len == 0u32 { return [] }
+    let start = buf.to_u64()
+    let end = start + len.to_u64()
+    if end > c.m.len() { return [] }
+    c.m[start..end].to_vec()
+}
+
+/// Capture-compatible view of bytes written to guest `stdout`.
+pub fn Cx.captured(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stdout) }
+pub fn Cx.c2_stdout(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stdout) }
+pub fn Cx.c2_stderr(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stderr) }
+
+/// Replaces guest `stdin` contents with a copy of `data` and rewinds `stdin` to offset 0.
+@overflow(wrap) pub fn Cx.c2_set_stdin(mut c: Cx, data: [u8]) {
+    ensure_stdio(mut c)
+    let old_flags = c.u32(var___c2_stdin + F_FLAGS)
+    let old_buf = c.u32(var___c2_stdin + F_BUF)
+    if (old_flags & FF_OWN_BUF) != 0u32 && old_buf != 0u32 { c.free(old_buf) }
+    let n = std.num.min(data.len(), 0x7fffffffu64).to_u32()
+    let buf = 0u32
+    if n > 0u32 {
+        buf = c.malloc(n)
+        if buf != 0u32 { put_bytes(mut c, buf, data[0u64..n.to_u64()]) }
+        else { n = 0u32 }
+    }
+    c.set_u32(var___c2_stdin + F_FLAGS, FF_READ | FF_STD | (if buf != 0u32 { FF_OWN_BUF } else { 0u32 }))
+    c.set_u32(var___c2_stdin + F_BUF, buf)
+    c.set_u32(var___c2_stdin + F_LEN, n)
+    c.set_u32(var___c2_stdin + F_CAP, n)
+    c.set_u32(var___c2_stdin + F_POS, 0u32)
+    c.set_i32(var___c2_stdin + F_UNGET, -1i32)
+}
+
+// ---------------------------------------------------------------------------
+// Memory stream constructors and disk-only stubs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fmemopen(mut c: Cx, buf: u32, size: u32, mode: u32) -> u32 {
+    ensure_stdio(mut c)
+    let (ok, base_flags, first) = parse_mode(c, mode)
+    if !ok { c.set_errno(EINVAL); return 0u32 }
+    let flags = base_flags | FF_FMEMOPEN
+    let actual_buf = buf
+    if actual_buf == 0u32 {
+        let alloc_sz = if size == 0u32 { 1u32 } else { size }
+        actual_buf = c.calloc(1u32, alloc_sz)
+        if actual_buf == 0u32 { return 0u32 }
+        flags = flags | FF_OWN_BUF
+    }
+    let fp = c.calloc(1u32, FILE_SIZE)
+    if fp == 0u32 {
+        if (flags & FF_OWN_BUF) != 0u32 { c.free(actual_buf) }
+        return 0u32
+    }
+    let init_pos = 0u32
+    let init_len = size
+    if first == 'w' {
+        init_len = 0u32
+        if size > 0u32 { c.set_u8(actual_buf, 0u8) }
+    } else if first == 'a' {
+        init_len = c.strnlen(actual_buf, size)
+        init_pos = init_len
+    }
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, flags)
+    c.set_u32(fp + F_BUF, actual_buf)
+    c.set_u32(fp + F_LEN, init_len)
+    c.set_u32(fp + F_CAP, size)
+    c.set_u32(fp + F_POS, init_pos)
+    c.set_i32(fp + F_FD, -1i32)
+    c.set_i32(fp + F_UNGET, -1i32)
+    link_stream(mut c, fp)
+    fp
+}
+
+@overflow(wrap) pub fn Cx.open_memstream(mut c: Cx, bufp: u32, sizep: u32) -> u32 {
+    ensure_stdio(mut c)
+    if bufp == 0u32 || sizep == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let buf = c.calloc(1u32, 64u32)
+    if buf == 0u32 { return 0u32 }
+    let fp = c.calloc(1u32, FILE_SIZE)
+    if fp == 0u32 { c.free(buf); return 0u32 }
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, FF_WRITE | FF_GROW | FF_MEMSTREAM)
+    c.set_u32(fp + F_BUF, buf)
+    c.set_u32(fp + F_LEN, 0u32)
+    c.set_u32(fp + F_CAP, 64u32)
+    c.set_u32(fp + F_POS, 0u32)
+    c.set_i32(fp + F_FD, -1i32)
+    c.set_i32(fp + F_UNGET, -1i32)
+    c.set_u32(fp + F_OUT_BUFP, bufp)
+    c.set_u32(fp + F_OUT_SIZEP, sizep)
+    c.set_u32(bufp, buf)
+    c.set_u32(sizep, 0u32)
+    link_stream(mut c, fp)
+    fp
+}
+
+pub fn Cx.fopen(mut c: Cx, path: u32, mode: u32) -> u32 {
+    let _ = path
+    let _ = mode
+    c.set_errno(ENOENT)
+    0u32
+}
+pub fn Cx.freopen(mut c: Cx, path: u32, mode: u32, fp: u32) -> u32 {
+    let _ = path
+    let _ = mode
+    if fp != 0u32 { let _ = c.fclose(fp) }
+    c.set_errno(ENOENT)
+    0u32
+}
+pub fn Cx.fdopen(mut c: Cx, fd: i32, mode: u32) -> u32 {
+    let _ = fd
+    let _ = mode
+    c.set_errno(ENOSYS)
+    0u32
+}
+pub fn Cx.tmpfile(mut c: Cx) -> u32 { c.set_errno(ENOSYS); 0u32 }
+pub fn Cx.popen(mut c: Cx, cmd: u32, mode: u32) -> u32 {
+    let _ = cmd
+    let _ = mode
+    c.set_errno(ENOSYS)
+    0u32
+}
+pub fn Cx.pclose(mut c: Cx, fp: u32) -> i32 {
+    let _ = fp
+    c.set_errno(ENOSYS)
+    -1i32
+}
+pub fn Cx.remove(mut c: Cx, path: u32) -> i32 {
+    let _ = path
+    c.set_errno(ENOENT)
+    -1i32
+}
+pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 {
+    let _ = old_path
+    let _ = new_path
+    c.set_errno(ENOENT)
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle and flushing
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 {
+    ensure_stdio(mut c)
+    if fp == 0u32 {
+        let rc = 0i32
+        if stream_flush_one(mut c, var___c2_stdout) != 0i32 { rc = -1i32 }
+        if stream_flush_one(mut c, var___c2_stderr) != 0i32 { rc = -1i32 }
+        let cur = c.u32(STDIO_HEAD)
+        let steps = 0u32
+        while cur != 0u32 && steps < 65536u32 {
+            let next = c.u32(cur + F_NEXT)
+            if stream_flush_one(mut c, cur) != 0i32 { rc = -1i32 }
+            cur = next
+            steps = steps + 1u32
+        }
+        return rc
+    }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    stream_flush_one(mut c, f)
+}
+
+@overflow(wrap) pub fn Cx.fclose(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let rc = stream_flush_one(mut c, f)
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_STD) != 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_CLOSED)
+        return rc
+    }
+    unlink_stream(mut c, f)
+    let buf = c.u32(f + F_BUF)
+    if (flags & FF_OWN_BUF) != 0u32 && buf != 0u32 { c.free(buf) }
+    c.set_u32(f + F_MAGIC, 0u32)
+    c.free(f)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.vfprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    let n = c.vsnprintf(STDIO_FMT_BUF, STDIO_FMT_CAP, fmt, va)
+    if n < 0i32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        return -1i32
+    }
+    let count = n.to_u32()
+    if count == 0u32 { return 0i32 }
+    if count < STDIO_FMT_CAP {
+        let wrote = stream_write(mut c, f, STDIO_FMT_BUF, count)
+        return if wrote == count { n } else { -1i32 }
+    }
+    let tmp = c.malloc(count + 1u32)
+    if tmp == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        return -1i32
+    }
+    let n2 = c.vsnprintf(tmp, count + 1u32, fmt, va)
+    let res = -1i32
+    if n2 >= 0i32 {
+        let wrote = stream_write(mut c, f, tmp, n2.to_u32())
+        if wrote == n2.to_u32() { res = n2 }
+    } else {
+        c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) | FF_ERR)
+    }
+    c.free(tmp)
+    res
+}
+pub fn Cx.fprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 { c.vfprintf(fp, fmt, va) }
+pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
+    ensure_stdio(mut c)
+    c.vfprintf(var___c2_stdout, fmt, va)
+}
+pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
+
+pub fn Cx.fputc(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putc(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putc_unlocked(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
+    ensure_stdio(mut c)
+    stream_write_byte(mut c, var___c2_stdout, ch.to_u8())
+}
+pub fn Cx.putchar_unlocked(mut c: Cx, ch: i32) -> i32 { c.putchar(ch) }
+
+pub fn Cx.fputs(mut c: Cx, s: u32, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    if s == 0u32 { return 0i32 }
+    let n = text_len(c, s)
+    let wrote = stream_write(mut c, f, s, n)
+    if wrote == n { 0i32 } else { -1i32 }
+}
+
+pub fn Cx.puts(mut c: Cx, s: u32) -> i32 {
+    ensure_stdio(mut c)
+    if c.fputs(s, var___c2_stdout) < 0i32 { return -1i32 }
+    if stream_write_byte(mut c, var___c2_stdout, 10u8) < 0i32 { return -1i32 }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.fwrite(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let wrote = stream_write(mut c, fp, ptr, want)
+    (wrote.to_u64() / size.to_u64()).to_u32()
+}
+
+pub fn Cx.perror(mut c: Cx, s: u32) {
+    ensure_stdio(mut c)
+    let code = c.errno()
+    if s != 0u32 && c.u8(s) != 0u8 {
+        let _ = c.fputs(s, var___c2_stderr)
+        stream_write_str(mut c, var___c2_stderr, ": ")
+    }
+    stream_write_str(mut c, var___c2_stderr, errno_msg(code))
+    let _ = stream_write_byte(mut c, var___c2_stderr, 10u8)
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fgetc(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    let unget = c.i32(f + F_UNGET)
+    if unget >= 0i32 {
+        c.set_i32(f + F_UNGET, -1i32)
+        return unget
+    }
+    let pos = c.u32(f + F_POS)
+    let len = c.u32(f + F_LEN)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= len {
+        c.set_u32(f + F_FLAGS, flags | FF_EOF)
+        return -1i32
+    }
+    let ch = c.u8(buf + pos).to_i32()
+    c.set_u32(f + F_POS, pos + 1u32)
+    ch
+}
+pub fn Cx.getc(mut c: Cx, fp: u32) -> i32 { c.fgetc(fp) }
+pub fn Cx.getc_unlocked(mut c: Cx, fp: u32) -> i32 { c.fgetc(fp) }
+pub fn Cx.getchar(mut c: Cx) -> i32 {
+    ensure_stdio(mut c)
+    c.fgetc(var___c2_stdin)
+}
+pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 { c.getchar() }
+
+@overflow(wrap) pub fn Cx.fread(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let got = stream_read(mut c, fp, ptr, want)
+    (got.to_u64() / size.to_u64()).to_u32()
+}
+
+@overflow(wrap) pub fn Cx.fgets(mut c: Cx, buf: u32, n: i32, fp: u32) -> u32 {
+    if buf == 0u32 || n <= 0i32 { return 0u32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    let limit = (n - 1i32).to_u32()
+    let i = 0u32
+    while i < limit {
+        let ch = c.fgetc(f)
+        if ch < 0i32 { break }
+        c.set_u8(buf + i, ch.to_u8())
+        i = i + 1u32
+        if ch == 10i32 { break }
+    }
+    if i == 0u32 && n > 1i32 { return 0u32 }
+    c.set_u8(buf + i, 0u8)
+    buf
+}
+
+pub fn Cx.ungetc(mut c: Cx, ch: i32, fp: u32) -> i32 {
+    if ch == -1i32 { return -1i32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 { return -1i32 }
+    if c.i32(f + F_UNGET) >= 0i32 { return -1i32 }
+    let b = ch & 0xffi32
+    c.set_i32(f + F_UNGET, b)
+    c.set_u32(f + F_FLAGS, flags & ~FF_EOF)
+    b
+}
+
+@overflow(wrap) pub fn Cx.getdelim(mut c: Cx, lineptr: u32, nptr: u32, delim: i32, fp: u32) -> i32 {
+    if lineptr == 0u32 || nptr == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let buf = c.u32(lineptr)
+    let cap = c.u32(nptr)
+    if buf == 0u32 || cap == 0u32 {
+        cap = 128u32
+        buf = c.malloc(cap)
+        if buf == 0u32 { return -1i32 }
+        c.set_u32(lineptr, buf)
+        c.set_u32(nptr, cap)
+    }
+    let len = 0u32
+    let target = delim & 0xffi32
+    while true {
+        let ch = c.fgetc(f)
+        if ch < 0i32 { break }
+        if len + 2u32 > cap {
+            let new_cap = if cap < 0x40000000u32 { cap * 2u32 } else { cap + 1024u32 }
+            let nb = c.realloc(buf, new_cap)
+            if nb == 0u32 { return -1i32 }
+            buf = nb
+            cap = new_cap
+            c.set_u32(lineptr, buf)
+            c.set_u32(nptr, cap)
+        }
+        c.set_u8(buf + len, ch.to_u8())
+        len = len + 1u32
+        if ch == target { break }
+    }
+    if len == 0u32 { return -1i32 }
+    c.set_u8(buf + len, 0u8)
+    len.to_i32()
+}
+pub fn Cx.getline(mut c: Cx, lineptr: u32, nptr: u32, fp: u32) -> i32 { c.getdelim(lineptr, nptr, 10i32, fp) }
+
+// ---------------------------------------------------------------------------
+// Positioning, status, buffering, locking
+// ---------------------------------------------------------------------------
+
+pub fn Cx.feof(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return 0i32 }
+    if (c.u32(f + F_FLAGS) & FF_EOF) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.ferror(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return 0i32 }
+    if (c.u32(f + F_FLAGS) & FF_ERR) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.clearerr(mut c: Cx, fp: u32) {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return }
+    c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) & ~(FF_EOF | FF_ERR))
+}
+
+@overflow(wrap) pub fn Cx.ftello(mut c: Cx, fp: u32) -> i64 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i64 }
+    let pos = c.u32(f + F_POS).to_i64()
+    if c.i32(f + F_UNGET) >= 0i32 && pos > 0i64 { pos - 1i64 } else { pos }
+}
+
+pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 {
+    let pos = c.ftello(fp)
+    if pos < 0i64 { return -1i32 }
+    if pos > 0x7fffffffi64 { c.set_errno(EOVERFLOW); return -1i32 }
+    pos.to_i32()
+}
+
+@overflow(wrap) pub fn Cx.fseeko(mut c: Cx, fp: u32, offset: i64, whence: i32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    let cur = c.u32(f + F_POS).to_i64()
+    if c.i32(f + F_UNGET) >= 0i32 && cur > 0i64 { cur = cur - 1i64 }
+    let target = if whence == 0i32 { offset }
+        else if whence == 1i32 { cur + offset }
+        else if whence == 2i32 { c.u32(f + F_LEN).to_i64() + offset }
+        else { c.set_errno(EINVAL); return -1i32 }
+    if target < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    if (flags & FF_GROW) == 0u32 {
+        if target > c.u32(f + F_CAP).to_i64() { c.set_errno(EINVAL); return -1i32 }
+    } else if target > 0x7ffffffei64 {
+        c.set_errno(EOVERFLOW)
+        return -1i32
+    }
+    c.set_u32(f + F_POS, target.to_u32())
+    c.set_i32(f + F_UNGET, -1i32)
+    c.set_u32(f + F_FLAGS, flags & ~FF_EOF)
+    0i32
+}
+
+pub fn Cx.fseek(mut c: Cx, fp: u32, offset: i32, whence: i32) -> i32 {
+    c.fseeko(fp, offset.to_i64(), whence)
+}
+
+pub fn Cx.rewind(mut c: Cx, fp: u32) {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return }
+    let _ = c.fseeko(f, 0i64, 0i32)
+    c.clearerr(f)
+}
+
+pub fn Cx.fgetpos(mut c: Cx, fp: u32, posp: u32) -> i32 {
+    if posp == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let pos = c.ftello(fp)
+    if pos < 0i64 { return -1i32 }
+    c.set_i64(posp, pos)
+    0i32
+}
+
+pub fn Cx.fsetpos(mut c: Cx, fp: u32, posp: u32) -> i32 {
+    if posp == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let pos = c.i64(posp)
+    if pos < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    c.fseeko(fp, pos, 0i32)
+}
+
+pub fn Cx.setvbuf(mut c: Cx, fp: u32, buf: u32, mode: i32, size: u32) -> i32 {
+    let _ = buf
+    let _ = size
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    if mode != 0i32 && mode != 1i32 && mode != 2i32 { c.set_errno(EINVAL); return -1i32 }
+    0i32
+}
+pub fn Cx.setbuf(mut c: Cx, fp: u32, buf: u32) { let _ = c.setvbuf(fp, buf, if buf != 0u32 { 0i32 } else { 2i32 }, 1024u32) }
+pub fn Cx.setlinebuf(mut c: Cx, fp: u32) { let _ = c.setvbuf(fp, 0u32, 1i32, 0u32) }
+
+pub fn Cx.fileno(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let fd = c.i32(f + F_FD)
+    if fd < 0i32 { c.set_errno(EBADF); return -1i32 }
+    fd
+}
+
+pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
+pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = resolve_file(mut c, fp); 0i32 }
+pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
+"#)
         "strings.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -4687,6 +5683,1272 @@ pub fn Cx.strndup(mut c: Cx, s: u32, max: u32) -> u32 {
     p
 }
 "#)
+        "time.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Pure in-memory deterministic UTC time.h & sys/time.h (zero OS permissions)
+// ============================================================================
+//
+// RT_LO 0x9600..0x97ff:
+//   0x9600..0x963f  static struct tm (44 bytes on wasm32)
+//   0x9640..0x967f  static asctime/ctime buffer (64 bytes)
+//   0x9680..0x9687  "UTC\0" zone string
+//   0x9688..0x968f  tzname[2]
+//   0x9690..0x9693  timezone (long = 0)
+//   0x9694..0x9697  daylight (int = 0)
+//   0x9698..0x969f  deterministic monotonic tick counter (ns)
+//   0x96a0..0x96a7  configured epoch seconds (i64)
+//   0x96a8..0x96ab  configured epoch nanoseconds (i32)
+//   0x96ac..0x96af  custom epoch flag (0 = use DEFAULT_EPOCH_SEC)
+
+pub const var_tzname: u32 = 0x9688u32
+pub const var_timezone: u32 = 0x9690u32
+pub const var_daylight: u32 = 0x9694u32
+
+priv const TM_STATIC: u32 = 0x9600u32
+priv const TIME_STR_BUF: u32 = 0x9640u32
+priv const TZ_UTC_STR: u32 = 0x9680u32
+priv const TIME_TICKS_NS: u32 = 0x9698u32
+priv const TIME_EPOCH_SEC: u32 = 0x96a0u32
+priv const TIME_EPOCH_NSEC: u32 = 0x96a8u32
+priv const TIME_CUSTOM: u32 = 0x96acu32
+
+// Fixed deterministic UTC epoch (2023-11-14T22:13:20Z) when unconfigured.
+priv const DEFAULT_EPOCH_SEC: i64 = 1700000000i64
+
+// struct tm field offsets on wasm32 (44 bytes total).
+priv const TM_SEC: u32 = 0u32
+priv const TM_MIN: u32 = 4u32
+priv const TM_HOUR: u32 = 8u32
+priv const TM_MDAY: u32 = 12u32
+priv const TM_MON: u32 = 16u32
+priv const TM_YEAR: u32 = 20u32
+priv const TM_WDAY: u32 = 24u32
+priv const TM_YDAY: u32 = 28u32
+priv const TM_ISDST: u32 = 32u32
+priv const TM_GMTOFF: u32 = 36u32
+priv const TM_ZONE: u32 = 40u32
+
+// Clock IDs matching include/time.h (macOS values).
+priv const CLK_REALTIME: i32 = 0i32
+priv const CLK_MONOTONIC_RAW: i32 = 4i32
+priv const CLK_MONOTONIC: i32 = 6i32
+priv const CLK_UPTIME_RAW: i32 = 8i32
+priv const CLK_PROCESS_CPUTIME_ID: i32 = 12i32
+priv const CLK_THREAD_CPUTIME_ID: i32 = 16i32
+
+priv const MONTH_YDAY: [i32; 12] = [0i32, 31i32, 59i32, 90i32, 120i32, 151i32, 181i32, 212i32, 243i32, 273i32, 304i32, 334i32]
+
+priv fn ensure_tz(mut c: Cx) {
+    if c.u8(TZ_UTC_STR) == 'U' { return }
+    c.set_u8(TZ_UTC_STR, 'U')
+    c.set_u8(TZ_UTC_STR + 1u32, 'T')
+    c.set_u8(TZ_UTC_STR + 2u32, 'C')
+    c.set_u8(TZ_UTC_STR + 3u32, 0u8)
+    c.set_u32(var_tzname, TZ_UTC_STR)
+    c.set_u32(var_tzname + 4u32, TZ_UTC_STR)
+    c.set_i32(var_timezone, 0i32)
+    c.set_i32(var_daylight, 0i32)
+}
+
+priv fn current_epoch(c: Cx) -> (i64, i32) {
+    if c.u32(TIME_CUSTOM) != 0u32 {
+        (c.i64(TIME_EPOCH_SEC), c.i32(TIME_EPOCH_NSEC))
+    } else {
+        (DEFAULT_EPOCH_SEC, 0i32)
+    }
+}
+
+/// Configures the deterministic wall clock reported by `time`, `gettimeofday`, and `clock_gettime`.
+pub fn Cx.c2_set_time(mut c: Cx, sec: i64, nsec: i32) {
+    let clamped = std.num.clamp(nsec, 0i32, 999999999i32)
+    c.set_i64(TIME_EPOCH_SEC, sec)
+    c.set_i32(TIME_EPOCH_NSEC, clamped)
+    c.set_u32(TIME_CUSTOM, 1u32)
+}
+
+@inline priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@inline priv fn is_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+/// Howard Hinnant civil-from-days breakdown into a guest `struct tm`.
+@overflow(wrap) priv fn civil_into_tm(mut c: Cx, s: i64, out: u32) -> u32 {
+    ensure_tz(mut c)
+    let z = floor_div(s, 86400i64)
+    let rem = s - z * 86400i64
+    let w = (z + 4i64) % 7i64
+    let wday = (if w < 0i64 { w + 7i64 } else { w }).to_i32()
+
+    let zz = z + 719468i64
+    let era = floor_div(zz, 146097i64)
+    let doe = (zz - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    if m <= 2u64 { y = y + 1i64 }
+
+    let tm_year = y - 1900i64
+    if tm_year < -2147483648i64 || tm_year > 2147483647i64 {
+        c.set_errno(EOVERFLOW)
+        return 0u32
+    }
+    let yday = MONTH_YDAY[m - 1u64] + (d - 1u64).to_i32() + (if m > 2u64 && is_leap(y) { 1i32 } else { 0i32 })
+
+    c.set_i32(out + TM_SEC, (rem % 60i64).to_i32())
+    c.set_i32(out + TM_MIN, ((rem / 60i64) % 60i64).to_i32())
+    c.set_i32(out + TM_HOUR, (rem / 3600i64).to_i32())
+    c.set_i32(out + TM_MDAY, d.to_i32())
+    c.set_i32(out + TM_MON, (m - 1u64).to_i32())
+    c.set_i32(out + TM_YEAR, tm_year.to_i32())
+    c.set_i32(out + TM_WDAY, wday)
+    c.set_i32(out + TM_YDAY, yday)
+    c.set_i32(out + TM_ISDST, 0i32)
+    c.set_i32(out + TM_GMTOFF, 0i32)
+    c.set_u32(out + TM_ZONE, TZ_UTC_STR)
+    out
+}
+
+/// Howard Hinnant days-from-civil (1970-01-01 = 0). `m` in 1..=12, `d` in 1..=31.
+@overflow(wrap) priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = floor_div(y, 400i64)
+    let yoe = (y - era * 400i64).to_u64()
+    let mp = (if m > 2i64 { m - 3i64 } else { m + 9i64 }).to_u64()
+    let doy = (153u64 * mp + 2u64) / 5u64 + (d - 1i64).to_u64()
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146097i64 + doe.to_i64() - 719468i64
+}
+
+@overflow(wrap) priv fn tm_to_epoch(c: Cx, tm: u32) -> i64 {
+    let sec = c.i32(tm + TM_SEC).to_i64()
+    let min = c.i32(tm + TM_MIN).to_i64()
+    let hour = c.i32(tm + TM_HOUR).to_i64()
+    let mday = c.i32(tm + TM_MDAY).to_i64()
+    let mon = c.i32(tm + TM_MON).to_i64()
+    let year = c.i32(tm + TM_YEAR).to_i64() + 1900i64
+    let y_adj = floor_div(mon, 12i64)
+    year = year + y_adj
+    mon = mon - y_adj * 12i64
+    let days = days_from_civil(year, mon + 1i64, 1i64) + (mday - 1i64)
+    days * 86400i64 + hour * 3600i64 + min * 60i64 + sec
+}
+
+// ---------------------------------------------------------------------------
+// Calendar conversions
+// ---------------------------------------------------------------------------
+
+pub fn Cx.gmtime_r(mut c: Cx, tloc: u32, out: u32) -> u32 {
+    if tloc == 0u32 || out == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    civil_into_tm(mut c, c.i64(tloc), out)
+}
+
+pub fn Cx.gmtime(mut c: Cx, tloc: u32) -> u32 {
+    if tloc == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    civil_into_tm(mut c, c.i64(tloc), TM_STATIC)
+}
+
+pub fn Cx.localtime_r(mut c: Cx, tloc: u32, out: u32) -> u32 { c.gmtime_r(tloc, out) }
+pub fn Cx.localtime(mut c: Cx, tloc: u32) -> u32 { c.gmtime(tloc) }
+
+pub fn Cx.timegm(mut c: Cx, tm: u32) -> i64 {
+    if tm == 0u32 { c.set_errno(EINVAL); return -1i64 }
+    let s = tm_to_epoch(c, tm)
+    if civil_into_tm(mut c, s, tm) == 0u32 { return -1i64 }
+    s
+}
+pub fn Cx.mktime(mut c: Cx, tm: u32) -> i64 { c.timegm(tm) }
+pub fn Cx.timelocal(mut c: Cx, tm: u32) -> i64 { c.timegm(tm) }
+
+pub fn Cx.difftime(mut c: Cx, t1: i64, t0: i64) -> f64 {
+    t1.to_f64() - t0.to_f64()
+}
+
+pub fn Cx.tzset(mut c: Cx) { ensure_tz(mut c) }
+
+// ---------------------------------------------------------------------------
+// Formatting (strftime, asctime, ctime)
+// ---------------------------------------------------------------------------
+
+@derive(Copy) priv struct StrfOut { buf: u32, pos: u32, max: u32, ok: bool }
+
+@inline @overflow(wrap) priv fn sf_put(mut c: Cx, mut o: StrfOut, ch: u8) {
+    if !o.ok { return }
+    if o.pos + 1u32 >= o.max { o.ok = false; return }
+    c.set_u8(o.buf + o.pos, ch)
+    o.pos = o.pos + 1u32
+}
+
+@overflow(wrap) priv fn sf_str(mut c: Cx, mut o: StrfOut, s: str) {
+    for i in 0u64..s.len() { sf_put(mut c, mut o, s.byte(i)) }
+}
+
+@overflow(wrap) priv fn sf_cstr(mut c: Cx, mut o: StrfOut, p: u32) {
+    if p == 0u32 { return }
+    let i = 0u32
+    while true {
+        let ch = c.u8(p + i)
+        if ch == 0u8 { break }
+        sf_put(mut c, mut o, ch)
+        i = i + 1u32
+    }
+}
+
+@overflow(wrap) priv fn sf_2(mut c: Cx, mut o: StrfOut, v: i32, pad: u8) {
+    let x = if v < 0i32 { 0u32 - v.to_u32() } else { v.to_u32() }
+    let hi = (x / 10u32) % 10u32
+    let lo = x % 10u32
+    sf_put(mut c, mut o, if hi == 0u32 { pad } else { 48u8 + hi.to_u8() })
+    sf_put(mut c, mut o, 48u8 + lo.to_u8())
+}
+
+@overflow(wrap) priv fn sf_num(mut c: Cx, mut o: StrfOut, v: i64, min_width: u32, pad: u8) {
+    let u = if v < 0i64 { sf_put(mut c, mut o, '-'); 0u64 - v.to_u64() } else { v.to_u64() }
+    let tmp: [u8; 24] = [0u8; 24]
+    let n = 0u32
+    if u == 0u64 {
+        tmp[0] = '0'
+        n = 1u32
+    } else {
+        let x = u
+        while x > 0u64 && n < 24u32 {
+            tmp[n.to_u64()] = 48u8 + (x % 10u64).to_u8()
+            x = x / 10u64
+            n = n + 1u32
+        }
+    }
+    let p = n
+    while p < min_width { sf_put(mut c, mut o, pad); p = p + 1u32 }
+    while n > 0u32 {
+        n = n - 1u32
+        sf_put(mut c, mut o, tmp[n.to_u64()])
+    }
+}
+
+priv fn wday_short(w: i32) -> str {
+    match w {
+        0i32 => "Sun"
+        1i32 => "Mon"
+        2i32 => "Tue"
+        3i32 => "Wed"
+        4i32 => "Thu"
+        5i32 => "Fri"
+        6i32 => "Sat"
+        _ => "?"
+    }
+}
+
+priv fn wday_long(w: i32) -> str {
+    match w {
+        0i32 => "Sunday"
+        1i32 => "Monday"
+        2i32 => "Tuesday"
+        3i32 => "Wednesday"
+        4i32 => "Thursday"
+        5i32 => "Friday"
+        6i32 => "Saturday"
+        _ => "?"
+    }
+}
+
+priv fn mon_short(m: i32) -> str {
+    match m {
+        0i32 => "Jan"
+        1i32 => "Feb"
+        2i32 => "Mar"
+        3i32 => "Apr"
+        4i32 => "May"
+        5i32 => "Jun"
+        6i32 => "Jul"
+        7i32 => "Aug"
+        8i32 => "Sep"
+        9i32 => "Oct"
+        10i32 => "Nov"
+        11i32 => "Dec"
+        _ => "?"
+    }
+}
+
+priv fn mon_long(m: i32) -> str {
+    match m {
+        0i32 => "January"
+        1i32 => "February"
+        2i32 => "March"
+        3i32 => "April"
+        4i32 => "May"
+        5i32 => "June"
+        6i32 => "July"
+        7i32 => "August"
+        8i32 => "September"
+        9i32 => "October"
+        10i32 => "November"
+        11i32 => "December"
+        _ => "?"
+    }
+}
+
+/// ISO 8601 week year and week number (1..=53).
+priv fn iso_week(year: i64, yday: i32, wday: i32) -> (i64, i32) {
+    let iso_wday = if wday == 0i32 { 7i32 } else { wday }
+    let jan4_days = yday + 4i32 - iso_wday
+    if jan4_days < 0i32 {
+        let prev_year = year - 1i64
+        let prev_len = if is_leap(prev_year) { 366i32 } else { 365i32 }
+        return (prev_year, (yday + prev_len + 4i32 - iso_wday) / 7i32 + 1i32)
+    }
+    let year_len = if is_leap(year) { 366i32 } else { 365i32 }
+    let week = jan4_days / 7i32 + 1i32
+    if week == 53i32 {
+        let dec31_wday = (iso_wday + (year_len - 1i32 - yday) - 1i32) % 7i32 + 1i32
+        if dec31_wday < 4i32 { return (year + 1i64, 1i32) }
+    }
+    (year, week)
+}
+
+@overflow(wrap) priv fn sf_spec(mut c: Cx, mut o: StrfOut, ch: u8, tm: u32) {
+    let sec = c.i32(tm + TM_SEC)
+    let min = c.i32(tm + TM_MIN)
+    let hour = c.i32(tm + TM_HOUR)
+    let mday = c.i32(tm + TM_MDAY)
+    let mon = c.i32(tm + TM_MON)
+    let year = c.i32(tm + TM_YEAR).to_i64() + 1900i64
+    let wday = c.i32(tm + TM_WDAY)
+    let yday = c.i32(tm + TM_YDAY)
+    let hour12 = hour % 12i32
+    if hour12 == 0i32 { hour12 = 12i32 }
+    match ch {
+        '%' => sf_put(mut c, mut o, '%')
+        'n' => sf_put(mut c, mut o, '\n')
+        't' => sf_put(mut c, mut o, '\t')
+        'Y' => sf_num(mut c, mut o, year, 4u32, '0')
+        'y' => {
+            let yy = year % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        'C' => sf_num(mut c, mut o, floor_div(year, 100i64), 2u32, '0')
+        'm' => sf_2(mut c, mut o, mon + 1i32, '0')
+        'd' => sf_2(mut c, mut o, mday, '0')
+        'e' => sf_2(mut c, mut o, mday, ' ')
+        'H' => sf_2(mut c, mut o, hour, '0')
+        'k' => sf_2(mut c, mut o, hour, ' ')
+        'I' => sf_2(mut c, mut o, hour12, '0')
+        'l' => sf_2(mut c, mut o, hour12, ' ')
+        'M' => sf_2(mut c, mut o, min, '0')
+        'S' => sf_2(mut c, mut o, sec, '0')
+        'j' => sf_num(mut c, mut o, (yday + 1i32).to_i64(), 3u32, '0')
+        'w' => sf_put(mut c, mut o, 48u8 + (if wday >= 0i32 && wday <= 6i32 { wday } else { 0i32 }).to_u8())
+        'u' => {
+            let u = if wday == 0i32 { 7i32 } else { wday }
+            sf_put(mut c, mut o, 48u8 + u.to_u8())
+        }
+        'a' => sf_str(mut c, mut o, wday_short(wday))
+        'A' => sf_str(mut c, mut o, wday_long(wday))
+        'b' | 'h' => sf_str(mut c, mut o, mon_short(mon))
+        'B' => sf_str(mut c, mut o, mon_long(mon))
+        'p' => sf_str(mut c, mut o, if hour < 12i32 { "AM" } else { "PM" })
+        'P' => sf_str(mut c, mut o, if hour < 12i32 { "am" } else { "pm" })
+        'F' => {
+            sf_num(mut c, mut o, year, 4u32, '0')
+            sf_put(mut c, mut o, '-')
+            sf_2(mut c, mut o, mon + 1i32, '0')
+            sf_put(mut c, mut o, '-')
+            sf_2(mut c, mut o, mday, '0')
+        }
+        'T' | 'X' => {
+            sf_2(mut c, mut o, hour, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, min, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, sec, '0')
+        }
+        'R' => {
+            sf_2(mut c, mut o, hour, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, min, '0')
+        }
+        'D' | 'x' => {
+            sf_2(mut c, mut o, mon + 1i32, '0')
+            sf_put(mut c, mut o, '/')
+            sf_2(mut c, mut o, mday, '0')
+            sf_put(mut c, mut o, '/')
+            let yy = year % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        'r' => {
+            sf_2(mut c, mut o, hour12, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, min, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, sec, '0')
+            sf_put(mut c, mut o, ' ')
+            sf_str(mut c, mut o, if hour < 12i32 { "AM" } else { "PM" })
+        }
+        'c' => {
+            sf_str(mut c, mut o, wday_short(wday))
+            sf_put(mut c, mut o, ' ')
+            sf_str(mut c, mut o, mon_short(mon))
+            sf_put(mut c, mut o, ' ')
+            sf_2(mut c, mut o, mday, ' ')
+            sf_put(mut c, mut o, ' ')
+            sf_2(mut c, mut o, hour, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, min, '0')
+            sf_put(mut c, mut o, ':')
+            sf_2(mut c, mut o, sec, '0')
+            sf_put(mut c, mut o, ' ')
+            sf_num(mut c, mut o, year, 4u32, '0')
+        }
+        'Z' => {
+            let z = c.u32(tm + TM_ZONE)
+            if z != 0u32 { sf_cstr(mut c, mut o, z) } else { sf_str(mut c, mut o, "UTC") }
+        }
+        'z' => {
+            let off = c.i32(tm + TM_GMTOFF)
+            let neg = off < 0i32
+            let mag = if neg { 0u32 - off.to_u32() } else { off.to_u32() }
+            sf_put(mut c, mut o, if neg { '-' } else { '+' })
+            sf_2(mut c, mut o, (mag / 3600u32).to_i32(), '0')
+            sf_2(mut c, mut o, ((mag / 60u32) % 60u32).to_i32(), '0')
+        }
+        's' => sf_num(mut c, mut o, tm_to_epoch(c, tm), 1u32, '0')
+        'U' => sf_2(mut c, mut o, (yday + 7i32 - wday) / 7i32, '0')
+        'W' => {
+            let mon_wday = if wday == 0i32 { 6i32 } else { wday - 1i32 }
+            sf_2(mut c, mut o, (yday + 7i32 - mon_wday) / 7i32, '0')
+        }
+        'V' => {
+            let (_, w) = iso_week(year, yday, wday)
+            sf_2(mut c, mut o, w, '0')
+        }
+        'G' => {
+            let (gy, _) = iso_week(year, yday, wday)
+            sf_num(mut c, mut o, gy, 4u32, '0')
+        }
+        'g' => {
+            let (gy, _) = iso_week(year, yday, wday)
+            let yy = gy % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        _ => {
+            sf_put(mut c, mut o, '%')
+            sf_put(mut c, mut o, ch)
+        }
+    }
+}
+
+@overflow(wrap) pub fn Cx.strftime(mut c: Cx, buf: u32, maxsize: u32, fmt: u32, tm: u32) -> u32 {
+    if buf == 0u32 || maxsize == 0u32 || fmt == 0u32 || tm == 0u32 { return 0u32 }
+    ensure_tz(mut c)
+    let o = StrfOut { buf, pos: 0u32, max: maxsize, ok: true }
+    let f = fmt
+    while o.ok {
+        let ch = c.u8(f)
+        if ch == 0u8 { break }
+        f = f + 1u32
+        if ch != '%' {
+            sf_put(mut c, mut o, ch)
+            continue
+        }
+        let spec = c.u8(f)
+        if spec == 0u8 { sf_put(mut c, mut o, '%'); break }
+        f = f + 1u32
+        if (spec == 'E' || spec == 'O') && c.u8(f) != 0u8 {
+            spec = c.u8(f)
+            f = f + 1u32
+        }
+        sf_spec(mut c, mut o, spec, tm)
+    }
+    if !o.ok { return 0u32 }
+    c.set_u8(buf + o.pos, 0u8)
+    o.pos
+}
+
+@overflow(wrap) pub fn Cx.asctime_r(mut c: Cx, tm: u32, buf: u32) -> u32 {
+    if tm == 0u32 || buf == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let o = StrfOut { buf, pos: 0u32, max: 32u32, ok: true }
+    sf_spec(mut c, mut o, 'c', tm)
+    sf_put(mut c, mut o, '\n')
+    if !o.ok { return 0u32 }
+    c.set_u8(buf + o.pos, 0u8)
+    buf
+}
+
+pub fn Cx.asctime(mut c: Cx, tm: u32) -> u32 { c.asctime_r(tm, TIME_STR_BUF) }
+
+pub fn Cx.ctime_r(mut c: Cx, tloc: u32, buf: u32) -> u32 {
+    let tm = c.gmtime(tloc)
+    if tm == 0u32 { return 0u32 }
+    c.asctime_r(tm, buf)
+}
+
+pub fn Cx.ctime(mut c: Cx, tloc: u32) -> u32 { c.ctime_r(tloc, TIME_STR_BUF) }
+
+// ---------------------------------------------------------------------------
+// Deterministic guest clocks (zero OS permissions)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.time(mut c: Cx, tloc: u32) -> i64 {
+    let (sec, _) = current_epoch(c)
+    if tloc != 0u32 { c.set_i64(tloc, sec) }
+    sec
+}
+
+@overflow(wrap) pub fn Cx.clock(mut c: Cx) -> u32 {
+    let ticks = c.u64(TIME_TICKS_NS)
+    c.set_u64(TIME_TICKS_NS, ticks + 1000u64)
+    (ticks / 1000u64).to_u32()
+}
+
+pub fn Cx.gettimeofday(mut c: Cx, tv: u32, tz: u32) -> i32 {
+    if tv != 0u32 {
+        let (sec, nsec) = current_epoch(c)
+        c.set_i64(tv, sec)
+        c.set_i32(tv + 8u32, nsec / 1000i32)
+    }
+    if tz != 0u32 {
+        c.set_i32(tz, 0i32)
+        c.set_i32(tz + 4u32, 0i32)
+    }
+    0i32
+}
+
+priv fn is_valid_clock(clk: i32) -> bool {
+    clk == CLK_REALTIME || clk == CLK_MONOTONIC || clk == CLK_MONOTONIC_RAW ||
+        clk == CLK_UPTIME_RAW || clk == CLK_PROCESS_CPUTIME_ID || clk == CLK_THREAD_CPUTIME_ID
+}
+
+@overflow(wrap) pub fn Cx.clock_gettime(mut c: Cx, clk: i32, ts: u32) -> i32 {
+    if ts == 0u32 || !is_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if clk == CLK_REALTIME {
+        let (sec, nsec) = current_epoch(c)
+        c.set_i64(ts, sec)
+        c.set_i32(ts + 8u32, nsec)
+        return 0i32
+    }
+    let ticks = c.u64(TIME_TICKS_NS)
+    c.set_u64(TIME_TICKS_NS, ticks + 1000u64)
+    c.set_i64(ts, (ticks / 1000000000u64).to_i64())
+    c.set_i32(ts + 8u32, (ticks % 1000000000u64).to_i32())
+    0i32
+}
+
+pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
+    if !is_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if ts != 0u32 {
+        c.set_i64(ts, 0i64)
+        c.set_i32(ts + 8u32, 1000i32)
+    }
+    0i32
+}
+
+pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 {
+    if ts == 0u32 || base != 1i32 { return 0i32 }
+    let (sec, nsec) = current_epoch(c)
+    c.set_i64(ts, sec)
+    c.set_i32(ts + 8u32, nsec)
+    base
+}
+
+@overflow(wrap) pub fn Cx.nanosleep(mut c: Cx, req: u32, rem: u32) -> i32 {
+    if req == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let sec = c.i64(req)
+    let nsec = c.i32(req + 8u32)
+    if sec < 0i64 || nsec < 0i32 || nsec >= 1000000000i32 {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    let delta = sec.to_u64() * 1000000000u64 + nsec.to_u64()
+    c.set_u64(TIME_TICKS_NS, c.u64(TIME_TICKS_NS) + delta)
+    if rem != 0u32 {
+        c.set_i64(rem, 0i64)
+        c.set_i32(rem + 8u32, 0i32)
+    }
+    0i32
+}
+"#)
+        "wchar.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Pure C-locale / UTF-8 wchar.h and wctype.h (zero OS permissions)
+// ============================================================================
+//
+// RT_LO 0x9800..0x98ff: internal mbstate_t slots when ps == NULL.
+//   0x9800..0x980f  mbrtowc internal mbstate_t
+//   0x9810..0x981f  wcrtomb internal mbstate_t
+//   0x9820..0x982f  mbrlen internal mbstate_t
+//   0x9830..0x983f  mbsrtowcs internal mbstate_t
+//   0x9840..0x984f  wcsrtombs internal mbstate_t
+//   0x9850..0x985f  scratch stateless mbstate_t (mbstowcs/wcstombs/mbtowc)
+
+priv const WCHAR_ST_MBRTOWC: u32 = 0x9800u32
+priv const WCHAR_ST_WCRTOMB: u32 = 0x9810u32
+priv const WCHAR_ST_MBRLEN: u32 = 0x9820u32
+priv const WCHAR_ST_MBSRTOWCS: u32 = 0x9830u32
+priv const WCHAR_ST_WCSRTOMBS: u32 = 0x9840u32
+priv const WCHAR_ST_SCRATCH: u32 = 0x9850u32
+
+// Matches ctype.blood CTYPE_IS_C slot without requiring the optional "text" module.
+priv const WCHAR_LOCALE_IS_C: u32 = 0x1020u32
+
+priv const WEOF_VAL: i32 = -1i32
+priv const MB_ERR: u32 = 0xffffffffu32
+priv const MB_INCOMPLETE: u32 = 0xfffffffeu32
+
+@inline priv fn wchar_is_c_locale(c: Cx) -> bool { c.u32(WCHAR_LOCALE_IS_C) != 0u32 }
+
+// ---------------------------------------------------------------------------
+// wctype.h classification and case conversion
+// ---------------------------------------------------------------------------
+
+@inline priv fn wc_valid(wc: i32) -> bool { wc >= 0i32 && wc <= 0x10ffffi32 }
+@inline priv fn wc_bool(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
+
+priv fn wc_is_cntrl(wc: i32, c_loc: bool) -> bool {
+    if !wc_valid(wc) { return false }
+    if wc < 0x20i32 || wc == 0x7fi32 { return true }
+    !c_loc && wc >= 0x80i32 && wc <= 0x9fi32
+}
+
+priv fn wc_is_blank(wc: i32, c_loc: bool) -> bool {
+    if wc == 0x20i32 || wc == 0x09i32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x1680i32 || (wc >= 0x2000i32 && wc <= 0x200ai32) || wc == 0x205fi32 || wc == 0x3000i32
+}
+
+priv fn wc_is_space(wc: i32, c_loc: bool) -> bool {
+    if wc == 0x20i32 || (wc >= 0x09i32 && wc <= 0x0di32) { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00a0i32 || wc == 0x1680i32 || (wc >= 0x2000i32 && wc <= 0x200ai32) ||
+        wc == 0x2028i32 || wc == 0x2029i32 || wc == 0x202fi32 || wc == 0x205fi32 || wc == 0x3000i32
+}
+
+priv fn wc_is_digit(wc: i32) -> bool { wc >= 0x30i32 && wc <= 0x39i32 }
+
+priv fn wc_is_xdigit(wc: i32) -> bool {
+    wc_is_digit(wc) || (wc >= 0x41i32 && wc <= 0x46i32) || (wc >= 0x61i32 && wc <= 0x66i32)
+}
+
+priv fn wc_is_upper(wc: i32, c_loc: bool) -> bool {
+    if wc >= 0x41i32 && wc <= 0x5ai32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    (wc >= 0x00c0i32 && wc <= 0x00d6i32) || (wc >= 0x00d8i32 && wc <= 0x00dei32)
+}
+
+priv fn wc_is_lower(wc: i32, c_loc: bool) -> bool {
+    if wc >= 0x61i32 && wc <= 0x7ai32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    (wc >= 0x00dfi32 && wc <= 0x00f6i32) || (wc >= 0x00f8i32 && wc <= 0x00ffi32) || wc == 0x00b5i32
+}
+
+priv fn wc_is_alpha(wc: i32, c_loc: bool) -> bool {
+    if wc_is_upper(wc, c_loc) || wc_is_lower(wc, c_loc) { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00aai32 || wc == 0x00bai32 ||
+        (wc >= 0x0100i32 && wc <= 0x024fi32) ||
+        (wc >= 0x0370i32 && wc <= 0x03ffi32) ||
+        (wc >= 0x0400i32 && wc <= 0x04ffi32) ||
+        (wc >= 0x3041i32 && wc <= 0x30fai32) ||
+        (wc >= 0x4e00i32 && wc <= 0x9fffi32) ||
+        (wc >= 0xac00i32 && wc <= 0xd7a3i32)
+}
+
+priv fn wc_is_punct(wc: i32, c_loc: bool) -> bool {
+    if (wc >= 0x21i32 && wc <= 0x2fi32) || (wc >= 0x3ai32 && wc <= 0x40i32) ||
+        (wc >= 0x5bi32 && wc <= 0x60i32) || (wc >= 0x7bi32 && wc <= 0x7ei32) {
+        return true
+    }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00a1i32 || wc == 0x00a7i32 || wc == 0x00abi32 || wc == 0x00b6i32 ||
+        wc == 0x00b7i32 || wc == 0x00bbi32 || wc == 0x00bfi32 ||
+        (wc >= 0x2010i32 && wc <= 0x2027i32) || (wc >= 0x3001i32 && wc <= 0x3003i32)
+}
+
+priv fn wc_is_graph(wc: i32, c_loc: bool) -> bool {
+    if !wc_valid(wc) { return false }
+    if wc >= 0x21i32 && wc <= 0x7ei32 { return true }
+    if c_loc || wc < 0x80i32 { return false }
+    if (wc >= 0x80i32 && wc <= 0x9fi32) || (wc >= 0xd800i32 && wc <= 0xdfffi32) { return false }
+    !wc_is_space(wc, false)
+}
+
+priv fn wc_is_print(wc: i32, c_loc: bool) -> bool {
+    wc == 0x20i32 || wc_is_graph(wc, c_loc) || (!c_loc && wc_is_space(wc, false) && wc >= 0xa0i32)
+}
+
+pub fn Cx.iswalnum(mut c: Cx, wc: i32) -> i32 {
+    let cl = wchar_is_c_locale(c)
+    wc_bool(wc_is_alpha(wc, cl) || wc_is_digit(wc))
+}
+pub fn Cx.iswalpha(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_alpha(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswblank(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_blank(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswcntrl(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_cntrl(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswdigit(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_digit(wc)) }
+pub fn Cx.iswgraph(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_graph(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswlower(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_lower(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswprint(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_print(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswpunct(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_punct(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswspace(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_space(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswupper(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_upper(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswxdigit(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_xdigit(wc)) }
+
+pub fn Cx.towlower(mut c: Cx, wc: i32) -> i32 {
+    if wc >= 0x41i32 && wc <= 0x5ai32 { return wc + 32i32 }
+    if wchar_is_c_locale(c) || !wc_valid(wc) { return wc }
+    if (wc >= 0x00c0i32 && wc <= 0x00d6i32) || (wc >= 0x00d8i32 && wc <= 0x00dei32) { wc + 32i32 } else { wc }
+}
+
+pub fn Cx.towupper(mut c: Cx, wc: i32) -> i32 {
+    if wc >= 0x61i32 && wc <= 0x7ai32 { return wc - 32i32 }
+    if wchar_is_c_locale(c) || !wc_valid(wc) { return wc }
+    if (wc >= 0x00e0i32 && wc <= 0x00f6i32) || (wc >= 0x00f8i32 && wc <= 0x00fei32) { return wc - 32i32 }
+    if wc == 0x00ffi32 { 0x0178i32 } else if wc == 0x00b5i32 { 0x039ci32 } else { wc }
+}
+
+@overflow(wrap) priv fn cstr_eq(c: Cx, p: u32, s: str) -> bool {
+    for i in 0u64..s.len() {
+        if c.u8(p + i.to_u32()) != s.byte(i) { return false }
+    }
+    c.u8(p + s.len().to_u32()) == 0u8
+}
+
+pub fn Cx.wctype(mut c: Cx, name: u32) -> u32 {
+    if name == 0u32 { return 0u32 }
+    if cstr_eq(c, name, "alnum") { return 1u32 }
+    if cstr_eq(c, name, "alpha") { return 2u32 }
+    if cstr_eq(c, name, "blank") { return 3u32 }
+    if cstr_eq(c, name, "cntrl") { return 4u32 }
+    if cstr_eq(c, name, "digit") { return 5u32 }
+    if cstr_eq(c, name, "graph") { return 6u32 }
+    if cstr_eq(c, name, "lower") { return 7u32 }
+    if cstr_eq(c, name, "print") { return 8u32 }
+    if cstr_eq(c, name, "punct") { return 9u32 }
+    if cstr_eq(c, name, "space") { return 10u32 }
+    if cstr_eq(c, name, "upper") { return 11u32 }
+    if cstr_eq(c, name, "xdigit") { return 12u32 }
+    0u32
+}
+
+pub fn Cx.iswctype(mut c: Cx, wc: i32, desc: u32) -> i32 {
+    match desc {
+        1u32 => c.iswalnum(wc)
+        2u32 => c.iswalpha(wc)
+        3u32 => c.iswblank(wc)
+        4u32 => c.iswcntrl(wc)
+        5u32 => c.iswdigit(wc)
+        6u32 => c.iswgraph(wc)
+        7u32 => c.iswlower(wc)
+        8u32 => c.iswprint(wc)
+        9u32 => c.iswpunct(wc)
+        10u32 => c.iswspace(wc)
+        11u32 => c.iswupper(wc)
+        12u32 => c.iswxdigit(wc)
+        _ => 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wide string and wide memory routines (sizeof(wchar_t) == 4)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.wcslen(mut c: Cx, s: u32) -> u32 {
+    let n = 0u32
+    while c.u32(s + n * 4u32) != 0u32 { n = n + 1u32 }
+    n
+}
+
+@overflow(wrap) pub fn Cx.wcsnlen(mut c: Cx, s: u32, max: u32) -> u32 {
+    let n = 0u32
+    while n < max && c.u32(s + n * 4u32) != 0u32 { n = n + 1u32 }
+    n
+}
+
+@overflow(wrap) pub fn Cx.wcscmp(mut c: Cx, a: u32, b: u32) -> i32 {
+    let i = 0u32
+    while true {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        if x == 0i32 { return 0i32 }
+        i = i + 1u32
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wcsncmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    let i = 0u32
+    while i < n {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        if x == 0i32 { return 0i32 }
+        i = i + 1u32
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wcscpy(mut c: Cx, dst: u32, src: u32) -> u32 {
+    let i = 0u32
+    while true {
+        let w = c.u32(src + i * 4u32)
+        c.set_u32(dst + i * 4u32, w)
+        if w == 0u32 { break }
+        i = i + 1u32
+    }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcsncpy(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    let i = 0u32
+    while i < n {
+        let w = c.u32(src + i * 4u32)
+        c.set_u32(dst + i * 4u32, w)
+        i = i + 1u32
+        if w == 0u32 { break }
+    }
+    while i < n {
+        c.set_u32(dst + i * 4u32, 0u32)
+        i = i + 1u32
+    }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcscat(mut c: Cx, dst: u32, src: u32) -> u32 {
+    let end = c.wcslen(dst)
+    let _ = c.wcscpy(dst + end * 4u32, src)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcschr(mut c: Cx, s: u32, wc: i32) -> u32 {
+    let p = s
+    while true {
+        let cur = c.i32(p)
+        if cur == wc { return p }
+        if cur == 0i32 { return 0u32 }
+        p = p + 4u32
+    }
+    0u32
+}
+
+@overflow(wrap) pub fn Cx.wcsrchr(mut c: Cx, s: u32, wc: i32) -> u32 {
+    let last = 0u32
+    let p = s
+    while true {
+        let cur = c.i32(p)
+        if cur == wc { last = p }
+        if cur == 0i32 { return last }
+        p = p + 4u32
+    }
+    last
+}
+
+@overflow(wrap) pub fn Cx.wcsstr(mut c: Cx, haystack: u32, needle: u32) -> u32 {
+    let nlen = c.wcslen(needle)
+    if nlen == 0u32 { return haystack }
+    let first = c.i32(needle)
+    let p = haystack
+    while true {
+        let cur = c.i32(p)
+        if cur == 0i32 { return 0u32 }
+        if cur == first && c.wcsncmp(p, needle, nlen) == 0i32 { return p }
+        p = p + 4u32
+    }
+    0u32
+}
+
+@overflow(wrap) pub fn Cx.wmemcpy(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    copy(mut c, dst, src, n * 4u32)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemmove(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    copy(mut c, dst, src, n * 4u32)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemset(mut c: Cx, dst: u32, wc: i32, n: u32) -> u32 {
+    let v = wc.to_u32()
+    for i in 0u32..n { c.set_u32(dst + i * 4u32, v) }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemcmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    for i in 0u32..n {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wmemchr(mut c: Cx, s: u32, wc: i32, n: u32) -> u32 {
+    for i in 0u32..n {
+        let p = s + i * 4u32
+        if c.i32(p) == wc { return p }
+    }
+    0u32
+}
+
+pub fn Cx.wcscoll(mut c: Cx, a: u32, b: u32) -> i32 { c.wcscmp(a, b) }
+
+// ---------------------------------------------------------------------------
+// UTF-8 / C-locale multibyte <-> wide-character conversion
+// ---------------------------------------------------------------------------
+
+pub fn Cx.__mb_cur_max(mut c: Cx) -> u32 {
+    if wchar_is_c_locale(c) { 1u32 } else { 4u32 }
+}
+
+priv fn clear_mbstate(mut c: Cx, st: u32) {
+    c.set_u32(st, 0u32)
+    c.set_u32(st + 4u32, 0u32)
+    c.set_u32(st + 8u32, 0u32)
+    c.set_u32(st + 12u32, 0u32)
+}
+
+pub fn Cx.mbsinit(mut c: Cx, ps: u32) -> i32 {
+    if ps == 0u32 || c.u32(ps + 4u32) == 0u32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap) pub fn Cx.mbrtowc(mut c: Cx, pwc: u32, s: u32, n: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBRTOWC }
+    if s == 0u32 {
+        let rem = c.u32(st + 4u32)
+        clear_mbstate(mut c, st)
+        if rem != 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+        return 0u32
+    }
+    if n == 0u32 { return MB_INCOMPLETE }
+    if wchar_is_c_locale(c) {
+        clear_mbstate(mut c, st)
+        let b = c.u8(s).to_u32()
+        if pwc != 0u32 { c.set_u32(pwc, b) }
+        return if b == 0u32 { 0u32 } else { 1u32 }
+    }
+    let acc = c.u32(st)
+    let rem = c.u32(st + 4u32)
+    let min_cp = c.u32(st + 8u32)
+    let i = 0u32
+    if rem == 0u32 {
+        let b0 = c.u8(s).to_u32()
+        if b0 < 0x80u32 {
+            if pwc != 0u32 { c.set_u32(pwc, b0) }
+            return if b0 == 0u32 { 0u32 } else { 1u32 }
+        }
+        if b0 >= 0xc2u32 && b0 <= 0xdfu32 {
+            acc = b0 & 0x1fu32
+            rem = 1u32
+            min_cp = 0x80u32
+        } else if b0 >= 0xe0u32 && b0 <= 0xefu32 {
+            acc = b0 & 0x0fu32
+            rem = 2u32
+            min_cp = 0x800u32
+        } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 {
+            acc = b0 & 0x07u32
+            rem = 3u32
+            min_cp = 0x10000u32
+        } else {
+            clear_mbstate(mut c, st)
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        i = 1u32
+    }
+    while rem > 0u32 && i < n {
+        let bx = c.u8(s + i).to_u32()
+        if (bx & 0xc0u32) != 0x80u32 {
+            clear_mbstate(mut c, st)
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        acc = (acc << 6u32) | (bx & 0x3fu32)
+        rem = rem - 1u32
+        i = i + 1u32
+    }
+    if rem > 0u32 {
+        c.set_u32(st, acc)
+        c.set_u32(st + 4u32, rem)
+        c.set_u32(st + 8u32, min_cp)
+        return MB_INCOMPLETE
+    }
+    clear_mbstate(mut c, st)
+    if acc < min_cp || acc > 0x10ffffu32 || (acc >= 0xd800u32 && acc <= 0xdfffu32) {
+        c.set_errno(EILSEQ)
+        return MB_ERR
+    }
+    if pwc != 0u32 { c.set_u32(pwc, acc) }
+    if acc == 0u32 { 0u32 } else { i }
+}
+
+pub fn Cx.mbrlen(mut c: Cx, s: u32, n: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBRLEN }
+    c.mbrtowc(0u32, s, n, st)
+}
+
+@overflow(wrap) priv fn utf8_encode(c: Cx, wc: i32) -> ([u8; 4], u32) {
+    let b: [u8; 4] = [0u8; 4]
+    if wc < 0i32 { return (b, 0u32) }
+    let v = wc.to_u32()
+    if wchar_is_c_locale(c) {
+        if v > 0xffu32 { return (b, 0u32) }
+        b[0] = v.to_u8()
+        return (b, 1u32)
+    }
+    if v < 0x80u32 {
+        b[0] = v.to_u8()
+        return (b, 1u32)
+    }
+    if v < 0x800u32 {
+        b[0] = (0xc0u32 | (v >> 6u32)).to_u8()
+        b[1] = (0x80u32 | (v & 0x3fu32)).to_u8()
+        return (b, 2u32)
+    }
+    if v < 0x10000u32 {
+        if v >= 0xd800u32 && v <= 0xdfffu32 { return (b, 0u32) }
+        b[0] = (0xe0u32 | (v >> 12u32)).to_u8()
+        b[1] = (0x80u32 | ((v >> 6u32) & 0x3fu32)).to_u8()
+        b[2] = (0x80u32 | (v & 0x3fu32)).to_u8()
+        return (b, 3u32)
+    }
+    if v > 0x10ffffu32 { return (b, 0u32) }
+    b[0] = (0xf0u32 | (v >> 18u32)).to_u8()
+    b[1] = (0x80u32 | ((v >> 12u32) & 0x3fu32)).to_u8()
+    b[2] = (0x80u32 | ((v >> 6u32) & 0x3fu32)).to_u8()
+    b[3] = (0x80u32 | (v & 0x3fu32)).to_u8()
+    (b, 4u32)
+}
+
+@overflow(wrap) pub fn Cx.wcrtomb(mut c: Cx, s: u32, wc: i32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_WCRTOMB }
+    clear_mbstate(mut c, st)
+    if s == 0u32 { return 1u32 }
+    let (bytes, k) = utf8_encode(c, wc)
+    if k == 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+    for i in 0u32..k { c.set_u8(s + i, bytes[i.to_u64()]) }
+    k
+}
+
+@overflow(wrap) pub fn Cx.mbsrtowcs(mut c: Cx, dst: u32, srcp: u32, len: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBSRTOWCS }
+    if srcp == 0u32 { c.set_errno(EINVAL); return MB_ERR }
+    let p = c.u32(srcp)
+    let written = 0u32
+    while dst == 0u32 || written < len {
+        let out_wc = if dst != 0u32 { dst + written * 4u32 } else { 0u32 }
+        // Measure up to 4 bytes stopping at NUL so we never read past string end.
+        let avail = 0u32
+        while avail < 4u32 {
+            let ch = c.u8(p + avail)
+            avail = avail + 1u32
+            if ch == 0u8 { break }
+        }
+        let adv = c.mbrtowc(out_wc, p, avail, st)
+        if adv == 0u32 {
+            if dst != 0u32 { c.set_u32(srcp, 0u32) }
+            return written
+        }
+        if adv == MB_ERR || adv == MB_INCOMPLETE {
+            if dst != 0u32 { c.set_u32(srcp, p) }
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        p = p + adv
+        written = written + 1u32
+    }
+    if dst != 0u32 { c.set_u32(srcp, p) }
+    written
+}
+
+@overflow(wrap) pub fn Cx.wcsrtombs(mut c: Cx, dst: u32, srcp: u32, len: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_WCSRTOMBS }
+    clear_mbstate(mut c, st)
+    if srcp == 0u32 { c.set_errno(EINVAL); return MB_ERR }
+    let p = c.u32(srcp)
+    let written = 0u32
+    while true {
+        let wc = c.i32(p)
+        if wc == 0i32 {
+            if dst != 0u32 {
+                if written < len {
+                    c.set_u8(dst + written, 0u8)
+                    c.set_u32(srcp, 0u32)
+                } else {
+                    c.set_u32(srcp, p)
+                }
+            }
+            return written
+        }
+        let (bytes, k) = utf8_encode(c, wc)
+        if k == 0u32 {
+            if dst != 0u32 { c.set_u32(srcp, p) }
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        if dst != 0u32 {
+            if written + k > len {
+                c.set_u32(srcp, p)
+                return written
+            }
+            for i in 0u32..k { c.set_u8(dst + written + i, bytes[i.to_u64()]) }
+        }
+        written = written + k
+        p = p + 4u32
+    }
+    written
+}
+
+@overflow(wrap) pub fn Cx.mbstowcs(mut c: Cx, dst: u32, src: u32, len: u32) -> u32 {
+    clear_mbstate(mut c, WCHAR_ST_SCRATCH)
+    let p = src
+    let written = 0u32
+    while dst == 0u32 || written < len {
+        let out_wc = if dst != 0u32 { dst + written * 4u32 } else { 0u32 }
+        let avail = 0u32
+        while avail < 4u32 {
+            let ch = c.u8(p + avail)
+            avail = avail + 1u32
+            if ch == 0u8 { break }
+        }
+        let adv = c.mbrtowc(out_wc, p, avail, WCHAR_ST_SCRATCH)
+        if adv == 0u32 { return written }
+        if adv == MB_ERR || adv == MB_INCOMPLETE {
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        p = p + adv
+        written = written + 1u32
+    }
+    written
+}
+
+@overflow(wrap) pub fn Cx.wcstombs(mut c: Cx, dst: u32, src: u32, len: u32) -> u32 {
+    let p = src
+    let written = 0u32
+    while true {
+        let wc = c.i32(p)
+        if wc == 0i32 {
+            if dst != 0u32 && written < len { c.set_u8(dst + written, 0u8) }
+            return written
+        }
+        let (bytes, k) = utf8_encode(c, wc)
+        if k == 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+        if dst != 0u32 {
+            if written + k > len { return written }
+            for i in 0u32..k { c.set_u8(dst + written + i, bytes[i.to_u64()]) }
+        }
+        written = written + k
+        p = p + 4u32
+    }
+    written
+}
+
+pub fn Cx.mbtowc(mut c: Cx, pwc: u32, s: u32, n: u32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    clear_mbstate(mut c, WCHAR_ST_SCRATCH)
+    let r = c.mbrtowc(pwc, s, n, WCHAR_ST_SCRATCH)
+    if r == MB_ERR || r == MB_INCOMPLETE { return -1i32 }
+    r.to_i32()
+}
+
+pub fn Cx.mblen(mut c: Cx, s: u32, n: u32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    c.mbtowc(0u32, s, n)
+}
+
+pub fn Cx.wctomb(mut c: Cx, s: u32, wc: i32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    let r = c.wcrtomb(s, wc, WCHAR_ST_SCRATCH)
+    if r == MB_ERR { -1i32 } else { r.to_i32() }
+}
+
+pub fn Cx.btowc(mut c: Cx, ch: i32) -> i32 {
+    if ch == -1i32 { return WEOF_VAL }
+    let b = ch & 0xffi32
+    if wchar_is_c_locale(c) || b < 0x80i32 { b } else { WEOF_VAL }
+}
+
+pub fn Cx.wctob(mut c: Cx, wc: i32) -> i32 {
+    if wc == WEOF_VAL || wc < 0i32 { return -1i32 }
+    if wchar_is_c_locale(c) {
+        if wc <= 0xffi32 { wc } else { -1i32 }
+    } else {
+        if wc < 0x80i32 { wc } else { -1i32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display column width (wcwidth / wcswidth)
+// ---------------------------------------------------------------------------
+
+priv fn is_zero_width(wc: i32) -> bool {
+    (wc >= 0x0300i32 && wc <= 0x036fi32) ||
+        (wc >= 0x1ab0i32 && wc <= 0x1affi32) ||
+        (wc >= 0x1dc0i32 && wc <= 0x1dffi32) ||
+        (wc >= 0x200bi32 && wc <= 0x200fi32) ||
+        (wc >= 0x202ai32 && wc <= 0x202ei32) ||
+        (wc >= 0x2060i32 && wc <= 0x206fi32) ||
+        (wc >= 0x20d0i32 && wc <= 0x20ffi32) ||
+        (wc >= 0xfe00i32 && wc <= 0xfe0fi32) ||
+        (wc >= 0xfe20i32 && wc <= 0xfe2fi32) ||
+        wc == 0xfeffi32 ||
+        (wc >= 0xe0100i32 && wc <= 0xe01efi32)
+}
+
+priv fn is_wide_east_asian(wc: i32) -> bool {
+    (wc >= 0x1100i32 && wc <= 0x115fi32) ||
+        wc == 0x2329i32 || wc == 0x232ai32 ||
+        (wc >= 0x2e80i32 && wc <= 0x303ei32) ||
+        (wc >= 0x3040i32 && wc <= 0xa4cfi32) ||
+        (wc >= 0xac00i32 && wc <= 0xd7a3i32) ||
+        (wc >= 0xf900i32 && wc <= 0xfaffi32) ||
+        (wc >= 0xfe10i32 && wc <= 0xfe19i32) ||
+        (wc >= 0xfe30i32 && wc <= 0xfe6fi32) ||
+        (wc >= 0xff00i32 && wc <= 0xff60i32) ||
+        (wc >= 0xffe0i32 && wc <= 0xffe6i32) ||
+        (wc >= 0x1f300i32 && wc <= 0x1f64fi32) ||
+        (wc >= 0x1f900i32 && wc <= 0x1f9ffi32) ||
+        (wc >= 0x20000i32 && wc <= 0x3fffdi32)
+}
+
+pub fn Cx.wcwidth(mut c: Cx, wc: i32) -> i32 {
+    if wc == 0i32 { return 0i32 }
+    if !wc_valid(wc) || (wc < 0x20i32) || (wc >= 0x7fi32 && wc <= 0x9fi32) ||
+        (wc >= 0xd800i32 && wc <= 0xdfffi32) {
+        return -1i32
+    }
+    if is_zero_width(wc) { return 0i32 }
+    if is_wide_east_asian(wc) { return 2i32 }
+    1i32
+}
+
+@overflow(wrap) pub fn Cx.wcswidth(mut c: Cx, s: u32, n: u32) -> i32 {
+    let total = 0i32
+    for i in 0u32..n {
+        let wc = c.i32(s + i * 4u32)
+        if wc == 0i32 { break }
+        let w = c.wcwidth(wc)
+        if w < 0i32 { return -1i32 }
+        total = total + w
+    }
+    total
+}
+"#)
         _ => .None
     }
 }
@@ -4696,13 +6958,16 @@ pub fn embedded_include_names() -> Vec<str> {
         "_types.h",
         "alloca.h",
         "assert.h",
+        "byteswap.h",
         "ctype.h",
+        "endian.h",
         "errno.h",
         "fenv.h",
         "float.h",
         "inttypes.h",
         "limits.h",
         "locale.h",
+        "malloc.h",
         "math.h",
         "memory.h",
         "setjmp.h",
@@ -4715,7 +6980,10 @@ pub fn embedded_include_names() -> Vec<str> {
         "stdlib.h",
         "string.h",
         "strings.h",
+        "sys/time.h",
+        "sys/types.h",
         "time.h",
+        "unistd.h",
         "wchar.h",
         "wctype.h"
     ]
@@ -4752,6 +7020,9 @@ typedef unsigned int u_int;
 typedef unsigned long u_long;
 typedef unsigned short ushort;
 typedef unsigned int uint;
+typedef unsigned long ulong;
+typedef int clockid_t;
+typedef struct _xlocale *locale_t;
 typedef char *caddr_t;
 typedef int errno_t;
 typedef size_t rsize_t;
@@ -4776,6 +7047,16 @@ __attribute__((noreturn)) void __assert_rtn(const char *, const char *, int, con
 #define assert(e) (__builtin_expect(!(e), 0) ? __assert_rtn(__func__, __FILE__, __LINE__, #e) : (void)0)
 #endif
 "#)
+        "byteswap.h" => .Some(r#"/* cenv/include/byteswap.h: written by hand for the 32-bit target of the port. */
+#pragma once
+#include <stdint.h>
+#define bswap_16(x) __builtin_bswap16((uint16_t)(x))
+#define bswap_32(x) __builtin_bswap32((uint32_t)(x))
+#define bswap_64(x) __builtin_bswap64((uint64_t)(x))
+#define __bswap_16(x) bswap_16(x)
+#define __bswap_32(x) bswap_32(x)
+#define __bswap_64(x) bswap_64(x)
+"#)
         "ctype.h" => .Some(r#"/* cenv/include/ctype.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
 int isalnum(int);
@@ -4794,6 +7075,31 @@ int isxdigit(int);
 int toascii(int);
 int tolower(int);
 int toupper(int);
+"#)
+        "endian.h" => .Some(r#"/* cenv/include/endian.h: written by hand for the 32-bit little-endian target of the port. */
+#pragma once
+#include <stdint.h>
+#include <byteswap.h>
+#define __LITTLE_ENDIAN 1234
+#define __BIG_ENDIAN 4321
+#define __PDP_ENDIAN 3412
+#define __BYTE_ORDER __LITTLE_ENDIAN
+#define LITTLE_ENDIAN __LITTLE_ENDIAN
+#define BIG_ENDIAN __BIG_ENDIAN
+#define PDP_ENDIAN __PDP_ENDIAN
+#define BYTE_ORDER __BYTE_ORDER
+#define htobe16(x) bswap_16(x)
+#define htole16(x) ((uint16_t)(x))
+#define be16toh(x) bswap_16(x)
+#define le16toh(x) ((uint16_t)(x))
+#define htobe32(x) bswap_32(x)
+#define htole32(x) ((uint32_t)(x))
+#define be32toh(x) bswap_32(x)
+#define le32toh(x) ((uint32_t)(x))
+#define htobe64(x) bswap_64(x)
+#define htole64(x) ((uint64_t)(x))
+#define be64toh(x) bswap_64(x)
+#define le64toh(x) ((uint64_t)(x))
 "#)
         "errno.h" => .Some(r#"/* cenv/include/errno.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
@@ -5187,7 +7493,6 @@ uintmax_t strtoumax(const char *, char **, int);
 struct lconv { char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point, *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign; char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space, p_sign_posn, n_sign_posn, int_p_cs_precedes, int_n_cs_precedes, int_p_sep_by_space, int_n_sep_by_space, int_p_sign_posn, int_n_sign_posn; };
 struct lconv *localeconv(void);
 char *setlocale(int, const char *);
-typedef struct _xlocale *locale_t;
 #define LC_ALL_MASK 0x3f
 #define LC_CTYPE_MASK 0x02
 #define LC_NUMERIC_MASK 0x10
@@ -5196,6 +7501,13 @@ typedef struct _xlocale *locale_t;
 locale_t newlocale(int, const char *, locale_t);
 locale_t uselocale(locale_t);
 void freelocale(locale_t);
+"#)
+        "malloc.h" => .Some(r#"/* cenv/include/malloc.h: written by hand for the 32-bit target of the port. */
+#pragma once
+#include <stdlib.h>
+size_t malloc_usable_size(void *);
+void *memalign(size_t, size_t);
+void *valloc(size_t);
 "#)
         "math.h" => .Some(r#"/* cenv/include/math.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
@@ -5436,12 +7748,12 @@ typedef unsigned long long uintmax_t;
 #include <stdarg.h>
 typedef struct __sFILE FILE;
 typedef off_t fpos_t;
-extern FILE *stdin;
-extern FILE *stdout;
-extern FILE *stderr;
-#define stdin stdin
-#define stdout stdout
-#define stderr stderr
+extern FILE __c2_stdin;
+extern FILE __c2_stdout;
+extern FILE __c2_stderr;
+#define stdin (&__c2_stdin)
+#define stdout (&__c2_stdout)
+#define stderr (&__c2_stderr)
 #define EOF (-1)
 #define BUFSIZ 1024
 #define FILENAME_MAX 1024
@@ -5504,6 +7816,7 @@ void setbuf(FILE *, char *);
 int setvbuf(FILE *, char *, int, size_t);
 void setlinebuf(FILE *);
 int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
+int snprintf_l(char *, size_t, locale_t, const char *, ...) __attribute__((format(printf, 4, 5)));
 int sprintf(char *, const char *, ...) __attribute__((format(printf, 2, 3)));
 int sscanf(const char *, const char *, ...) __attribute__((format(scanf, 2, 3)));
 FILE *tmpfile(void);
@@ -5542,6 +7855,7 @@ void *reallocf(void *, size_t);
 void free(void *);
 int posix_memalign(void **, size_t, size_t);
 void *aligned_alloc(size_t, size_t);
+void *valloc(size_t);
 #ifndef alloca
 #define alloca(n) __builtin_alloca(n)
 #endif
@@ -5560,16 +7874,21 @@ int atoi(const char *);
 long atol(const char *);
 long long atoll(const char *);
 double strtod(const char *, char **);
+double strtod_l(const char *, char **, locale_t);
 float strtof(const char *, char **);
 long double strtold(const char *, char **);
 long strtol(const char *, char **, int);
 unsigned long strtoul(const char *, char **, int);
 long long strtoll(const char *, char **, int);
+long long strtoll_l(const char *, char **, int, locale_t);
 unsigned long long strtoull(const char *, char **, int);
+unsigned long long strtoull_l(const char *, char **, int, locale_t);
 long long strtoq(const char *, char **, int);
 unsigned long long strtouq(const char *, char **, int);
 void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+void qsort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
+int heapsort(void *, size_t, size_t, int (*)(const void *, const void *));
 int mergesort(void *, size_t, size_t, int (*)(const void *, const void *));
 char *getenv(const char *);
 int setenv(const char *, const char *, int);
@@ -5610,8 +7929,10 @@ char *ptsname(int);
 #include "_types.h"
 #include <strings.h>
 void *memchr(const void *, int, size_t);
+void *memrchr(const void *, int, size_t);
 int memcmp(const void *, const void *, size_t);
 void *memcpy(void *, const void *, size_t);
+void *mempcpy(void *, const void *, size_t);
 void *memmove(void *, const void *, size_t);
 void *memset(void *, int, size_t);
 void *memccpy(void *, const void *, int, size_t);
@@ -5655,11 +7976,41 @@ size_t strlcat(char *, const char *, size_t);
 int bcmp(const void *, const void *, size_t);
 void bcopy(const void *, void *, size_t);
 void bzero(void *, size_t);
+void explicit_bzero(void *, size_t);
 int ffs(int);
+int ffsl(long);
+int ffsll(long long);
 char *index(const char *, int);
 char *rindex(const char *, int);
 int strcasecmp(const char *, const char *);
 int strncasecmp(const char *, const char *, size_t);
+"#)
+        "sys/time.h" => .Some(r#"/* cenv/include/sys/time.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
+#pragma once
+#include <_types.h>
+#include <sys/types.h>
+struct timezone {
+    int tz_minuteswest;
+    int tz_dsttime;
+};
+int gettimeofday(struct timeval *, void *);
+#define timerclear(tvp) ((tvp)->tv_sec = (tvp)->tv_usec = 0)
+#define timerisset(tvp) ((tvp)->tv_sec || (tvp)->tv_usec)
+#define timercmp(a, b, cmp) (((a)->tv_sec == (b)->tv_sec) ? ((a)->tv_usec cmp (b)->tv_usec) : ((a)->tv_sec cmp (b)->tv_sec))
+#define timeradd(a, b, res) do { \
+    (res)->tv_sec = (a)->tv_sec + (b)->tv_sec; \
+    (res)->tv_usec = (a)->tv_usec + (b)->tv_usec; \
+    if ((res)->tv_usec >= 1000000) { (res)->tv_sec++; (res)->tv_usec -= 1000000; } \
+} while (0)
+#define timersub(a, b, res) do { \
+    (res)->tv_sec = (a)->tv_sec - (b)->tv_sec; \
+    (res)->tv_usec = (a)->tv_usec - (b)->tv_usec; \
+    if ((res)->tv_usec < 0) { (res)->tv_sec--; (res)->tv_usec += 1000000; } \
+} while (0)
+"#)
+        "sys/types.h" => .Some(r#"/* cenv/include/sys/types.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
+#pragma once
+#include <_types.h>
 "#)
         "time.h" => .Some(r#"/* cenv/include/time.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
@@ -5667,7 +8018,6 @@ int strncasecmp(const char *, const char *, size_t);
 struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; char *tm_zone; };
 #define CLOCKS_PER_SEC 1000000UL
 #define TIME_UTC 1
-typedef int clockid_t;
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 6
 #define CLOCK_MONOTONIC_RAW 4
@@ -5699,6 +8049,57 @@ int clock_gettime(clockid_t, struct timespec *);
 int clock_getres(clockid_t, struct timespec *);
 int clock_settime(clockid_t, const struct timespec *);
 int timespec_get(struct timespec *, int);
+"#)
+        "unistd.h" => .Some(r#"/* cenv/include/unistd.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
+#pragma once
+#include <_types.h>
+#include <sys/types.h>
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+#define _POSIX_VERSION 200809L
+#define _SC_PAGESIZE 29
+#define _SC_PAGE_SIZE _SC_PAGESIZE
+#define _SC_NPROCESSORS_ONLN 58
+ssize_t read(int, void *, size_t);
+ssize_t write(int, const void *, size_t);
+int close(int);
+off_t lseek(int, off_t, int);
+int access(const char *, int);
+int unlink(const char *);
+int rmdir(const char *);
+int isatty(int);
+int dup(int);
+int dup2(int, int);
+int pipe(int[2]);
+int ftruncate(int, off_t);
+int truncate(const char *, off_t);
+int fsync(int);
+char *getcwd(char *, size_t);
+int chdir(const char *);
+pid_t getpid(void);
+pid_t getppid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+unsigned int sleep(unsigned int);
+int usleep(useconds_t);
+long sysconf(int);
+int getpagesize(void);
+int getopt(int, char *const *, const char *);
+extern char *optarg;
+extern int optind, opterr, optopt;
+__attribute__((noreturn)) void _exit(int);
 "#)
         "wchar.h" => .Some(r#"/* cenv/include/wchar.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once

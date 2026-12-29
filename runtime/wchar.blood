@@ -1,0 +1,668 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Pure C-locale / UTF-8 wchar.h and wctype.h (zero OS permissions)
+// ============================================================================
+//
+// RT_LO 0x9800..0x98ff: internal mbstate_t slots when ps == NULL.
+//   0x9800..0x980f  mbrtowc internal mbstate_t
+//   0x9810..0x981f  wcrtomb internal mbstate_t
+//   0x9820..0x982f  mbrlen internal mbstate_t
+//   0x9830..0x983f  mbsrtowcs internal mbstate_t
+//   0x9840..0x984f  wcsrtombs internal mbstate_t
+//   0x9850..0x985f  scratch stateless mbstate_t (mbstowcs/wcstombs/mbtowc)
+
+priv const WCHAR_ST_MBRTOWC: u32 = 0x9800u32
+priv const WCHAR_ST_WCRTOMB: u32 = 0x9810u32
+priv const WCHAR_ST_MBRLEN: u32 = 0x9820u32
+priv const WCHAR_ST_MBSRTOWCS: u32 = 0x9830u32
+priv const WCHAR_ST_WCSRTOMBS: u32 = 0x9840u32
+priv const WCHAR_ST_SCRATCH: u32 = 0x9850u32
+
+// Matches ctype.blood CTYPE_IS_C slot without requiring the optional "text" module.
+priv const WCHAR_LOCALE_IS_C: u32 = 0x1020u32
+
+priv const WEOF_VAL: i32 = -1i32
+priv const MB_ERR: u32 = 0xffffffffu32
+priv const MB_INCOMPLETE: u32 = 0xfffffffeu32
+
+@inline priv fn wchar_is_c_locale(c: Cx) -> bool { c.u32(WCHAR_LOCALE_IS_C) != 0u32 }
+
+// ---------------------------------------------------------------------------
+// wctype.h classification and case conversion
+// ---------------------------------------------------------------------------
+
+@inline priv fn wc_valid(wc: i32) -> bool { wc >= 0i32 && wc <= 0x10ffffi32 }
+@inline priv fn wc_bool(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
+
+priv fn wc_is_cntrl(wc: i32, c_loc: bool) -> bool {
+    if !wc_valid(wc) { return false }
+    if wc < 0x20i32 || wc == 0x7fi32 { return true }
+    !c_loc && wc >= 0x80i32 && wc <= 0x9fi32
+}
+
+priv fn wc_is_blank(wc: i32, c_loc: bool) -> bool {
+    if wc == 0x20i32 || wc == 0x09i32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x1680i32 || (wc >= 0x2000i32 && wc <= 0x200ai32) || wc == 0x205fi32 || wc == 0x3000i32
+}
+
+priv fn wc_is_space(wc: i32, c_loc: bool) -> bool {
+    if wc == 0x20i32 || (wc >= 0x09i32 && wc <= 0x0di32) { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00a0i32 || wc == 0x1680i32 || (wc >= 0x2000i32 && wc <= 0x200ai32) ||
+        wc == 0x2028i32 || wc == 0x2029i32 || wc == 0x202fi32 || wc == 0x205fi32 || wc == 0x3000i32
+}
+
+priv fn wc_is_digit(wc: i32) -> bool { wc >= 0x30i32 && wc <= 0x39i32 }
+
+priv fn wc_is_xdigit(wc: i32) -> bool {
+    wc_is_digit(wc) || (wc >= 0x41i32 && wc <= 0x46i32) || (wc >= 0x61i32 && wc <= 0x66i32)
+}
+
+priv fn wc_is_upper(wc: i32, c_loc: bool) -> bool {
+    if wc >= 0x41i32 && wc <= 0x5ai32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    (wc >= 0x00c0i32 && wc <= 0x00d6i32) || (wc >= 0x00d8i32 && wc <= 0x00dei32)
+}
+
+priv fn wc_is_lower(wc: i32, c_loc: bool) -> bool {
+    if wc >= 0x61i32 && wc <= 0x7ai32 { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    (wc >= 0x00dfi32 && wc <= 0x00f6i32) || (wc >= 0x00f8i32 && wc <= 0x00ffi32) || wc == 0x00b5i32
+}
+
+priv fn wc_is_alpha(wc: i32, c_loc: bool) -> bool {
+    if wc_is_upper(wc, c_loc) || wc_is_lower(wc, c_loc) { return true }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00aai32 || wc == 0x00bai32 ||
+        (wc >= 0x0100i32 && wc <= 0x024fi32) ||
+        (wc >= 0x0370i32 && wc <= 0x03ffi32) ||
+        (wc >= 0x0400i32 && wc <= 0x04ffi32) ||
+        (wc >= 0x3041i32 && wc <= 0x30fai32) ||
+        (wc >= 0x4e00i32 && wc <= 0x9fffi32) ||
+        (wc >= 0xac00i32 && wc <= 0xd7a3i32)
+}
+
+priv fn wc_is_punct(wc: i32, c_loc: bool) -> bool {
+    if (wc >= 0x21i32 && wc <= 0x2fi32) || (wc >= 0x3ai32 && wc <= 0x40i32) ||
+        (wc >= 0x5bi32 && wc <= 0x60i32) || (wc >= 0x7bi32 && wc <= 0x7ei32) {
+        return true
+    }
+    if c_loc || !wc_valid(wc) { return false }
+    wc == 0x00a1i32 || wc == 0x00a7i32 || wc == 0x00abi32 || wc == 0x00b6i32 ||
+        wc == 0x00b7i32 || wc == 0x00bbi32 || wc == 0x00bfi32 ||
+        (wc >= 0x2010i32 && wc <= 0x2027i32) || (wc >= 0x3001i32 && wc <= 0x3003i32)
+}
+
+priv fn wc_is_graph(wc: i32, c_loc: bool) -> bool {
+    if !wc_valid(wc) { return false }
+    if wc >= 0x21i32 && wc <= 0x7ei32 { return true }
+    if c_loc || wc < 0x80i32 { return false }
+    if (wc >= 0x80i32 && wc <= 0x9fi32) || (wc >= 0xd800i32 && wc <= 0xdfffi32) { return false }
+    !wc_is_space(wc, false)
+}
+
+priv fn wc_is_print(wc: i32, c_loc: bool) -> bool {
+    wc == 0x20i32 || wc_is_graph(wc, c_loc) || (!c_loc && wc_is_space(wc, false) && wc >= 0xa0i32)
+}
+
+pub fn Cx.iswalnum(mut c: Cx, wc: i32) -> i32 {
+    let cl = wchar_is_c_locale(c)
+    wc_bool(wc_is_alpha(wc, cl) || wc_is_digit(wc))
+}
+pub fn Cx.iswalpha(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_alpha(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswblank(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_blank(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswcntrl(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_cntrl(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswdigit(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_digit(wc)) }
+pub fn Cx.iswgraph(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_graph(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswlower(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_lower(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswprint(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_print(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswpunct(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_punct(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswspace(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_space(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswupper(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_upper(wc, wchar_is_c_locale(c))) }
+pub fn Cx.iswxdigit(mut c: Cx, wc: i32) -> i32 { wc_bool(wc_is_xdigit(wc)) }
+
+pub fn Cx.towlower(mut c: Cx, wc: i32) -> i32 {
+    if wc >= 0x41i32 && wc <= 0x5ai32 { return wc + 32i32 }
+    if wchar_is_c_locale(c) || !wc_valid(wc) { return wc }
+    if (wc >= 0x00c0i32 && wc <= 0x00d6i32) || (wc >= 0x00d8i32 && wc <= 0x00dei32) { wc + 32i32 } else { wc }
+}
+
+pub fn Cx.towupper(mut c: Cx, wc: i32) -> i32 {
+    if wc >= 0x61i32 && wc <= 0x7ai32 { return wc - 32i32 }
+    if wchar_is_c_locale(c) || !wc_valid(wc) { return wc }
+    if (wc >= 0x00e0i32 && wc <= 0x00f6i32) || (wc >= 0x00f8i32 && wc <= 0x00fei32) { return wc - 32i32 }
+    if wc == 0x00ffi32 { 0x0178i32 } else if wc == 0x00b5i32 { 0x039ci32 } else { wc }
+}
+
+@overflow(wrap) priv fn cstr_eq(c: Cx, p: u32, s: str) -> bool {
+    for i in 0u64..s.len() {
+        if c.u8(p + i.to_u32()) != s.byte(i) { return false }
+    }
+    c.u8(p + s.len().to_u32()) == 0u8
+}
+
+pub fn Cx.wctype(mut c: Cx, name: u32) -> u32 {
+    if name == 0u32 { return 0u32 }
+    if cstr_eq(c, name, "alnum") { return 1u32 }
+    if cstr_eq(c, name, "alpha") { return 2u32 }
+    if cstr_eq(c, name, "blank") { return 3u32 }
+    if cstr_eq(c, name, "cntrl") { return 4u32 }
+    if cstr_eq(c, name, "digit") { return 5u32 }
+    if cstr_eq(c, name, "graph") { return 6u32 }
+    if cstr_eq(c, name, "lower") { return 7u32 }
+    if cstr_eq(c, name, "print") { return 8u32 }
+    if cstr_eq(c, name, "punct") { return 9u32 }
+    if cstr_eq(c, name, "space") { return 10u32 }
+    if cstr_eq(c, name, "upper") { return 11u32 }
+    if cstr_eq(c, name, "xdigit") { return 12u32 }
+    0u32
+}
+
+pub fn Cx.iswctype(mut c: Cx, wc: i32, desc: u32) -> i32 {
+    match desc {
+        1u32 => c.iswalnum(wc)
+        2u32 => c.iswalpha(wc)
+        3u32 => c.iswblank(wc)
+        4u32 => c.iswcntrl(wc)
+        5u32 => c.iswdigit(wc)
+        6u32 => c.iswgraph(wc)
+        7u32 => c.iswlower(wc)
+        8u32 => c.iswprint(wc)
+        9u32 => c.iswpunct(wc)
+        10u32 => c.iswspace(wc)
+        11u32 => c.iswupper(wc)
+        12u32 => c.iswxdigit(wc)
+        _ => 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wide string and wide memory routines (sizeof(wchar_t) == 4)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.wcslen(mut c: Cx, s: u32) -> u32 {
+    let n = 0u32
+    while c.u32(s + n * 4u32) != 0u32 { n = n + 1u32 }
+    n
+}
+
+@overflow(wrap) pub fn Cx.wcsnlen(mut c: Cx, s: u32, max: u32) -> u32 {
+    let n = 0u32
+    while n < max && c.u32(s + n * 4u32) != 0u32 { n = n + 1u32 }
+    n
+}
+
+@overflow(wrap) pub fn Cx.wcscmp(mut c: Cx, a: u32, b: u32) -> i32 {
+    let i = 0u32
+    while true {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        if x == 0i32 { return 0i32 }
+        i = i + 1u32
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wcsncmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    let i = 0u32
+    while i < n {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        if x == 0i32 { return 0i32 }
+        i = i + 1u32
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wcscpy(mut c: Cx, dst: u32, src: u32) -> u32 {
+    let i = 0u32
+    while true {
+        let w = c.u32(src + i * 4u32)
+        c.set_u32(dst + i * 4u32, w)
+        if w == 0u32 { break }
+        i = i + 1u32
+    }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcsncpy(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    let i = 0u32
+    while i < n {
+        let w = c.u32(src + i * 4u32)
+        c.set_u32(dst + i * 4u32, w)
+        i = i + 1u32
+        if w == 0u32 { break }
+    }
+    while i < n {
+        c.set_u32(dst + i * 4u32, 0u32)
+        i = i + 1u32
+    }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcscat(mut c: Cx, dst: u32, src: u32) -> u32 {
+    let end = c.wcslen(dst)
+    let _ = c.wcscpy(dst + end * 4u32, src)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wcschr(mut c: Cx, s: u32, wc: i32) -> u32 {
+    let p = s
+    while true {
+        let cur = c.i32(p)
+        if cur == wc { return p }
+        if cur == 0i32 { return 0u32 }
+        p = p + 4u32
+    }
+    0u32
+}
+
+@overflow(wrap) pub fn Cx.wcsrchr(mut c: Cx, s: u32, wc: i32) -> u32 {
+    let last = 0u32
+    let p = s
+    while true {
+        let cur = c.i32(p)
+        if cur == wc { last = p }
+        if cur == 0i32 { return last }
+        p = p + 4u32
+    }
+    last
+}
+
+@overflow(wrap) pub fn Cx.wcsstr(mut c: Cx, haystack: u32, needle: u32) -> u32 {
+    let nlen = c.wcslen(needle)
+    if nlen == 0u32 { return haystack }
+    let first = c.i32(needle)
+    let p = haystack
+    while true {
+        let cur = c.i32(p)
+        if cur == 0i32 { return 0u32 }
+        if cur == first && c.wcsncmp(p, needle, nlen) == 0i32 { return p }
+        p = p + 4u32
+    }
+    0u32
+}
+
+@overflow(wrap) pub fn Cx.wmemcpy(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    copy(mut c, dst, src, n * 4u32)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemmove(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    copy(mut c, dst, src, n * 4u32)
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemset(mut c: Cx, dst: u32, wc: i32, n: u32) -> u32 {
+    let v = wc.to_u32()
+    for i in 0u32..n { c.set_u32(dst + i * 4u32, v) }
+    dst
+}
+
+@overflow(wrap) pub fn Cx.wmemcmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    for i in 0u32..n {
+        let x = c.i32(a + i * 4u32)
+        let y = c.i32(b + i * 4u32)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.wmemchr(mut c: Cx, s: u32, wc: i32, n: u32) -> u32 {
+    for i in 0u32..n {
+        let p = s + i * 4u32
+        if c.i32(p) == wc { return p }
+    }
+    0u32
+}
+
+pub fn Cx.wcscoll(mut c: Cx, a: u32, b: u32) -> i32 { c.wcscmp(a, b) }
+
+// ---------------------------------------------------------------------------
+// UTF-8 / C-locale multibyte <-> wide-character conversion
+// ---------------------------------------------------------------------------
+
+pub fn Cx.__mb_cur_max(mut c: Cx) -> u32 {
+    if wchar_is_c_locale(c) { 1u32 } else { 4u32 }
+}
+
+priv fn clear_mbstate(mut c: Cx, st: u32) {
+    c.set_u32(st, 0u32)
+    c.set_u32(st + 4u32, 0u32)
+    c.set_u32(st + 8u32, 0u32)
+    c.set_u32(st + 12u32, 0u32)
+}
+
+pub fn Cx.mbsinit(mut c: Cx, ps: u32) -> i32 {
+    if ps == 0u32 || c.u32(ps + 4u32) == 0u32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap) pub fn Cx.mbrtowc(mut c: Cx, pwc: u32, s: u32, n: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBRTOWC }
+    if s == 0u32 {
+        let rem = c.u32(st + 4u32)
+        clear_mbstate(mut c, st)
+        if rem != 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+        return 0u32
+    }
+    if n == 0u32 { return MB_INCOMPLETE }
+    if wchar_is_c_locale(c) {
+        clear_mbstate(mut c, st)
+        let b = c.u8(s).to_u32()
+        if pwc != 0u32 { c.set_u32(pwc, b) }
+        return if b == 0u32 { 0u32 } else { 1u32 }
+    }
+    let acc = c.u32(st)
+    let rem = c.u32(st + 4u32)
+    let min_cp = c.u32(st + 8u32)
+    let i = 0u32
+    if rem == 0u32 {
+        let b0 = c.u8(s).to_u32()
+        if b0 < 0x80u32 {
+            if pwc != 0u32 { c.set_u32(pwc, b0) }
+            return if b0 == 0u32 { 0u32 } else { 1u32 }
+        }
+        if b0 >= 0xc2u32 && b0 <= 0xdfu32 {
+            acc = b0 & 0x1fu32
+            rem = 1u32
+            min_cp = 0x80u32
+        } else if b0 >= 0xe0u32 && b0 <= 0xefu32 {
+            acc = b0 & 0x0fu32
+            rem = 2u32
+            min_cp = 0x800u32
+        } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 {
+            acc = b0 & 0x07u32
+            rem = 3u32
+            min_cp = 0x10000u32
+        } else {
+            clear_mbstate(mut c, st)
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        i = 1u32
+    }
+    while rem > 0u32 && i < n {
+        let bx = c.u8(s + i).to_u32()
+        if (bx & 0xc0u32) != 0x80u32 {
+            clear_mbstate(mut c, st)
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        acc = (acc << 6u32) | (bx & 0x3fu32)
+        rem = rem - 1u32
+        i = i + 1u32
+    }
+    if rem > 0u32 {
+        c.set_u32(st, acc)
+        c.set_u32(st + 4u32, rem)
+        c.set_u32(st + 8u32, min_cp)
+        return MB_INCOMPLETE
+    }
+    clear_mbstate(mut c, st)
+    if acc < min_cp || acc > 0x10ffffu32 || (acc >= 0xd800u32 && acc <= 0xdfffu32) {
+        c.set_errno(EILSEQ)
+        return MB_ERR
+    }
+    if pwc != 0u32 { c.set_u32(pwc, acc) }
+    if acc == 0u32 { 0u32 } else { i }
+}
+
+pub fn Cx.mbrlen(mut c: Cx, s: u32, n: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBRLEN }
+    c.mbrtowc(0u32, s, n, st)
+}
+
+@overflow(wrap) priv fn utf8_encode(c: Cx, wc: i32) -> ([u8; 4], u32) {
+    let b: [u8; 4] = [0u8; 4]
+    if wc < 0i32 { return (b, 0u32) }
+    let v = wc.to_u32()
+    if wchar_is_c_locale(c) {
+        if v > 0xffu32 { return (b, 0u32) }
+        b[0] = v.to_u8()
+        return (b, 1u32)
+    }
+    if v < 0x80u32 {
+        b[0] = v.to_u8()
+        return (b, 1u32)
+    }
+    if v < 0x800u32 {
+        b[0] = (0xc0u32 | (v >> 6u32)).to_u8()
+        b[1] = (0x80u32 | (v & 0x3fu32)).to_u8()
+        return (b, 2u32)
+    }
+    if v < 0x10000u32 {
+        if v >= 0xd800u32 && v <= 0xdfffu32 { return (b, 0u32) }
+        b[0] = (0xe0u32 | (v >> 12u32)).to_u8()
+        b[1] = (0x80u32 | ((v >> 6u32) & 0x3fu32)).to_u8()
+        b[2] = (0x80u32 | (v & 0x3fu32)).to_u8()
+        return (b, 3u32)
+    }
+    if v > 0x10ffffu32 { return (b, 0u32) }
+    b[0] = (0xf0u32 | (v >> 18u32)).to_u8()
+    b[1] = (0x80u32 | ((v >> 12u32) & 0x3fu32)).to_u8()
+    b[2] = (0x80u32 | ((v >> 6u32) & 0x3fu32)).to_u8()
+    b[3] = (0x80u32 | (v & 0x3fu32)).to_u8()
+    (b, 4u32)
+}
+
+@overflow(wrap) pub fn Cx.wcrtomb(mut c: Cx, s: u32, wc: i32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_WCRTOMB }
+    clear_mbstate(mut c, st)
+    if s == 0u32 { return 1u32 }
+    let (bytes, k) = utf8_encode(c, wc)
+    if k == 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+    for i in 0u32..k { c.set_u8(s + i, bytes[i.to_u64()]) }
+    k
+}
+
+@overflow(wrap) pub fn Cx.mbsrtowcs(mut c: Cx, dst: u32, srcp: u32, len: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_MBSRTOWCS }
+    if srcp == 0u32 { c.set_errno(EINVAL); return MB_ERR }
+    let p = c.u32(srcp)
+    let written = 0u32
+    while dst == 0u32 || written < len {
+        let out_wc = if dst != 0u32 { dst + written * 4u32 } else { 0u32 }
+        // Measure up to 4 bytes stopping at NUL so we never read past string end.
+        let avail = 0u32
+        while avail < 4u32 {
+            let ch = c.u8(p + avail)
+            avail = avail + 1u32
+            if ch == 0u8 { break }
+        }
+        let adv = c.mbrtowc(out_wc, p, avail, st)
+        if adv == 0u32 {
+            if dst != 0u32 { c.set_u32(srcp, 0u32) }
+            return written
+        }
+        if adv == MB_ERR || adv == MB_INCOMPLETE {
+            if dst != 0u32 { c.set_u32(srcp, p) }
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        p = p + adv
+        written = written + 1u32
+    }
+    if dst != 0u32 { c.set_u32(srcp, p) }
+    written
+}
+
+@overflow(wrap) pub fn Cx.wcsrtombs(mut c: Cx, dst: u32, srcp: u32, len: u32, ps: u32) -> u32 {
+    let st = if ps != 0u32 { ps } else { WCHAR_ST_WCSRTOMBS }
+    clear_mbstate(mut c, st)
+    if srcp == 0u32 { c.set_errno(EINVAL); return MB_ERR }
+    let p = c.u32(srcp)
+    let written = 0u32
+    while true {
+        let wc = c.i32(p)
+        if wc == 0i32 {
+            if dst != 0u32 {
+                if written < len {
+                    c.set_u8(dst + written, 0u8)
+                    c.set_u32(srcp, 0u32)
+                } else {
+                    c.set_u32(srcp, p)
+                }
+            }
+            return written
+        }
+        let (bytes, k) = utf8_encode(c, wc)
+        if k == 0u32 {
+            if dst != 0u32 { c.set_u32(srcp, p) }
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        if dst != 0u32 {
+            if written + k > len {
+                c.set_u32(srcp, p)
+                return written
+            }
+            for i in 0u32..k { c.set_u8(dst + written + i, bytes[i.to_u64()]) }
+        }
+        written = written + k
+        p = p + 4u32
+    }
+    written
+}
+
+@overflow(wrap) pub fn Cx.mbstowcs(mut c: Cx, dst: u32, src: u32, len: u32) -> u32 {
+    clear_mbstate(mut c, WCHAR_ST_SCRATCH)
+    let p = src
+    let written = 0u32
+    while dst == 0u32 || written < len {
+        let out_wc = if dst != 0u32 { dst + written * 4u32 } else { 0u32 }
+        let avail = 0u32
+        while avail < 4u32 {
+            let ch = c.u8(p + avail)
+            avail = avail + 1u32
+            if ch == 0u8 { break }
+        }
+        let adv = c.mbrtowc(out_wc, p, avail, WCHAR_ST_SCRATCH)
+        if adv == 0u32 { return written }
+        if adv == MB_ERR || adv == MB_INCOMPLETE {
+            c.set_errno(EILSEQ)
+            return MB_ERR
+        }
+        p = p + adv
+        written = written + 1u32
+    }
+    written
+}
+
+@overflow(wrap) pub fn Cx.wcstombs(mut c: Cx, dst: u32, src: u32, len: u32) -> u32 {
+    let p = src
+    let written = 0u32
+    while true {
+        let wc = c.i32(p)
+        if wc == 0i32 {
+            if dst != 0u32 && written < len { c.set_u8(dst + written, 0u8) }
+            return written
+        }
+        let (bytes, k) = utf8_encode(c, wc)
+        if k == 0u32 { c.set_errno(EILSEQ); return MB_ERR }
+        if dst != 0u32 {
+            if written + k > len { return written }
+            for i in 0u32..k { c.set_u8(dst + written + i, bytes[i.to_u64()]) }
+        }
+        written = written + k
+        p = p + 4u32
+    }
+    written
+}
+
+pub fn Cx.mbtowc(mut c: Cx, pwc: u32, s: u32, n: u32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    clear_mbstate(mut c, WCHAR_ST_SCRATCH)
+    let r = c.mbrtowc(pwc, s, n, WCHAR_ST_SCRATCH)
+    if r == MB_ERR || r == MB_INCOMPLETE { return -1i32 }
+    r.to_i32()
+}
+
+pub fn Cx.mblen(mut c: Cx, s: u32, n: u32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    c.mbtowc(0u32, s, n)
+}
+
+pub fn Cx.wctomb(mut c: Cx, s: u32, wc: i32) -> i32 {
+    if s == 0u32 { return 0i32 }
+    let r = c.wcrtomb(s, wc, WCHAR_ST_SCRATCH)
+    if r == MB_ERR { -1i32 } else { r.to_i32() }
+}
+
+pub fn Cx.btowc(mut c: Cx, ch: i32) -> i32 {
+    if ch == -1i32 { return WEOF_VAL }
+    let b = ch & 0xffi32
+    if wchar_is_c_locale(c) || b < 0x80i32 { b } else { WEOF_VAL }
+}
+
+pub fn Cx.wctob(mut c: Cx, wc: i32) -> i32 {
+    if wc == WEOF_VAL || wc < 0i32 { return -1i32 }
+    if wchar_is_c_locale(c) {
+        if wc <= 0xffi32 { wc } else { -1i32 }
+    } else {
+        if wc < 0x80i32 { wc } else { -1i32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display column width (wcwidth / wcswidth)
+// ---------------------------------------------------------------------------
+
+priv fn is_zero_width(wc: i32) -> bool {
+    (wc >= 0x0300i32 && wc <= 0x036fi32) ||
+        (wc >= 0x1ab0i32 && wc <= 0x1affi32) ||
+        (wc >= 0x1dc0i32 && wc <= 0x1dffi32) ||
+        (wc >= 0x200bi32 && wc <= 0x200fi32) ||
+        (wc >= 0x202ai32 && wc <= 0x202ei32) ||
+        (wc >= 0x2060i32 && wc <= 0x206fi32) ||
+        (wc >= 0x20d0i32 && wc <= 0x20ffi32) ||
+        (wc >= 0xfe00i32 && wc <= 0xfe0fi32) ||
+        (wc >= 0xfe20i32 && wc <= 0xfe2fi32) ||
+        wc == 0xfeffi32 ||
+        (wc >= 0xe0100i32 && wc <= 0xe01efi32)
+}
+
+priv fn is_wide_east_asian(wc: i32) -> bool {
+    (wc >= 0x1100i32 && wc <= 0x115fi32) ||
+        wc == 0x2329i32 || wc == 0x232ai32 ||
+        (wc >= 0x2e80i32 && wc <= 0x303ei32) ||
+        (wc >= 0x3040i32 && wc <= 0xa4cfi32) ||
+        (wc >= 0xac00i32 && wc <= 0xd7a3i32) ||
+        (wc >= 0xf900i32 && wc <= 0xfaffi32) ||
+        (wc >= 0xfe10i32 && wc <= 0xfe19i32) ||
+        (wc >= 0xfe30i32 && wc <= 0xfe6fi32) ||
+        (wc >= 0xff00i32 && wc <= 0xff60i32) ||
+        (wc >= 0xffe0i32 && wc <= 0xffe6i32) ||
+        (wc >= 0x1f300i32 && wc <= 0x1f64fi32) ||
+        (wc >= 0x1f900i32 && wc <= 0x1f9ffi32) ||
+        (wc >= 0x20000i32 && wc <= 0x3fffdi32)
+}
+
+pub fn Cx.wcwidth(mut c: Cx, wc: i32) -> i32 {
+    if wc == 0i32 { return 0i32 }
+    if !wc_valid(wc) || (wc < 0x20i32) || (wc >= 0x7fi32 && wc <= 0x9fi32) ||
+        (wc >= 0xd800i32 && wc <= 0xdfffi32) {
+        return -1i32
+    }
+    if is_zero_width(wc) { return 0i32 }
+    if is_wide_east_asian(wc) { return 2i32 }
+    1i32
+}
+
+@overflow(wrap) pub fn Cx.wcswidth(mut c: Cx, s: u32, n: u32) -> i32 {
+    let total = 0i32
+    for i in 0u32..n {
+        let wc = c.i32(s + i * 4u32)
+        if wc == 0i32 { break }
+        let w = c.wcwidth(wc)
+        if w < 0i32 { return -1i32 }
+        total = total + w
+    }
+    total
+}

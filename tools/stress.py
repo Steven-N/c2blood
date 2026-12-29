@@ -9,7 +9,7 @@ from benchmark import measure
 from common import BUILD, ROOT, PACKAGES, run
 from inputs import require
 
-PACKS = ("atlas", "cjson", "lua", "qoi", "lz4")
+PACKS = ("atlas", "cjson", "lua", "qoi", "lz4", "sqlite")
 COLD = 128
 SHORT = 4096
 LONG = 16384
@@ -33,7 +33,7 @@ def check():
         shutil.copyfile(ROOT / "tests/bench/stress.blood", app / "main.blood")
         binary = parent / "run"
         run(["blood", "--db", parent / "db", "build", "stress.main", "--opt", "3", "-o", binary],
-            cwd=work)
+            cwd=work, timeout=360)
         result = {n: [] for n in (COLD, SHORT, LONG)}
         for n in (COLD, SHORT, LONG, LONG, SHORT, COLD, COLD, SHORT, LONG):
             out, stats = measure([binary], parent, struct.pack("<I", n))

@@ -151,6 +151,66 @@ static int check_opt_regressions(void) {
     memcpy(dst, src, 48);
     for (int i = 0; i < 48; i++) if (dst[i] != src[i]) return 37;
     if (dst[48] != 0xaa) return 38;
+    /* Packed 9-byte wide bitfields (span == 9: shift=3, width=64 and signed shift=5, width=60) */
+    struct __attribute__((packed)) WideBF {
+        unsigned char a : 3;
+        unsigned long long b : 64;
+    };
+    struct __attribute__((packed)) WideBFGuard {
+        struct WideBF w;
+        unsigned char guard[4];
+    };
+    if (sizeof(struct WideBF) != 9) return 39;
+    struct WideBFGuard wg;
+    memset(&wg, 0xA5, sizeof(wg));
+    wg.w.a = 5u;
+    wg.w.b = 0xfedcba9876543211ULL;
+    (void)vol_cell;
+    if (wg.w.a != 5u || wg.w.b != 0xfedcba9876543211ULL) return 40;
+    wg.w.a = 7u;
+    wg.w.b = 0x8000000000000001ULL;
+    if (wg.w.a != 7u || wg.w.b != 0x8000000000000001ULL) return 41;
+    for (int i = 0; i < 4; i++) if (wg.guard[i] != 0xA5) return 42;
+    /* Hoisted-loop 9-byte packed bitfield reads/writes (unsigned m_bits & signed m_bits_signed) */
+    struct WideBF wa[4];
+    memset(wa, 0x3C, sizeof(wa));
+    for (int i = 0; i < 4; i++) {
+        wa[i].a = (unsigned char)(i + 1);
+        wa[i].b = 0xfedcba9876543211ULL ^ ((unsigned long long)i * 0x1111111111111111ULL);
+    }
+    for (int i = 0; i < 4; i++) {
+        unsigned long long expect = 0xfedcba9876543211ULL ^ ((unsigned long long)i * 0x1111111111111111ULL);
+        if (wa[i].a != (unsigned char)(i + 1) || wa[i].b != expect) return 43;
+    }
+    struct __attribute__((packed)) WideBFSigned {
+        unsigned char tag : 5;
+        long long sval : 60;
+    };
+    if (sizeof(struct WideBFSigned) != 9) return 44;
+    struct WideBFSigned ws[4];
+    memset(ws, 0x5A, sizeof(ws));
+    for (int i = 0; i < 4; i++) {
+        ws[i].tag = (unsigned char)(17 + i);
+        ws[i].sval = -((1LL << 58) + (long long)i * 0x123456789LL + 7LL);
+    }
+    for (int i = 0; i < 4; i++) {
+        long long expect = -((1LL << 58) + (long long)i * 0x123456789LL + 7LL);
+        if (ws[i].tag != (unsigned char)(17 + i) || ws[i].sval != expect) return 45;
+    }
+    /* Volatile read-in-loop (must not hoist) and standalone volatile reads across types */
+    volatile int vloop = 0;
+    volatile double vd = 3.25;
+    volatile _Bool vb = 1;
+    int vsum = 0;
+    for (int i = 0; i < 4; i++) {
+        vloop = i + 1;
+        vsum += vloop;
+    }
+    (void)vol_cell;
+    (void)vloop;
+    (void)vd;
+    (void)vb;
+    if (vsum != 10) return 46;
     return 0;
 }
 
@@ -300,4 +360,74 @@ int check_oom_qsort(void) {
     if (!ok) return 3;
     free(ok);
     return 0;
+}
+
+#include <time.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <wctype.h>
+#include <byteswap.h>
+#include <endian.h>
+#include <malloc.h>
+
+static int atexit_order = 0;
+static void on_exit_first(void) { atexit_order = atexit_order * 10 + 1; }
+static void on_exit_second(void) { atexit_order = atexit_order * 10 + 2; }
+
+int check_stdio_time_wchar(void) {
+    /* stderr + stdout output */
+    fprintf(stderr, "warn:%d", 7);
+    fputs("!", stderr);
+    printf("out=%s", "ok");
+    /* fmemopen read/write + seek + ungetc */
+    char mbuf[32] = "hello world";
+    FILE *fm = fmemopen(mbuf, 11, "r+");
+    if (!fm) return 1;
+    char head[6] = {0};
+    if (fread(head, 1, 5, fm) != 5 || strcmp(head, "hello") != 0) return 2;
+    if (fseek(fm, 6, SEEK_SET) != 0 || ftell(fm) != 6) return 3;
+    int ch = fgetc(fm);
+    if (ch != 'w' || ungetc('W', fm) != 'W' || fgetc(fm) != 'W') return 4;
+    fclose(fm);
+    /* open_memstream */
+    char *ms_buf = NULL;
+    size_t ms_len = 0;
+    FILE *ms = open_memstream(&ms_buf, &ms_len);
+    if (!ms) return 5;
+    fprintf(ms, "n=%d,x=%04x", 42, 0xab);
+    fclose(ms);
+    if (!ms_buf || ms_len != 11 || strcmp(ms_buf, "n=42,x=00ab") != 0) return 6;
+    free(ms_buf);
+    /* time.h deterministic UTC calendar + strftime + timegm + mktime */
+    time_t ts = 1767225600; /* 2026-01-01 00:00:00 UTC */
+    struct tm tm_val;
+    if (!gmtime_r(&ts, &tm_val)) return 7;
+    if (tm_val.tm_year != 126 || tm_val.tm_mon != 0 || tm_val.tm_mday != 1 || tm_val.tm_wday != 4) return 8;
+    char tstr[64];
+    if (strftime(tstr, sizeof(tstr), "%Y-%m-%d %H:%M:%S %Z", &tm_val) == 0) return 9;
+    if (strcmp(tstr, "2026-01-01 00:00:00 UTC") != 0) return 10;
+    if (timegm(&tm_val) != ts || mktime(&tm_val) != ts) return 11;
+    /* wchar / wctype / UTF-8 conversion */
+    if (!iswspace(L' ') || !iswalnum(L'9') || towupper(L'a') != L'A') return 12;
+    wchar_t wbuf[16];
+    size_t wn = mbstowcs(wbuf, "hi\xC3\xA9", 16);
+    if (wn != 3 || wbuf[0] != L'h' || wbuf[1] != L'i' || wbuf[2] != 0xE9 || wcslen(wbuf) != 3) return 13;
+    char back[16];
+    size_t bn = wcstombs(back, wbuf, 16);
+    if (bn != 4 || strcmp(back, "hi\xC3\xA9") != 0) return 14;
+    if (wcwidth(L'A') != 1 || wcwidth(0x4E2D) != 2) return 15;
+    /* byteswap / malloc_usable_size */
+    if (bswap_32(0x12345678u) != 0x78563412u) return 16;
+    void *blk = malloc(48);
+    if (!blk || malloc_usable_size(blk) < 48) return 17;
+    free(blk);
+    return 0;
+}
+
+int check_exit_atexit(void) {
+    atexit_order = 0;
+    if (atexit(on_exit_first) != 0) return 1;
+    if (atexit(on_exit_second) != 0) return 2;
+    exit(42);
+    return 99;
 }

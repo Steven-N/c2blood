@@ -16,6 +16,7 @@ void *reallocf(void *, size_t);
 void free(void *);
 int posix_memalign(void **, size_t, size_t);
 void *aligned_alloc(size_t, size_t);
+void *valloc(size_t);
 #ifndef alloca
 #define alloca(n) __builtin_alloca(n)
 #endif
@@ -34,16 +35,21 @@ int atoi(const char *);
 long atol(const char *);
 long long atoll(const char *);
 double strtod(const char *, char **);
+double strtod_l(const char *, char **, locale_t);
 float strtof(const char *, char **);
 long double strtold(const char *, char **);
 long strtol(const char *, char **, int);
 unsigned long strtoul(const char *, char **, int);
 long long strtoll(const char *, char **, int);
+long long strtoll_l(const char *, char **, int, locale_t);
 unsigned long long strtoull(const char *, char **, int);
+unsigned long long strtoull_l(const char *, char **, int, locale_t);
 long long strtoq(const char *, char **, int);
 unsigned long long strtouq(const char *, char **, int);
 void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+void qsort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
+int heapsort(void *, size_t, size_t, int (*)(const void *, const void *));
 int mergesort(void *, size_t, size_t, int (*)(const void *, const void *));
 char *getenv(const char *);
 int setenv(const char *, const char *, int);

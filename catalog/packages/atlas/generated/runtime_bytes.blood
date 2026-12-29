@@ -10,12 +10,12 @@ namespace atlas.mem
 /// Whether `n` bytes at `p` lie below the end of the heap, before the system gets them. If not, the machine notes a fault.
 @overflow(wrap) priv fn readable(mut c: Cx, p: u32, n: u32) -> bool {
     if p.to_u64() + n.to_u64() <= c.brk { return true }
-    c.fault = true
+    c.trip(FAULT_OOB, p)
     false
 }
 @overflow(wrap) priv fn writable(mut c: Cx, p: u32, n: u32) -> bool {
     if p >= RT_LO && p.to_u64() + n.to_u64() <= c.brk { return true }
-    c.fault = true
+    c.trip(FAULT_OOB, p)
     false
 }
 
@@ -60,13 +60,13 @@ namespace atlas.mem
 /// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
 @inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return }
+    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
 }
 @cold @overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
-    if !fits(c, p, n) { return }
+    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
     std.slice.fill(mut s, v)
 }
@@ -114,19 +114,23 @@ namespace atlas.mem
 /// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
 @inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return }
+    if std.os.target() is .Windows {
+        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
+    }
     if n > 64u32 { copy_long(mut c, to, from, n); return }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
 }
 @cold @overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
-    if !fits(c, to, n) || !fits(c, from, n) { return }
+    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+    if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
 }
 
 /// Copies bytes from outside into the memory.
 @overflow(wrap) priv fn put_bytes(mut c: Cx, to: u32, b: [u8]) {
-    if b.len() > 0xffffffffu64 || !fits(c, to, b.len().to_u32()) { return }
+    if b.len() > 0xffffffffu64 || !fits(c, to, b.len().to_u32()) { c.trip(FAULT_OOB, to); return }
     c.m.copy_from_slice(to.to_u64(), b, 0u64, b.len())
 }
 
@@ -147,42 +151,60 @@ namespace atlas.mem
 
 /// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 1u32) || !fits(c, from, 1u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 1u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m[from.to_u64()]
     m[to.to_u64()] = v
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 2u32) || !fits(c, from, 2u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 2u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u16_le(from.to_u64())
     std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 4u32) || !fits(c, from, 4u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 4u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u32_le(from.to_u64())
     std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 8u32) || !fits(c, from, 8u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 8u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let v = m.load_u64_le(from.to_u64())
     std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 16u32) || !fits(c, from, 16u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 16u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     std.simd.u8x16.store(a, mut m, to.to_u64())
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, 32u32) || !fits(c, from, 32u32)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
@@ -191,41 +213,41 @@ namespace atlas.mem
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 1u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 2u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 4u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 8u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 16u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
@@ -311,13 +333,16 @@ namespace atlas.mem
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
-    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return to }
+    if std.os.target() is .Windows {
+        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
+        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
+    }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
-    if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return p }
+    if std.os.target() is .Windows && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
     p
@@ -343,10 +368,11 @@ namespace atlas.mem
     if std.os.target() is .Windows {
         if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
     } else if m.len() < MEMORY {
+        fault = true
         return to
     }
     if n <= 64u32 { c2_copy_in(mut m, to, from, n); return to }
-    if !fits_m(m, to, n) || !fits_m(m, from, n) { return to }
+    if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
     std.slice.copy_within<u8>(mut m, to.to_u64(), from.to_u64(), n.to_u64())
     to
 }
@@ -356,10 +382,15 @@ namespace atlas.mem
 }
 @overflow(wrap) priv fn m_fill_dyn_body(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return p }
-    if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
+    if std.os.target() is .Windows {
+        if !fits_m(m, p, n) { fault = true; return p }
+    } else if m.len() < MEMORY {
+        fault = true
+        return p
+    }
     let b = v.to_u8()
     if n <= 128u32 { c2_fill_in(mut m, p, b, n); return p }
-    if !fits_m(m, p, n) { return p }
+    if !fits_m(m, p, n) { fault = true; return p }
     let end = p.to_u64() + n.to_u64()
     std.slice.fill<u8>(mut m[p.to_u64()..end], b)
     p

@@ -8,8 +8,22 @@ namespace port
 // ============================================================================
 
 pub const C2BLOOD_VERSION: str = "0.1.0-rc.2"
+pub const TESTED_BLOOD_VERSION: str = "0.0.24"
 priv const NOTICE_MIT: str = "MIT.txt"
 priv const NOTICE_BSD: str = "BSD-3-Clause-UCB.txt"
+
+pub fn parse_blood_version(raw: str) -> str {
+    let trimmed = raw.trim()
+    let parts = trimmed.split(" ")
+    if parts.len() >= 2u64 && parts[0] == "blood" {
+        return parts[1].clone()
+    }
+    trimmed
+}
+
+pub fn is_tested_blood_version(raw: str) -> bool {
+    parse_blood_version(raw) == TESTED_BLOOD_VERSION
+}
 
 pub fn base_clang_flags() -> Vec<str> {
     [
@@ -590,7 +604,31 @@ pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value nee
         300u64,
         .None
     )?
-    let _ = std.sys.Fs.copy_file(staged_bin, dest) catch { e => { fail io_err(e, "cannot install c2blood binary") } }
+    let (pid, nonce) = std.sys.Fs.temp_seed("c2blood")
+    let tmp_opt: Option<str> = for attempt in 0u64..64u64 {
+        let cand = checked_in(target_dir, ".c2blood.tmp.${pid}_${nonce}_$attempt")?
+        let ok = try {
+            let _ = std.sys.Fs.copy_file_with(
+                staged_bin,
+                cand,
+                std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }
+            )?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => { fail io_err(e, "cannot stage c2blood binary") }
+        }
+        if ok { break .Some(cand) }
+    } else { .None }
+    let .Some(tmp_dest) = tmp_opt else {
+        fail CliError { msg: "cannot allocate temporary install path in $target_dir" }
+    }
+    std.sys.Fs.rename(tmp_dest, dest) catch {
+        e => {
+            let note = if (try std.sys.Fs.remove(tmp_dest)) is .Err(ce) { " (${io_err(ce, "cleanup failed").msg})" } else { "" }
+            fail io_err(e, "cannot install c2blood binary$note")
+        }
+    }
     let st = std.sys.Fs.lstat(dest) catch { e => { fail io_err(e, "cannot stat installed binary") } }
     let sha = sha256_file(dest)?
     let path_env = std.sys.Env.var("PATH") ?? ""
@@ -606,6 +644,344 @@ pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value nee
     ])
 }
 
+priv fn opt_str_json(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => std.json.Value.Str { value: s.clone() }
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn find_host_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.which(name, .BinaryOnly) is .Some(p) {
+        return .Some(p)
+    }
+    let usr_bin = "/usr/bin/$name"
+    if is_file_follow(usr_bin) { return .Some(usr_bin) }
+    let bin = "/bin/$name"
+    if is_file_follow(bin) { return .Some(bin) }
+    .None
+}
+
+pub fn run_doctor(ws: Workspace) -> (bool, std.json.Value, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let mode = if ws.root.is_some() { "checkout" } else { "standalone" }
+
+    // Probe Blood toolchain
+    let blood_ok = false
+    let blood_ver = ""
+    let blood_tested = false
+    let blood_err: Option<str> = .None
+    try {
+        let out = run_cmd(ws, ["blood", "--version"], ws.build, [], 30u64, .None)?
+        blood_ver = out.trim()
+        blood_ok = !blood_ver.is_empty()
+        blood_tested = is_tested_blood_version(blood_ver)
+        if blood_ok && !blood_tested {
+            warnings.push("untested Blood version '$blood_ver' (c2blood $C2BLOOD_VERSION is tested with Blood $TESTED_BLOOD_VERSION)")
+        } else if !blood_ok {
+            blood_err = .Some("blood --version produced empty output")
+        }
+    } catch {
+        CliError { msg } => { blood_err = .Some(msg) }
+    }
+
+    // Probe Clang frontend
+    let clang_ok = false
+    let clang_ver = ""
+    let clang_err: Option<str> = .None
+    try {
+        let out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
+        let lines = out.lines()
+        clang_ver = if lines.is_empty() { "" } else { lines[0].trim() }
+        clang_ok = !clang_ver.is_empty()
+        if !clang_ok {
+            clang_err = .Some("clang --version produced empty output")
+        }
+    } catch {
+        CliError { msg } => { clang_err = .Some(msg) }
+    }
+
+    // Probe host linkage inspector (otool on macOS, ldd on Linux)
+    let link_tool = match std.os.target() {
+        .MacOs => "otool"
+        .Linux => "ldd"
+        _ => "unsupported"
+    }
+    let link_path: Option<str> = if link_tool == "unsupported" { .None } else { find_host_tool(link_tool) }
+    let link_ok = link_path.is_some()
+    if link_tool != "unsupported" && !link_ok {
+        warnings.push("linkage inspector '$link_tool' not found on PATH (needed for c2blood consumer)")
+    }
+
+    // Check embedded runtime/header/notice assets
+    let rt_count = embedded_runtime_names().len()
+    let inc_count = embedded_include_names().len()
+    let notice_count = embedded_notice_names().len()
+    let assets_ok = false
+    let assets_status = "unknown"
+    let assets_err: Option<str> = .None
+    match ws.root {
+        .Some(r) => {
+            try {
+                verify_embedded_assets(r)?
+                assets_ok = true
+                assets_status = "ok"
+            } catch {
+                CliError { msg } => {
+                    assets_ok = false
+                    assets_status = "stale"
+                    assets_err = .Some(msg)
+                }
+            }
+        }
+        .None => {
+            assets_ok = rt_count > 0u64 && inc_count > 0u64 && notice_count > 0u64
+            assets_status = if assets_ok { "embedded" } else { "missing" }
+            if !assets_ok {
+                assets_err = .Some("embedded runtime or header assets are missing")
+            }
+        }
+    }
+
+    let ok = blood_ok && clang_ok && assets_ok
+
+    let report_json = json_obj([
+        ("ok", std.json.Value.Bool { value: ok }),
+        ("version", std.json.Value.Str { value: C2BLOOD_VERSION }),
+        ("mode", std.json.Value.Str { value: mode.clone() }),
+        ("root", opt_str_json(ws.root)),
+        ("state_dir", std.json.Value.Str { value: ws.state.clone() }),
+        ("cache_dir", std.json.Value.Str { value: ws.cache.clone() }),
+        ("self_bin", std.json.Value.Str { value: ws.self_bin.clone() }),
+        ("blood", json_obj([
+            ("path", std.json.Value.Str { value: ws.blood_bin.clone() }),
+            ("available", std.json.Value.Bool { value: blood_ok }),
+            ("version", if blood_ver.is_empty() { std.json.Value.Null } else { std.json.Value.Str { value: blood_ver.clone() } }),
+            ("tested_version", std.json.Value.Str { value: TESTED_BLOOD_VERSION }),
+            ("tested", std.json.Value.Bool { value: blood_tested }),
+            ("error", opt_str_json(blood_err))
+        ])),
+        ("clang", json_obj([
+            ("path", std.json.Value.Str { value: ws.clang_bin.clone() }),
+            ("available", std.json.Value.Bool { value: clang_ok }),
+            ("version", if clang_ver.is_empty() { std.json.Value.Null } else { std.json.Value.Str { value: clang_ver.clone() } }),
+            ("error", opt_str_json(clang_err))
+        ])),
+        ("linkage_tool", json_obj([
+            ("name", std.json.Value.Str { value: link_tool.clone() }),
+            ("path", opt_str_json(link_path)),
+            ("available", std.json.Value.Bool { value: link_ok })
+        ])),
+        ("assets", json_obj([
+            ("status", std.json.Value.Str { value: assets_status.clone() }),
+            ("runtime_count", std.json.Value.from_i64(rt_count.to_i64())),
+            ("include_count", std.json.Value.from_i64(inc_count.to_i64())),
+            ("notice_count", std.json.Value.from_i64(notice_count.to_i64())),
+            ("error", opt_str_json(assets_err))
+        ])),
+        ("warnings", json_str_list(warnings))
+    ])
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("c2blood $C2BLOOD_VERSION ($mode)\n")
+    if ws.root is .Some(r) {
+        out.push_str("  root:         $r\n")
+    }
+    out.push_str("  state:        ${ws.state}\n")
+    out.push_str("  cache:        ${ws.cache}\n")
+    if blood_ok {
+        let tag = if blood_tested { "OK  " } else { "WARN" }
+        let note = if blood_tested { "tested $TESTED_BLOOD_VERSION" } else { "untested; expected $TESTED_BLOOD_VERSION" }
+        out.push_str("  blood:        $tag ${ws.blood_bin} ($blood_ver) [$note]\n")
+    } else {
+        let detail = blood_err ?? "unavailable"
+        out.push_str("  blood:        FAIL ${ws.blood_bin} ($detail)\n")
+    }
+    if clang_ok {
+        out.push_str("  clang:        OK   ${ws.clang_bin} ($clang_ver)\n")
+    } else {
+        let detail = clang_err ?? "unavailable"
+        out.push_str("  clang:        FAIL ${ws.clang_bin} ($detail)\n")
+    }
+    if link_path is .Some(lp) {
+        out.push_str("  linkage tool: OK   $link_tool ($lp)\n")
+    } else if link_tool == "unsupported" {
+        out.push_str("  linkage tool: WARN unsupported on this platform\n")
+    } else {
+        out.push_str("  linkage tool: WARN $link_tool not found\n")
+    }
+    if assets_ok {
+        let desc = if assets_status == "ok" { "in sync with checkout" } else { "embedded in binary" }
+        out.push_str("  assets:       OK   $rt_count runtime, $inc_count headers, $notice_count notices ($desc)\n")
+    } else {
+        let detail = assets_err ?? "out of date"
+        out.push_str("  assets:       FAIL $detail\n")
+    }
+    for w in warnings {
+        out.push_str("  warning: $w\n")
+    }
+    (ok, report_json, out.into_str_lossy())
+}
+
+priv fn unit_references_header(src: str, unit_path: str, hdr: str) -> bool needs { std.sys.Fs } {
+    if unit_path == hdr { return true }
+    let text = std.sys.Fs.read_text(path_join(src, unit_path)) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
+    }
+    let hdr_suffix = "/$hdr"
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("#") { continue }
+        let rest = t[1u64..t.len()].trim()
+        if !rest.starts_with("include") { continue }
+        let after = rest[7u64..rest.len()].trim()
+        if after.len() < 3u64 { continue }
+        let open = after.byte(0u64)
+        let close = if open == '"' { '"' } else if open == '<' { '>' } else { continue }
+        let end_idx = 1u64
+        while end_idx < after.len() && after.byte(end_idx) != close { end_idx += 1u64 }
+        if end_idx >= after.len() || end_idx <= 1u64 { continue }
+        let inc = after[1u64..end_idx]
+        if inc == hdr || hdr.ends_with("/$inc") || inc.ends_with(hdr_suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_define_flag(flag: str) -> Option<(str, str)> {
+    if !flag.starts_with("-D") || flag.len() <= 2u64 { return .None }
+    let eq = flag.find_from("=", 2u64) catch { NotFound => flag.len() }
+    let key = flag[2u64..eq].clone()
+    let val = if eq < flag.len() { flag[eq + 1u64..flag.len()].clone() } else { "" }
+    .Some((key, val))
+}
+
+priv fn unit_defines_map(flags: Vec<str>) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for f in flags {
+        if parse_define_flag(f) is .Some((k, v)) {
+            m.insert(k, v)
+        }
+    }
+    m
+}
+
+priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    if recipe.units.is_empty() { return parse_options(recipe.data)? }
+    let first = recipe.units[0].flags.clone()
+    let all_same = for i in 1u64..recipe.units.len() {
+        if recipe.units[i].flags != first { break false }
+    } else { true }
+    if all_same { return first }
+
+    let common = parse_options(recipe.data)?
+
+    // Non-`-I`/`-D` flags: top-level plus any flag shared by every unit.
+    let other_flags: Vec<str> = []
+    let seen_other = Set.new<str>()
+    let has_std = false
+    for f in common {
+        if !f.starts_with("-I") && !f.starts_with("-D") {
+            if f.starts_with("-std=") { has_std = true }
+            if seen_other.insert(f.clone()) { other_flags.push(f.clone()) }
+        }
+    }
+    for f in recipe.units[0].flags {
+        if f.starts_with("-I") || f.starts_with("-D") || seen_other.contains(f) { continue }
+        if has_std && f.starts_with("-std=") { continue }
+        let in_all = for i in 1u64..recipe.units.len() {
+            if !recipe.units[i].flags.contains(f) { break false }
+        } else { true }
+        if in_all && seen_other.insert(f.clone()) {
+            other_flags.push(f.clone())
+        }
+    }
+
+    // Include directories: top-level first, then all unique unit `-I` dirs in manifest order.
+    let includes: Vec<str> = []
+    let seen_inc = Set.new<str>()
+    for f in common {
+        if f.starts_with("-I") && seen_inc.insert(f.clone()) {
+            includes.push(f.clone())
+        }
+    }
+    for u in recipe.units {
+        for f in u.flags {
+            if f.starts_with("-I") && seen_inc.insert(f.clone()) {
+                includes.push(f.clone())
+            }
+        }
+    }
+
+    // Defines: merge non-conflicting defines common to the units referencing each layout header.
+    let unit_defs: Vec<Map<str, str>> = []
+    for u in recipe.units { unit_defs.push(unit_defines_map(u.flags)) }
+    let base_defs = unit_defines_map(common)
+    let merged_defs = Map.new<str, str>()
+    let conflicted = Set.new<str>()
+
+    for hdr in recipe.layouts {
+        let matched: Vec<u64> = []
+        for i in 0u64..recipe.units.len() {
+            if unit_references_header(src, recipe.units[i].path, hdr) {
+                matched.push(i)
+            }
+        }
+        if matched.is_empty() {
+            for i in 0u64..recipe.units.len() { matched.push(i) }
+        }
+        let first_idx = matched[0]
+        for k in unit_defs[first_idx].keys_view() {
+            let .Some(val_v) = unit_defs[first_idx].get_view(k) else { continue }
+            let val = val_v.to_owned()
+            let agreed = for m_i in 1u64..matched.len() {
+                let ui = matched[m_i]
+                match unit_defs[ui].get_view(k) {
+                    .Some(v2) if v2 == val => {}
+                    _ => { break false }
+                }
+            } else { true }
+            if !agreed || conflicted.contains(k) { continue }
+            let has_prev = merged_defs.contains(k)
+            let same_prev = match merged_defs.get_view(k) {
+                .Some(prev) => prev == val
+                .None => false
+            }
+            if has_prev && !same_prev {
+                let _ = merged_defs.remove(k)
+                conflicted.insert(k.clone())
+            } else if !has_prev {
+                merged_defs.insert(k.clone(), val)
+            }
+        }
+    }
+
+    for k in base_defs.keys_view() {
+        if !merged_defs.contains(k) {
+            if base_defs.get_view(k) is .Some(v) {
+                merged_defs.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+
+    let def_pairs: Vec<(str, str)> = []
+    for k in merged_defs.keys_view() {
+        if merged_defs.get_view(k) is .Some(v) {
+            def_pairs.push((k.clone(), v.to_owned()))
+        }
+    }
+    def_pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+
+    let out: Vec<str> = []
+    for f in other_flags { out.push(f.clone()) }
+    for f in includes { out.push(f.clone()) }
+    for (k, v) in def_pairs { out.push("-D$k=$v") }
+    out
+}
+
 pub fn translate_recipe(
     ws: Workspace,
     recipe: Recipe,
@@ -613,7 +989,7 @@ pub fn translate_recipe(
     dest: Option<str>,
     mode: TranslateMode,
     cache_mode: CacheMode
-) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> BuildResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     require(!(out.is_some() && dest.is_some()), "cannot combine --out and --dest")?
     let external = dest.is_some()
     let target: Option<str> = match dest {
@@ -639,6 +1015,9 @@ pub fn translate_recipe(
     }
     recipe.verify()?
     let blood_ver = run_cmd(ws, ["blood", "--version"], ws.build, [], 30u64, .None)?.trim().clone()
+    if !blood_ver.is_empty() && !is_tested_blood_version(blood_ver) {
+        std.sys.Stdio.eprintln("warning: untested Blood version '$blood_ver' (c2blood $C2BLOOD_VERSION is tested with Blood $TESTED_BLOOD_VERSION)")
+    }
     let clang_out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
     let clang_lines = clang_out.lines()
     let clang_ver = if clang_lines.is_empty() { "" } else { clang_lines[0].clone() }
@@ -905,13 +1284,7 @@ pub fn translate_recipe(
         let ltree = path_join(objects, "__c2layout.json")
         let largv: Vec<str> = ["clang"]
         for f in base_flags { largv.push(f.clone()) }
-        let layout_opts = if !recipe.units.is_empty() {
-            let first = recipe.units[0].flags.clone()
-            let same = for i in 1u64..recipe.units.len() {
-                if recipe.units[i].flags != first { break false }
-            } else { true }
-            if same { first } else { parse_options(recipe.data)? }
-        } else { parse_options(recipe.data)? }
+        let layout_opts = layout_clang_options(recipe, src)?
         for f in layout_opts { largv.push(f.clone()) }
         largv.push("-ivfsoverlay")
         largv.push(overlay.clone())

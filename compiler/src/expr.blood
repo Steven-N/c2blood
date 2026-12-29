@@ -973,6 +973,7 @@ priv fn G.extract_byte_term(mut g: G, n: u32, outer_ty: u32) -> Option<(u32, i64
                 let lq = g.y.at(lt)
                 if lq.shape != .Int || lq.size != 1u32 || lq.signed { return .None }
                 let lval = g.bare(y.child)
+                if g.is_volatile_node(lval) { return .None }
                 let lx = g.t.at(lval)
                 if lx.kind != .Index && !(lx.kind == .Unary && g.t.raw(lx.val) == b"*") { return .None }
                 if !g.is_pure_addr_expr(lval) { return .None }
@@ -1195,7 +1196,7 @@ pub fn is_volatile_type(s: str) -> bool {
     mentions_word(tail, "volatile")
 }
 
-priv fn G.is_volatile_node(g: G, n: u32) -> bool {
+pub fn G.is_volatile_node(g: G, n: u32) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     is_volatile_type(g.t.text(x.ty)) || is_volatile_type(g.t.text(x.dty))
@@ -1208,8 +1209,8 @@ pub fn G.effect(mut g: G, n: u32) -> str {
         .Paren | .Const | .Generic => g.effect(g.chosen(n))
         .Implicit | .Cast => {
             if x.kind == .Implicit && g.t.raw(x.val) == b"LValueToRValue" && g.is_volatile_node(x.child) {
-                let e = g.value(n)
-                return "let _ = ${e.typed(g.y)}"
+                let s = g.slot(n)
+                return "rt.keep_volatile($s)"
             }
             g.effect(x.child)
         }
@@ -1520,6 +1521,9 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
     // `int f();` says nothing about its arguments: all of them are passed
     let fixed = if fq.shape == .Fun && (known || fq.variadic || fq.count > 0u32) { fq.count.to_u64() } else { args.len() }
     if name.is_empty() {
+        if fq.variadic && args.len() < fixed {
+            g.trouble(n, "variadic call requires at least $fixed fixed parameters but received ${args.len()} arguments")
+        }
         let f = g.value(x.child)
         let slot_vec: Vec<str> = []
         if ret_rec { slot_vec.push("$list.to_u64()") }
@@ -1590,6 +1594,9 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
     if !fq.variadic && args.len() != fixed {
         g.trouble(n, "$name has $fixed fixed parameters but received ${args.len()} arguments")
     }
+    if fq.variadic && args.len() < fixed {
+        g.trouble(n, "$name requires at least $fixed fixed parameters but received ${args.len()} arguments")
+    }
     if fq.variadic { let more = g.va_list(args, fixed); if !list.is_empty() { list.push(", ") }; list.push(more) }
     let res = g.call_named(name, list, ty)
     if spills.is_empty() { return move res }
@@ -1631,7 +1638,7 @@ pub fn method(name: str) -> str { if machine_own(name) { "${name}_" } else { saf
 /// name is not written by hand in `rt`, though a method is called so.
 pub fn machine_own(name: str) -> bool {
     match name {
-        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "call6" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle" | "limit" | "jump_seq" | "set_memory_limit"
+        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "call6" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "fault_code" | "fault_addr" | "trip" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle" | "limit" | "jump_seq" | "set_memory_limit"
         | "bad_call" | "captured" | "new_machine" | "mem_len" | "all" | "all_mut"
         | "set_u8" | "set_u16" | "set_u32" | "set_u64" | "set_i8" | "set_i16" | "set_i32" | "set_i64" | "set_f32" | "set_f64" | "set_bool"
         | "landed" | "may_throw" | "bits_signed" | "enter_va" | "set_errno" | "add_overflow" | "sub_overflow" | "mul_overflow"

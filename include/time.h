@@ -4,7 +4,6 @@
 struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; char *tm_zone; };
 #define CLOCKS_PER_SEC 1000000UL
 #define TIME_UTC 1
-typedef int clockid_t;
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 6
 #define CLOCK_MONOTONIC_RAW 4

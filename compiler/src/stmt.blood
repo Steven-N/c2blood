@@ -620,6 +620,7 @@ priv fn G.can_hoist_run_item(mut g: G, n: u32, mut s: HoistScan) -> bool {
 /// `allow_labels` is true only for whole-function hoisting (where `let _m` dominates every label).
 priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> bool {
     if n == 0u32 { return true }
+    if g.is_volatile_node(n) { return false }
     let x = g.t.at(n)
     match x.kind {
         .Asm | .Record | .Enum | .Typedef => return false
@@ -1510,9 +1511,21 @@ fn G.init_member(mut g: G, base: str, off: u32, m: Member, k: u32, zeroed: bool)
 /// The member of a union that an initializer list is for.
 pub fn G.union_member(mut g: G, rec: u32, x: Node) -> Member {
     let count = g.y.recs[rec.to_u64()].members.len()
-    for i in 0u64..count { let m = g.y.recs[rec.to_u64()].members[i]; if m.id == x.to { return m } }
-    if x.to != 0u64 { g.trouble(0u32, "unknown union member in initializer") }
-    g.y.recs[rec.to_u64()].members[0]
+    for i in 0u64..count {
+        let m = g.y.recs[rec.to_u64()].members[i]
+        if m.id != 0u64 && m.id == x.to { return m }
+    }
+    let field = g.t.text(x.name)
+    let detail = if field.is_empty() { "unknown union member in initializer" } else { "unknown union member `$field` in initializer" }
+    if x.line == 0u32 {
+        g.trouble(0u32, detail)
+    } else {
+        let file = if x.file == 0u16 { g.path.clone() } else { g.t.files[x.file.to_u64()].clone() }
+        let context = if g.fname.is_empty() { "" } else { "${g.fname}: " }
+        g.troubles.push("$file:${x.line}:${x.col}: $context$detail")
+    }
+    if count > 0u64 { return g.y.recs[rec.to_u64()].members[0] }
+    Member { id: 0u64, name: NONE, ty: T_BAD, off: 0u32, bit: 0u32, width: 0u32, is_bits: false, anon: false }
 }
 
 /// `({ ..; value; })`

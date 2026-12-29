@@ -117,25 +117,47 @@ test "setjmp rest extent, re-arming identity, else branch, and volatile locals" 
     }
 }
 
-test "slab double-free detection, interior-free rejection, logical cap, and OOM qsort" {
+test "slab double-free detection, interior-free rejection, invalid low-ptr free, logical cap, and OOM qsort" {
     let vm1 = machine()?
     let p = vm1.malloc(32u32)
     assert p != 0u32 && !vm1.fault
     vm1.free(p)
     assert !vm1.fault
     vm1.free(p)
-    assert vm1.fault
+    assert vm1.fault && vm1.fault_code == layoutprobe.mem.FAULT_DOUBLE_FREE && vm1.fault_addr == p
 
     let vm2 = machine()?
     let q = vm2.malloc(64u32)
     assert q != 0u32 && !vm2.fault
     vm2.free(q + 16u32)
-    assert vm2.fault
+    assert vm2.fault && vm2.fault_code == layoutprobe.mem.FAULT_BAD_FREE
+
+    let vm_low = machine()?
+    vm_low.free(0u32)
+    assert !vm_low.fault
+    vm_low.free(0x10000u32)
+    assert vm_low.fault && vm_low.fault_code == layoutprobe.mem.FAULT_BAD_FREE && vm_low.fault_addr == 0x10000u32
 
     provide { layoutprobe.code.call.All } {
         let vm3 = machine()?
         vm3.set_memory_limit(1048576u64)
         assert vm3.check_oom_qsort()? == 0
         assert !vm3.fault && vm3.sp == layoutprobe.mem.STACK_LO
+    }
+}
+
+test "in-memory stdio, deterministic UTC time, wchar, and exit/atexit modules" {
+    provide { layoutprobe.code.call.All } {
+        let vm = machine()?
+        assert vm.check_stdio_time_wchar()? == 0
+        assert !vm.fault && vm.sp == layoutprobe.mem.STACK_LO
+        assert vm.c2_stderr().view_of() == b"warn:7!"
+        assert vm.c2_stdout().view_of() == b"out=ok"
+
+        let vm2 = machine()?
+        let res = try vm2.check_exit_atexit()
+        assert res is .Err(_)
+        assert vm2.c2_exit_status() is .Some(42i32)
+        assert !vm2.fault
     }
 }

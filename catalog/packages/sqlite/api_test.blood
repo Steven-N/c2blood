@@ -110,3 +110,215 @@ test "two databases stay isolated and recover cleanly from guest memory limits" 
     assert chk.rows[0].values[0] is .Text("ok")
     capped.close()?
 }
+
+test "FTS5 full-text search, R-Tree spatial index, math functions, percentile, and dbstat" {
+    let db = Database.open()?
+
+    // FTS5 full-text search with BM25 ranking
+    db.exec("CREATE VIRTUAL TABLE docs USING fts5(title, body)")?
+    db.exec("""
+        INSERT INTO docs(title, body) VALUES
+            ('Intro', 'General programming concepts and memory safety'),
+            ('FTS5 Search', 'SQLite FTS5 provides fast full-text search and search ranking'),
+            ('Storage', 'SQLite B-tree pages and transaction logs')
+    """)?
+    let fts = db.query("""
+        SELECT title, snippet(docs, 1, '[', ']', '...', 8)
+        FROM docs WHERE docs MATCH 'SQLite OR search' ORDER BY rank, title
+    """)?
+    assert fts.rows.len() == 2u64
+    assert fts.rows[0].values[0] is .Text("FTS5 Search")
+    assert fts.rows[1].values[0] is .Text("Storage")
+
+    // R-Tree spatial index
+    db.exec("CREATE VIRTUAL TABLE boxes USING rtree(id, minX, maxX, minY, maxY)")?
+    db.exec("""
+        INSERT INTO boxes VALUES
+            (1, 0.0, 10.0, 0.0, 10.0),
+            (2, 5.0, 15.0, 5.0, 15.0),
+            (3, 20.0, 30.0, 20.0, 30.0),
+            (4, -5.0, 2.0, -5.0, 2.0)
+    """)?
+    let spatial = db.query("""
+        SELECT id FROM boxes
+        WHERE maxX >= 4.0 AND minX <= 12.0 AND maxY >= 4.0 AND minY <= 12.0
+        ORDER BY id
+    """)?
+    assert spatial.rows.len() == 2u64
+    assert spatial.rows[0].values[0] is .Integer(1i64)
+    assert spatial.rows[1].values[0] is .Integer(2i64)
+
+    // Built-in math functions
+    let m = db.query("""
+        SELECT sin(0.0), cos(0.0), sqrt(81.0), pow(2.0, 10.0),
+               log10(1000.0), pi(), ceil(2.1), floor(2.9),
+               trunc(-2.9), log2(256.0), ln(exp(1.0)), mod(17.5, 4.0)
+    """)?
+    assert m.rows.len() == 1u64
+    assert m.rows[0].values[0] is .Real(v_sin) && v_sin == 0.0
+    assert m.rows[0].values[1] is .Real(v_cos) && v_cos == 1.0
+    assert m.rows[0].values[2] is .Real(v_sqrt) && v_sqrt == 9.0
+    assert m.rows[0].values[3] is .Real(v_pow) && v_pow == 1024.0
+    assert m.rows[0].values[4] is .Real(v_log10) && (v_log10 - 3.0).abs() < 1e-12
+    assert m.rows[0].values[5] is .Real(v_pi) && (v_pi - 3.141592653589793).abs() < 1e-12
+    assert m.rows[0].values[6] is .Real(v_ceil) && v_ceil == 3.0
+    assert m.rows[0].values[7] is .Real(v_floor) && v_floor == 2.0
+    assert m.rows[0].values[8] is .Real(v_trunc) && v_trunc == -2.0
+    assert m.rows[0].values[9] is .Real(v_log2) && (v_log2 - 8.0).abs() < 1e-12
+    assert m.rows[0].values[10] is .Real(v_lnexp) && (v_lnexp - 1.0).abs() < 1e-12
+    assert m.rows[0].values[11] is .Real(v_mod) && v_mod == 1.5
+
+    // Percentile and median aggregates
+    db.exec("CREATE TABLE nums(x REAL); INSERT INTO nums VALUES (10), (20), (30), (40), (50)")?
+    let pct = db.query("""
+        SELECT median(x), percentile(x, 50), percentile_cont(x, 0.25), percentile_disc(x, 0.75)
+        FROM nums
+    """)?
+    assert pct.rows[0].values[0] is .Real(med) && med == 30.0
+    assert pct.rows[0].values[1] is .Real(p50) && p50 == 30.0
+    assert pct.rows[0].values[2] is .Real(p25) && p25 == 20.0
+    assert pct.rows[0].values[3] is .Real(p75) && p75 == 40.0
+
+    // dbstat virtual table
+    let stat = db.query("SELECT name, SUM(pgsize) FROM dbstat WHERE name = 'nums' GROUP BY name")?
+    assert stat.rows.len() == 1u64
+    assert stat.rows[0].values[0] is .Text("nums")
+    assert stat.rows[0].values[1] is .Integer(pgsz) && pgsz > 0i64
+    db.close()?
+}
+
+test "serialize and Database.from_bytes round-trip with post-deserialize mutations" {
+    let src = Database.open()?
+    src.exec("""
+        CREATE TABLE accounts(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance REAL, tag BLOB);
+        CREATE INDEX idx_accounts_owner ON accounts(owner);
+        INSERT INTO accounts VALUES
+            (1, 'alice', 100.5, X'010203'),
+            (2, 'bob', 250.25, NULL)
+    """)?
+    let bytes = src.serialize()?
+    assert bytes.len() >= 100u64
+    assert bytes.view_of()[0u64..16u64] == b"SQLite format 3\x00"
+    let bytes_main = src.serialize("main")?
+    assert bytes_main.view_of() == bytes.view_of()
+    src.close()?
+
+    let dst = Database.from_bytes(bytes.view_of())?
+    let chk = dst.query("PRAGMA integrity_check")?
+    assert chk.rows[0].values[0] is .Text("ok")
+    let rows = dst.query("SELECT id, owner, balance, tag FROM accounts ORDER BY id")?
+    assert rows.rows.len() == 2u64
+    assert rows.rows[0].values[1] is .Text("alice")
+    assert rows.rows[0].values[2] is .Real(bal0) && bal0 == 100.5
+    assert rows.rows[0].values[3] is .Blob(tag0) && tag0.view_of() == b"\x01\x02\x03"
+    assert rows.rows[1].values[1] is .Text("bob")
+    assert rows.rows[1].values[3] is .Null
+
+    // Mutate and grow deserialized DB to verify SQLITE_DESERIALIZE_RESIZEABLE works.
+    dst.exec("""
+        WITH RECURSIVE c(n) AS (SELECT 3 UNION ALL SELECT n + 1 FROM c WHERE n < 200)
+        INSERT INTO accounts SELECT n, printf('u%03d', n), n * 1.5, zeroblob(128) FROM c
+    """)?
+    let cnt = dst.query("SELECT COUNT(*) FROM accounts")?
+    assert cnt.rows[0].values[0] is .Integer(200i64)
+    let chk2 = dst.query("PRAGMA integrity_check")?
+    assert chk2.rows[0].values[0] is .Text("ok")
+    let bytes2 = dst.serialize()?
+    assert bytes2.len() > bytes.len()
+    dst.close()?
+
+    let limited = Database.from_bytes_with_memory_limit(bytes.view_of(), 4194304u64)?
+    let lcnt = limited.query("SELECT COUNT(*) FROM accounts")?
+    assert lcnt.rows[0].values[0] is .Integer(2i64)
+    limited.close()?
+
+    let empty = Database.from_bytes(b"")?
+    empty.exec("CREATE TABLE ok(x INT); INSERT INTO ok VALUES (7)")?
+    let er = empty.query("SELECT x FROM ok")?
+    assert er.rows[0].values[0] is .Integer(7i64)
+    empty.close()?
+}
+
+test "reusable Stmt, streaming query_each, transactions, and error introspection" {
+    let db = Database.open()?
+    db.exec("CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT UNIQUE, amount INT)")?
+
+    // Transaction helpers
+    assert !db.in_transaction()?
+    db.begin()?
+    assert db.in_transaction()?
+    db.exec("INSERT INTO ledger VALUES (1, 'rolled_back', 99)")?
+    db.rollback()?
+    assert !db.in_transaction()?
+    assert db.query("SELECT COUNT(*) FROM ledger")?.rows[0].values[0] is .Integer(0i64)
+
+    // Reusable prepared INSERT with bind + reset inside a committed transaction
+    db.begin()?
+    let ins = db.prepare("INSERT INTO ledger(id, label, amount) VALUES (:id, :label, :amt)")?
+    assert !db.stmt_readonly(ins)?
+    assert db.stmt_param_count(ins)? == 3i32
+    assert db.stmt_param_index(ins, ":id")? == 1i32
+    assert db.stmt_param_index(ins, ":label")? == 2i32
+    assert db.stmt_param_index(ins, ":amt")? == 3i32
+    assert db.stmt_param_index(ins, ":missing")? == 0i32
+    assert db.stmt_param_name(ins, 2i32)? is .Some(":label")
+    assert db.stmt_sql(ins)? == "INSERT INTO ledger(id, label, amount) VALUES (:id, :label, :amt)"
+
+    for i in 1i64..6i64 {
+        db.bind(ins, [.Integer(i), .Text("item_$i"), .Integer(i * 10i64)])?
+        assert db.step(ins)? is .None
+        db.reset(ins)?
+    }
+    // Single named parameter binding via bind_param
+    db.clear_bindings(ins)?
+    db.bind_param(ins, db.stmt_param_index(ins, ":id")?, .Integer(6i64))?
+    db.bind_param(ins, db.stmt_param_index(ins, ":label")?, .Text("item_6"))?
+    db.bind_param(ins, db.stmt_param_index(ins, ":amt")?, .Integer(60i64))?
+    assert db.step(ins)? is .None
+    db.finalize(ins)?
+    assert (try db.step(ins)) is .Err(Error.Closed)
+    db.commit()?
+    assert !db.in_transaction()?
+    assert db.changes64()? == 1i64
+    assert db.total_changes()? >= 6i64
+
+    // Row-by-row streaming SELECT with Stmt
+    let sel = db.prepare("SELECT id, label, amount FROM ledger WHERE amount >= ? ORDER BY id")?
+    assert db.stmt_readonly(sel)?
+    let cols = db.stmt_columns(sel)?
+    assert cols.len() == 3u64 && cols[0] == "id" && cols[1] == "label" && cols[2] == "amount"
+    db.bind(sel, [.Integer(30i64)])?
+    let sum = 0i64
+    let seen = 0i32
+    while db.step(sel)? is .Some(row) {
+        assert db.stmt_busy(sel)?
+        if row.values[2] is .Integer(v) { sum += v }
+        seen += 1i32
+    }
+    assert !db.stmt_busy(sel)?
+    assert seen == 4i32 && sum == 180i64
+    db.reset(sel)?
+    assert db.step(sel)? is .Some(_)
+
+    // Streaming query_each with early stop
+    let visited = 0i32
+    let first_two = 0i64
+    db.query_each("SELECT id FROM ledger ORDER BY id", [], |row| {
+        visited += 1i32
+        if row.values[0] is .Integer(id) { first_two += id }
+        visited < 2i32
+    })?
+    assert visited == 2i32 && first_two == 3i64
+
+    // Extended error code & SQL syntax error offset
+    let dup = try db.exec("INSERT INTO ledger VALUES (10, 'item_1', 1)")
+    assert dup is .Err(Error.Sql { code: 19i32, .. })
+    assert db.extended_errcode()? == 2067i32
+    let bad_sql = try db.exec("SELECT 1 FROMM ledger")
+    assert bad_sql is .Err(Error.Sql { code: 1i32, .. })
+    // "SELECT 1 FROMM" parses FROMM as an alias; syntax error begins at "ledger" (byte offset 15).
+    assert db.error_offset()? == 15i32
+
+    // Closing with an unfinalized statement (`sel`) must clean up without SQLITE_BUSY.
+    db.close()?
+}

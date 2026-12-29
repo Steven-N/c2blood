@@ -30,6 +30,15 @@ pub const WIN_INITIAL_MEM: u64 = 0x1000000u64
 /// Extra headroom pre-allocated above static data or snapshot payload on Windows (64 MiB).
 pub const WIN_HEADROOM: u64 = 0x4000000u64
 
+/// Structured fault codes recorded by `Cx.trip`.
+pub const FAULT_NONE: u8 = 0u8
+pub const FAULT_OOB: u8 = 1u8
+pub const FAULT_STACK: u8 = 2u8
+pub const FAULT_CALL: u8 = 3u8
+pub const FAULT_BAD_FREE: u8 = 4u8
+pub const FAULT_DOUBLE_FREE: u8 = 5u8
+pub const FAULT_HEAP: u8 = 6u8
+
 pub struct Cx {
     pub host: Host = Host.new()
     /// The memory: always `MEMORY` bytes on POSIX; dynamically grown up to `MEMORY` on Windows.
@@ -44,10 +53,23 @@ pub struct Cx {
     pub jump_seq: u32
     /// Something read or wrote outside memory.
     pub fault: bool
+    /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
+    pub fault_code: u8
+    /// Guest address associated with the first fault.
+    pub fault_addr: u32
     pub exc_group: u32
     pub exc_code: u32
     pub exc_msg: u32
     pub exc_data: u32
+}
+
+/// Records a machine fault, preserving the first fault code and address.
+@cold pub fn Cx.trip(mut c: Cx, code: u8, addr: u32) {
+    c.fault = true
+    if c.fault_code == FAULT_NONE {
+        c.fault_code = code
+        c.fault_addr = addr
+    }
 }
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
@@ -118,7 +140,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -127,7 +149,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -136,7 +158,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -145,7 +167,7 @@ pub struct Cx {
     if std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -269,6 +291,7 @@ pub struct Cx {
 
 /// Report shadow stack exhaustion to the embedding caller.
 @cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+    c.trip(FAULT_STACK, c.sp)
     c.exc_group = 1u32
     c.exc_code = 6u32
     c.exc_msg = 0u32

@@ -356,14 +356,23 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     alloc_small_slow(mut c, class)
 }
 
+@inline @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
+    slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
+        ((p - start) & (slot_sz - 1u32)) != 0u32
+    } else {
+        (p - start) % slot_sz != 0u32
+    })
+}
+
 @inline @overflow(wrap)
 pub fn Cx.free(mut c: Cx, p: u32) {
-    if p < DATA_LO { return }
+    if p == 0u32 { return }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return }
     let small = false
     let slab = 0u32
     let used = 0u32
     let slow = false
-    let bad = false
+    let fault_kind = FAULT_NONE
     {
         let m = c.all_mut()
         small = is_small_in(m, p)
@@ -373,17 +382,12 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
             let cur_used = m.load_u32_le((slab + S_USED).to_u64())
             let start = slab + SLAB_HEAD
-            let misaligned = slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
-                ((p - start) & (slot_sz - 1u32)) != 0u32
-            } else {
-                (p - start) % slot_sz != 0u32
-            })
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || misaligned {
-                bad = true
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+                fault_kind = FAULT_BAD_FREE
             } else {
                 let key = m.load_u32_le((slab + S_KEY).to_u64())
-                if m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p) {
-                    bad = true
+                if cur_used == 0u32 || (m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p)) {
+                    fault_kind = FAULT_DOUBLE_FREE
                 } else {
                     used = cur_used - 1u32
                     std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
@@ -395,19 +399,21 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             }
         }
     }
-    if bad { c.fault = true; return }
+    if fault_kind != FAULT_NONE { c.trip(fault_kind, p); return }
     if !small { free_block(mut c, p); return }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
 @cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
     let heap_lo = c.u32(HEAP_READY).to_u64()
-    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.fault = true; return }
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.trip(FAULT_BAD_FREE, p); return }
     let tag = c.u32(p - 4u32)
     // Not something malloc gave, or freed before.
-    if (tag & 13u32) != 0u32 || tag < 16u32 { c.fault = true; return }
+    if (tag & 1u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
+    if (tag & 12u32) != 0u32 || tag < 16u32 { c.trip(FAULT_BAD_FREE, p); return }
     let sz = tag & ~15u32
-    if p.to_u64() + sz.to_u64() > c.brk || (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.fault = true; return }
+    if p.to_u64() + sz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return }
+    if (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
     release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
@@ -450,10 +456,34 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
 /// How many bytes fit in what malloc gave.
 @inline @overflow(wrap)
 pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
-    if p < DATA_LO { return 0u32 }
-    let m = c.all()
-    if is_small_in(m, p) { return m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
-    (m.load_u32_le((p - 4u32).to_u64()) & ~15u32) - 8u32
+    if p == 0u32 { return 0u32 }
+    if p < DATA_LO { c.trip(FAULT_HEAP, p); return 0u32 }
+    let sz = 0u32
+    let ok = false
+    {
+        let m = c.all()
+        if is_small_in(m, p) {
+            let slab = p & ~(SLAB - 1u32)
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) == 0u32 && p >= start && p < bump && slot_sz != 0u32 && !slab_slot_misaligned(p, start, slot_sz) {
+                sz = slot_sz
+                ok = true
+            }
+        } else {
+            let heap_lo = m.load_u32_le(HEAP_READY.to_u64()).to_u64()
+            if (p & 15u32) == 0u32 && p.to_u64() >= heap_lo && p.to_u64() < c.brk {
+                let tag = m.load_u32_le((p - 4u32).to_u64())
+                if (tag & 13u32) == 0u32 && tag >= 16u32 {
+                    sz = (tag & ~15u32) - 8u32
+                    ok = true
+                }
+            }
+        }
+    }
+    if !ok { c.trip(FAULT_HEAP, p); return 0u32 }
+    sz
 }
 
 @inline(never) @overflow(wrap) priv fn realloc_move(mut c: Cx, p: u32, had: u32, n: u32) -> u32 {
@@ -465,7 +495,17 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 }
 
 @cold @overflow(wrap) priv fn realloc_large(mut c: Cx, p: u32, n: u32) -> u32 {
-    let had = if p < DATA_LO { 0u32 } else { (c.u32(p - 4u32) & ~15u32) - 8u32 }
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk {
+        c.trip(FAULT_BAD_FREE, p)
+        return 0u32
+    }
+    let hdr = c.u32(p - 4u32)
+    if (hdr & 1u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return 0u32 }
+    if (hdr & 12u32) != 0u32 || hdr < 16u32 { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+    let bsz = hdr & ~15u32
+    if p.to_u64() + bsz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return 0u32 }
+    let had = bsz - 8u32
     if n > SMALL_MAX {
         if n <= had {
             trim_block(mut c, p, (n + 23u32) & ~15u32)
@@ -495,14 +535,27 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
     if p == 0u32 { return c.malloc(n) }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if n == 0u32 { c.free(p); return c.malloc(0u32) }
     let small = false
     let had = 0u32
+    let bad = false
     {
         let m = c.all()
-        small = p >= DATA_LO && is_small_in(m, p)
-        if small { had = m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
+        small = is_small_in(m, p)
+        if small {
+            let slab = p & ~(SLAB - 1u32)
+            let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
+            let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let start = slab + SLAB_HEAD
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+                bad = true
+            } else {
+                had = slot_sz
+            }
+        }
     }
+    if bad { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if small {
         if n <= had && (n > (had >> 1u32) || had <= 32u32) { return p }
         return realloc_move(mut c, p, had, n)
@@ -574,7 +627,8 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32, fault: false,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32,
+        fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
     }
 }

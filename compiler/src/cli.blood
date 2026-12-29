@@ -153,6 +153,11 @@ priv enum Subcmd {
         @cli.Command(value_name: "DIR")
         dir: Option<str>
     },
+    /// Check toolchain availability, versions, workspace mode, and embedded assets
+    Doctor {
+        /// Emit machine-readable JSON instead of human-readable text
+        json: bool = false
+    },
 }
 
 pub fn run_consumer(
@@ -285,7 +290,7 @@ priv fn wrapper_hashes(pkg: str) -> Vec<(str, str)> needs { std.sys.Fs } fails {
     out
 }
 
-pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let r = load_recipe_at(ws, key, .Some(pin.clone()), .None)?
     let original = load_recipe_at(ws, key, .None, .None)?
     require(r.source_name != original.source_name, "select a different source pin")?
@@ -371,7 +376,7 @@ priv fn median_phases(
     ])
 }
 
-pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let root = ws.require_checkout("bench build")?
     require(trials >= 1u64 && trials <= 20u64, "expected 1 to 20 trials")?
     let exp_root = checked(root, ws.state, "exports")?
@@ -603,7 +608,22 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std
         }
         .Install { dir } => {
             let res = install_binary(ws, dir)?
+            if json_get(res, "in_path") is .Some(.Bool { value: false }) {
+                if json_get(res, "binary") is .Some(.Str { value: bin }) {
+                    let bin_dir = path_parent(bin)
+                    std.sys.Stdio.eprintln("note: $bin_dir is not on PATH; add: export PATH=\"$bin_dir:$$PATH\"")
+                }
+            }
             write_stdout("${json_encode_compact(res)}\n")?
+        }
+        .Doctor { json } => {
+            let (ok, report_json, report_text) = run_doctor(ws)
+            if json {
+                write_stdout(json_encode_pretty(report_json))?
+            } else {
+                write_stdout(report_text)?
+            }
+            if !ok { return 1u8 }
         }
         .Demo => { run_example_entry(ws, "blocks")? }
         .Job => { run_example_entry(ws, "job")? }

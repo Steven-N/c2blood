@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -21,18 +22,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import BUILD, ENV, PACKAGES, ROOT, Problem, run
 from inputs import Recipe, require
 
-SQLITE_DEFINES = [
-    "-DSQLITE_OS_OTHER=1",
-    "-DSQLITE_THREADSAFE=0",
-    "-DSQLITE_OMIT_LOAD_EXTENSION=1",
-    "-DSQLITE_OMIT_WAL=1",
-    "-DSQLITE_TEMP_STORE=3",
-    "-DSQLITE_DISABLE_LFS=1",
-    "-DSQLITE_DEFAULT_MEMSTATUS=0",
-    "-DSQLITE_DQS=0",
-    "-DHAVE_STDINT_H=1",
-    "-DHAVE_INTTYPES_H=1",
-]
+
+def sqlite_defines() -> list[str]:
+    defs = Recipe("sqlite").data.get("defines", {})
+    return [f"-D{k}={v}" for k, v in sorted(defs.items())]
+
+
+SQLITE_DEFINES = sqlite_defines()
 
 HASH_RE = re.compile(r"^(\d+)\s+values\s+hashing\s+to\s+([0-9a-fA-F]{32})$")
 
@@ -182,6 +178,41 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     write_reply(-97i32, b"no database")
                 }
             }
+        } else if op == 3u32 {
+            match move cur {
+                .Some(d) => {
+                    let r = try d.serialize()
+                    cur = .Some(move d)
+                    match r {
+                        .Ok(bs) => write_reply(0i32, bs.view_of())
+                        .Err(e) => {
+                            let (code, msg) = encode_error(e)
+                            write_reply(code, msg.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    cur = .None
+                    write_reply(-97i32, b"no database")
+                }
+            }
+        } else if op == 4u32 {
+            match move cur {
+                .Some(d) => { let _ = try d.close() }
+                .None => {}
+            }
+            cur = .None
+            let opened = try sqlite.Database.from_bytes(body.view_of())
+            match opened {
+                .Ok(d) => {
+                    cur = .Some(move d)
+                    write_reply(0i32, b"")
+                }
+                .Err(e) => {
+                    let (code, msg) = encode_error(e)
+                    write_reply(code, msg.view_of())
+                }
+            }
         }
     }
     match move cur {
@@ -326,6 +357,37 @@ int main(void) {
                 if (err) buf_push(&out, err, strlen(err));
             }
             write_reply(final_rc, out.data, out.len);
+        } else if (op == 3) {
+            sqlite3_int64 sz = 0;
+            unsigned char *raw = sqlite3_serialize(db, "main", &sz, 0);
+            if (!raw && sz != 0) {
+                const char *err = db ? sqlite3_errmsg(db) : "serialize failed";
+                if (err) buf_push(&out, err, strlen(err));
+                write_reply(1, out.data, out.len);
+            } else {
+                write_reply(0, raw, (size_t)(sz > 0 ? sz : 0));
+                if (raw) sqlite3_free(raw);
+            }
+        } else if (op == 4) {
+            if (db) { sqlite3_close(db); db = NULL; }
+            int rc = sqlite3_open(":memory:", &db);
+            if (rc == 0 && len > 0) {
+                unsigned char *buf = (unsigned char *)sqlite3_malloc64((sqlite3_uint64)len);
+                if (!buf) {
+                    rc = SQLITE_NOMEM;
+                } else {
+                    memcpy(buf, body, len);
+                    rc = sqlite3_deserialize(
+                        db, "main", buf, (sqlite3_int64)len, (sqlite3_int64)len,
+                        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE
+                    );
+                }
+            }
+            if (rc != 0 && db) {
+                const char *err = sqlite3_errmsg(db);
+                if (err) buf_push(&out, err, strlen(err));
+            }
+            write_reply(rc, out.data, out.len);
         }
         free(body);
     }
@@ -380,6 +442,12 @@ class SqlProcess:
 
     def query_sql(self, sql: str) -> tuple[int, bytes]:
         return self.rpc(2, sql.encode("utf-8"))
+
+    def serialize_db(self) -> tuple[int, bytes]:
+        return self.rpc(3)
+
+    def deserialize_db(self, data: bytes) -> tuple[int, bytes]:
+        return self.rpc(4, data)
 
     def close(self) -> None:
         try:
@@ -443,7 +511,7 @@ def build_runners(src: Path, package: Path, work: Path, *, opt: int = 3) -> tupl
     native_exe = work / "native_sql"
     vfs = ROOT / "recipes/sqlite/src/vfs.c"
     libm = ["-lm"] if sys.platform.startswith("linux") else []
-    run(["clang", "-O3", *SQLITE_DEFINES, f"-I{src}", native_src, src / "sqlite3.c", vfs,
+    run(["clang", "-O3", *sqlite_defines(), f"-I{src}", native_src, src / "sqlite3.c", vfs,
          *libm, "-o", native_exe], timeout=180)
     return native_exe, blood_exe
 
@@ -509,6 +577,27 @@ MODERN_CASES: list[tuple[str, str]] = [
     ("S", "DELETE FROM t1 WHERE id % 7 = 0"),
     ("S", "UPDATE t1 SET c = c * 1.25 WHERE a % 4 = 0"),
     ("S", "VACUUM"),
+    ("S", "CREATE VIRTUAL TABLE fts_docs USING fts5(title, body)"),
+    ("S", """INSERT INTO fts_docs(title, body) VALUES
+             ('Blood Compiler', 'Zero-copy capability-safe systems language and runtime'),
+             ('SQLite Engine', 'Embedded relational SQL database with FTS5 full-text search'),
+             ('Search Guide', 'Full-text search ranking using BM25 inside SQLite')"""),
+    ("Q", """SELECT title, ROUND(bm25(fts_docs), 6), snippet(fts_docs, 1, '[', ']', '...', 8)
+             FROM fts_docs WHERE fts_docs MATCH 'SQLite OR search' ORDER BY rank, title"""),
+    ("S", "CREATE VIRTUAL TABLE geo_boxes USING rtree(id, minX, maxX, minY, maxY)"),
+    ("S", "INSERT INTO geo_boxes VALUES (1, 0.0, 10.0, 0.0, 10.0), (2, 5.0, 15.0, 5.0, 15.0), (3, 20.0, 30.0, 20.0, 30.0), (4, -5.0, 2.0, -5.0, 2.0)"),
+    ("Q", "SELECT id, minX, maxX, minY, maxY FROM geo_boxes WHERE maxX >= 4.0 AND minX <= 12.0 AND maxY >= 4.0 AND minY <= 12.0 ORDER BY id"),
+    ("Q", """SELECT ceil(2.1), ceiling(-2.1), floor(2.9), trunc(-2.9),
+                    sqrt(81.0), pow(2.0, 10.0), power(3.0, 4.0), mod(17.5, 4.0),
+                    log10(1000.0), log2(256.0), ROUND(ln(exp(2.5)), 12), ROUND(log(2, 64), 12),
+                    ROUND(pi(), 12), ROUND(sin(pi() / 6.0), 12), ROUND(cos(pi() / 3.0), 12),
+                    ROUND(tan(pi() / 4.0), 12), ROUND(atan2(1.0, 1.0), 12),
+                    ROUND(radians(180.0), 12), ROUND(degrees(pi()), 12),
+                    ROUND(asinh(1.5), 10), ROUND(acosh(2.5), 10), ROUND(atanh(0.5), 10)"""),
+    ("S", "CREATE TABLE scores(grp TEXT, v REAL)"),
+    ("S", "INSERT INTO scores VALUES ('a', 10), ('a', 20), ('a', 30), ('a', 40), ('a', 50), ('b', 5), ('b', 15), ('b', 25), ('b', NULL)"),
+    ("Q", "SELECT grp, median(v), percentile(v, 25), percentile_cont(v, 0.75), percentile_disc(v, 0.5) FROM scores GROUP BY grp ORDER BY grp"),
+    ("Q", "SELECT name, COUNT(*), SUM(pgsize) FROM dbstat WHERE name IN ('t1', 'kv', 'scores') GROUP BY name ORDER BY name"),
     ("Q", "PRAGMA integrity_check"),
 ]
 
@@ -580,6 +669,82 @@ def check_oom(blood: SqlProcess) -> None:
     require(rc == 0 and decode_rows(pay)[1] == [[(3, b"ok")]], "post-OOM integrity_check failed")
 
 
+def check_binary_compat(native: SqlProcess, blood: SqlProcess, work: Path) -> None:
+    setup_sql = """
+        CREATE TABLE accounts(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance REAL, raw BLOB);
+        CREATE INDEX idx_accounts_owner ON accounts(owner);
+        INSERT INTO accounts VALUES
+            (1, 'alice', 100.5, X'DEADBEEF'),
+            (2, 'bob', -42.25, X''),
+            (3, 'carol', 0.0, NULL);
+        CREATE VIRTUAL TABLE docs USING fts5(title, body);
+        INSERT INTO docs VALUES ('Alpha', 'SQLite binary serialization test'), ('Beta', 'Full-text search index');
+        CREATE VIRTUAL TABLE boxes USING rtree(id, minX, maxX, minY, maxY);
+        INSERT INTO boxes VALUES (1, 0, 10, 0, 10), (2, 8, 20, 8, 20);
+        ANALYZE;
+    """
+    verify_queries = [
+        "PRAGMA integrity_check",
+        "SELECT id, owner, balance, raw FROM accounts ORDER BY id",
+        "SELECT title FROM docs WHERE docs MATCH 'SQLite' ORDER BY rank, title",
+        "SELECT id FROM boxes WHERE maxX >= 9 AND minX <= 12 ORDER BY id",
+    ]
+
+    # Direction 1: Blood serialize -> temp file + native sqlite3_deserialize + host python sqlite3
+    require(blood.open_db() == 0, "binary_compat blood open failed")
+    rc, err = blood.exec_sql(setup_sql)
+    require(rc == 0, f"binary_compat blood setup failed: {rc} {err!r}")
+    rc, blood_bytes = blood.serialize_db()
+    require(rc == 0 and len(blood_bytes) >= 100 and blood_bytes[:16] == b"SQLite format 3\x00",
+            f"binary_compat blood serialize invalid: rc={rc} len={len(blood_bytes)}")
+
+    db_file = work / "from_blood.db"
+    db_file.write_bytes(blood_bytes)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                "host sqlite3 integrity_check failed on Blood .db file")
+        host_rows = conn.execute("SELECT id, owner, balance, raw FROM accounts ORDER BY id").fetchall()
+        require(host_rows == [(1, "alice", 100.5, b"\xde\xad\xbe\xef"), (2, "bob", -42.25, b""), (3, "carol", 0.0, None)],
+                f"host sqlite3 rows mismatch: {host_rows!r}")
+    finally:
+        conn.close()
+
+    rc, err = native.deserialize_db(blood_bytes)
+    require(rc == 0, f"binary_compat native deserialize failed: {rc} {err!r}")
+    for q in verify_queries:
+        rb, pb = blood.query_sql(q)
+        rn, pn = native.query_sql(q)
+        require(rb == 0 and rn == 0 and pb == pn,
+                f"binary_compat Blood->Native query mismatch on {q!r}: rb={rb} rn={rn}")
+
+    # Direction 2: Native C sqlite3_serialize -> Blood Database.from_bytes -> query & mutate -> Native
+    require(native.open_db() == 0, "binary_compat native open failed")
+    rc, err = native.exec_sql(setup_sql)
+    require(rc == 0, f"binary_compat native setup failed: {rc} {err!r}")
+    rc, native_bytes = native.serialize_db()
+    require(rc == 0 and len(native_bytes) >= 100 and native_bytes[:16] == b"SQLite format 3\x00",
+            f"binary_compat native serialize invalid: rc={rc} len={len(native_bytes)}")
+
+    rc, err = blood.deserialize_db(native_bytes)
+    require(rc == 0, f"binary_compat blood deserialize failed: {rc} {err!r}")
+    for q in verify_queries:
+        rn, pn = native.query_sql(q)
+        rb, pb = blood.query_sql(q)
+        require(rn == 0 and rb == 0 and pn == pb,
+                f"binary_compat Native->Blood query mismatch on {q!r}: rn={rn} rb={rb}")
+
+    rc, err = blood.exec_sql("INSERT INTO accounts VALUES (4, 'dave', 512.75, X'CAFE'); UPDATE accounts SET balance = balance + 1.0 WHERE id = 1; VACUUM;")
+    require(rc == 0, f"binary_compat blood post-deserialize mutate failed: {rc} {err!r}")
+    rc, mutated_bytes = blood.serialize_db()
+    require(rc == 0 and mutated_bytes[:16] == b"SQLite format 3\x00", "binary_compat mutated serialize failed")
+    rc, err = native.deserialize_db(mutated_bytes)
+    require(rc == 0, f"binary_compat native deserialize of mutated DB failed: {rc} {err!r}")
+    rn, pn = native.query_sql("SELECT id, owner, balance, raw FROM accounts ORDER BY id")
+    rb, pb = blood.query_sql("SELECT id, owner, balance, raw FROM accounts ORDER BY id")
+    require(rn == 0 and rb == 0 and pn == pb, "binary_compat mutated round-trip rows mismatch")
+
+
 def suite(src: Path, package: Path, full: bool = False) -> dict:
     n_gen = 1200 if full else 200
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-oracle-") as tmp:
@@ -627,6 +792,7 @@ def suite(src: Path, package: Path, full: bool = False) -> dict:
             native_s = native.elapsed
             blood_s = blood.elapsed
             check_oom(blood)
+            check_binary_compat(native, blood, Path(tmp))
         finally:
             native.close()
             blood.close()
@@ -639,6 +805,7 @@ def suite(src: Path, package: Path, full: bool = False) -> dict:
         "cells_verified": cells_checked,
         "mismatches": 0,
         "oom_recovery": "verified",
+        "binary_compat": "verified",
         "native_seconds": round(native_s, 4),
         "blood_seconds": round(blood_s, 4),
     }

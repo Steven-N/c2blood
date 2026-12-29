@@ -1,0 +1,845 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Pure in-memory stdio.h streams (zero OS permissions)
+// ============================================================================
+//
+// RT_LO 0x9200..0x95ff:
+//   0x9200..0x923f  FILE struct for stdin  (fd 0)
+//   0x9240..0x927f  FILE struct for stdout (fd 1)
+//   0x9280..0x92bf  FILE struct for stderr (fd 2)
+//   0x92c0..0x92cb  stdin/stdout/stderr pointer slots (also __stdinp/__stdoutp/__stderrp)
+//   0x92cc..0x92cf  head of open dynamic FILE* list (for fflush(NULL))
+//   0x92d0..0x92d3  lazy initialization flag
+//   0x9300..0x95ff  768-byte scratch buffer for vfprintf fast path
+
+pub const var___c2_stdin: u32 = 0x9200u32
+pub const var___c2_stdout: u32 = 0x9240u32
+pub const var___c2_stderr: u32 = 0x9280u32
+pub const var_stdin: u32 = 0x92c0u32
+pub const var_stdout: u32 = 0x92c4u32
+pub const var_stderr: u32 = 0x92c8u32
+pub const var___stdinp: u32 = 0x92c0u32
+pub const var___stdoutp: u32 = 0x92c4u32
+pub const var___stderrp: u32 = 0x92c8u32
+
+priv const STDIO_HEAD: u32 = 0x92ccu32
+priv const STDIO_READY: u32 = 0x92d0u32
+priv const STDIO_FMT_BUF: u32 = 0x9300u32
+priv const STDIO_FMT_CAP: u32 = 768u32
+
+// Guest FILE struct layout (64 bytes).
+priv const FILE_SIZE: u32 = 64u32
+priv const FILE_MAGIC: u32 = 0x46494c45u32
+priv const F_MAGIC: u32 = 0u32
+priv const F_FLAGS: u32 = 4u32
+priv const F_BUF: u32 = 8u32
+priv const F_LEN: u32 = 12u32
+priv const F_CAP: u32 = 16u32
+priv const F_POS: u32 = 20u32
+priv const F_FD: u32 = 24u32
+priv const F_UNGET: u32 = 28u32
+priv const F_OUT_BUFP: u32 = 32u32
+priv const F_OUT_SIZEP: u32 = 36u32
+priv const F_NEXT: u32 = 40u32
+priv const F_PREV: u32 = 44u32
+
+// Stream flags.
+priv const FF_READ: u32 = 1u32
+priv const FF_WRITE: u32 = 2u32
+priv const FF_APPEND: u32 = 4u32
+priv const FF_GROW: u32 = 8u32
+priv const FF_OWN_BUF: u32 = 16u32
+priv const FF_MEMSTREAM: u32 = 32u32
+priv const FF_FMEMOPEN: u32 = 64u32
+priv const FF_BINARY: u32 = 128u32
+priv const FF_STD: u32 = 256u32
+priv const FF_EOF: u32 = 512u32
+priv const FF_ERR: u32 = 1024u32
+priv const FF_CLOSED: u32 = 2048u32
+
+@overflow(wrap) priv fn init_std_file(mut c: Cx, fp: u32, flags: u32, fd: i32) {
+    fill(mut c, fp, 0u8, FILE_SIZE)
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, flags)
+    c.set_i32(fp + F_FD, fd)
+    c.set_i32(fp + F_UNGET, -1i32)
+}
+
+priv fn ensure_stdio(mut c: Cx) {
+    if c.u32(STDIO_READY) != 0u32 { return }
+    c.set_u32(STDIO_READY, 1u32)
+    init_std_file(mut c, var___c2_stdin, FF_READ | FF_STD, 0i32)
+    init_std_file(mut c, var___c2_stdout, FF_WRITE | FF_GROW | FF_STD, 1i32)
+    init_std_file(mut c, var___c2_stderr, FF_WRITE | FF_GROW | FF_STD, 2i32)
+    c.set_u32(var_stdin, var___c2_stdin)
+    c.set_u32(var_stdout, var___c2_stdout)
+    c.set_u32(var_stderr, var___c2_stderr)
+}
+
+@overflow(wrap) priv fn resolve_file(mut c: Cx, fp: u32) -> u32 {
+    ensure_stdio(mut c)
+    if fp < RT_LO || fp.to_u64() + FILE_SIZE.to_u64() > c.mem_len() { return 0u32 }
+    if c.u32(fp + F_MAGIC) != FILE_MAGIC { return 0u32 }
+    if (c.u32(fp + F_FLAGS) & FF_CLOSED) != 0u32 { return 0u32 }
+    fp
+}
+
+@overflow(wrap) priv fn link_stream(mut c: Cx, fp: u32) {
+    let head = c.u32(STDIO_HEAD)
+    c.set_u32(fp + F_NEXT, head)
+    c.set_u32(fp + F_PREV, 0u32)
+    if head != 0u32 { c.set_u32(head + F_PREV, fp) }
+    c.set_u32(STDIO_HEAD, fp)
+}
+
+@overflow(wrap) priv fn unlink_stream(mut c: Cx, fp: u32) {
+    let prev = c.u32(fp + F_PREV)
+    let next = c.u32(fp + F_NEXT)
+    if prev != 0u32 { c.set_u32(prev + F_NEXT, next) }
+    else if c.u32(STDIO_HEAD) == fp { c.set_u32(STDIO_HEAD, next) }
+    if next != 0u32 { c.set_u32(next + F_PREV, prev) }
+    c.set_u32(fp + F_NEXT, 0u32)
+    c.set_u32(fp + F_PREV, 0u32)
+}
+
+@overflow(wrap) priv fn grow_stream(mut c: Cx, fp: u32, need_min: u64) -> bool {
+    if need_min > 0x7fffffffu64 { c.set_errno(ENOMEM); return false }
+    let buf = c.u32(fp + F_BUF)
+    let cap = c.u32(fp + F_CAP)
+    if buf != 0u32 && need_min <= cap.to_u64() { return true }
+    let new_cap = if cap == 0u32 { 256u64 } else { cap.to_u64() }
+    while new_cap < need_min {
+        if new_cap >= 0x40000000u64 { new_cap = need_min; break }
+        new_cap = new_cap * 2u64
+    }
+    let nb = if buf == 0u32 { c.malloc(new_cap.to_u32()) } else { c.realloc(buf, new_cap.to_u32()) }
+    if nb == 0u32 { c.set_errno(ENOMEM); return false }
+    c.set_u32(fp + F_BUF, nb)
+    c.set_u32(fp + F_CAP, new_cap.to_u32())
+    true
+}
+
+@overflow(wrap) priv fn stream_write(mut c: Cx, fp: u32, src: u32, n: u32) -> u32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    if n == 0u32 { return 0u32 }
+    c.set_i32(f + F_UNGET, -1i32)
+    let len = c.u32(f + F_LEN)
+    let pos = if (flags & FF_APPEND) != 0u32 { len } else { c.u32(f + F_POS) }
+    if (flags & FF_GROW) != 0u32 {
+        let end64 = pos.to_u64() + n.to_u64()
+        if !grow_stream(mut c, f, end64 + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return 0u32
+        }
+        let buf = c.u32(f + F_BUF)
+        if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+        copy(mut c, buf + pos, src, n)
+        let new_pos = end64.to_u32()
+        let new_len = if new_pos > len { new_pos } else { len }
+        c.set_u8(buf + new_len, 0u8)
+        c.set_u32(f + F_POS, new_pos)
+        c.set_u32(f + F_LEN, new_len)
+        return n
+    }
+    let cap = c.u32(f + F_CAP)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= cap {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+        return 0u32
+    }
+    let k = std.num.min(n, cap - pos)
+    if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+    copy(mut c, buf + pos, src, k)
+    let new_pos = pos + k
+    let new_len = if new_pos > len { new_pos } else { len }
+    if (flags & FF_BINARY) == 0u32 && new_pos < cap { c.set_u8(buf + new_pos, 0u8) }
+    c.set_u32(f + F_POS, new_pos)
+    c.set_u32(f + F_LEN, new_len)
+    if k < n {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+    }
+    k
+}
+
+@overflow(wrap) priv fn stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    c.set_i32(f + F_UNGET, -1i32)
+    let len = c.u32(f + F_LEN)
+    let pos = if (flags & FF_APPEND) != 0u32 { len } else { c.u32(f + F_POS) }
+    if (flags & FF_GROW) != 0u32 {
+        let end64 = pos.to_u64() + 1u64
+        if !grow_stream(mut c, f, end64 + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return -1i32
+        }
+        let buf = c.u32(f + F_BUF)
+        if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+        c.set_u8(buf + pos, b)
+        let new_pos = end64.to_u32()
+        let new_len = if new_pos > len { new_pos } else { len }
+        c.set_u8(buf + new_len, 0u8)
+        c.set_u32(f + F_POS, new_pos)
+        c.set_u32(f + F_LEN, new_len)
+        return b.to_i32()
+    }
+    let cap = c.u32(f + F_CAP)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= cap {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(ENOSPC)
+        return -1i32
+    }
+    if pos > len { fill(mut c, buf + len, 0u8, pos - len) }
+    c.set_u8(buf + pos, b)
+    let new_pos = pos + 1u32
+    let new_len = if new_pos > len { new_pos } else { len }
+    if (flags & FF_BINARY) == 0u32 && new_pos < cap { c.set_u8(buf + new_pos, 0u8) }
+    c.set_u32(f + F_POS, new_pos)
+    c.set_u32(f + F_LEN, new_len)
+    b.to_i32()
+}
+
+@overflow(wrap) priv fn stream_write_str(mut c: Cx, fp: u32, s: str) {
+    for i in 0u64..s.len() { let _ = stream_write_byte(mut c, fp, s.byte(i)) }
+}
+
+@overflow(wrap) priv fn stream_read(mut c: Cx, fp: u32, dst: u32, n: u32) -> u32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    if n == 0u32 { return 0u32 }
+    let done = 0u32
+    let unget = c.i32(f + F_UNGET)
+    if unget >= 0i32 {
+        c.set_u8(dst, unget.to_u8())
+        c.set_i32(f + F_UNGET, -1i32)
+        done = 1u32
+    }
+    if done < n {
+        let pos = c.u32(f + F_POS)
+        let len = c.u32(f + F_LEN)
+        let buf = c.u32(f + F_BUF)
+        let avail = if buf != 0u32 && pos < len { len - pos } else { 0u32 }
+        let k = std.num.min(n - done, avail)
+        if k > 0u32 {
+            copy(mut c, dst + done, buf + pos, k)
+            c.set_u32(f + F_POS, pos + k)
+            done = done + k
+        }
+        if done < n { c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) | FF_EOF) }
+    }
+    done
+}
+
+@overflow(wrap) priv fn stream_flush_one(mut c: Cx, f: u32) -> i32 {
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_MEMSTREAM) != 0u32 {
+        let pos = c.u32(f + F_POS)
+        if !grow_stream(mut c, f, pos.to_u64() + 1u64) {
+            c.set_u32(f + F_FLAGS, flags | FF_ERR)
+            return -1i32
+        }
+        let buf = c.u32(f + F_BUF)
+        let len = c.u32(f + F_LEN)
+        if pos > len {
+            fill(mut c, buf + len, 0u8, pos - len)
+            c.set_u32(f + F_LEN, pos)
+        }
+        c.set_u8(buf + pos, 0u8)
+        let bufp = c.u32(f + F_OUT_BUFP)
+        let sizep = c.u32(f + F_OUT_SIZEP)
+        if bufp != 0u32 { c.set_u32(bufp, buf) }
+        if sizep != 0u32 { c.set_u32(sizep, pos) }
+    } else if (flags & FF_FMEMOPEN) != 0u32 && (flags & FF_WRITE) != 0u32 && (flags & FF_BINARY) == 0u32 {
+        let buf = c.u32(f + F_BUF)
+        let pos = c.u32(f + F_POS)
+        let cap = c.u32(f + F_CAP)
+        if buf != 0u32 && pos < cap { c.set_u8(buf + pos, 0u8) }
+    }
+    0i32
+}
+
+@overflow(wrap) priv fn parse_mode(c: Cx, mode: u32) -> (bool, u32, u8) {
+    if mode == 0u32 { return (false, 0u32, 0u8) }
+    let first = c.u8(mode)
+    let flags = 0u32
+    if first == 'r' { flags = FF_READ }
+    else if first == 'w' { flags = FF_WRITE }
+    else if first == 'a' { flags = FF_WRITE | FF_APPEND }
+    else { return (false, 0u32, 0u8) }
+    let i = 1u32
+    while true {
+        let ch = c.u8(mode + i)
+        if ch == 0u8 { break }
+        if ch == '+' { flags = flags | FF_READ | FF_WRITE }
+        else if ch == 'b' { flags = flags | FF_BINARY }
+        else if ch == 'e' || ch == 'x' {}
+        else { return (false, 0u32, 0u8) }
+        i = i + 1u32
+    }
+    (true, flags, first)
+}
+
+priv fn errno_msg(code: i32) -> str {
+    match code {
+        0i32 => "Undefined error: 0"
+        1i32 => "Operation not permitted"
+        2i32 => "No such file or directory"
+        4i32 => "Interrupted system call"
+        5i32 => "Input/output error"
+        9i32 => "Bad file descriptor"
+        12i32 => "Cannot allocate memory"
+        13i32 => "Permission denied"
+        14i32 => "Bad address"
+        17i32 => "File exists"
+        20i32 => "Not a directory"
+        21i32 => "Is a directory"
+        22i32 => "Invalid argument"
+        24i32 => "Too many open files"
+        28i32 => "No space left on device"
+        29i32 => "Illegal seek"
+        32i32 => "Broken pipe"
+        33i32 => "Numerical argument out of domain"
+        34i32 => "Result too large"
+        35i32 => "Resource temporarily unavailable"
+        45i32 => "Operation not supported"
+        78i32 => "Function not implemented"
+        84i32 => "Value too large to be stored in data type"
+        92i32 => "Illegal byte sequence"
+        _ => "Unknown error"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood-side inspection / setup helpers (zero OS permissions)
+// ---------------------------------------------------------------------------
+
+priv fn std_stream_bytes(c: Cx, fp: u32) -> Vec<u8> {
+    if c.u32(STDIO_READY) == 0u32 { return [] }
+    let buf = c.u32(fp + F_BUF)
+    let len = c.u32(fp + F_LEN)
+    if buf == 0u32 || len == 0u32 { return [] }
+    let start = buf.to_u64()
+    let end = start + len.to_u64()
+    if end > c.m.len() { return [] }
+    c.m[start..end].to_vec()
+}
+
+/// Capture-compatible view of bytes written to guest `stdout`.
+pub fn Cx.captured(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stdout) }
+pub fn Cx.c2_stdout(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stdout) }
+pub fn Cx.c2_stderr(c: Cx) -> Vec<u8> { std_stream_bytes(c, var___c2_stderr) }
+
+/// Replaces guest `stdin` contents with a copy of `data` and rewinds `stdin` to offset 0.
+@overflow(wrap) pub fn Cx.c2_set_stdin(mut c: Cx, data: [u8]) {
+    ensure_stdio(mut c)
+    let old_flags = c.u32(var___c2_stdin + F_FLAGS)
+    let old_buf = c.u32(var___c2_stdin + F_BUF)
+    if (old_flags & FF_OWN_BUF) != 0u32 && old_buf != 0u32 { c.free(old_buf) }
+    let n = std.num.min(data.len(), 0x7fffffffu64).to_u32()
+    let buf = 0u32
+    if n > 0u32 {
+        buf = c.malloc(n)
+        if buf != 0u32 { put_bytes(mut c, buf, data[0u64..n.to_u64()]) }
+        else { n = 0u32 }
+    }
+    c.set_u32(var___c2_stdin + F_FLAGS, FF_READ | FF_STD | (if buf != 0u32 { FF_OWN_BUF } else { 0u32 }))
+    c.set_u32(var___c2_stdin + F_BUF, buf)
+    c.set_u32(var___c2_stdin + F_LEN, n)
+    c.set_u32(var___c2_stdin + F_CAP, n)
+    c.set_u32(var___c2_stdin + F_POS, 0u32)
+    c.set_i32(var___c2_stdin + F_UNGET, -1i32)
+}
+
+// ---------------------------------------------------------------------------
+// Memory stream constructors and disk-only stubs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fmemopen(mut c: Cx, buf: u32, size: u32, mode: u32) -> u32 {
+    ensure_stdio(mut c)
+    let (ok, base_flags, first) = parse_mode(c, mode)
+    if !ok { c.set_errno(EINVAL); return 0u32 }
+    let flags = base_flags | FF_FMEMOPEN
+    let actual_buf = buf
+    if actual_buf == 0u32 {
+        let alloc_sz = if size == 0u32 { 1u32 } else { size }
+        actual_buf = c.calloc(1u32, alloc_sz)
+        if actual_buf == 0u32 { return 0u32 }
+        flags = flags | FF_OWN_BUF
+    }
+    let fp = c.calloc(1u32, FILE_SIZE)
+    if fp == 0u32 {
+        if (flags & FF_OWN_BUF) != 0u32 { c.free(actual_buf) }
+        return 0u32
+    }
+    let init_pos = 0u32
+    let init_len = size
+    if first == 'w' {
+        init_len = 0u32
+        if size > 0u32 { c.set_u8(actual_buf, 0u8) }
+    } else if first == 'a' {
+        init_len = c.strnlen(actual_buf, size)
+        init_pos = init_len
+    }
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, flags)
+    c.set_u32(fp + F_BUF, actual_buf)
+    c.set_u32(fp + F_LEN, init_len)
+    c.set_u32(fp + F_CAP, size)
+    c.set_u32(fp + F_POS, init_pos)
+    c.set_i32(fp + F_FD, -1i32)
+    c.set_i32(fp + F_UNGET, -1i32)
+    link_stream(mut c, fp)
+    fp
+}
+
+@overflow(wrap) pub fn Cx.open_memstream(mut c: Cx, bufp: u32, sizep: u32) -> u32 {
+    ensure_stdio(mut c)
+    if bufp == 0u32 || sizep == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let buf = c.calloc(1u32, 64u32)
+    if buf == 0u32 { return 0u32 }
+    let fp = c.calloc(1u32, FILE_SIZE)
+    if fp == 0u32 { c.free(buf); return 0u32 }
+    c.set_u32(fp + F_MAGIC, FILE_MAGIC)
+    c.set_u32(fp + F_FLAGS, FF_WRITE | FF_GROW | FF_MEMSTREAM)
+    c.set_u32(fp + F_BUF, buf)
+    c.set_u32(fp + F_LEN, 0u32)
+    c.set_u32(fp + F_CAP, 64u32)
+    c.set_u32(fp + F_POS, 0u32)
+    c.set_i32(fp + F_FD, -1i32)
+    c.set_i32(fp + F_UNGET, -1i32)
+    c.set_u32(fp + F_OUT_BUFP, bufp)
+    c.set_u32(fp + F_OUT_SIZEP, sizep)
+    c.set_u32(bufp, buf)
+    c.set_u32(sizep, 0u32)
+    link_stream(mut c, fp)
+    fp
+}
+
+pub fn Cx.fopen(mut c: Cx, path: u32, mode: u32) -> u32 {
+    let _ = path
+    let _ = mode
+    c.set_errno(ENOENT)
+    0u32
+}
+pub fn Cx.freopen(mut c: Cx, path: u32, mode: u32, fp: u32) -> u32 {
+    let _ = path
+    let _ = mode
+    if fp != 0u32 { let _ = c.fclose(fp) }
+    c.set_errno(ENOENT)
+    0u32
+}
+pub fn Cx.fdopen(mut c: Cx, fd: i32, mode: u32) -> u32 {
+    let _ = fd
+    let _ = mode
+    c.set_errno(ENOSYS)
+    0u32
+}
+pub fn Cx.tmpfile(mut c: Cx) -> u32 { c.set_errno(ENOSYS); 0u32 }
+pub fn Cx.popen(mut c: Cx, cmd: u32, mode: u32) -> u32 {
+    let _ = cmd
+    let _ = mode
+    c.set_errno(ENOSYS)
+    0u32
+}
+pub fn Cx.pclose(mut c: Cx, fp: u32) -> i32 {
+    let _ = fp
+    c.set_errno(ENOSYS)
+    -1i32
+}
+pub fn Cx.remove(mut c: Cx, path: u32) -> i32 {
+    let _ = path
+    c.set_errno(ENOENT)
+    -1i32
+}
+pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 {
+    let _ = old_path
+    let _ = new_path
+    c.set_errno(ENOENT)
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle and flushing
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 {
+    ensure_stdio(mut c)
+    if fp == 0u32 {
+        let rc = 0i32
+        if stream_flush_one(mut c, var___c2_stdout) != 0i32 { rc = -1i32 }
+        if stream_flush_one(mut c, var___c2_stderr) != 0i32 { rc = -1i32 }
+        let cur = c.u32(STDIO_HEAD)
+        let steps = 0u32
+        while cur != 0u32 && steps < 65536u32 {
+            let next = c.u32(cur + F_NEXT)
+            if stream_flush_one(mut c, cur) != 0i32 { rc = -1i32 }
+            cur = next
+            steps = steps + 1u32
+        }
+        return rc
+    }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    stream_flush_one(mut c, f)
+}
+
+@overflow(wrap) pub fn Cx.fclose(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let rc = stream_flush_one(mut c, f)
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_STD) != 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_CLOSED)
+        return rc
+    }
+    unlink_stream(mut c, f)
+    let buf = c.u32(f + F_BUF)
+    if (flags & FF_OWN_BUF) != 0u32 && buf != 0u32 { c.free(buf) }
+    c.set_u32(f + F_MAGIC, 0u32)
+    c.free(f)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.vfprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_WRITE) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    let n = c.vsnprintf(STDIO_FMT_BUF, STDIO_FMT_CAP, fmt, va)
+    if n < 0i32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        return -1i32
+    }
+    let count = n.to_u32()
+    if count == 0u32 { return 0i32 }
+    if count < STDIO_FMT_CAP {
+        let wrote = stream_write(mut c, f, STDIO_FMT_BUF, count)
+        return if wrote == count { n } else { -1i32 }
+    }
+    let tmp = c.malloc(count + 1u32)
+    if tmp == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        return -1i32
+    }
+    let n2 = c.vsnprintf(tmp, count + 1u32, fmt, va)
+    let res = -1i32
+    if n2 >= 0i32 {
+        let wrote = stream_write(mut c, f, tmp, n2.to_u32())
+        if wrote == n2.to_u32() { res = n2 }
+    } else {
+        c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) | FF_ERR)
+    }
+    c.free(tmp)
+    res
+}
+pub fn Cx.fprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 { c.vfprintf(fp, fmt, va) }
+pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
+    ensure_stdio(mut c)
+    c.vfprintf(var___c2_stdout, fmt, va)
+}
+pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
+
+pub fn Cx.fputc(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putc(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putc_unlocked(mut c: Cx, ch: i32, fp: u32) -> i32 { stream_write_byte(mut c, fp, ch.to_u8()) }
+pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
+    ensure_stdio(mut c)
+    stream_write_byte(mut c, var___c2_stdout, ch.to_u8())
+}
+pub fn Cx.putchar_unlocked(mut c: Cx, ch: i32) -> i32 { c.putchar(ch) }
+
+pub fn Cx.fputs(mut c: Cx, s: u32, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    if s == 0u32 { return 0i32 }
+    let n = text_len(c, s)
+    let wrote = stream_write(mut c, f, s, n)
+    if wrote == n { 0i32 } else { -1i32 }
+}
+
+pub fn Cx.puts(mut c: Cx, s: u32) -> i32 {
+    ensure_stdio(mut c)
+    if c.fputs(s, var___c2_stdout) < 0i32 { return -1i32 }
+    if stream_write_byte(mut c, var___c2_stdout, 10u8) < 0i32 { return -1i32 }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.fwrite(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let wrote = stream_write(mut c, fp, ptr, want)
+    (wrote.to_u64() / size.to_u64()).to_u32()
+}
+
+pub fn Cx.perror(mut c: Cx, s: u32) {
+    ensure_stdio(mut c)
+    let code = c.errno()
+    if s != 0u32 && c.u8(s) != 0u8 {
+        let _ = c.fputs(s, var___c2_stderr)
+        stream_write_str(mut c, var___c2_stderr, ": ")
+    }
+    stream_write_str(mut c, var___c2_stderr, errno_msg(code))
+    let _ = stream_write_byte(mut c, var___c2_stderr, 10u8)
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.fgetc(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    let unget = c.i32(f + F_UNGET)
+    if unget >= 0i32 {
+        c.set_i32(f + F_UNGET, -1i32)
+        return unget
+    }
+    let pos = c.u32(f + F_POS)
+    let len = c.u32(f + F_LEN)
+    let buf = c.u32(f + F_BUF)
+    if buf == 0u32 || pos >= len {
+        c.set_u32(f + F_FLAGS, flags | FF_EOF)
+        return -1i32
+    }
+    let ch = c.u8(buf + pos).to_i32()
+    c.set_u32(f + F_POS, pos + 1u32)
+    ch
+}
+pub fn Cx.getc(mut c: Cx, fp: u32) -> i32 { c.fgetc(fp) }
+pub fn Cx.getc_unlocked(mut c: Cx, fp: u32) -> i32 { c.fgetc(fp) }
+pub fn Cx.getchar(mut c: Cx) -> i32 {
+    ensure_stdio(mut c)
+    c.fgetc(var___c2_stdin)
+}
+pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 { c.getchar() }
+
+@overflow(wrap) pub fn Cx.fread(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let got = stream_read(mut c, fp, ptr, want)
+    (got.to_u64() / size.to_u64()).to_u32()
+}
+
+@overflow(wrap) pub fn Cx.fgets(mut c: Cx, buf: u32, n: i32, fp: u32) -> u32 {
+    if buf == 0u32 || n <= 0i32 { return 0u32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return 0u32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 {
+        c.set_u32(f + F_FLAGS, flags | FF_ERR)
+        c.set_errno(EBADF)
+        return 0u32
+    }
+    let limit = (n - 1i32).to_u32()
+    let i = 0u32
+    while i < limit {
+        let ch = c.fgetc(f)
+        if ch < 0i32 { break }
+        c.set_u8(buf + i, ch.to_u8())
+        i = i + 1u32
+        if ch == 10i32 { break }
+    }
+    if i == 0u32 && n > 1i32 { return 0u32 }
+    c.set_u8(buf + i, 0u8)
+    buf
+}
+
+pub fn Cx.ungetc(mut c: Cx, ch: i32, fp: u32) -> i32 {
+    if ch == -1i32 { return -1i32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    if (flags & FF_READ) == 0u32 { return -1i32 }
+    if c.i32(f + F_UNGET) >= 0i32 { return -1i32 }
+    let b = ch & 0xffi32
+    c.set_i32(f + F_UNGET, b)
+    c.set_u32(f + F_FLAGS, flags & ~FF_EOF)
+    b
+}
+
+@overflow(wrap) pub fn Cx.getdelim(mut c: Cx, lineptr: u32, nptr: u32, delim: i32, fp: u32) -> i32 {
+    if lineptr == 0u32 || nptr == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let buf = c.u32(lineptr)
+    let cap = c.u32(nptr)
+    if buf == 0u32 || cap == 0u32 {
+        cap = 128u32
+        buf = c.malloc(cap)
+        if buf == 0u32 { return -1i32 }
+        c.set_u32(lineptr, buf)
+        c.set_u32(nptr, cap)
+    }
+    let len = 0u32
+    let target = delim & 0xffi32
+    while true {
+        let ch = c.fgetc(f)
+        if ch < 0i32 { break }
+        if len + 2u32 > cap {
+            let new_cap = if cap < 0x40000000u32 { cap * 2u32 } else { cap + 1024u32 }
+            let nb = c.realloc(buf, new_cap)
+            if nb == 0u32 { return -1i32 }
+            buf = nb
+            cap = new_cap
+            c.set_u32(lineptr, buf)
+            c.set_u32(nptr, cap)
+        }
+        c.set_u8(buf + len, ch.to_u8())
+        len = len + 1u32
+        if ch == target { break }
+    }
+    if len == 0u32 { return -1i32 }
+    c.set_u8(buf + len, 0u8)
+    len.to_i32()
+}
+pub fn Cx.getline(mut c: Cx, lineptr: u32, nptr: u32, fp: u32) -> i32 { c.getdelim(lineptr, nptr, 10i32, fp) }
+
+// ---------------------------------------------------------------------------
+// Positioning, status, buffering, locking
+// ---------------------------------------------------------------------------
+
+pub fn Cx.feof(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return 0i32 }
+    if (c.u32(f + F_FLAGS) & FF_EOF) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.ferror(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return 0i32 }
+    if (c.u32(f + F_FLAGS) & FF_ERR) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.clearerr(mut c: Cx, fp: u32) {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return }
+    c.set_u32(f + F_FLAGS, c.u32(f + F_FLAGS) & ~(FF_EOF | FF_ERR))
+}
+
+@overflow(wrap) pub fn Cx.ftello(mut c: Cx, fp: u32) -> i64 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i64 }
+    let pos = c.u32(f + F_POS).to_i64()
+    if c.i32(f + F_UNGET) >= 0i32 && pos > 0i64 { pos - 1i64 } else { pos }
+}
+
+pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 {
+    let pos = c.ftello(fp)
+    if pos < 0i64 { return -1i32 }
+    if pos > 0x7fffffffi64 { c.set_errno(EOVERFLOW); return -1i32 }
+    pos.to_i32()
+}
+
+@overflow(wrap) pub fn Cx.fseeko(mut c: Cx, fp: u32, offset: i64, whence: i32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + F_FLAGS)
+    let cur = c.u32(f + F_POS).to_i64()
+    if c.i32(f + F_UNGET) >= 0i32 && cur > 0i64 { cur = cur - 1i64 }
+    let target = if whence == 0i32 { offset }
+        else if whence == 1i32 { cur + offset }
+        else if whence == 2i32 { c.u32(f + F_LEN).to_i64() + offset }
+        else { c.set_errno(EINVAL); return -1i32 }
+    if target < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    if (flags & FF_GROW) == 0u32 {
+        if target > c.u32(f + F_CAP).to_i64() { c.set_errno(EINVAL); return -1i32 }
+    } else if target > 0x7ffffffei64 {
+        c.set_errno(EOVERFLOW)
+        return -1i32
+    }
+    c.set_u32(f + F_POS, target.to_u32())
+    c.set_i32(f + F_UNGET, -1i32)
+    c.set_u32(f + F_FLAGS, flags & ~FF_EOF)
+    0i32
+}
+
+pub fn Cx.fseek(mut c: Cx, fp: u32, offset: i32, whence: i32) -> i32 {
+    c.fseeko(fp, offset.to_i64(), whence)
+}
+
+pub fn Cx.rewind(mut c: Cx, fp: u32) {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { return }
+    let _ = c.fseeko(f, 0i64, 0i32)
+    c.clearerr(f)
+}
+
+pub fn Cx.fgetpos(mut c: Cx, fp: u32, posp: u32) -> i32 {
+    if posp == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let pos = c.ftello(fp)
+    if pos < 0i64 { return -1i32 }
+    c.set_i64(posp, pos)
+    0i32
+}
+
+pub fn Cx.fsetpos(mut c: Cx, fp: u32, posp: u32) -> i32 {
+    if posp == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let pos = c.i64(posp)
+    if pos < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    c.fseeko(fp, pos, 0i32)
+}
+
+pub fn Cx.setvbuf(mut c: Cx, fp: u32, buf: u32, mode: i32, size: u32) -> i32 {
+    let _ = buf
+    let _ = size
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    if mode != 0i32 && mode != 1i32 && mode != 2i32 { c.set_errno(EINVAL); return -1i32 }
+    0i32
+}
+pub fn Cx.setbuf(mut c: Cx, fp: u32, buf: u32) { let _ = c.setvbuf(fp, buf, if buf != 0u32 { 0i32 } else { 2i32 }, 1024u32) }
+pub fn Cx.setlinebuf(mut c: Cx, fp: u32) { let _ = c.setvbuf(fp, 0u32, 1i32, 0u32) }
+
+pub fn Cx.fileno(mut c: Cx, fp: u32) -> i32 {
+    let f = resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let fd = c.i32(f + F_FD)
+    if fd < 0i32 { c.set_errno(EBADF); return -1i32 }
+    fd
+}
+
+pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
+pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = resolve_file(mut c, fp); 0i32 }
+pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
