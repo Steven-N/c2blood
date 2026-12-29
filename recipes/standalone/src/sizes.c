@@ -1,5 +1,5 @@
 // Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // sizeof, _Alignof and offsetof. The translator lays structs out itself, so every size is compared with
 // the one that clang calculated for the same target: an enum constant is clang's own number. Only

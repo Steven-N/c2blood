@@ -1,6 +1,6 @@
-# c2blood 0.1.0-rc.1
+# c2blood 0.1.0-rc.2
 
-Translate reviewed C libraries into self-contained Blood packages. This private candidate includes LZ4, QOI, cJSON, Lua and stb_rect_pack. The compiler and in-memory runtime are Blood. A Python driver stages pinned files, runs Clang's JSON frontend, checks the result and installs the generated code.
+Translate reviewed C libraries into self-contained Blood packages. `c2blood` itself is [MIT licensed](LICENSE) (with retained BSD-3-Clause notices on the optional `sort` and `scan` runtime modules). This release candidate includes LZ4, QOI, cJSON, Lua and stb_rect_pack. The compiler and in-memory runtime are Blood. A Python driver stages pinned files, runs Clang's JSON frontend, checks the result and installs the generated code.
 
 ## Start here
 
@@ -69,4 +69,4 @@ Run either update trial without changing your installed packages, or reproduce t
 ./c2blood bench build
 ~~~
 
-Read [the report](REPORT.md) for test counts, limitations, costs and the release procedure. See [compatibility](docs/compatibility.md), [troubleshooting](docs/troubleshooting.md) and [source and license provenance](PROVENANCE.md) before adopting a package. Use trusted inputs and bounded scripts. Each guest reserves just over 4 GiB of virtual address space. The runtime provides no hostile-code isolation. Keep the candidate private pending a licensing review.
+Read [the report](REPORT.md) for test counts, limitations, costs and the release procedure. See [compatibility](docs/compatibility.md), [troubleshooting](docs/troubleshooting.md) and [source and license provenance](PROVENANCE.md) before adopting a package. Use trusted inputs and bounded scripts. Each guest reserves just over 4 GiB of virtual address space. The runtime provides no hostile-code isolation. Translated upstream libraries keep their own upstream licenses.

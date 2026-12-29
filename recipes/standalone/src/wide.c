@@ -1,5 +1,5 @@
 /* Vampire Tap - network capture viewer
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  *
  * 64-bit integers: shifts, multiplication, division, mixing with smaller ones, built-ins.
  */

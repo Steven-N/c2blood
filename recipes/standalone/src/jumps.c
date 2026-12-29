@@ -1,5 +1,5 @@
 // Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // goto: out of loops, back, into blocks and loops, over declarations, to an end that cleans up.
 #include <stdio.h>

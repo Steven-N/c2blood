@@ -35,7 +35,7 @@ priv fn open_stream(encoding: bool, limit: u64) -> Stream fails { Error } {
     }
     provide { lz4.code.call.All } {
         // One status word, one source length and a zeroed LZ4F_preferences_t.
-        let p = s.vm.calloc(1, 64)
+        let p = s.vm.calloc(1, 8 + lz4.code.layout.size_LZ4F_preferences_t)
         if p == 0 { fail .NoMemory }
         s.control = p
         let code = try {
@@ -45,10 +45,11 @@ priv fn open_stream(encoding: bool, limit: u64) -> Stream fails { Error } {
         s.handle = s.vm.u32(p)
         if s.vm.LZ4F_isError(code) != 0 || s.handle == 0 { fail .NoMemory }
         if encoding {
-            // Frame info is first. Both flags are 32-bit enums at offsets 8 and 28.
             let prefs = p + 8
-            s.vm.set_u32(prefs+8, 1)
-            s.vm.set_u32(prefs+28, 1)
+            s.vm.set_u32(prefs + lz4.code.layout.LZ4F_preferences_t_frameInfo_contentChecksumFlag,
+                         lz4.code.layout.LZ4F_contentChecksumEnabled.to_u32())
+            s.vm.set_u32(prefs + lz4.code.layout.LZ4F_preferences_t_frameInfo_blockChecksumFlag,
+                         lz4.code.layout.LZ4F_blockChecksumEnabled.to_u32())
             let header = s.vm.malloc(19)
             if header == 0 { fail .NoMemory }
             defer s.vm.free(header)

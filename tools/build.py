@@ -15,14 +15,15 @@ from concurrent.futures import ThreadPoolExecutor
 from common import BUILD, PACKAGES, ROOT, STATE, Problem, checked, hashes, run, save_json, sha
 from inputs import MODULES, Recipe, obj, relative, require
 
-VERSION = "0.1.0-rc.1"
+VERSION = "0.1.0-rc.2"
 BASE = ["-target", "wasm32-unknown-unknown", "-x", "c", "-std=gnu11",
         "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
         "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
         "-Werror=date-time", "-Werror=implicit-function-declaration",
         "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
         "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"]
-NOTICE = "GPL-2.0-or-later.txt"
+NOTICE = "MIT.txt"
+BSD_NOTICE = "BSD-3-Clause-UCB.txt"
 
 
 def fingerprint(files):
@@ -59,9 +60,15 @@ def rename_exchange(old, new):
     """Exchange two complete trees atomically, including on process death."""
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
-        status = libc.renamex_np(os.fsencode(old), os.fsencode(new), 2)  # RENAME_SWAP
+        fn = libc.renamex_np
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        status = fn(os.fsencode(old), os.fsencode(new), 2)  # RENAME_SWAP
     elif hasattr(libc, "renameat2"):
-        status = libc.renameat2(-100, os.fsencode(old), -100, os.fsencode(new), 2)
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        status = fn(-100, os.fsencode(old), -100, os.fsencode(new), 2)  # AT_FDCWD, RENAME_EXCHANGE
     else:
         raise Problem("atomic directory exchange unavailable on this host")
     if status:
@@ -192,6 +199,8 @@ def emit(recipe, src, rt, linked, image, gen, constructors):
             (gen / f"{prefix}_{f.name}").write_text(text)
     (gen / "image.blood").write_text(embed(image, recipe.namespace, constructors))
     shutil.copyfile(ROOT / "notices" / NOTICE, gen / NOTICE)
+    if {"sort", "scan"} & set(recipe.modules):
+        shutil.copyfile(ROOT / "notices" / BSD_NOTICE, gen / BSD_NOTICE)
     for i, path in enumerate(recipe.data.get("notices", [])):
         shutil.copyfile(checked(src, path), gen / f"upstream-{i}-{Path(path).name}.txt")
 
@@ -233,6 +242,13 @@ class Builder:
         rt = runtime(recipe, work / "runtime")
         env = {"C2BLOOD_RUNTIME": str(rt)}
         shutil.copytree(ROOT / "include", src / "__c2include")
+        layouts = recipe.data.get("layouts", [])
+        layout_unit = None
+        if layouts:
+            for hdr in layouts:
+                require(checked(src, hdr).is_file(), f"missing layout header {hdr}")
+            layout_unit = src / "__c2layout.c"
+            layout_unit.write_text("".join(f'#include "{hdr}"\n' for hdr in layouts))
         # Redirect-only Clang VFS. Even macro-computed includes cannot fall
         # through to host headers or to another checkout.
         overlay = work / "headers.json"
@@ -296,6 +312,15 @@ class Builder:
         except Problem as e:
             raise Problem(f"linking {', '.join(files)}: {e}") from e
         timings["link"] = perf_counter() - stamp
+        if layout_unit is not None:
+            from inputs import options
+            tree = objects / "__c2layout.json"
+            with tree.open("wb") as stream:
+                run(["clang", *BASE, *options(recipe.data), "-ivfsoverlay", overlay,
+                     "-Xclang", "-ast-dump=json", layout_unit.name], cwd=src, stdout=stream)
+            run([self.bin, "layout", tree, linked / "layout.blood"], env=env, cwd=src)
+            tree.unlink()
+            layout_unit.unlink()
         absent = set(recipe.data["exports"]) - exports
         require(not absent, f"{files}: missing declared exports {sorted(absent)}")
         image = (objects / "linked/image.bin").read_bytes()

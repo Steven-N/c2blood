@@ -1,5 +1,5 @@
 // Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // String and character literals: escapes, zeros inside, pieces that are joined, arrays filled from
 // strings, wide ones, literals as data that is not text.

@@ -32,7 +32,12 @@ priv fn header(input: [u8]) -> Info fails { Error } {
 }
 
 priv fn read_desc(c: qoi.mem.Cx, p: u32) -> Info {
-    Info { width: c.u32(p), height: c.u32(p+4), channels: c.u8(p+8), colorspace: c.u8(p+9) }
+    Info {
+        width: c.u32(p + qoi.code.layout.qoi_desc_width),
+        height: c.u32(p + qoi.code.layout.qoi_desc_height),
+        channels: c.u8(p + qoi.code.layout.qoi_desc_channels),
+        colorspace: c.u8(p + qoi.code.layout.qoi_desc_colorspace)
+    }
 }
 
 pub fn Codec.encode(mut codec: Codec, info: Info, pixels: [u8]) -> Vec<u8> fails { Error } {
@@ -50,8 +55,9 @@ priv fn convert(mut c: qoi.mem.Cx, info: Info, input: [u8], encode: bool) -> Ima
     needs { qoi.mem.World } fails { Error } {
     let sp = c.sp
     defer c.leave(sp)
-    // wasm32 qoi_desc is 12 bytes. The following int holds the encoded length.
-    let p = c.malloc(16)
+    // Reserve qoi_desc followed by a 4-byte-aligned int slot for the encoded length.
+    let len_off = (qoi.code.layout.size_qoi_desc + 3u32) & 0xfffffffcu32
+    let p = c.malloc(len_off + 4u32)
     if p == 0 { fail .NoMemory }
     defer c.free(p)
     let src = c.malloc(input.len().to_u32())
@@ -60,11 +66,11 @@ priv fn convert(mut c: qoi.mem.Cx, info: Info, input: [u8], encode: bool) -> Ima
     c.m.copy_from_slice(src.to_u64(), input, 0, input.len())
     let out = try {
         if encode {
-            c.set_u32(p, info.width)
-            c.set_u32(p+4, info.height)
-            c.set_u8(p+8, info.channels)
-            c.set_u8(p+9, info.colorspace)
-            c.qoi_encode(src, p, p+12)?
+            c.set_u32(p + qoi.code.layout.qoi_desc_width, info.width)
+            c.set_u32(p + qoi.code.layout.qoi_desc_height, info.height)
+            c.set_u8(p + qoi.code.layout.qoi_desc_channels, info.channels)
+            c.set_u8(p + qoi.code.layout.qoi_desc_colorspace, info.colorspace)
+            c.qoi_encode(src, p, p + len_off)?
         } else {
             c.qoi_decode(src, input.len().to_i32(), p, 0)?
         }
@@ -72,7 +78,7 @@ priv fn convert(mut c: qoi.mem.Cx, info: Info, input: [u8], encode: bool) -> Ima
     if out == 0 { fail .NoMemory }
     defer c.free(out)
     let actual = read_desc(c, p)
-    let n = if encode { c.u32(p+12).to_u64() } else { size(actual)? }
+    let n = if encode { c.u32(p + len_off).to_u64() } else { size(actual)? }
     if actual != info || n == 0 || n > MAX_PIXELS * 5 + 22 ||
         c.fault || out.to_u64() + n > c.brk { fail .Runtime }
     Image { info: actual, pixels: c.m[out.to_u64()..out.to_u64()+n].to_vec() }

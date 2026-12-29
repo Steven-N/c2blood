@@ -1,6 +1,6 @@
 # What the candidate supports
 
-This is a porting tool for reviewed, portable C. Test the exact input, configuration and ABI you intend to use. A successful build alone cannot establish C equivalence. Only macOS 15.4.1 arm64 with Apple Clang 17.0.0 and Blood 0.0.24 was exercised.
+This is a porting tool for reviewed, portable C. Test the exact input, configuration and ABI you intend to use. A successful build alone cannot establish C equivalence. Only macOS 15.4.1 arm64 with Apple Clang 17.0.0 and Blood 0.0.24 was exercised. Linux linkage/timing (`ldd`, `/usr/bin/time -v`, `renameat2`) and Windows growable-memory paths exist in code but have not been tested on those hosts.
 
 ## Five supported library interfaces
 

@@ -35,42 +35,47 @@ priv fn run(mut c: atlas.mem.Cx, target: Size, sizes: [Size], mode: Heuristic)
     -> Layout needs { atlas.mem.World } fails { Error } {
     let sp = c.sp
     defer c.leave(sp)
-    // wasm32 layout from the public header. Context = 6 ints, 2 pointers, 2 nodes.
-    let ctx = c.malloc(56)
+    let ctx = c.malloc(atlas.code.layout.size_stbrp_context)
     if ctx == 0 { fail .NoMemory }
     defer c.free(ctx)
-    let nodes = c.malloc(12*target.width)
+    let nodes = c.malloc(atlas.code.layout.size_stbrp_node * target.width)
     if nodes == 0 { fail .NoMemory }
     defer c.free(nodes)
     let count = sizes.len().to_u32()
-    let rects = c.malloc(24*(count+1))
+    let stride = atlas.code.layout.size_stbrp_rect
+    let rects = c.malloc(stride * (count + 1))
     if rects == 0 { fail .NoMemory }
     defer c.free(rects)
     for i in 0u32..count {
-        let p = rects + i*24
-        c.set_u32(p, i)
-        c.set_u32(p+4, sizes[i.to_u64()].width)
-        c.set_u32(p+8, sizes[i.to_u64()].height)
+        let p = rects + i * stride
+        c.set_u32(p + atlas.code.layout.stbrp_rect_id, i)
+        c.set_u32(p + atlas.code.layout.stbrp_rect_w, sizes[i.to_u64()].width)
+        c.set_u32(p + atlas.code.layout.stbrp_rect_h, sizes[i.to_u64()].height)
     }
     let w = target.width.to_i32()
     c.stbrp_init_target(ctx, w, target.height.to_i32(), nodes, w)
+    let heuristic = if mode == .BestFit {
+        atlas.code.layout.STBRP_HEURISTIC_Skyline_BF_sortHeight
+    } else {
+        atlas.code.layout.STBRP_HEURISTIC_Skyline_BL_sortHeight
+    }
     let all = try {
-        c.stbrp_setup_heuristic(ctx, if mode == .BestFit { 1 } else { 0 })?
+        c.stbrp_setup_heuristic(ctx, heuristic)?
         c.stbrp_pack_rects(ctx, rects, count.to_i32())?
     } catch { atlas.mem.Thrown { .. } => { fail .Runtime } }
     if c.fault { fail .Runtime }
     let positions = Vec.new<Option<Point>>()
     let complete = true
     for i in 0u32..count {
-        let p = rects + i*24
+        let p = rects + i * stride
         let size = sizes[i.to_u64()]
-        if c.u32(p) != i { fail .Runtime }
-        if c.i32(p+20) == 0 {
+        if c.u32(p + atlas.code.layout.stbrp_rect_id) != i { fail .Runtime }
+        if c.i32(p + atlas.code.layout.stbrp_rect_was_packed) == 0 {
             complete = false
             positions.push(.None)
         } else {
-            let x = c.u32(p+12)
-            let y = c.u32(p+16)
+            let x = c.u32(p + atlas.code.layout.stbrp_rect_x)
+            let y = c.u32(p + atlas.code.layout.stbrp_rect_y)
             if size.width != 0 && size.height != 0 &&
                 (x.to_u64()+size.width.to_u64() > target.width.to_u64() ||
                  y.to_u64()+size.height.to_u64() > target.height.to_u64()) { fail .Runtime }

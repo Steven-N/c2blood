@@ -1,5 +1,5 @@
 // Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Side effects: comma, conditional operator, order of && and ||, compound assignment with a left side
 // that does something, values of assignments. Only what C defines, or what every compiler does alike.

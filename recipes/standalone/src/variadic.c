@@ -1,5 +1,5 @@
 /* Vampire Tap - network capture viewer
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  *
  * Variadic functions: every kind of argument, lists passed on through several levels, copied, read twice.
  */

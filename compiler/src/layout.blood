@@ -1,17 +1,25 @@
-// Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// c2blood
+// SPDX-License-Identifier: MIT
 
 namespace port
 
 // ============================================================================
-// The places of members and the values of enums, as names for code written by hand
+// Target struct sizes, alignments, member offsets, and enum values for wrappers
 // ============================================================================
 //
 //   port layout TREE.json OUT.blood
 //
-// `struct Point { int x, y; }` gives `c2gen.at_of.Point_x`, `Point_y` and `size_Point`.
-// A member that is a record itself has its own place;
-// add the two. The comment has the C type, which says which of `c.u8 … c.f64` reads it.
+// `struct Point { int x, y; }` emits `c2gen.layout.size_Point`, `align_Point`,
+// `Point_x`, and `Point_y`. Nested anonymous records flatten under their owner;
+// named nested records also emit their own constants. Synthetic system headers
+// under `__c2include/` are excluded so only library declarations are exposed.
+
+priv fn is_system_decl(g: G, x: Node) -> bool {
+    if x.file == 0u16 { return true }
+    let file = g.t.files[x.file.to_u64()]
+    file.is_empty() || file.starts_with("<") || file == "__c2include" ||
+        file.starts_with("__c2include/") || file.contains("/__c2include/")
+}
 
 fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let src = std.sys.Fs.read(args[1])?
@@ -19,19 +27,21 @@ fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     let g = G.new(move t, "layout", args[1], Map.new<str, Native>())
     for n in g.children(1u32) { g.collect(n) }
     let o = std.bytes.Bytes.new()
-    o.push_str("$NOTICE\n/// Places of the members of C's records, their sizes, and the values of its enums.\nnamespace c2gen.at_of\n")
-    let seen = Set.new<str>()
+    o.push_str("$NOTICE\n/// Target C record sizes, alignments, member offsets, and enum values.\nnamespace c2gen.layout\n")
+    let seen_records = Set.new<str>()
+    let seen_consts = Set.new<str>()
     for n in g.children(1u32) {
         let x = g.t.at(n)
-        if x.kind == .Enum { g.name_enum(n, mut o, mut seen) }
+        if is_system_decl(g, x) { continue }
+        if x.kind == .Enum { g.name_enum(n, mut o, mut seen_consts) }
         if x.kind == .Typedef {
             let name = g.t.text(x.name)
             let ty = g.y.typedefs.lookup(name) ?? T_BAD
-            if g.y.at(ty).shape == .Rec { g.name_record(name, ty, mut o, mut seen) }
+            if g.y.at(ty).shape == .Rec { g.name_record(name, ty, mut o, mut seen_records, mut seen_consts) }
         }
         if x.kind == .Record && x.has(F_COMPLETE) && x.name.len > 0u32 {
             let ty = g.y.rec_of.lookup(x.id) ?? T_BAD
-            if ty != T_BAD { g.name_record(g.t.text(x.name), ty, mut o, mut seen) }
+            if ty != T_BAD { g.name_record(g.t.text(x.name), ty, mut o, mut seen_records, mut seen_consts) }
         }
     }
     if !g.troubles.is_empty() || !g.y.odd.is_empty() {
@@ -43,30 +53,37 @@ fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     0u8
 }
 
-/// The places of a record's members under its name.
-fn G.name_record(mut g: G, name: str, ty: u32, mut o: std.bytes.Bytes, mut seen: Set<str>) {
-    if name.starts_with("__") || seen.contains(name) { return }
-    seen.insert(name.clone())
+/// The size, alignment, and member offsets of a record under its C name.
+fn G.name_record(mut g: G, name: str, ty: u32, mut o: std.bytes.Bytes, mut seen_records: Set<str>, mut seen_consts: Set<str>) {
+    if name.starts_with("__") || seen_records.contains(name) { return }
     let size = g.y.size(g.t, ty)
     if size == 0u32 { return }
-    o.push_str("\npub const size_$name: u32 = $size\n")
-    g.name_members(name, ty, 0u32, mut o, mut seen)
+    seen_records.insert(name.clone())
+    let align = g.y.alignment(g.t, ty)
+    let size_name = safe("size_$name")
+    let align_name = safe("align_$name")
+    o.push_str("\npub const $size_name: u32 = $size\npub const $align_name: u32 = $align\n")
+    seen_consts.insert(size_name)
+    seen_consts.insert(align_name)
+    g.name_members(name, ty, 0u32, mut o, mut seen_consts)
 }
 
-fn G.name_members(mut g: G, name: str, ty: u32, base: u32, mut o: std.bytes.Bytes, mut seen: Set<str>) {
+fn G.name_members(mut g: G, name: str, ty: u32, base: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>) {
     let r = g.y.at(ty).of.to_u64()
     g.y.lay_out(g.t, r.to_u32())
     let members = g.y.recs[r].members.clone()
     for m in members {
         let own = g.t.text(m.name)
-        if own.is_empty() { if g.y.at(m.ty).shape == .Rec { g.name_members(name, m.ty, base + m.off, mut o, mut seen) }; continue }
-        let full = "${name}_$own"
-        if seen.contains(full) { continue }
-        seen.insert(full.clone())
+        if own.is_empty() { if g.y.at(m.ty).shape == .Rec { g.name_members(name, m.ty, base + m.off, mut o, mut seen_consts) }; continue }
+        let full = safe("${name}_$own")
+        if seen_consts.contains(full) { continue }
+        seen_consts.insert(full.clone())
         let note = if m.is_bits { "bit ${m.bit}, ${m.width} wide, in ${g.kind_of_type(m.ty)}" } else { g.kind_of_type(m.ty) }
         o.push_str("/// $note\npub const $full: u32 = ${base + m.off}\n")
-        // a record without a name of its own has only this way to its members
-        if g.y.at(m.ty).shape == .Rec && g.y.recs[g.y.at(m.ty).of.to_u64()].name.is_empty() { g.name_members(full, m.ty, base + m.off, mut o, mut seen) }
+        // A nested anonymous record has no standalone name, so flatten its fields under the parent.
+        if g.y.at(m.ty).shape == .Rec && g.y.recs[g.y.at(m.ty).of.to_u64()].name.is_empty() {
+            g.name_members(full, m.ty, base + m.off, mut o, mut seen_consts)
+        }
     }
 }
 
@@ -85,17 +102,23 @@ fn G.kind_of_type(mut g: G, ty: u32) -> str {
     }
 }
 
-fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen: Set<str>) {
+fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>) {
     let x = g.t.at(n)
+    let tag = g.t.text(x.name)
     let first = true
     for k in g.children(n) {
         let c = g.t.at(k)
         if c.kind != .EnumConst { continue }
-        let name = g.t.text(c.name)
-        if name.starts_with("_") || seen.contains(name) { continue }
-        seen.insert(name.clone())
-        if first { first = false; o.push_str("\n/// enum ${g.t.text(x.name)}\n") }
-        let v = g.enums.lookup(c.id) ?? { g.trouble(k, "missing enumeration value $name"); continue }
+        let raw = g.t.text(c.name)
+        if raw.starts_with("_") { continue }
+        let name = safe(raw)
+        if seen_consts.contains(name) { continue }
+        seen_consts.insert(name.clone())
+        if first {
+            first = false
+            o.push_str(if tag.is_empty() { "\n/// enum\n" } else { "\n/// enum $tag\n" })
+        }
+        let v = g.enums.lookup(c.id) ?? { g.trouble(k, "missing enumeration value $raw"); continue }
         let ty = g.type_of(k)
         let value = g.lit(v, ty).s
         o.push_str("pub const $name: ${g.y.blood(ty)} = $value\n")

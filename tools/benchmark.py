@@ -6,6 +6,7 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -20,14 +21,25 @@ def measure(args, cwd, data=b""):
     args = [str(a) for a in args]
     args[0] = TOOLS.get(args[0], args[0])
     start = time.perf_counter()
-    result = subprocess.run(["/usr/bin/time", "-l", *args], cwd=cwd, input=data, env=ENV,
+    if sys.platform == "darwin":
+        cmd = ["/usr/bin/time", "-l", *args]
+    elif sys.platform.startswith("linux"):
+        cmd = ["/usr/bin/time", "-v", *args]
+    else:
+        raise Problem(f"RSS measurement unsupported on {sys.platform}")
+    result = subprocess.run(cmd, cwd=cwd, input=data, env=ENV,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240)
     wall = time.perf_counter() - start
     notes = result.stderr.decode(errors="replace")
     if result.returncode:
         raise Problem(f"timing {args[0]}: exit {result.returncode}\n{notes[:2500]}\n{result.stdout[:500]}")
-    rss = re.search(r"(\d+)\s+maximum resident set size", notes)
-    return result.stdout, {"seconds": round(wall, 5), "peak_rss_bytes": int(rss[1]) if rss else None}
+    if sys.platform == "darwin":
+        rss = re.search(r"(\d+)\s+maximum resident set size", notes)
+        peak = int(rss[1]) if rss else None
+    else:
+        rss = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", notes)
+        peak = int(rss[1]) * 1024 if rss else None
+    return result.stdout, {"seconds": round(wall, 5), "peak_rss_bytes": peak}
 
 
 def structured():

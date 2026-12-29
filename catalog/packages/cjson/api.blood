@@ -117,42 +117,41 @@ priv fn parse_tree(mut c: cjson.mem.Cx, text: str) -> Value
     let root = c.cJSON_ParseWithLengthOpts(input, text.len().to_u32()+1, 0, 1)?
     if c.fault { fail .Runtime }
     if root == 0 { fail .Invalid }
-    if root.to_u64() + 40 > c.brk { fail .Runtime }
+    if root.to_u64() + cjson.code.layout.size_cJSON.to_u64() > c.brk { fail .Runtime }
     defer destroy(mut c, root)
     let left = MAX_NODES
     read_node(mut c, root, mut left, 0)?
 }
 
-// wasm32 offsets from cJSON.h. next 0, child 8, type 12, valuestring 16,
-// valuedouble 24, object key 32. Only copies cross the package boundary.
+// Target offsets come from generated cjson.code.layout. Only owned copies cross the boundary.
 priv fn read_node(mut c: cjson.mem.Cx, p: u32, mut left: u32, depth: u32) -> Value fails { Error } {
     if depth > MAX_DEPTH || left == 0 { fail .TooLarge }
     left = left-1
-    if c.fault || p == 0 || p.to_u64()+40 > c.brk { fail .Runtime }
-    match c.u32(p+12) & 255 {
+    if c.fault || p == 0 || p.to_u64() + cjson.code.layout.size_cJSON.to_u64() > c.brk { fail .Runtime }
+    match c.u32(p + cjson.code.layout.cJSON_type) & 255 {
         1 => .Bool(false)
         2 => .Bool(true)
         4 => .Null
-        8 => .Number(c.f64(p+24))
-        16 => .String(copy_text(mut c, c.u32(p+16))?)
+        8 => .Number(c.f64(p + cjson.code.layout.cJSON_valuedouble))
+        16 => .String(copy_text(mut c, c.u32(p + cjson.code.layout.cJSON_valuestring))?)
         32 => {
             let items = Vec.new<Value>()
-            let child = c.u32(p+8)
+            let child = c.u32(p + cjson.code.layout.cJSON_child)
             while child != 0 {
                 items.push(read_node(mut c, child, mut left, depth+1)?)
-                child = c.u32(child)
+                child = c.u32(child + cjson.code.layout.cJSON_next)
             }
             .Array(items)
         }
         64 => {
             let entries = Vec.new<(str, Value)>()
-            let child = c.u32(p+8)
+            let child = c.u32(p + cjson.code.layout.cJSON_child)
             while child != 0 {
                 // Validate the entire child before reading its key or sibling.
                 let item = read_node(mut c, child, mut left, depth+1)?
-                let key = copy_text(mut c, c.u32(child+32))?
+                let key = copy_text(mut c, c.u32(child + cjson.code.layout.cJSON_string))?
                 entries.push((key, move item))
-                child = c.u32(child)
+                child = c.u32(child + cjson.code.layout.cJSON_next)
             }
             .Object(entries)
         }
@@ -227,16 +226,17 @@ priv fn serialize(mut c: cjson.mem.Cx, v: Value) -> str
 
 test "guest text and object traversal stop at the live heap boundary" {
     let vm = machine()
-    let node = vm.calloc(1, 40)
+    let sz = cjson.code.layout.size_cJSON
+    let node = vm.calloc(1, sz)
     assert node != 0
     defer vm.free(node)
     let end = vm.brk
-    vm.brk = node.to_u64() + 40
-    vm.set_u8(node+39, 97)
-    assert (try copy_text(mut vm, node+39)) is .Err(.Runtime)
+    vm.brk = node.to_u64() + sz.to_u64()
+    vm.set_u8(node + sz - 1, 97)
+    assert (try copy_text(mut vm, node + sz - 1)) is .Err(.Runtime)
     assert (try copy_text(mut vm, 0xffffffff)) is .Err(.Runtime)
-    vm.set_u32(node+12, 64)
-    vm.set_u32(node+8, 0xffffffff)
+    vm.set_u32(node + cjson.code.layout.cJSON_type, 64)
+    vm.set_u32(node + cjson.code.layout.cJSON_child, 0xffffffff)
     let left = MAX_NODES
     assert (try read_node(mut vm, node, mut left, 0)) is .Err(.Runtime)
     vm.brk = end

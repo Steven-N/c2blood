@@ -1,5 +1,5 @@
 // Vampire Tap - network capture viewer
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // setjmp and longjmp as libpcap and epan/ftypes/ftype-time.c use them: `if (setjmp(buf)) A` and then
 // the rest of the block.

@@ -21,7 +21,7 @@ NAME = "c2blood-" + VERSION
 ARCHIVE = NAME + ".tar.gz"
 AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "recipes",
          "runtime", "tests", "tools"}
-TOP = {"c2blood", "ci", "README.md", "REPORT.md", "STATUS.md", "PROVENANCE.md",
+TOP = {"c2blood", "ci", "LICENSE", "README.md", "REPORT.md", "STATUS.md", "PROVENANCE.md",
        "sources.lock.json", ".gitignore"}
 TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py"}
 FIXTURE = "tests/fixtures/independent.lz4"

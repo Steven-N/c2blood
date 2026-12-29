@@ -1,5 +1,5 @@
 /* Vampire Tap - network capture viewer
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  *
  * Calls through pointers: tables of functions with 0 to 9 arguments of mixed types, call-backs, structs.
  */

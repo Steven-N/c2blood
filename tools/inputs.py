@@ -139,7 +139,7 @@ class Recipe(Source):
         require(self.file.is_file(), f"unknown recipe {key} (expected recipes/{key}/recipe.json)")
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support", key)
+               "patches notices extra support layouts", key)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:
@@ -147,7 +147,7 @@ class Recipe(Source):
         super().__init__(source if source is not None else m.get("source"))
         for file in array(m, "files", True):
             relative(file, glob=True)
-        for k in ("notices", "extra", "support", "patches"):
+        for k in ("notices", "extra", "support", "patches", "layouts"):
             for file in array(m, k):
                 relative(file)
         self.units = []

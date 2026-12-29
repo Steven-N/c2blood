@@ -118,9 +118,12 @@ def check():
                 ("defines", {"X": "$(false)"}, "invalid value"),
                 ("runtime", ["core", "network"], "unknown runtime"),
                 ("patches", ["absent.json"], "absent.json"),
+                ("layouts", ["../escape.h"], "unsafe path"),
                 ("package", "../../x", "invalid identifier")]:
             save_json(manifest, dict(m, **{field: value}))
             bad("unsafe-" + field, reason)
+        save_json(manifest, dict(m, layouts=["absent.h"]))
+        bad("missing-layout", "missing layout header")
         manifest.write_text('{"package":"answer","package":"twice"}')
         bad("duplicate-key", "duplicate key")
         manifest.write_text('{"package":}')
