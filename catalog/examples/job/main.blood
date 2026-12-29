@@ -1,0 +1,95 @@
+namespace job
+
+// A local, trusted job. Never evaluate script fields from untrusted documents.
+const SAMPLE: str = "{\"width\":320,\"height\":192,\"channels\":4,\"colorspace\":0,\"script\":\"return host((width*5 + height*3) % 256)\"}"
+
+@derive(Copy, Show)
+enum Error { InvalidJob, Mismatch }
+
+struct Report {
+    info: qoi.Info, seed: u8, source: u64, encoded: u64, compressed: u64
+    setup: u64, plan: u64, raster: u64, image_write: u64, frame_write: u64
+    frame_read: u64, image_read: u64, total: u64
+}
+
+fn field(doc: cjson.Value, name: str, lo: u32, hi: u32) -> u32 fails { Error } {
+    let .Some(.Number(n)) = doc.get(name) else { fail .InvalidJob }
+    if n < lo.to_f64() || n > hi.to_f64() || n.trunc() != n { fail .InvalidJob }
+    n.to_u32()
+}
+
+@overflow(wrap)
+fn color(n: i64) -> i64 { (n*17+3) & 255 }
+
+fn paint(info: qoi.Info, seed: u8) -> Vec<u8> {
+    let pixels = Vec.new<u8>()
+    for y in 0u32..info.height {
+        for x in 0u32..info.width {
+            pixels.push(((x+seed.to_u32()) & 255).to_u8())
+            pixels.push(((y*3) & 255).to_u8())
+            pixels.push((((x/16) ^ (y/16))*7 & 255).to_u8())
+            if info.channels == 4 { pixels.push(if x % 19 == 0 { 224 } else { 255 }) }
+        }
+    }
+    pixels
+}
+
+fn run(input: str) -> Report fails { Error, cjson.Error, lua.Error, qoi.Error, lz4.Error } {
+    let begin = std.perf.now_ns()
+    let parser = cjson.Parser.new()
+    let state = lua.State.with_callback(color)?
+    let image = qoi.Codec.new()
+    let encoder = lz4.FrameEncoder.new()?
+    let decoder = lz4.FrameDecoder.new(6000000)?
+    let ready = std.perf.now_ns()
+
+    let doc = parser.parse(input)?
+    let width = field(doc, "width", 1, 1024)?
+    let height = field(doc, "height", 1, 1024)?
+    let channels = field(doc, "channels", 3, 4)?.to_u8()
+    let colorspace = field(doc, "colorspace", 0, 1)?.to_u8()
+    let .Some(.String(script)) = doc.get("script") else { fail .InvalidJob }
+    let info = qoi.Info { width, height, channels, colorspace }
+    let .Integer(n) = state.eval("local width=$width; local height=$height; $script")? else { fail .InvalidJob }
+    if n < 0 || n > 255 || state.callback_count() != 1 { fail .InvalidJob }
+    let seed = n.to_u8()
+    let planned = std.perf.now_ns()
+
+    let pixels = paint(info, seed)
+    let drawn = std.perf.now_ns()
+    let encoded = image.encode(info, pixels)?
+    let written = std.perf.now_ns()
+    let half = encoded.len()/2
+    encoder.push(encoded.view_of()[..half])?
+    encoder.push(encoded.view_of()[half..])?
+    let frame = encoder.finish()?
+    let packed = std.perf.now_ns()
+
+    decoder.push(frame.view_of()[..5])?
+    decoder.push(frame.view_of()[5..])?
+    let bytes = decoder.finish()?
+    let unpacked = std.perf.now_ns()
+    if bytes.view_of() != encoded.view_of() { fail .Mismatch }
+    let decoded = image.decode(bytes)?
+    if decoded.info != info || decoded.pixels.view_of() != pixels.view_of() { fail .Mismatch }
+    let verified = std.perf.now_ns()
+
+    // Check the interpreter after the other packages have used their own globals and callbacks.
+    if !(state.eval("return host(3)")? is .Integer(54)) || state.callback_count() != 2 { fail .Mismatch }
+    state.close()?
+    Report {
+        info, seed, source: pixels.len(), encoded: encoded.len(), compressed: frame.len(),
+        setup: ready-begin, plan: planned-ready, raster: drawn-planned, image_write: written-drawn,
+        frame_write: packed-written, frame_read: unpacked-packed, image_read: verified-unpacked,
+        total: std.perf.now_ns()-begin
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails {
+    Error, cjson.Error, lua.Error, qoi.Error, lz4.Error, std.sys.IoError
+} {
+    let r = run(SAMPLE)?
+    if r.seed != 131 { return 1 }
+    std.sys.Stdio.write_out("320x192 RGBA, Lua seed 131. ${r.source} bytes -> QOI ${r.encoded} -> LZ4 frame ${r.compressed}. Pixels and metadata verified.\n")?
+    0
+}

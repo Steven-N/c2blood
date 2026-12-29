@@ -34,8 +34,20 @@ def consumer(example, packages):
             libs = [s.strip().split(" (")[0] for s in run(["otool", "-L", binary]).decode().splitlines()[1:]]
             require(libs == ["/usr/lib/libSystem.B.dylib"], f"unexpected consumer linkage {libs}")
             output = run([binary], cwd=BUILD).decode().strip()
-            return dict(output=output, libraries=libs, binary_bytes=binary.stat().st_size,
-                        input_count=len(inputs), tests=verdict)
+            result = dict(output=output, libraries=libs, binary_bytes=binary.stat().st_size,
+                          input_count=len(inputs), tests=verdict)
+            if example == "job":
+                # Attempt to supply Lua's callback table to cJSON on purpose.
+                shutil.copy(ROOT / "tests/fixtures/wrong_layer.blood", workspace / "examples/job")
+                try:
+                    run([*blood, "check"], cwd=workspace)
+                except Problem as error:
+                    require("service_wiring" in str(error) and "cjson.mem.Calls" in str(error),
+                            f"unexpected wrong-layer diagnostic: {error}")
+                    result["wrong_layer_rejected"] = True
+                else:
+                    raise Problem("cross-package callback layer unexpectedly accepted")
+            return result
         finally:
             if db.is_dir():
                 shutil.rmtree(db)
