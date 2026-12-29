@@ -31,8 +31,9 @@ priv const SLAB_BITS: u32 = 0x2000u32
 priv const SLAB: u32 = 65536u32
 priv const SLAB_HEAD: u32 = 48u32
 priv const SMALL_MAX: u32 = 1024u32
-/// The heap may not grow past this address.
-priv const HEAP_MAX: u64 = 0xfff00000u64
+/// Keep the top 256 MiB exclusive to function pointer numbers.
+priv const HEAP_MAX: u64 = 0xf0000000u64
+priv const MAX_REQUEST: u64 = HEAP_MAX - DATA_LO.to_u64()
 
 // A slab's header.
 priv const S_FREE: u32 = 0u32
@@ -176,7 +177,7 @@ priv const S_LISTED: u32 = 24u32
 }
 
 @cold @overflow(wrap) priv fn alloc_block(mut c: Cx, n: u32) -> u32 {
-    if n > 0xffe00000u32 { return no_memory(mut c) }
+    if n.to_u64() > MAX_REQUEST { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size)
     if p == 0u32 {
@@ -190,7 +191,7 @@ priv const S_LISTED: u32 = 24u32
 
 /// A block whose address is a multiple of `align`, a power of two above 16.
 @cold @overflow(wrap) priv fn alloc_aligned(mut c: Cx, align: u32, n: u32) -> u32 {
-    if n > 0xffe00000u32 || align > 0x40000000u32 || n + align > 0xffe00000u32 { return no_memory(mut c) }
+    if align > 0x40000000u32 || n.to_u64() + align.to_u64() > MAX_REQUEST { return no_memory(mut c) }
     let size = (n + 8u32 + 15u32) & ~15u32
     let p = find_block(c, size + align)
     if p == 0u32 {
@@ -361,7 +362,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
 }
 
 @cold @overflow(wrap) priv fn calloc_slow(mut c: Cx, n: u64) -> u32 {
-    if n > 0xffe00000u64 { return no_memory(mut c) }
+    if n > MAX_REQUEST { return no_memory(mut c) }
     let k = n.to_u32()
     let p = c.malloc(k)
     if p != 0u32 {
@@ -419,7 +420,7 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
             trim_block(mut c, p, (n + 23u32) & ~15u32)
             return p
         }
-        if n > 0xffe00000u32 { return no_memory(mut c) }
+        if n.to_u64() > MAX_REQUEST { return no_memory(mut c) }
         // Room after it?
         let size = (n + 23u32) & ~15u32
         let next = p + had + 8u32

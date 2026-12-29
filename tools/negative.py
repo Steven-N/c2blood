@@ -29,6 +29,19 @@ CASES = [
     ("vla-pointer", "int answer(int n, int (*a)[n]){return a[1][0];}", "nested variable array"),
     ("zero-layout", "int a[0]; int answer(int i){return sizeof(a);}", "invalid or oversized"),
     ("jump-expression", "#include <setjmp.h>\nint answer(int i){jmp_buf b;return setjmp(b)+i;}", "not alone in an if"),
+    ("old-call", "int f(); int answer(int i){return f(i);} int f(int i,int j){return i+j;}", "fixed parameters"),
+    ("private-machine", "extern unsigned long long mem_len(void);int answer(int i){return (int)mem_len()+i;}", "unresolved function mem_len"),
+    ("atomic", "int answer(int i){return __atomic_load_n(&i,__ATOMIC_RELAXED);}", "atomic operations"),
+    ("unsequenced", "int answer(int i){return i++ + i++;}", "unsequenced"),
+    ("sync", "int answer(int i){__sync_synchronize();return i;}", "unsupported builtin"),
+    ("constant-p", "int answer(int i){return i+__builtin_constant_p(1);}", "unsupported builtin"),
+    ("object-size", "int answer(int i){char buf[16];return __builtin_object_size(buf,0)+i;}", "unsupported builtin"),
+    ("checked-copy", "int answer(int i){char b[4];__builtin___memcpy_chk(b,&i,4,3);return b[0];}", "unsupported builtin"),
+    ("priority", "static void f(void) __attribute__((constructor(200)));static void f(void){} int answer(int i){return i;}", "constructor priorities"),
+    ("huge-frame", "int answer(int i){int b[5000000];b[0]=3;return i+b[0];}", "static frame exceeds"),
+    ("mode", "typedef int tiny __attribute__((mode(QI)));int answer(int i){return (tiny)i;}", "unsupported declaration"),
+    ("undefined-static", "static int f(int);int answer(int i){return f(i);}", "undefined-internal"),
+    ("vla-alloca", "int answer(int n){int a[n];void *p=__builtin_alloca(n);a[0]=n;return a[0]+(p!=0);}", "mixed with alloca"),
     ("missing-export", "int other(int i){return i;}", "missing declared exports"),
     ("bad-wrapper", "int answer(int x, int y){return x+y;}", "api.blood"),
 ]
@@ -79,7 +92,21 @@ def check():
             save_json(manifest, dict(m, files=["answer.c", "two.c"],
                                      units=m["units"] + [{"path": "two.c"}]))
             bad(name, reason)
+        for name, first, second in [
+                ("var-mismatch", "extern double x; int answer(int i){return x+i;}", "int x=43;"),
+                ("array-mismatch", "extern int x[2]; int answer(int i){return x[1]+i;}", "int x[1]={43};"),
+                ("record-mismatch", "struct Pt{int x,y;};extern struct Pt p;int answer(int i){return p.y+i;}",
+                 "struct Pt{char tag;double y;};struct Pt p={0,1.5};"),
+                ("arg-mismatch", "extern int f(unsigned); int answer(int i){return f(i);}", "int f(void *p){return p!=0;}"),
+                ("pointer-mismatch", "extern int *ptr; int answer(int i){return ptr[i];}", "unsigned ptr=4;")]:
+            source.write_text(first)
+            (source.parent / "two.c").write_text(second)
+            bad(name, "incompatible signatures")
+        source.write_text(text)
         for field, value, reason in [
+                ("source", False, "invalid identifier"),
+                ("unknown", True, "unknown keys"),
+                ("units", [{"path":"answer.c"}, {"path":"answer.c"}], "duplicate unit"),
                 ("files", ["../answer.c"], "unsafe path"),
                 ("includes", ["/outside"], "unsafe path"),
                 ("flags", ["-include"], "unsupported compiler flag"),
@@ -89,8 +116,15 @@ def check():
                 ("package", "../../x", "invalid identifier")]:
             save_json(manifest, dict(m, **{field: value}))
             bad("unsafe-" + field, reason)
+        manifest.write_text('{"package":"answer","package":"twice"}')
+        bad("duplicate-key", "duplicate key")
+        manifest.write_text('{"package":}')
+        bad("invalid-json", "invalid JSON")
         manifest.write_bytes(original_manifest)
-        for f in ["../escape", "/forbidden"]:
+        source.write_text(text.replace("{4, 7}", "{5, 7}"))
+        bad("stale-test", "out of date", ("test", "answer"))
+        source.write_text(text)
+        for f in ["../escape", "/forbidden", "foo/generated/bad", ""]:
             bad("output-" + f, "unsafe path", ("build", "answer", "--out", f))
         outside = p / "must not be included.h"
         outside.write_text("#define SECRET 88")
@@ -102,8 +136,56 @@ def check():
         bad("failed-clang", "exited 1", override={"C2BLOOD_CLANG": "/usr/bin/false"})
         (p / ".local/inputs/lz4-1.10.0.tar.gz").write_bytes(b"damaged")
         bad("bad-pin", "SHA-256 mismatch", ("build", "lz4"))
+        lock = p / "sources.lock.json"
+        original_lock = lock.read_bytes()
+        for name, data, msg in [
+                ("invalid-lock", ["not a lock"], "nonempty object"),
+                ("invalid-hash", {"lz4-1.10.0": dict(json.loads(original_lock)["lz4-1.10.0"], sha256=42)},
+                 "invalid SHA-256")]:
+            save_json(lock, data)
+            bad(name, msg, ("build", "lz4"))
+        lock.write_bytes(original_lock)
         exports = p / ".local/exports"
         exports.mkdir()
+        # The translated copy sees only an exact, documented substitution.
+        # Verify both a successful change to the image and rejected edits.
+        save_json(manifest, dict(m, patches=["values.json"]))
+        patch = manifest.parent / "values.json"
+        note = dict(file="answer.c", before="{4, 7}", after="{5, 7}", reason="exercise patch staging")
+        for name, edit, diagnostic in [
+                ("bad-patch", dict(note, after=9), "must be strings"),
+                ("unmatched-patch", dict(note, before="oops"), "one exact match"),
+                ("missing-reason", dict(note, reason="   "), "expected a reason")]:
+            save_json(patch, [edit])
+            bad(name, diagnostic)
+        save_json(patch, [note])
+        run([cli, "build", "answer", "--out", "patched copy"], cwd=BUILD, env=env)
+        copy = exports / "patched copy"
+        before_image = json.loads((pkg / "generated/provenance.json").read_text())["image_sha256"]
+        after = json.loads((copy / "generated/provenance.json").read_text())
+        require(before_image != after["image_sha256"] and "values.json" in after["patches"]
+                and hashes(pkg) == good and source.read_text() == text, "patch leaked or was ignored")
+        api = copy / "api.blood"
+        api.write_text(api.read_text().replace("== 42", "== 49"))
+        run(["blood", "--db", p / ".local/patch-db", "test", "."], cwd=copy,
+            env={"BLOOD_NO_VERDICT_CACHE": "1"})
+        manifest.write_bytes(original_manifest)
+        bad("nested-output", "inside a package", ("build", "answer", "--out", "patched copy/nested"))
+        bad("wrong-output-owner", "different package", ("build", "lz4", "--out", "patched copy"))
+        (exports / "stray").mkdir()
+        (exports / "stray" / "notes").write_text("keep")
+        bad("non-package-export", "non-package", ("build", "answer", "--out", "stray"))
+        (source.parent / "linked.c").symlink_to(source)
+        save_json(manifest, dict(m, files=["answer.c", "linked.c"]))
+        bad("source-symlink", "unsafe symlink")
+        manifest.write_bytes(original_manifest)
+        (source.parent / "linked.c").unlink()
+        other = p / "private recipes"
+        (p / "recipes").rename(other)
+        (p / "recipes").symlink_to(other, target_is_directory=True)
+        bad("recipes-base-symlink", "unsafe symlink")
+        (p / "recipes").unlink()
+        other.rename(p / "recipes")
         (exports / "escape").symlink_to(pkg, target_is_directory=True)
         bad("symlink", "unsafe symlink", ("build", "answer", "--out", "escape"))
         # A fake Clang announces actual translation and then blocks on its input.
@@ -129,7 +211,8 @@ def check():
         run(["blood", "--db", p / ".local/verify-db", "test", "."], cwd=pkg, env={"BLOOD_NO_VERDICT_CACHE": "1"})
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         require(hashes(pkg) == good, "regeneration changed a wrapper or an unrelated file")
-        return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed"}
+        return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
+                "isolated_patch_test": "passed"}
 
 
 if __name__ == "__main__":

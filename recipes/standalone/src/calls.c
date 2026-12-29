@@ -45,8 +45,11 @@ static void each(int n, void (*f)(int, void *), void *user) { for (int i = 0; i 
 static void total(int i, void *user) { *(int *)user += i * i; }
 static int fact(int (*self)(), int n) { return n < 2 ? 1 : n * self(self, n - 1); }
 
+static size_t (*length_of)(const char *) = strlen;
+
 int main(void)
 {
+    printf("%u\n", (unsigned)length_of("callback to libc"));
 	int (*p0)(void) = f0; bool (*p1)(bool) = f1; uint8_t (*p2)(uint8_t, int8_t) = f2; float (*p5)(float, double, uint16_t, int64_t, char) = f5;
 	const char *(*p6)(const char *, int, bool, char *, size_t, uint8_t) = f6; uint64_t (*p7)(uint64_t, uint32_t, uint16_t, uint8_t, int8_t, int16_t, int32_t) = f7;
 	triple (*p8)(triple, int, triple *, double, bool, uint8_t, int64_t, char) = f8;

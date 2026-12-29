@@ -24,8 +24,14 @@ def checked(base, name):
     path = Path(name)
     if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in str(name):
         raise Problem(f"unsafe path {name!r}")
-    child = base
-    for part in path.parts:
+    try:
+        parent = Path(base).relative_to(ROOT)
+    except ValueError as e:
+        raise Problem(f"unsafe project directory {base}") from e
+    if ".." in parent.parts:
+        raise Problem(f"unsafe project directory {base}")
+    child = ROOT
+    for part in parent.parts + path.parts:
         child /= part
         if child.is_symlink():
             raise Problem(f"unsafe symlink at {child}")
@@ -54,7 +60,10 @@ def setup():
     return env, {"blood": str(Path(blood).absolute()), "clang": str(Path(clang).absolute())}
 
 
-ENV, TOOLS = setup()
+try:
+    ENV, TOOLS = setup()
+except (Problem, OSError) as error:
+    raise SystemExit(f"c2blood: cannot initialize private workspace: {error}") from error
 
 
 def run(args, *, cwd=ROOT, data=None, env=None, timeout=180, stdout=subprocess.PIPE):
@@ -89,4 +98,12 @@ def hashes(folder):
 
 def save_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(obj, f, indent=2, sort_keys=True, allow_nan=False)
+            f.write("\n")
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)

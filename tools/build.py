@@ -13,11 +13,12 @@ from time import perf_counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from common import BUILD, PACKAGES, ROOT, STATE, Problem, checked, hashes, run, save_json, sha
-from inputs import MODULES, Recipe, obj, require
+from inputs import MODULES, Recipe, obj, relative, require
 
 VERSION = "0.1.0-rc.1"
 BASE = ["-target", "wasm32-unknown-unknown", "-x", "c", "-std=gnu11",
         "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
+        "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
         "-Werror=date-time", "-Werror=implicit-function-declaration",
         "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
         "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"]
@@ -33,7 +34,16 @@ def output_for(recipe, out=None):
         return checked(ROOT, "catalog/packages/" + recipe.package)
     # Alternate destinations stay under an explicit, private export directory.
     root = checked(ROOT, ".local/exports")
-    return checked(root, out)
+    dest = checked(root, relative(out))
+    require(all(part.lower() != "generated" for part in Path(out).parts),
+            "unsafe path inside generated output")
+    for parent in dest.parents:
+        if parent == root:
+            break
+        require(not (parent / "package.blood").exists(), f"output inside a package: {dest}")
+    if dest.is_dir() and any(dest.iterdir()):
+        require(checked(dest, "package.blood").is_file(), f"refusing non-package export directory {dest}")
+    return dest
 
 
 def rename_exchange(old, new):
@@ -49,13 +59,15 @@ def rename_exchange(old, new):
         raise Problem(f"atomic directory exchange failed: {os.strerror(ctypes.get_errno())}")
 
 
-def verify_owner(dest):
+def verify_owner(dest, package=None):
     if not dest.exists():
         return
     ledger = checked(dest, "provenance.json")
     require(ledger.is_file(), f"refusing to replace unowned output {dest}")
     record = obj(ledger)
-    require(record.get("generator") == "c2blood", f"unknown generator for {dest}")
+    require(isinstance(record, dict) and record.get("generator") == "c2blood", f"unknown generator for {dest}")
+    require(package is None or record.get("package") == package,
+            f"output belongs to a different package at {dest}")
     reject_links(dest)
     require(not any(p.is_dir() for p in dest.iterdir()),
             f"unrelated directory under {dest}. Move it outside generated/ first")
@@ -198,7 +210,7 @@ class Builder:
         if dest.exists():
             require(dest.is_dir(), f"invalid output {dest}")
             reject_links(dest)
-            verify_owner(dest / "generated")
+            verify_owner(dest / "generated", recipe.package)
         recipe.verify()
         self.compile()
         with tempfile.TemporaryDirectory(prefix="translate-", dir=BUILD) as temp:

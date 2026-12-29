@@ -213,10 +213,41 @@ fn G.is_label(g: G, n: u32) -> bool { g.t.at(n).kind == .LabelStmt }
 pub fn G.list(mut g: G, items: Vec<u32>, from: u64) {
     let i = from
     while i < items.len() {
-        if g.is_label(items[i]) && g.label_used(items[i]) { g.machine(items, from); return }
+        if g.is_label(items[i]) && g.label_used(items[i]) {
+            let first = g.declaration_prefix(items, from)
+            g.machine(items, first)
+            return
+        }
         i += 1u64
     }
     g.run(items, from, items.len())
+}
+
+// Code before the first non-declaration cannot be jumped into.
+pub fn G.declaration_prefix(mut g: G, items: Vec<u32>, from: u64) -> u64 {
+    let i = from
+    while i < items.len() && g.t.at(items[i]).kind == .DeclStmt { i += 1u64 }
+    g.run(items, from, i)
+    i
+}
+
+// Keep braces around a block that declares a dynamic array so its defer
+// runs before any subsequent statement, including a second large array.
+fn G.dynamic_scope(g: G, items: Vec<u32>) -> bool {
+    for stmt in items {
+        if g.t.at(stmt).kind != .DeclStmt { continue }
+        for d in g.children(stmt) {
+            let node = g.t.at(d)
+            if node.kind != .Var || node.has(F_STATIC) || node.has(F_EXTERN) { continue }
+            let ty = g.t.text(node.ty)
+            let i = ty.find("[") catch { NotFound => { continue } }
+            if i + 1u64 < ty.len() {
+                let b = ty.byte(i + 1u64)
+                if b < '0' || b > '9' { return true }
+            }
+        }
+    }
+    false
 }
 
 fn G.label_used(g: G, n: u32) -> bool { g.labels.contains(g.t.at(n).to) || g.labels.contains(g.t.at(n).id) }
@@ -242,8 +273,8 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
             return
         }
         if x.kind == .Compound {
-            // the names in a function are all different, so blocks can be dissolved
             let kids = g.children(n)
+            let scoped = g.dynamic_scope(kids)
             let whole: Vec<u32> = []
             if g.brk is .Tail && g.breaks(n, false) {
                 for k in kids { whole.push(k) }
@@ -253,7 +284,9 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
                 return
             }
             let mark = g.y.hidden.len()
+            if scoped { g.line("{"); g.depth += 1u64 }
             g.list(kids, 0u64)
+            if scoped { g.depth -= 1u64; g.line("}") }
             g.y.forget(mark)
             if g.ends(n) { return }
             i += 1u64
@@ -887,6 +920,10 @@ fn G.declaration(mut g: G, n: u32) {
         return
     }
     if q.shape == .Arr && size == 0u32 {
+        if g.has_alloca || g.hoisted.contains(v.id) {
+            g.trouble(n, "variable array in flattened control flow or mixed with alloca")
+            return
+        }
         let count = g.variable_size(n)
         let each = g.y.size(g.t, q.of)
         if each == 0u32 { g.trouble(n, "unsupported nested variable array"); return }
@@ -895,6 +932,7 @@ fn G.declaration(mut g: G, n: u32) {
         g.has_frame = true
         g.line("let $bytes = c.array_bytes(${count.s}, $each)?")
         g.line("let $name = c.enter($bytes)?")
+        g.line("defer c.release_array($name)")
         return
     }
     if !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }

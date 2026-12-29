@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 from common import BUILD, PACKAGES, ROOT, Problem, checked, run
-from inputs import LOCK, NAME, Recipe, Source, ident, obj
+from inputs import NAME, Recipe, Source, ident, pins
 from build import Builder, VERSION, exclusive
 
 
@@ -38,6 +38,7 @@ def main():
     trial = commands.add_parser("update", help="stage and test another locked release without changing the catalog")
     trial.add_argument("key")
     trial.add_argument("pin")
+    trial.add_argument("--full", action="store_true", help="run the larger differential corpus")
     bench = commands.add_parser("bench", help="measure optimized blocks, the four-library application or Lua regeneration")
     bench.add_argument("example", nargs="?", choices=["blocks", "job", "build"], default="blocks")
     commands.add_parser("job", help="build and run the JSON, Lua, QOI and LZ4 application")
@@ -48,7 +49,7 @@ def main():
             if args.all:
                 if args.recipes or args.source:
                     parser.error("use --all by itself")
-                for key in obj(LOCK):
+                for key in pins():
                     Source(key).fetch()
                     print(key, "verified", flush=True)
                 return
@@ -62,7 +63,7 @@ def main():
             return
         if args.command == "update":
             from isolate import update
-            print(json.dumps(update(args.key, args.pin), sort_keys=True))
+            print(json.dumps(update(args.key, args.pin, full=args.full), sort_keys=True))
             return
         if args.command == "bench":
             if args.example == "build":
@@ -81,7 +82,7 @@ def main():
         builder = Builder()
         for key in args.recipes:
             alt = getattr(args, "source", None)
-            if alt and len(args.recipes) != 1:
+            if alt is not None and len(args.recipes) != 1:
                 parser.error("--source needs a single recipe")
             r = Recipe(key, alt)
             if args.command == "fetch":
@@ -89,9 +90,10 @@ def main():
                 print(key, r.source or "local", "verified")
             elif args.command == "test":
                 from checks import check
+                builder.translate(r, check_only=True)
                 print(json.dumps(check(r, full=args.full), sort_keys=True))
             else:
-                if getattr(args, "out", None) and len(args.recipes) != 1:
+                if getattr(args, "out", None) is not None and len(args.recipes) != 1:
                     parser.error("--out needs a single recipe")
                 result = builder.translate(r, out=getattr(args, "out", None),
                                            analyze=args.command == "analyze",

@@ -23,6 +23,8 @@ pub struct Linker {
     take_seen: Map<str, u32>
     sites: Map<str, str>
     types: Map<str, str>
+    type_unit: Map<str, str>
+    signatures: Map<str, str>
     double: Vec<str>
     /// Functions that run before `main`: the unit and the number there.
     starts: Vec<(u64, str)>
@@ -56,7 +58,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     let k = Linker {
         units: [], vars: Map.new<str, Var>(), fns: Map.new<str, str>(), owner: Map.new<str, str>(),
         want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
-        sites: Map.new<str, str>(), types: Map.new<str, str>(), double: [], starts: [], image: [],
+        sites: Map.new<str, str>(), types: Map.new<str, str>(), type_unit: Map.new<str, str>(), signatures: Map.new<str, str>(), double: [], starts: [], image: [],
         ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>()
     }
     let texts: Vec<str> = []
@@ -82,9 +84,12 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     for w in k.fns.keys() {
         if k.vars.contains(w) || natives.contains(w) { say("conflicting definition $w"); invalid = true }
     }
-    for w in k.double { say("duplicate definition $w"); invalid = true }
+    for w in k.double {
+        say(if w.starts_with("incompatible") { w.clone() } else { "duplicate definition $w" })
+        invalid = true
+    }
     if invalid { return 1u8 }
-    k.place()
+    if !k.place() { return 1u8 }
     // the image: data of all units, then the relocations
     for i in 0u64..k.units.len() {
         let u = k.units[i].name.clone()
@@ -94,7 +99,7 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         k.lay(k.units[i].ro, ro)
         k.lay(k.units[i].rw, rw)
     }
-    for i in 0u64..texts.len() { k.relocate(i, texts[i], native_vars) }
+    for i in 0u64..texts.len() { if !k.relocate(i, texts[i], native_vars) { return 1u8 } }
     std.sys.Fs.write("$linked_dir/image.bin", k.image)?
 
     let o = std.bytes.Bytes.new()
@@ -140,9 +145,12 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
         b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
         for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, k.take_fn.len()) {
             let w = k.take_fn[i].clone()
-            let body = if natives.contains(w) { let sig = k.types.lookup(w) ?? "()"; thunk_of(sig, "c.${w}(", false, natives.lookup(w) is .Some(Native { fails: true })) }
-                else if k.fns.lookup(w) is .Some(t) { if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t } }
-                else { let sig = k.types.lookup(w) ?? "()"; thunk_of(sig, "c.${method(w)}(", false, true) }
+            let body = if natives.lookup(w) is .Some(native) {
+                if k.signatures.lookup(w) is .Some(sig) { thunk_of(sig, "c.${w}(", false, native.fails) }
+                else { say("missing callback signature for $w"); return 1u8 }
+            } else if k.fns.lookup(w) is .Some(t) {
+                if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t }
+            } else { say("unresolved callback $w"); return 1u8 }
             b.push_str("        $i => $body\n")
         }
         b.push_str("        _ => c.bad_call()?\n    }\n}\n")
@@ -195,10 +203,18 @@ fn Linker.read(mut k: Linker, text: str) {
             "start" => k.starts.push((me, w[1].clone()))
             "site" => { if !k.sites.contains(w[1]) { k.sites.insert(w[1].clone(), l[6u64 + w[1].len()..l.len()].clone()) } }
             "type" => {
+                let ty = l[6u64 + w[1].len()..l.len()].clone()
                 if k.types.lookup(w[1]) is .Some(old) {
-                    if old != w[2] { k.double.push("incompatible signatures for ${w[1]} ($old vs ${w[2]})") }
-                } else { k.types.insert(w[1].clone(), w[2].clone()) }
+                    if old != ty {
+                        let prev = k.type_unit.lookup(w[1]) ?? "unknown"
+                        k.double.push("incompatible signatures for ${w[1]} in $prev and $unit ($old vs $ty)")
+                    }
+                } else {
+                    k.types.insert(w[1].clone(), ty)
+                    k.type_unit.insert(w[1].clone(), unit.clone())
+                }
             }
+            "sig" => { k.signatures.insert(w[1].clone(), w[2].clone()) }
             "reloc" => { if w[3] == "4" { k.take(w[5]) } else if w[3] == "3" { k.want_var.insert(w[5].clone()) } }
             "ef" => {
                 if w.len() >= 2u64 {
@@ -294,7 +310,7 @@ fn Linker.read_own(mut k: Linker, text: str) {
         if l.starts_with("pub fn rt.Cx.cb_") {
             let open = l.find("(") catch { NotFound => { continue } }
             let name = l[13u64..open].clone()
-            k.types.insert(name.clone(), signature_in(l))
+            k.signatures.insert(name.clone(), signature_in(l))
             k.take(name)
         }
         // What a comment says is no use of a function.
@@ -317,14 +333,14 @@ pub fn method_calls_in(l: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < b.len() {
         if b[i] != '.' { i += 1u64; continue }
-        // Check that receiver immediately before '.' is a lowercase identifier (e.g. `c`, `cx`, not `Cx` or `rt`/`std`/`ws`).
+        // Check that receiver immediately before '.' is a lowercase identifier (e.g. `c`, `cx`, not `Cx` or `rt`/`std`).
         if i == 0u64 || !is_word(b[i - 1u64]) { i += 1u64; continue }
         let rs = i
         while rs > 0u64 && is_word(b[rs - 1u64]) { rs -= 1u64 }
         let r0 = b[rs]
         if !(r0 >= 'a' && r0 <= 'z' || r0 == '_') { i += 1u64; continue }
         let recv = s[rs..i]
-        if recv == "rt" || recv == "std" || recv == "ws" || recv == "vamptap" { i += 1u64; continue }
+        if recv == "rt" || recv == "std" { i += 1u64; continue }
         let from = i + 1u64
         let end = from
         while end < b.len() && is_word(b[end]) { end += 1u64 }
@@ -376,18 +392,32 @@ fn Linker.take(mut k: Linker, name: str) {
     k.take_fn.push(name.clone())
 }
 
-/// Constant data of all units first, then what changes.
-fn Linker.place(mut k: Linker) {
+// Bound the complete image before allocating it or narrowing guest addresses.
+// Include alignment gaps in the limit, and reserve exactly 2^28 callback numbers.
+const MAX_STATIC: u64 = 67108864u64
+
+fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
     let at = DATA
-    for i in 0u64..k.units.len() { k.units[i].ro = at; at = round_up(at + k.units[i].ro_len, 16u32) }
-    at = round_up(at, 4096u32)
-    for i in 0u64..k.units.len() { k.units[i].rw = at; at = round_up(at + k.units[i].rw_len, 16u32) }
-    let slot = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
+    let slot = (k.take_fn.len() + 16383u64) / 16384u64
     for i in 0u64..k.units.len() {
-        k.units[i].slot = slot
-        slot += (k.units[i].taken + PER_SLOT - 1u32) / PER_SLOT
+        let used = (at - DATA).to_u64() + k.units[i].ro_len.to_u64()
+        if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
+        k.units[i].ro = at
+        at = round_up(at + k.units[i].ro_len, 16u32)
+    }
+    at = round_up(at, 4096u32)
+    for i in 0u64..k.units.len() {
+        let used = (at - DATA).to_u64() + k.units[i].rw_len.to_u64()
+        if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
+        k.units[i].rw = at
+        at = round_up(at + k.units[i].rw_len, 16u32)
+        let count = (k.units[i].taken.to_u64() + 16383u64) / 16384u64
+        if slot + count > 16384u64 { say("${k.units[i].name}: callback address space exhausted"); return false }
+        k.units[i].slot = if count == 0u64 { 0u32 } else { slot.to_u32() }
+        slot += count
     }
     k.image = Vec.filled<u8>((at - DATA).to_u64(), 0u8)
+    true
 }
 
 fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
@@ -395,29 +425,50 @@ fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
     for i in 0u64..data.len() { k.image[o + i] = data[i] }
 }
 
-fn Linker.relocate(mut k: Linker, me: u64, text: str, native_vars: Map<str, u32>) {
+fn Linker.relocate(mut k: Linker, me: u64, text: str, native_vars: Map<str, u32>) -> bool needs { std.sys.Stdio } {
     let ro = k.units[me].ro
     let rw = k.units[me].rw
     let own = FN_BASE + k.units[me].slot * PER_SLOT
     for l in text.lines() {
         if !l.starts_with("reloc ") { continue }
         let w = l.split(" ")
-        let at = (if w[1] == "ro" { ro } else { rw }) + num(w[2])
+        if w.len() < 5u64 || (w[1] != "ro" && w[1] != "rw") {
+            say("${k.units[me].name}: invalid relocation $l")
+            return false
+        }
+        let off = num(w[2])
+        let length = if w[1] == "ro" { k.units[me].ro_len } else { k.units[me].rw_len }
+        if off.to_u64() + 4u64 > length.to_u64() {
+            say("${k.units[me].name}: relocation outside static data $l")
+            return false
+        }
+        let at = (if w[1] == "ro" { ro } else { rw }) + off
         let add = num(w[4])
         let v: u32 = match w[3] {
-            "1" => ro + add
-            "2" => rw + add
+            "1" => ro.wrapping_add(add)
+            "2" => rw.wrapping_add(add)
             "3" => {
                 let name = w[5].clone()
-                let x = k.vars.get_view(name)
-                if x is .Some(y) { (if y.ro { k.units[y.unit].ro } else { k.units[y.unit].rw }) + y.off + add } else { (native_vars.lookup(name) ?? 0u32) + add }
+                if k.vars.get_view(name) is .Some(y) {
+                    let addr = (if y.ro { k.units[y.unit].ro } else { k.units[y.unit].rw }) + y.off
+                    addr.wrapping_add(add)
+                } else if native_vars.lookup(name) is .Some(addr) { addr.wrapping_add(add) }
+                else { say("unresolved global $name in $l"); return false }
             }
-            "4" => FN_BASE + (k.take_seen.lookup(w[5]) ?? 0u32)
-            _ => own + add
+            "4" => {
+                if k.take_seen.lookup(w[5]) is .Some(index) { FN_BASE + index }
+                else { say("unresolved callback in $l"); return false }
+            }
+            "5" => {
+                if add >= k.units[me].taken { say("invalid callback index in $l"); return false }
+                own + add
+            }
+            _ => { say("unknown relocation $l"); return false }
         }
         let p = (at - DATA).to_u64()
         for i in 0u64..4u64 { k.image[p + i] = ((v >> (i * 8u64).to_u32()) & 255u32).to_u8() }
     }
+    true
 }
 
 /// `0x1234u32` or `4660`.

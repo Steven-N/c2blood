@@ -3,7 +3,7 @@ import ctypes as ct
 import json
 import random
 import struct
-from harness import Driver, compare, native, signature
+from harness import Driver, check_version, compare, native, signature
 
 SEED = 0xC05019
 
@@ -66,9 +66,13 @@ def corpus(count):
     invalid = [b'', b' ', b'[0,]', b'{"a":null', b'[] false', b'"\\uD800"', b'"\\uDC00"',
                b'"\\uDC00\\uD800"', b'1e+', b'{"unfinished":', b'trueX', b'"\\"', b'[}',
                b'[' * 65 + b'0' + b']' * 65, b'"\\x00"']
+    seen = set()
     for i in range(count):
         data = fixed[i] if i < len(fixed) else json.dumps(
             tree(5), ensure_ascii=i % 2 == 0, indent=2 if i % 7 == 0 else None).encode()
+        while data in seen:
+            data = b'[' + data + b',' + str(i).encode() + b']'
+        seen.add(data)
         bad = invalid[i] if i < len(invalid) else (
             b'{"partial":[' + data + b',null' if i % 2 else data + b'#')
         # A successful parse must also work immediately after any failure.
@@ -84,7 +88,11 @@ def check(src, count=80, package=None):
     compact = signature(lib, "cJSON_PrintUnformatted", ct.c_void_p, Ptr)
     release = signature(lib, "cJSON_free", None, ct.c_void_p)
     driver = Driver("cjson", package)
+    version = check_version(src / "cJSON.h", "CJSON",
+                            signature(lib, "cJSON_Version", ct.c_char_p)(), driver)
     cases = list(corpus(count))
+    if len(set(cases)) != len(cases):
+        raise ValueError("duplicate JSON case")
     replies = driver((0, 0, line) for line in cases)
     for i, (line, reply) in enumerate(zip(cases, replies)):
         node = parse(line, len(line) + 1, None, 1)
@@ -99,7 +107,7 @@ def check(src, count=80, package=None):
                 release(printed)
                 delete(node)
         compare("cjson", f"{SEED}-{i}", line, expected, reply)
-    return dict(seed=SEED, valid=count, invalid=count, mismatches=0,
+    return dict(verified_version=version, distinct=len(set(cases)), seed=SEED, valid=count, invalid=count, mismatches=0,
                 comparison="ordered tree, keys, binary64 bits, compact UTF-8")
 
 

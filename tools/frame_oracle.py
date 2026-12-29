@@ -3,7 +3,7 @@ import ctypes as ct
 from pathlib import Path
 import tempfile
 from common import BUILD, ROOT, Problem
-from harness import Driver, compare, native, signature
+from harness import Driver, check_version, compare, native, signature
 from check_lz4 import raw_case, SEED
 from inputs import Recipe, require
 
@@ -24,6 +24,7 @@ class Frames:
         lib = native("lz4frame", [src / f"lib/{name}.c" for name in
                                   ("lz4", "lz4hc", "xxhash", "lz4frame")])
         p, z, u = ct.c_void_p, ct.c_size_t, ct.c_uint
+        self.version = signature(lib, "LZ4_versionString", ct.c_char_p)()
         self.bound = signature(lib, "LZ4F_compressFrameBound", z, z, p)
         self.encode = signature(lib, "LZ4F_compressFrame", z, p, z, p, z, p)
         self.new = signature(lib, "LZ4F_createDecompressionContext", z, ct.POINTER(p), u)
@@ -58,6 +59,7 @@ class Frames:
 def check(src, count=48, package=None):
     ref = Frames(src)
     driver = Driver("lz4", package)
+    version = check_version(src / "lib/lz4.h", "LZ4", ref.version, driver)
     fixture = FIXTURE.read_bytes()
     compare("fixture-native", 0, fixture, SAMPLE, ref.unpack(fixture, len(SAMPLE)))
     compare("fixture-blood", 0, fixture, SAMPLE, driver([(4, len(SAMPLE), fixture)])[0])
@@ -88,7 +90,7 @@ def check(src, count=48, package=None):
         for (i, cap, block, expected), got in zip(cases, results):
             compare(f"frame-blood-{cap}", SEED+i, block, expected, got)
         checked += len(cases)+len(raw)
-    return dict(seed=SEED, valid=count, invalid=invalid, decode_checks=checked+2,
+    return dict(verified_version=version, seed=SEED, valid=count, invalid=invalid, decode_checks=checked+2,
                 fixture="independent.lz4", mismatches=0)
 
 

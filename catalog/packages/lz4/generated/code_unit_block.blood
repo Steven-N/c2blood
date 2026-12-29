@@ -985,24 +985,28 @@ fn LZ4_prepareTable(mut c: lz4.mem.Cx, cctx: u32, inputSize: i32, tableType: u32
 @overflow(wrap)
 fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, dest: u32, inputSize: i32, inputConsumed: u32, maxOutputSize: i32, outputDirective: u32, tableType: u32, dictDirective: u32, dictIssue: u32, acceleration: i32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let result: i32 = 0
-    let ip: u32 = 0
-    let startIndex: u32 = 0
-    let base: u32 = 0
+    let ip: u32 = source
+    let startIndex: u32 = c.u32(cctx + 16392)
+    let base: u32 = source - startIndex
     let lowLimit: u32 = 0
-    let dictCtx: u32 = 0
-    let dictionary: u32 = 0
-    let dictSize: u32 = 0
-    let dictDelta: u32 = 0
-    let maybe_extMem: i32 = 0
-    let prefixIdxLimit: u32 = 0
-    let dictEnd: u32 = 0
-    let anchor: u32 = 0
-    let iend: u32 = 0
-    let mflimitPlusOne: u32 = 0
-    let matchlimit: u32 = 0
-    let dictBase: u32 = 0
-    let op: u32 = 0
-    let olimit: u32 = 0
+    let dictCtx: u32 = c.u32(cctx + 16388)
+    let dictionary: u32 = if dictDirective == K_usingDictCtx { c.u32(dictCtx + 16384) } else { c.u32(cctx + 16384) }
+    let dictSize: u32 = if dictDirective == K_usingDictCtx { c.u32(dictCtx + 16400) } else { c.u32(cctx + 16400) }
+    let dictDelta: u32 = if dictDirective == K_usingDictCtx { startIndex - c.u32(dictCtx + 16392) } else { 0 }
+    // make indexes in dictCtx comparable with indexes in current context
+    let maybe_extMem: i32 = lz4.mem.int(dictDirective == K_usingExtDict || dictDirective == K_usingDictCtx)
+    let prefixIdxLimit: u32 = startIndex - dictSize
+    // used when dictDirective == dictSmall
+    let dictEnd: u32 = if dictionary != 0 { dictionary + dictSize } else { dictionary }
+    let anchor: u32 = source
+    let iend: u32 = ip + inputSize.to_u32()
+    let mflimitPlusOne: u32 = iend - 12 + 1
+    let matchlimit: u32 = iend - 5
+    // the dictCtx currentOffset is indexed on the start of the dictionary,
+    // while a dictionary in the current context precedes the currentOffset
+    let dictBase: u32 = if dictionary == 0 { 0u32 } else { if dictDirective == K_usingDictCtx { dictionary + dictSize - c.u32(dictCtx + 16392) } else { dictionary + dictSize - startIndex } }
+    let op: u32 = dest
+    let olimit: u32 = op + maxOutputSize.to_u32()
     let offset: u32 = 0
     let forwardH: u32 = 0
     let h: u32 = 0
@@ -1017,28 +1021,6 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
     let _4: u32 = 0
     while true {
         if _1 <= 0 {
-            ip = source
-            startIndex = c.u32(cctx + 16392)
-            base = source - startIndex
-            dictCtx = c.u32(cctx + 16388)
-            dictionary = if dictDirective == K_usingDictCtx { c.u32(dictCtx + 16384) } else { c.u32(cctx + 16384) }
-            dictSize = if dictDirective == K_usingDictCtx { c.u32(dictCtx + 16400) } else { c.u32(cctx + 16400) }
-            dictDelta = if dictDirective == K_usingDictCtx { startIndex - c.u32(dictCtx + 16392) } else { 0 }
-            // make indexes in dictCtx comparable with indexes in current context
-            maybe_extMem = lz4.mem.int(dictDirective == K_usingExtDict || dictDirective == K_usingDictCtx)
-            prefixIdxLimit = startIndex - dictSize
-            // used when dictDirective == dictSmall
-            dictEnd = if dictionary != 0 { dictionary + dictSize } else { dictionary }
-            anchor = source
-            iend = ip + inputSize.to_u32()
-            mflimitPlusOne = iend - 12 + 1
-            matchlimit = iend - 5
-            // the dictCtx currentOffset is indexed on the start of the dictionary,
-            // while a dictionary in the current context precedes the currentOffset
-            dictBase = if dictionary == 0 { 0u32 } else { if dictDirective == K_usingDictCtx { dictionary + dictSize - c.u32(dictCtx + 16392) } else { dictionary + dictSize - startIndex } }
-            op = dest
-            olimit = op + maxOutputSize.to_u32()
-            offset = 0
             let _ = tableType == K_byU16
             // Size too large (not within 64K limit)
             let _ = tableType == K_byPtr_u32
@@ -1720,14 +1702,20 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
         c.leave(fp)
         return -1
     }
-    let iend: u32 = 0
-    let op: u32 = 0
-    let oend: u32 = 0
+    c.set_u32(ip, src)
+    let iend: u32 = c.u32(ip) + srcSize.to_u32()
+    let op: u32 = dst
+    let oend: u32 = op + outputSize.to_u32()
     let cpy: u32 = 0
-    let dictEnd: u32 = 0
-    let checkOffset: i32 = 0
-    let shortiend: u32 = 0
-    let shortoend: u32 = 0
+    let dictEnd: u32 = if dictStart == 0 { 0u32 } else { dictStart + dictSize }
+    let checkOffset: i32 = lz4.mem.int(dictSize < 65536)
+    // Set up the "end" pointers for the shortcut.
+    let shortiend: u32 = iend - 14 - 2
+    // maxLL
+    // offset
+    let shortoend: u32 = oend - 14 - 18
+    // maxLL
+    // maxML
     let match_: u32 = 0
     let offset: u32 = 0
     let token: u32 = 0
@@ -1736,19 +1724,6 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
     let _5: u32 = 0
     while true {
         if _1 <= 0 {
-            c.set_u32(ip, src)
-            iend = c.u32(ip) + srcSize.to_u32()
-            op = dst
-            oend = op + outputSize.to_u32()
-            dictEnd = if dictStart == 0 { 0u32 } else { dictStart + dictSize }
-            checkOffset = lz4.mem.int(dictSize < 65536)
-            // Set up the "end" pointers for the shortcut.
-            shortiend = iend - 14 - 2
-            // maxLL
-            // offset
-            shortoend = oend - 14 - 18
-            // maxLL
-            // maxML
             // Special cases
             if lz4.mem.int(outputSize == 0) != 0 {
                 // Empty output buffer

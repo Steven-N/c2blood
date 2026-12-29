@@ -1,7 +1,7 @@
 """Native block interoperability. No changes to the reference C translation unit."""
 import ctypes as ct
 import random
-from harness import Driver, compare, native, signature
+from harness import Driver, check_version, compare, native, signature
 
 SEED = 0x1A4B10
 SIZES = [0, 1, 2, 4, 5, 7, 11, 12, 13, 15, 16, 19, 32, 63, 256, 1024,
@@ -43,8 +43,11 @@ class Blocks:
 
 
 def check(src, count=128, package=None):
-    ref = Blocks(native("lz4", [src / "lib/lz4.c"]))
+    lib = native("lz4", [src / "lib/lz4.c"])
+    ref = Blocks(lib)
     driver = Driver("lz4", package)
+    version = check_version(src / "lib/lz4.h", "LZ4",
+                            signature(lib, "LZ4_versionString", ct.c_char_p)(), driver)
     identical = invalid = extra = 0
     for start in range(0, count, 64):
         ids = list(range(start, min(start + 64, count)))
@@ -69,7 +72,7 @@ def check(src, count=128, package=None):
     for x, got in zip(bad, driver((1, 256, x) for x in bad)):
         compare("block-malformed", invalid, x, ref.unpack(x, 256), got)
         invalid += got is None
-    return dict(seed=SEED, valid=count, same_encoding=identical,
+    return dict(verified_version=version, seed=SEED, valid=count, same_encoding=identical,
                 different_encoding=count-identical, malformed=invalid,
                 decode_checks=count+extra+len(bad), mismatches=0)
 

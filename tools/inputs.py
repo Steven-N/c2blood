@@ -34,7 +34,16 @@ def obj(path):
             require(name not in d, f"{path}: duplicate key {name!r}")
             d[name] = value
         return d
-    return json.loads(path.read_text(), object_pairs_hook=unique)
+    try:
+        return json.loads(path.read_text(), object_pairs_hook=unique)
+    except json.JSONDecodeError as e:
+        raise Problem(f"{path}: invalid JSON: {e}") from e
+
+
+def pins():
+    result = obj(checked(ROOT, LOCK.name))
+    require(isinstance(result, dict) and result, "sources.lock.json must be a nonempty object")
+    return result
 
 
 def fields(node, keys, label):
@@ -84,16 +93,20 @@ class Source:
     def __init__(self, source):
         self.source = source
         self.lock = None
-        if self.source:
+        if self.source is not None:
             ident(self.source, SOURCE)
-            self.lock = obj(LOCK).get(self.source)
+            self.lock = pins().get(self.source)
             require(self.lock, f"unknown source pin {self.source}")
             fields(self.lock, "url root sha256 verification", self.source)
-            ident(self.lock["root"], SOURCE)
+            ident(self.lock.get("root"), SOURCE)
             require(isinstance(self.lock.get("verification"), str) and self.lock["verification"],
                     f"missing verification note for {self.source}")
-            require(re.fullmatch("[a-f0-9]{64}", self.lock["sha256"]), "invalid SHA-256")
-            parsed = urlsplit(self.lock["url"])
+            require(isinstance(self.lock.get("sha256"), str) and
+                    re.fullmatch("[a-f0-9]{64}", self.lock["sha256"]), "invalid SHA-256")
+            url = self.lock.get("url")
+            require(isinstance(url, str) and url and url.isascii() and
+                    not re.search(r"[\x00-\x20\x7f]", url), "invalid source URL")
+            parsed = urlsplit(url)
             require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
                     and parsed.password is None, "require HTTPS URL without credentials")
             self.archive = checked(INPUTS, self.source + ".tar.gz")
@@ -129,7 +142,9 @@ class Recipe(Source):
                "patches notices extra support", key)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
-        super().__init__(source or m.get("source"))
+        if "source" in m:
+            ident(m["source"], SOURCE)
+        super().__init__(source if source is not None else m.get("source"))
         for file in array(m, "files", True):
             relative(file, glob=True)
         for k in ("notices", "extra", "support", "patches"):
@@ -196,12 +211,15 @@ class Recipe(Source):
                 require(isinstance(edits, list) and edits, f"empty patch {patch}")
                 for edit in edits:
                     fields(edit, "file before after reason", "patch")
+                    require(all(isinstance(edit.get(key), str) for key in ("file", "before", "after", "reason")),
+                            f"{patch}: file, before, after and reason must be strings")
                     f = checked(dest, relative(edit["file"]))
                     before = edit["before"].encode()
+                    after = edit["after"].encode()
                     raw = f.read_bytes()
-                    require(edit.get("reason") and before and raw.count(before) == 1,
+                    require(edit["reason"].strip() and before and before != after and raw.count(before) == 1,
                             f"{patch}: expected a reason and one exact match in {f.name}")
-                    f.write_bytes(raw.replace(before, edit["after"].encode(), 1))
+                    f.write_bytes(raw.replace(before, after, 1))
         return dest
 
     @staticmethod

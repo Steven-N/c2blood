@@ -36,3 +36,10 @@ uint32_t probe(void) {
     if (sizeof(wchar_t) != 4 || (char)0xff >= 0) return 6;
     return add(3, p.count, (unsigned)p.left, (unsigned)*at);
 }
+
+int scope_bytes(unsigned n) {
+    int x = 0;
+    { unsigned char a[n]; a[n-1] = 4; x += a[n-1]; }
+    { unsigned char b[n]; b[n-1] = 7; x += b[n-1]; }
+    return x;
+}

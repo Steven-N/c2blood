@@ -517,7 +517,6 @@ pub fn G.value(mut g: G, n: u32) -> E {
             atom("{ let $v = ${at.s}; $step; $slot }", ty)
         }
         .NullPtr => atom("0", ty)
-        .Atomic => g.atomic(n, ty)
         .OffsetOf => { let v = g.offset_of(n); g.lit(v, ty) }
         _ => { let kind = x.kind; g.trouble(n, "expression of kind ${kind_name(kind)}"); atom("0", ty) }
     }
@@ -1191,15 +1190,11 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         if !list.is_empty() { list.push(", ") }
         list.push(e.s)
     }
-    // too few arguments: C leaves open what the others are
-    if fq.shape == .Fun && !fq.variadic { for i in args.len()..fixed { if !list.is_empty() { list.push(", ") }; let pt = g.y.params[fq.first.to_u64() + i]; list.push(zero_of(g.y, pt)) } }
+    if !fq.variadic && args.len() != fixed {
+        g.trouble(n, "$name has $fixed fixed parameters but received ${args.len()} arguments")
+    }
     if fq.variadic { let more = g.va_list(args, fixed); if !list.is_empty() { list.push(", ") }; list.push(more) }
-    let e = g.call_named(name, list, ty)
-    if fq.variadic || args.len() <= fixed { return move e }
-    // more arguments than the function has: only what they do counts
-    let extra = ""
-    for i in fixed..args.len() { let s = g.effect(args[i]); if !s.is_empty() { extra = "$extra$s; " } }
-    if extra.is_empty() { move e } else { atom("{ $extra${e.s} }", ty) }
+    g.call_named(name, list, ty)
 }
 
 /// `c.name(list)?`, as the function is a method or a plain one, and can fail or not.
@@ -1226,7 +1221,10 @@ pub fn method(name: str) -> str { if machine_own(name) { "${name}_" } else { saf
 /// name is not written by hand in `rt`, though a method is called so.
 pub fn machine_own(name: str) -> bool {
     match name {
-        "enter" | "leave" | "call" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle"
+        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle"
+        | "bad_call" | "captured" | "new_machine" | "mem_len" | "all" | "all_mut"
+        | "set_u8" | "set_u16" | "set_u32" | "set_u64" | "set_i8" | "set_i16" | "set_i32" | "set_i64" | "set_f32" | "set_f64" | "set_bool"
+        | "landed" | "may_throw" | "bits_signed" | "enter_va" | "set_errno" | "add_overflow" | "sub_overflow" | "mul_overflow"
         | "unreachable" | "endtry" | "stack_full" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => true
         _ => false
     }
@@ -1306,34 +1304,6 @@ priv fn G.real(mut g: G, n: u32) -> E { let e = g.value(n); g.convert(e, T_F64) 
 /// What such a built-in gives back: a truth value or a number, or for `..f` a `float`.
 priv fn G.given(mut g: G, move s: str, of: u32, ty: u32) -> Option<E> { .Some(g.convert(ranked(move s, if of == T_BOOL { 8u8 } else { 0u8 }, of), ty)) }
 
-/// Clang keeps the arguments as pointer, order, value, order of failure, second value, weak. There is one
-/// thread to a machine, so the order means nothing.
-priv fn G.atomic(mut g: G, n: u32, ty: u32) -> E {
-    let x = g.t.at(n)
-    let name = g.t.text(x.name)
-    let kids = g.children(n)
-    let pt = g.type_of(kids[0])
-    let of = g.y.at(pt).of
-    let size = g.y.size(g.t, of)
-    let p = g.value(kids[0]).s
-    if name.ends_with("_load_n") || name == "__c11_atomic_load" { return g.convert(atom("c.atomic_get($p, $size)", T_U64), ty) }
-    if name == "__atomic_load" { let to = g.value(kids[2]).s; return atom("c.copy_to($to, $p, $size)", ty) }
-    if name == "__atomic_store" { let from = g.value(kids[2]).s; return atom("c.copy_to($p, $from, $size)", ty) }
-    if name == "__atomic_exchange" { let from = g.value(kids[2]).s; let to = g.value(kids[3]).s; return atom("{ c.copy_to($to, $p, $size); c.copy_to($p, $from, $size) }", ty) }
-    if name.contains("compare_exchange") {
-        let want = g.value(kids[2]).s
-        let e = g.value(kids[4])
-        let v = if name == "__atomic_compare_exchange" { "c.atomic_get(${e.s}, $size)" } else { g.convert(e, T_U64).within(9u8) }
-        return g.convert(atom("c.atomic_swap($p, $want, $v, $size)", T_BOOL), ty)
-    }
-    let e = g.value(kids[2])
-    let e = g.convert(e, T_U64)
-    let what = if name.ends_with("_store_n") || name == "__c11_atomic_store" { "put" } else if name.contains("exchange") { "exchange" } else { name.replace("__atomic_", "").replace("__c11_", "").replace("atomic_", "") }
-    let r = "c.atomic_$what($p, ${e.s}, $size)"
-    if g.y.at(ty).shape == .Void { return atom(r, ty) }
-    g.convert(atom(r, T_U64), ty)
-}
-
 priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
     match name {
         "__builtin_va_start" => { let p = g.place(g.past_decay(args[0])); return .Some(atom(g.store(p, atom("va", T_U32)), ty)) }
@@ -1348,9 +1318,7 @@ priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Optio
             return .Some(atom("{ let $v = ${e.typed(g.y)}; $more; $v }", ty))
         }
         "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => return .Some(atom("c.unreachable()?", ty))
-        "__builtin_assume" | "__sync_synchronize" => return .Some(atom("()", ty))
-        "__builtin_constant_p" => return .Some(g.lit(0i64, ty))
-        "__builtin_object_size" | "__builtin_dynamic_object_size" => return .Some(g.lit(-1i64, ty))
+        "__builtin_assume" => return .Some(atom("()", ty))
         "__builtin_alloca" | "alloca" => { g.has_frame = true; let e = g.value(args[0]); let u = g.convert(e, T_U32); return g.given("c.enter(${u.s})?", T_U32, ty) }
         "__builtin_clz" | "__builtin_clzl" => { let a = g.arg(args[0]); return .Some(atom("rt.clz32($a)", ty)) }
         "__builtin_clzll" => { let a = g.arg(args[0]); return .Some(atom("rt.clz64($a)", ty)) }
@@ -1406,40 +1374,6 @@ priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Optio
         }
         _ => {}
     }
-    if name.starts_with("__builtin___") {
-        // the checking versions: __builtin___memcpy_chk(d, s, n, size)
-        let base = name[12u64..name.len()].clone().replace("_chk", "")
-        let keep: Vec<u32> = []
-        let print = base == "snprintf" || base == "vsnprintf" || base == "sprintf" || base == "vsprintf"
-        if !print {
-            for i in 0u64..args.len() - 1u64 { keep.push(args[i]) }
-            let list = ""
-            for a in keep { let e = g.value(a); if !list.is_empty() { list.push(", ") }; list.push(e.s) }
-            return .Some(g.call_named(base, list, ty))
-        }
-    }
-
-    if name.starts_with("__sync_") && args.len() > 1u64 {
-        // __sync_fetch_and_add, __sync_add_and_fetch and so on
-        let of = g.y.at(g.type_of(args[0])).of
-        let size = g.y.size(g.t, of)
-        let p = g.value(args[0]).s
-        let e = g.value(args[1])
-        let v = g.convert(e, T_U64).s
-        let what = name[7u64..name.len()].clone()
-        while what.ends_with("_1") || what.ends_with("_2") || what.ends_with("_4") || what.ends_with("_8") { what = what[0u64..what.len() - 2u64].clone() }
-        if what.ends_with("compare_and_swap") {
-            let e = g.value(args[2])
-            let new = g.convert(e, T_U64).s
-            let old = g.fresh()
-            let is_bool = what.starts_with("bool")
-            let line = "let $old = c.atomic_get($p, $size); if $old == $v { c.atomic_put($p, $new, $size) }"
-            return g.given("{ $line; ${if is_bool { "$old == $v" } else { old }} }", if is_bool { T_BOOL } else { T_U64 }, ty)
-        }
-        if what == "lock_test_and_set" || what == "swap" { return g.given("c.atomic_exchange($p, $v, $size)", T_U64, ty) }
-        return g.given("c.atomic_${what.replace("_and_", "_")}($p, $v, $size)", T_U64, ty)
-    }
-    if name == "__sync_lock_release" { let of = g.y.at(g.type_of(args[0])).of; let size = g.y.size(g.t, of); let p = g.value(args[0]).s; return .Some(atom("c.atomic_put($p, 0, $size)", ty)) }
     .None
 }
 

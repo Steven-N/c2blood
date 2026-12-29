@@ -222,6 +222,10 @@ priv fn G.use_global(mut g: G, k: u32) {
         g.trouble(init, "${g.globals[i].name}: invalid or oversized static layout")
         return
     }
+    if g.ro.len() + g.rw.len() + size.to_u64() > MAX_STATIC {
+        g.trouble(init, "${g.globals[i].name}: static image exceeds 64 MiB")
+        return
+    }
     if size >= 8u32 && align < 4u32 { align = 4u32 }
     let at = if ro { g.place_ro(size, align) } else { g.place_rw(size, align) }
     g.globals[i].ro = ro
@@ -762,6 +766,7 @@ priv fn G.scan_one(mut g: G, k: u32) {
     if x.kind == .VaArg { let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) } }
     if x.kind == .Call {
         let name = g.callee(k)
+        if name == "alloca" || name == "__builtin_alloca" { g.has_alloca = true }
         if name == "__builtin_va_start" || name == "__builtin_va_copy" { let r = g.base_ref(g.t.at(x.child).next); if r != 0u64 { g.params_set.insert(r) } }
         if name == "__builtin_add_overflow" || name == "__builtin_sub_overflow" || name == "__builtin_mul_overflow" {
             let a0 = g.t.at(x.child).next
@@ -866,6 +871,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.tops = Vec.new<str>()
     g.frame = 0u32
     g.has_frame = false
+    g.has_alloca = false
     g.temps = 0u64
     g.brk = .Nowhere
     g.cont = .Nowhere
@@ -910,6 +916,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
     }
     if q.variadic { params.push(", va: u32") }
     if g.tangled(body) { g.flatten(body) } else { let kids = g.children(body); g.list(kids, 0u64) }
+    if g.frame > 8388608 { g.trouble(n, "static frame exceeds the 8 MiB guest stack") }
     let text = std.mem.replace(mut g.out, std.bytes.Bytes.new())
     let o = std.bytes.Bytes.new()
     let shape = g.y.at(g.ret).shape
@@ -1099,7 +1106,7 @@ pub fn G.new(move t: Tree, unit: str, path: str, move natives: Map<str, Native>)
         natives: move natives, sources: Map.new<str, Vec<u8>>(), ro: [], rw: [], relocs: [], strings: Map.new<str, u32>(),
         consts: [], const_named: Map.new<str, str>(), calls: Set.new<str>(), outer: Set.new<str>(), taken: Set.new<str>(), taken_static: [],
         todo: [], troubles: [], fname: "", locals: Map.new<u64, Local>(), array_sizes: Map.new<u64, str>(), names: Set.new<str>(), params_set: Set.new<u64>(), mem_ids: Set.new<u64>(), words: Set.new<u64>(),
-        frame: 0u32, has_frame: false, ret: 0u32, ret_struct: false, temps: 0u64, frames: [], brk: .Nowhere, cont: .Nowhere,
+        frame: 0u32, has_frame: false, has_alloca: false, ret: 0u32, ret_struct: false, temps: 0u64, frames: [], brk: .Nowhere, cont: .Nowhere,
         labels: Map.new<u64, (u64, u32)>(), label_at: Map.new<u64, str>(), hoisted: Set.new<u64>(), settled: Set.new<u64>(), flat: Flat { frame: 0u64, at: "", count: 0u32, ended: false, open: 0u32 }, case_at: Map.new<u32, u32>(), local_ids: [], folding: false, tops: [],
         out: std.bytes.Bytes.new(), depth: 0u64, notes: [], note: 0u64, line_end: 0u32, decls: 0u32,
         wants: [], remarks: [], main_file: 0u16, note_from: 0u32,
@@ -1122,6 +1129,18 @@ priv fn G.validate_input(mut g: G) {
         if x.kind == .Function || x.kind == .Record || x.kind == .Var { owner = g.t.text(x.name) }
         if x.has(F_THREAD_LOCAL) { g.trouble(n, "thread-local storage is unsupported") }
         if x.has(F_UNSUPPORTED_ATTR) { g.trouble(n, "$owner: unsupported declaration or attribute") }
+        if x.kind == .Constructor && (x.at != x.end || x.has(F_MACRO)) {
+            g.trouble(n, "$owner: constructor priorities and macro attributes are unsupported")
+        }
+        if x.kind == .Call {
+            let callee = g.callee(n)
+            if callee.starts_with("__sync_") || callee.starts_with("__atomic_") ||
+                callee.starts_with("__c11_atomic_") || callee.starts_with("__builtin___") ||
+                callee == "__builtin_constant_p" || callee == "__builtin_object_size" ||
+                callee == "__builtin_dynamic_object_size" {
+                g.trouble(n, "$owner: unsupported builtin $callee")
+            }
+        }
         if x.kind == .MaxAlign { g.trouble(n, "$owner: unsupported pragma pack layout") }
         if x.kind == .Asm { g.trouble(n, "$owner: inline assembly is unsupported") }
         if x.kind == .Aligned && attribute_value(g.t, n) > 16u32 {
@@ -1241,9 +1260,10 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     // what the linker has to know
     let l = std.bytes.Bytes.new()
     l.push_str("unit ${g.unit}\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()}\n")
+    g.external_data(mut l)
     for i in 0u64..g.globals.len() { if g.globals[i].placed && !g.globals[i].is_static { l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())}\n") } }
     for i in 0u64..g.funcs.len() {
-        if texts.contains(i.to_u32()) && !g.is_ours(i.to_u32()) { l.push_str("type ${g.funcs[i].name} ${signature(g.y, g.funcs[i].ty)}\nfn ${g.funcs[i].name} ${thunk(g.y, g.funcs[i].ty, "c.${method(g.funcs[i].name)}(", false)}\n") }
+        if texts.contains(i.to_u32()) && !g.is_ours(i.to_u32()) { l.push_str("type ${g.funcs[i].name} ${g.link_type(g.funcs[i].ty)}\nfn ${g.funcs[i].name} ${thunk(g.y, g.funcs[i].ty, "c.${method(g.funcs[i].name)}(", false)}\n") }
     }
     // Conservative effect edges for candidate non-throwing functions (direct-throwing ones are omitted).
     for i in 0u64..g.funcs.len() {
@@ -1273,8 +1293,13 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     let odd: Vec<str> = []
     for w in g.outer.items_view() { if g.func_named.lookup(w) is .Some(k) { if g.y.at(g.funcs[k.to_u64()].ty).shape != .Fun { odd.push(w.clone()) } } }
     for w in odd { g.trouble(0u32, "type of function $w") }
-    for w in g.outer.items_view() { if g.func_named.lookup(w) is .Some(k) { l.push_str("type $w ${signature(g.y, g.funcs[k.to_u64()].ty)}\n") } }
-    for w in g.taken.items_view() { if g.func_named.lookup(w) is .Some(k) { l.push_str("type $w ${signature(g.y, g.funcs[k.to_u64()].ty)}\n") } }
+    for w in g.outer.items_view() { if g.func_named.lookup(w) is .Some(k) { l.push_str("type $w ${g.link_type(g.funcs[k.to_u64()].ty)}\n") } }
+    for w in g.taken.items_view() {
+        if g.func_named.lookup(w) is .Some(k) {
+            let ty = g.funcs[k.to_u64()].ty
+            l.push_str("type $w ${g.link_type(ty)}\nsig $w ${signature(g.y, ty)}\n")
+        }
+    }
     for r in g.relocs { l.push_str("reloc ${if r.ro { "ro" } else { "rw" }} ${r.off} ${r.kind} ${r.add} ${r.name}\n") }
     for w in std.mem.take(mut g.y.odd) { g.troubles.push("${g.path}: $w") }
     Done { code: o.to_str() ?? std.text.from_utf8_lossy(o.view_of()), link: l.to_str() ?? "", ro: std.mem.take(mut g.ro), rw: std.mem.take(mut g.rw), troubles: std.mem.take(mut g.troubles) }

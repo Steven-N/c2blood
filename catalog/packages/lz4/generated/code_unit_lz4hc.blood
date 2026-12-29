@@ -870,20 +870,23 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
     let anchor = fp + 4
     let op = fp + 8
     let dMatch = fp + 12
-    let hash4Table: u32 = 0
-    let hash8Table: u32 = 0
-    let iend: u32 = 0
-    let mflimit: u32 = 0
-    let matchlimit: u32 = 0
-    let ilimit: u32 = 0
-    let oend: u32 = 0
-    let prefixPtr: u32 = 0
-    let prefixIdx: u32 = 0
-    let ilimitIdx: u32 = 0
-    let dictStart: u32 = 0
-    let dictIdx: u32 = 0
-    let gDictEndIndex: u32 = 0
-    let searchIntoDict: u32 = 0
+    let hash4Table: u32 = ctx
+    let hash8Table: u32 = hash4Table + 65536
+    c.set_u32(ip, src)
+    c.set_u32(anchor, c.u32(ip))
+    let iend: u32 = c.u32(ip) + c.i32(srcSizePtr).to_u32()
+    let mflimit: u32 = iend - 12
+    let matchlimit: u32 = iend - 5
+    let ilimit: u32 = iend - 8
+    c.set_u32(op, dst)
+    let oend: u32 = c.u32(op) + maxOutputSize.to_u32()
+    let prefixPtr: u32 = c.u32(ctx + 262148)
+    let prefixIdx: u32 = c.u32(ctx + 262156)
+    let ilimitIdx: u32 = (ilimit - prefixPtr).to_i32().to_u32() + prefixIdx
+    let dictStart: u32 = c.u32(ctx + 262152)
+    let dictIdx: u32 = c.u32(ctx + 262160)
+    let gDictEndIndex: u32 = c.u32(ctx + 262160)
+    let searchIntoDict: u32 = if dict == K_usingDictCtxHc { select_searchDict_function(mut c, c.u32(ctx + 262172))? } else { 0 }
     let matchLength: u32 = 0
     let matchDistance: u32 = 0
     let ipIndex: u32 = 0
@@ -901,23 +904,6 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
     let _4: u32 = 0
     while true {
         if _1 <= 0 {
-            hash4Table = ctx
-            hash8Table = hash4Table + 65536
-            c.set_u32(ip, src)
-            c.set_u32(anchor, c.u32(ip))
-            iend = c.u32(ip) + c.i32(srcSizePtr).to_u32()
-            mflimit = iend - 12
-            matchlimit = iend - 5
-            ilimit = iend - 8
-            c.set_u32(op, dst)
-            oend = c.u32(op) + maxOutputSize.to_u32()
-            prefixPtr = c.u32(ctx + 262148)
-            prefixIdx = c.u32(ctx + 262156)
-            ilimitIdx = (ilimit - prefixPtr).to_i32().to_u32() + prefixIdx
-            dictStart = c.u32(ctx + 262152)
-            dictIdx = c.u32(ctx + 262160)
-            gDictEndIndex = c.u32(ctx + 262160)
-            searchIntoDict = if dict == K_usingDictCtxHc { select_searchDict_function(mut c, c.u32(ctx + 262172))? } else { 0 }
             // input sanitization
             let _ = dict == K_usingDictCtxHc
             let _ = c.i32(srcSizePtr) != 0
@@ -949,10 +935,10 @@ fn LZ4MID_compress(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSizePtr: 
             // main loop
             let _3: u32 = 0
             while c.u32(ip) <= mflimit {
+                ipIndex = (c.u32(ip) - prefixPtr).to_i32().to_u32() + prefixIdx
                 let _2: u32 = 0
                 while true {
                     if _2 <= 0 {
-                        ipIndex = (c.u32(ip) - prefixPtr).to_i32().to_u32() + prefixIdx
                         // search long match
                         h8 = LZ4MID_hash8Ptr(mut c, c.u32(ip))?
                         pos8 = c.u32(hash8Table + h8 * 4)
@@ -1502,16 +1488,21 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
     let m2 = fp + 36
     let m3 = fp + 48
     let nomatch = fp + 60
-    let inputSize: i32 = 0
-    let patternAnalysis: i32 = 0
-    let iend: u32 = 0
-    let mflimit: u32 = 0
-    let matchlimit: u32 = 0
-    let optr: u32 = 0
-    let oend: u32 = 0
+    let inputSize: i32 = c.i32(srcSizePtr)
+    let patternAnalysis: i32 = lz4.mem.int(maxNbAttempts > 128)
+    // levels 9+
+    c.set_u32(ip, source)
+    c.set_u32(anchor, c.u32(ip))
+    let iend: u32 = c.u32(ip) + inputSize.to_u32()
+    let mflimit: u32 = iend - 12
+    let matchlimit: u32 = iend - 5
+    let optr: u32 = dest
+    c.set_u32(op, dest)
+    let oend: u32 = c.u32(op) + maxOutputSize.to_u32()
     let start0: u32 = 0
     let start2: u32 = 0
     let start3: u32 = 0
+    c.zero(nomatch, 12)
     let lastRunSize: u32 = 0
     let llAdd: u32 = 0
     let totalSize: u32 = 0
@@ -1519,20 +1510,6 @@ fn LZ4HC_compress_hashChain(mut c: lz4.mem.Cx, ctx: u32, source: u32, dest: u32,
     let _4: u32 = 0
     while true {
         if _1 <= 0 {
-            inputSize = c.i32(srcSizePtr)
-            patternAnalysis = lz4.mem.int(maxNbAttempts > 128)
-            // levels 9+
-            c.set_u32(ip, source)
-            c.set_u32(anchor, c.u32(ip))
-            iend = c.u32(ip) + inputSize.to_u32()
-            mflimit = iend - 12
-            matchlimit = iend - 5
-            optr = dest
-            c.set_u32(op, dest)
-            oend = c.u32(op) + maxOutputSize.to_u32()
-            start2 = 0
-            start3 = 0
-            c.zero(nomatch, 12)
             // init
             c.set_i32(srcSizePtr, 0)
             if limit == K_fillOutput {
@@ -1803,13 +1780,18 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
     let newMatch = fp + 36
     let sufficient_len = sufficient_len
     let retval: i32 = 0
-    let opt: u32 = 0
-    let iend: u32 = 0
-    let mflimit: u32 = 0
-    let matchlimit: u32 = 0
-    let opSaved: u32 = 0
-    let oend: u32 = 0
-    let ovml: i32 = 0
+    let opt: u32 = c.malloc(65584)
+    // ~64 KB, which is a bit large for stack...
+    c.set_u32(ip, source)
+    c.set_u32(anchor, c.u32(ip))
+    let iend: u32 = c.u32(ip) + c.i32(srcSizePtr).to_u32()
+    let mflimit: u32 = iend - 12
+    let matchlimit: u32 = iend - 5
+    c.set_u32(op, dst)
+    let opSaved: u32 = dst
+    let oend: u32 = c.u32(op) + dstCapacity.to_u32()
+    let ovml: i32 = MINMATCH
+    // overflow - last sequence
     let ovoff: i32 = 0
     let llen: i32 = 0
     let best_mlen: i32 = 0
@@ -1832,20 +1814,6 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
     let _4: u32 = 0
     while true {
         if _1 <= 0 {
-            retval = 0
-            opt = c.malloc(65584)
-            // ~64 KB, which is a bit large for stack...
-            c.set_u32(ip, source)
-            c.set_u32(anchor, c.u32(ip))
-            iend = c.u32(ip) + c.i32(srcSizePtr).to_u32()
-            mflimit = iend - 12
-            matchlimit = iend - 5
-            c.set_u32(op, dst)
-            opSaved = dst
-            oend = c.u32(op) + dstCapacity.to_u32()
-            ovml = MINMATCH
-            // overflow - last sequence
-            ovoff = 0
             // init
             if opt == 0 {
                 _1 = 3
@@ -1862,13 +1830,13 @@ fn LZ4HC_compress_optimal(mut c: lz4.mem.Cx, ctx: u32, source: u32, dst: u32, sr
             // Main Loop
             let _3: u32 = 0
             while c.u32(ip) <= mflimit {
+                llen = (c.u32(ip) - c.u32(anchor)).to_i32()
+                last_match_pos = 0
+                c.copy_to(firstMatch, LZ4HC_FindLongerMatch(mut c, (fp + 24), ctx, c.u32(ip), matchlimit, 3, nbSearches, dict, favorDecSpeed)?, 12)
                 let _2: u32 = 0
                 let _5: u32 = 0
                 while true {
                     if _2 <= 0 {
-                        llen = (c.u32(ip) - c.u32(anchor)).to_i32()
-                        last_match_pos = 0
-                        c.copy_to(firstMatch, LZ4HC_FindLongerMatch(mut c, (fp + 24), ctx, c.u32(ip), matchlimit, 3, nbSearches, dict, favorDecSpeed)?, 12)
                         if c.i32(firstMatch + 4) == 0 {
                             c.set_u32(ip, c.u32(ip) + 1)
                             _3 = 2

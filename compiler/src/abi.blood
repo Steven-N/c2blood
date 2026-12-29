@@ -1,0 +1,82 @@
+namespace port
+
+// A callback slot contains bits, so the Blood signature alone conflates
+// pointers, integers and records. Compare guest storage before assigning slots.
+pub fn G.link_type(mut g: G, ty: u32) -> str {
+    g.describe_type(ty, 0)
+}
+
+priv fn G.describe_type(mut g: G, ty: u32, depth: u32) -> str {
+    if depth > 48 {
+        g.trouble(0, "type nesting too deep to compare across units")
+        return "?"
+    }
+    let q = g.y.at(ty)
+    match q.shape {
+        .Ptr => {
+            let target = g.y.at(q.of)
+            // A record may have only a forward declaration in one unit. Do
+            // not expand a pointed-to record (possibly a recursive list).
+            if target.shape == .Rec {
+                let tag = g.y.recs[target.of.to_u64()].name
+                return "ptr(record:$tag)"
+            }
+            let item = g.describe_type(q.of, depth + 1)
+            "ptr($item)"
+        }
+        .Arr => {
+            let item = g.describe_type(q.of, depth + 1)
+            "[${q.count}]$item"
+        }
+        .Fun => {
+            let result = g.describe_type(q.of, depth + 1)
+            let s = "fn($result"
+            for i in q.first..q.first + q.count {
+                let item = g.describe_type(g.y.params[i.to_u64()], depth + 1)
+                s.push(",$item")
+            }
+            if q.variadic { s.push(",...") }
+            s.push(")")
+            s
+        }
+        .Rec => {
+            let r = q.of.to_u64()
+            let size = g.y.size(g.t, ty)
+            let alignment = g.y.alignment(g.t, ty)
+            let kind = if g.y.recs[r].is_union { "union" } else { "record" }
+            let s = "$kind($size,$alignment"
+            let count = g.y.recs[r].members.len()
+            for i in 0u64..count {
+                let f = g.y.recs[r].members[i]
+                let item = g.describe_type(f.ty, depth + 1)
+                s.push(",${g.t.text(f.name)}:${f.off}.${f.bit}.${f.width}:$item")
+            }
+            s.push(")")
+            s
+        }
+        .Bad => {
+            g.trouble(0, "unknown external type")
+            "?"
+        }
+        _ => g.y.blood(ty)
+    }
+}
+
+// An external declaration may omit an array's outermost bound. Compare
+// all known extents separately so two explicit conflicting bounds still fail.
+pub fn G.external_data(mut g: G, mut out: std.bytes.Bytes) {
+    for i in 0u64..g.globals.len() {
+        if g.globals[i].is_static { continue }
+        let name = g.globals[i].name.clone()
+        let ty = g.globals[i].ty
+        let q = g.y.at(ty)
+        if q.shape == .Arr {
+            let elem = g.link_type(q.of)
+            out.push_str("type $name array:$elem\n")
+            if q.count > 0 { out.push_str("type $name[] ${q.count}\n") }
+        } else {
+            let storage = g.link_type(ty)
+            out.push_str("type $name data:$storage\n")
+        }
+    }
+}
