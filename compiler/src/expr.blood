@@ -596,7 +596,183 @@ pub fn G.value(mut g: G, n: u32) -> E {
     }
 }
 
-/// Lowers scalar `__atomic_load_n` / `__atomic_store_n` when explicitly enabled for single-threaded guest execution.
+/// Unsigned integer Blood type matching raw object width (1/2/4/8 bytes).
+priv fn raw_bits_bt(size: u32) -> str {
+    if size == 1u32 { "u8" } else if size == 2u32 { "u16" } else if size == 8u32 { "u64" } else { "u32" }
+}
+
+/// Converts scalar expression `e` of type `elem_ty` into unsigned raw bits (`u8`/`u16`/`u32`/`u64`).
+priv fn G.to_raw_bits(g: G, e: E, elem_ty: u32) -> str {
+    let q = g.y.at(elem_ty)
+    let ubt = raw_bits_bt(q.size)
+    if q.shape == .Bool {
+        let cond = if e.s.contains("{") { "(${e.s})" } else { e.s.clone() }
+        return "if $cond { 1u8 } else { 0u8 }"
+    }
+    if q.shape == .Float {
+        return if q.size == 4u32 { "std.f32.to_bits(${e.typed(g.y)})" } else { "std.f64.to_bits(${e.typed(g.y)})" }
+    }
+    let bt = g.y.blood(elem_ty)
+    if bt == ubt { return e.typed(g.y) }
+    if e.lit { return "(${e.typed(g.y)}).to_$ubt()" }
+    "${e.within(0u8)}.to_$ubt()"
+}
+
+/// Extracts and validates the 1/2/4/8-byte scalar pointee type of an atomic pointer operand.
+priv fn G.atomic_elem_ty(mut g: G, n: u32, ptr_node: u32) -> u32 {
+    let pty = g.type_of(ptr_node)
+    let pq = g.y.at(pty)
+    if pq.shape != .Ptr || !g.y.is_atomic_scalar(pq.of) {
+        g.trouble(n, "unsupported non-scalar or oversized atomic target")
+        return T_BAD
+    }
+    pq.of
+}
+
+/// Validates a constant memory order (`0..=5`) or returns any side-effect statements of a runtime order.
+priv fn G.atomic_order_eff(mut g: G, n: u32, ord_node: u32) -> str {
+    if g.constant(ord_node) is .Some(o) {
+        if o < 0i64 || o > 5i64 { g.trouble(n, "unsupported atomic memory order") }
+        return ""
+    }
+    g.effect(ord_node)
+}
+
+/// Lowers single-threaded sequential compare-exchange (`__c11_atomic_compare_exchange_*` / `__atomic_compare_exchange*`).
+priv fn G.atomic_cas(
+    mut g: G,
+    n: u32,
+    ptr_node: u32,
+    exp_node: u32,
+    des_node: u32,
+    des_is_ptr: bool,
+    succ_node: u32,
+    fail_node: u32,
+    weak_node: u32,
+    ty: u32
+) -> E {
+    let elem_ty = g.atomic_elem_ty(n, ptr_node)
+    let exp_ty = g.atomic_elem_ty(n, exp_node)
+    if elem_ty == T_BAD || exp_ty == T_BAD { return atom("false", ty) }
+    let sz = g.y.at(elem_ty).size
+    if g.y.at(exp_ty).size != sz {
+        g.trouble(n, "mismatched atomic compare-exchange operand sizes")
+        return atom("false", ty)
+    }
+    if des_is_ptr {
+        let des_ty = g.atomic_elem_ty(n, des_node)
+        if des_ty == T_BAD || g.y.at(des_ty).size != sz {
+            g.trouble(n, "mismatched atomic compare-exchange operand sizes")
+            return atom("false", ty)
+        }
+    }
+    let ubt = raw_bits_bt(sz)
+    let pa = g.value(ptr_node)
+    let ea = g.value(exp_node)
+    let des_expr = if des_is_ptr {
+        let da = g.value(des_node)
+        g.emit_load(ubt, da.typed_addr())
+    } else {
+        let dv = g.convert(g.value(des_node), elem_ty)
+        g.to_raw_bits(dv, elem_ty)
+    }
+    let extra = ""
+    let se = g.atomic_order_eff(n, succ_node)
+    if !se.is_empty() { extra.push("$se; ") }
+    let fe = g.atomic_order_eff(n, fail_node)
+    if !fe.is_empty() { extra.push("$fe; ") }
+    if weak_node != 0u32 {
+        let we = g.effect(weak_node)
+        if !we.is_empty() { extra.push("$we; ") }
+    }
+    let vp = g.fresh()
+    let vep = g.fresh()
+    let vd = g.fresh()
+    let ve = g.fresh()
+    let vc = g.fresh()
+    let st_ptr = g.emit_store(ubt, vp, vd)
+    let st_exp = g.emit_store(ubt, vep, vc)
+    let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vep: u32 = ${ea.typed_addr()}; let $vd: $ubt = $des_expr; ${extra}let $ve: $ubt = ${g.emit_load(ubt, vep)}; let $vc: $ubt = ${g.emit_load(ubt, vp)}; if $vc == $ve { $st_ptr; true } else { $st_exp; false } }"
+    g.convert(atom(move body, T_BOOL), ty)
+}
+
+/// Lowers sequential single-threaded RMW ops (`fetch_*`, `*_fetch`, `__sync_*`).
+/// `scale_ptr` is true only for C11 `__c11_atomic_fetch_{add,sub}` on pointer targets.
+priv fn G.atomic_rmw(
+    mut g: G,
+    n: u32,
+    ptr_node: u32,
+    val_node: u32,
+    ord_part: str,
+    op: str,
+    return_new: bool,
+    scale_ptr: bool,
+    ty: u32
+) -> E {
+    let elem_ty = g.atomic_elem_ty(n, ptr_node)
+    if elem_ty == T_BAD { return atom("0", ty) }
+    let eq = g.y.at(elem_ty)
+    if eq.shape == .Float && op != "add" && op != "sub" {
+        g.trouble(n, "unsupported bitwise atomic operation on floating-point target")
+        return atom("0", ty)
+    }
+    let pa = g.value(ptr_node)
+    if eq.shape == .Bool {
+        let ve = g.convert(g.value(val_node), T_U8)
+        let vp = g.fresh()
+        let vd = g.fresh()
+        let vo = g.fresh()
+        let vn = g.fresh()
+        let op_expr = match op {
+            "add" => "$vo + $vd"
+            "sub" => "$vo - $vd"
+            "and" => "$vo & $vd"
+            "or" => "$vo | $vd"
+            "xor" => "$vo ^ $vd"
+            _ => "~($vo & $vd)"
+        }
+        let st = g.emit_store("u8", vp, "if $vn != 0u8 { 1u8 } else { 0u8 }")
+        let ret_expr = if return_new { "$vn != 0u8" } else { "$vo != 0u8" }
+        let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vd: u8 = ${ve.typed(g.y)}; ${ord_part}let $vo: u8 = ${g.emit_load("u8", vp)}; let $vn: u8 = $op_expr; $st; $ret_expr }"
+        return g.convert(atom(move body, T_BOOL), ty)
+    }
+    let bt = g.y.blood(elem_ty)
+    let val_expr = if eq.shape == .Ptr && scale_ptr && (op == "add" || op == "sub") {
+        let stride = g.y.size(g.t, eq.of)
+        let step = if stride == 0u32 { 1u32 } else { stride }
+        let ve = g.convert(g.value(val_node), T_U32)
+        if step == 1u32 { ve.typed(g.y) } else {
+            let lhs = if ve.lit { ve.typed(g.y) } else { ve.within(2u8) }
+            "$lhs * ${step}u32"
+        }
+    } else if eq.shape == .Ptr {
+        g.convert(g.value(val_node), T_U32).typed(g.y)
+    } else {
+        g.convert(g.value(val_node), elem_ty).typed(g.y)
+    }
+    let vp = g.fresh()
+    let vd = g.fresh()
+    let vo = g.fresh()
+    let op_expr = match op {
+        "add" => "$vo + $vd"
+        "sub" => "$vo - $vd"
+        "and" => "$vo & $vd"
+        "or" => "$vo | $vd"
+        "xor" => "$vo ^ $vd"
+        _ => "~($vo & $vd)"
+    }
+    if return_new {
+        let vn = g.fresh()
+        let st = g.emit_store(bt, vp, vn)
+        let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vd: $bt = $val_expr; ${ord_part}let $vo: $bt = ${g.emit_load(bt, vp)}; let $vn: $bt = $op_expr; $st; $vn }"
+        return g.convert(atom(move body, elem_ty), ty)
+    }
+    let st = g.emit_store(bt, vp, op_expr)
+    let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vd: $bt = $val_expr; ${ord_part}let $vo: $bt = ${g.emit_load(bt, vp)}; $st; $vo }"
+    g.convert(atom(move body, elem_ty), ty)
+}
+
+/// Lowers Clang `AtomicExpr` nodes (`__c11_atomic_*` / `__atomic_*`) in opt-in single-threaded mode.
 priv fn G.atomic_op(mut g: G, n: u32, ty: u32) -> E {
     if !g.single_threaded_atomics {
         g.trouble(n, "atomic operations are unsupported")
@@ -605,48 +781,311 @@ priv fn G.atomic_op(mut g: G, n: u32, ty: u32) -> E {
     let x = g.t.at(n)
     let name = g.t.text(x.name)
     let kids = g.children(n)
-    if name == "__atomic_load_n" {
-        if kids.len() != 2u64 {
-            g.trouble(n, "unsupported atomic load form")
-            return atom("0", ty)
+    match name {
+        "__c11_atomic_init" => {
+            if kids.len() != 2u64 { g.trouble(n, "unsupported atomic init form"); return atom("()", T_VOID) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            if elem_ty == T_BAD { return atom("()", T_VOID) }
+            let p = g.pointer_place(kids[0]).as_type(elem_ty)
+            let (first, p2) = g.once(p)
+            let v = g.convert(g.value(kids[1]), elem_ty)
+            let st = g.store(p2, v)
+            return if first.is_empty() { atom(move st, T_VOID) } else { atom("{ $first$st }", T_VOID) }
         }
-        let ord = g.constant(kids[1])
-        if !(ord is .Some(o) && o >= 0i64 && o <= 5i64) {
-            g.trouble(n, "unsupported atomic memory order")
-            return atom("0", ty)
+        "__atomic_load_n" | "__c11_atomic_load" => {
+            if kids.len() != 2u64 { g.trouble(n, "unsupported atomic load form"); return atom("0", ty) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            if elem_ty == T_BAD || !g.y.is_atomic_scalar(ty) {
+                if elem_ty != T_BAD { g.trouble(n, "unsupported non-scalar atomic load") }
+                return atom("0", ty)
+            }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            if ord_eff.is_empty() {
+                let p = g.pointer_place(kids[0]).as_type(elem_ty)
+                return g.convert(g.load(p), ty)
+            }
+            let pa = g.value(kids[0])
+            let vp = g.fresh()
+            let bt = g.y.blood(elem_ty)
+            return g.convert(atom("{ let $vp: u32 = ${pa.typed_addr()}; $ord_eff; ${g.emit_load(bt, vp)} }", elem_ty), ty)
         }
-        if !g.y.is_scalar(ty) {
-            g.trouble(n, "unsupported non-scalar atomic load")
-            return atom("0", ty)
+        "__atomic_load" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=ret_ptr
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic load form"); return atom("()", T_VOID) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            let ret_ty = g.atomic_elem_ty(n, kids[2])
+            if elem_ty == T_BAD || ret_ty == T_BAD { return atom("()", T_VOID) }
+            let sz = g.y.at(elem_ty).size
+            if g.y.at(ret_ty).size != sz { g.trouble(n, "mismatched atomic load operand sizes"); return atom("()", T_VOID) }
+            let ubt = raw_bits_bt(sz)
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let pa = g.value(kids[0])
+            let ra = g.value(kids[2])
+            let vp = g.fresh()
+            let vr = g.fresh()
+            let vv = g.fresh()
+            let st = g.emit_store(ubt, vr, vv)
+            return atom("{ let $vp: u32 = ${pa.typed_addr()}; let $vr: u32 = ${ra.typed_addr()}; ${ord_part}let $vv: $ubt = ${g.emit_load(ubt, vp)}; $st }", T_VOID)
         }
-        let p = g.pointer_place(kids[0]).as_type(ty)
-        return g.load(p)
-    }
-    if name == "__atomic_store_n" {
-        if kids.len() != 3u64 {
-            g.trouble(n, "unsupported atomic store form")
-            return atom("()", T_VOID)
+        "__atomic_store_n" | "__c11_atomic_store" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic store form"); return atom("()", T_VOID) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            if elem_ty == T_BAD { return atom("()", T_VOID) }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            if ord_eff.is_empty() {
+                let p = g.pointer_place(kids[0]).as_type(elem_ty)
+                let (first, p2) = g.once(p)
+                let v = g.convert(g.value(kids[2]), elem_ty)
+                let st = g.store(p2, v)
+                return if first.is_empty() { atom(move st, T_VOID) } else { atom("{ $first$st }", T_VOID) }
+            }
+            let pa = g.value(kids[0])
+            let v = g.convert(g.value(kids[2]), elem_ty)
+            let bt = g.y.blood(elem_ty)
+            let vp = g.fresh()
+            let vv = g.fresh()
+            let st = g.emit_store(bt, vp, vv)
+            return atom("{ let $vp: u32 = ${pa.typed_addr()}; let $vv: $bt = ${v.typed(g.y)}; $ord_eff; $st }", T_VOID)
         }
-        let ord = g.constant(kids[1])
-        if !(ord is .Some(o) && o >= 0i64 && o <= 5i64) {
-            g.trouble(n, "unsupported atomic memory order")
-            return atom("()", T_VOID)
+        "__atomic_store" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val_ptr
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic store form"); return atom("()", T_VOID) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            let val_ty = g.atomic_elem_ty(n, kids[2])
+            if elem_ty == T_BAD || val_ty == T_BAD { return atom("()", T_VOID) }
+            let sz = g.y.at(elem_ty).size
+            if g.y.at(val_ty).size != sz { g.trouble(n, "mismatched atomic store operand sizes"); return atom("()", T_VOID) }
+            let ubt = raw_bits_bt(sz)
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let pa = g.value(kids[0])
+            let va = g.value(kids[2])
+            let vp = g.fresh()
+            let vv = g.fresh()
+            let st = g.emit_store(ubt, vp, vv)
+            return atom("{ let $vp: u32 = ${pa.typed_addr()}; let $vv: $ubt = ${g.emit_load(ubt, va.typed_addr())}; ${ord_part}$st }", T_VOID)
         }
-        let pty = g.type_of(kids[0])
-        let pq = g.y.at(pty)
-        if pq.shape != .Ptr || !g.y.is_scalar(pq.of) {
-            g.trouble(n, "unsupported non-scalar atomic store")
-            return atom("()", T_VOID)
+        "__atomic_exchange_n" | "__c11_atomic_exchange" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic exchange form"); return atom("0", ty) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            if elem_ty == T_BAD { return atom("0", ty) }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let bt = g.y.blood(elem_ty)
+            let pa = g.value(kids[0])
+            let v = g.convert(g.value(kids[2]), elem_ty)
+            let vp = g.fresh()
+            let vn = g.fresh()
+            let vo = g.fresh()
+            let st = g.emit_store(bt, vp, vn)
+            return g.convert(atom("{ let $vp: u32 = ${pa.typed_addr()}; let $vn: $bt = ${v.typed(g.y)}; ${ord_part}let $vo: $bt = ${g.emit_load(bt, vp)}; $st; $vo }", elem_ty), ty)
         }
-        let elem_ty = pq.of
-        let p = g.pointer_place(kids[0]).as_type(elem_ty)
-        let (first, p2) = g.once(p)
-        let v = g.convert(g.value(kids[2]), elem_ty)
-        let st = g.store(p2, v)
-        return if first.is_empty() { atom(move st, T_VOID) } else { atom("{ $first$st }", T_VOID) }
+        "__atomic_exchange" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val_ptr, [3]=ret_ptr
+            if kids.len() != 4u64 { g.trouble(n, "unsupported atomic exchange form"); return atom("()", T_VOID) }
+            let elem_ty = g.atomic_elem_ty(n, kids[0])
+            let val_ty = g.atomic_elem_ty(n, kids[2])
+            let ret_ty = g.atomic_elem_ty(n, kids[3])
+            if elem_ty == T_BAD || val_ty == T_BAD || ret_ty == T_BAD { return atom("()", T_VOID) }
+            let sz = g.y.at(elem_ty).size
+            if g.y.at(val_ty).size != sz || g.y.at(ret_ty).size != sz {
+                g.trouble(n, "mismatched atomic exchange operand sizes")
+                return atom("()", T_VOID)
+            }
+            let ubt = raw_bits_bt(sz)
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let pa = g.value(kids[0])
+            let va = g.value(kids[2])
+            let ra = g.value(kids[3])
+            let vp = g.fresh()
+            let vn = g.fresh()
+            let vr = g.fresh()
+            let vo = g.fresh()
+            let st_p = g.emit_store(ubt, vp, vn)
+            let st_r = g.emit_store(ubt, vr, vo)
+            return atom("{ let $vp: u32 = ${pa.typed_addr()}; let $vn: $ubt = ${g.emit_load(ubt, va.typed_addr())}; let $vr: u32 = ${ra.typed_addr()}; ${ord_part}let $vo: $ubt = ${g.emit_load(ubt, vp)}; $st_p; $st_r }", T_VOID)
+        }
+        "__c11_atomic_compare_exchange_strong" | "__c11_atomic_compare_exchange_weak" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=succ_ord, [2]=exp_ptr, [3]=fail_ord, [4]=desired
+            if kids.len() != 5u64 { g.trouble(n, "unsupported atomic compare-exchange form"); return atom("false", ty) }
+            return g.atomic_cas(n, kids[0], kids[2], kids[4], false, kids[1], kids[3], 0u32, ty)
+        }
+        "__atomic_compare_exchange_n" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=succ_ord, [2]=exp_ptr, [3]=fail_ord, [4]=desired, [5]=weak
+            if kids.len() != 6u64 { g.trouble(n, "unsupported atomic compare-exchange form"); return atom("false", ty) }
+            return g.atomic_cas(n, kids[0], kids[2], kids[4], false, kids[1], kids[3], kids[5], ty)
+        }
+        "__atomic_compare_exchange" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=succ_ord, [2]=exp_ptr, [3]=fail_ord, [4]=desired_ptr, [5]=weak
+            if kids.len() != 6u64 { g.trouble(n, "unsupported atomic compare-exchange form"); return atom("false", ty) }
+            return g.atomic_cas(n, kids[0], kids[2], kids[4], true, kids[1], kids[3], kids[5], ty)
+        }
+        "__c11_atomic_fetch_add" | "__c11_atomic_fetch_sub" | "__c11_atomic_fetch_and"
+        | "__c11_atomic_fetch_or" | "__c11_atomic_fetch_xor" | "__c11_atomic_fetch_nand" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val (scales pointer stride for add/sub)
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic rmw form"); return atom("0", ty) }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let op = name[19u64..name.len()].clone()
+            return g.atomic_rmw(n, kids[0], kids[2], ord_part, op, false, true, ty)
+        }
+        "__atomic_fetch_add" | "__atomic_fetch_sub" | "__atomic_fetch_and"
+        | "__atomic_fetch_or" | "__atomic_fetch_xor" | "__atomic_fetch_nand" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val (raw byte delta for pointers)
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic rmw form"); return atom("0", ty) }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let op = name[15u64..name.len()].clone()
+            return g.atomic_rmw(n, kids[0], kids[2], ord_part, op, false, false, ty)
+        }
+        "__atomic_add_fetch" | "__atomic_sub_fetch" | "__atomic_and_fetch"
+        | "__atomic_or_fetch" | "__atomic_xor_fetch" | "__atomic_nand_fetch" => {
+            // Clang AtomicExpr order: [0]=ptr, [1]=order, [2]=val (returns NEW value, raw byte delta for pointers)
+            if kids.len() != 3u64 { g.trouble(n, "unsupported atomic rmw form"); return atom("0", ty) }
+            let ord_eff = g.atomic_order_eff(n, kids[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let op = name[9u64..name.len() - 6u64].clone()
+            return g.atomic_rmw(n, kids[0], kids[2], ord_part, op, true, false, ty)
+        }
+        _ => {}
     }
     g.trouble(n, "atomic operations are unsupported")
     atom("0", ty)
+}
+
+/// Lowers atomic/sync `CallExpr` builtins (`__sync_*`, fences, flags, lock-free queries) in opt-in mode.
+priv fn G.atomic_call(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    if !g.single_threaded_atomics { return .None }
+    match name {
+        "__sync_synchronize" => return .Some(atom("()", T_VOID))
+        "__atomic_thread_fence" | "__atomic_signal_fence"
+        | "__c11_atomic_thread_fence" | "__c11_atomic_signal_fence" => {
+            let ord_eff = if args.len() >= 1u64 { g.atomic_order_eff(n, args[0]) } else { "" }
+            return .Some(atom(if ord_eff.is_empty() { "()" } else { move ord_eff }, T_VOID))
+        }
+        "__atomic_test_and_set" => {
+            if args.len() != 2u64 { g.trouble(n, "unsupported atomic test-and-set form"); return .Some(atom("false", ty)) }
+            let pa = g.value(args[0])
+            let ord_eff = g.atomic_order_eff(n, args[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let vp = g.fresh()
+            let vo = g.fresh()
+            let st = g.emit_store("u8", vp, "1u8")
+            let body = "{ let $vp: u32 = ${pa.typed_addr()}; ${ord_part}let $vo: u8 = ${g.emit_load("u8", vp)}; $st; $vo != 0u8 }"
+            return .Some(g.convert(atom(move body, T_BOOL), ty))
+        }
+        "__atomic_clear" => {
+            if args.len() != 2u64 { g.trouble(n, "unsupported atomic clear form"); return .Some(atom("()", T_VOID)) }
+            let pa = g.value(args[0])
+            let ord_eff = g.atomic_order_eff(n, args[1])
+            let ord_part = if ord_eff.is_empty() { "" } else { "$ord_eff; " }
+            let vp = g.fresh()
+            let st = g.emit_store("u8", vp, "0u8")
+            return .Some(atom("{ let $vp: u32 = ${pa.typed_addr()}; ${ord_part}$st }", T_VOID))
+        }
+        "__c11_atomic_is_lock_free" => {
+            if args.len() != 1u64 { return .Some(g.convert(atom("false", T_BOOL), ty)) }
+            if g.constant(args[0]) is .Some(sz) {
+                let ok = sz == 1i64 || sz == 2i64 || sz == 4i64 || sz == 8i64
+                return .Some(g.convert(atom(if ok { "true" } else { "false" }, T_BOOL), ty))
+            }
+            let se = g.convert(g.value(args[0]), T_U32)
+            let vs = g.fresh()
+            return .Some(g.convert(atom("{ let $vs: u32 = ${se.typed(g.y)}; $vs == 1u32 || $vs == 2u32 || $vs == 4u32 || $vs == 8u32 }", T_BOOL), ty))
+        }
+        "__atomic_is_lock_free" | "__atomic_always_lock_free" => {
+            if args.len() < 1u64 { return .Some(g.convert(atom("false", T_BOOL), ty)) }
+            let ptr_eff = if args.len() >= 2u64 { g.effect(args[1]) } else { "" }
+            if ptr_eff.is_empty() {
+                if g.constant(args[0]) is .Some(sz) {
+                    let ok = sz == 1i64 || sz == 2i64 || sz == 4i64 || sz == 8i64
+                    return .Some(g.convert(atom(if ok { "true" } else { "false" }, T_BOOL), ty))
+                }
+            }
+            let se = g.convert(g.value(args[0]), T_U32)
+            let vs = g.fresh()
+            let ptr_part = if ptr_eff.is_empty() { "" } else { "$ptr_eff; " }
+            return .Some(g.convert(atom("{ let $vs: u32 = ${se.typed(g.y)}; ${ptr_part}$vs == 1u32 || $vs == 2u32 || $vs == 4u32 || $vs == 8u32 }", T_BOOL), ty))
+        }
+        _ => {}
+    }
+    if !name.starts_with("__sync_") { return .None }
+    if !(name.ends_with("_1") || name.ends_with("_2") || name.ends_with("_4") || name.ends_with("_8")) { return .None }
+    let base = name[0u64..name.len() - 2u64]
+    match base {
+        "__sync_fetch_and_add" | "__sync_fetch_and_sub" | "__sync_fetch_and_and"
+        | "__sync_fetch_and_or" | "__sync_fetch_and_xor" | "__sync_fetch_and_nand" => {
+            if args.len() < 2u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("0", ty)) }
+            let op = base[17u64..base.len()].clone()
+            return .Some(g.atomic_rmw(n, args[0], args[1], "", op, false, false, ty))
+        }
+        "__sync_add_and_fetch" | "__sync_sub_and_fetch" | "__sync_and_and_fetch"
+        | "__sync_or_and_fetch" | "__sync_xor_and_fetch" | "__sync_nand_and_fetch" => {
+            if args.len() < 2u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("0", ty)) }
+            let op = base[7u64..base.len() - 10u64].clone()
+            return .Some(g.atomic_rmw(n, args[0], args[1], "", op, true, false, ty))
+        }
+        "__sync_bool_compare_and_swap" => {
+            if args.len() < 3u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("false", ty)) }
+            let elem_ty = g.atomic_elem_ty(n, args[0])
+            if elem_ty == T_BAD { return .Some(atom("false", ty)) }
+            let bt = g.y.blood(elem_ty)
+            let pa = g.value(args[0])
+            let ov = g.convert(g.value(args[1]), elem_ty)
+            let nv = g.convert(g.value(args[2]), elem_ty)
+            let vp = g.fresh()
+            let vo = g.fresh()
+            let vn = g.fresh()
+            let st = g.emit_store(bt, vp, vn)
+            let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vo: $bt = ${ov.typed(g.y)}; let $vn: $bt = ${nv.typed(g.y)}; if ${g.emit_load(bt, vp)} == $vo { $st; true } else { false } }"
+            return .Some(g.convert(atom(move body, T_BOOL), ty))
+        }
+        "__sync_val_compare_and_swap" => {
+            if args.len() < 3u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("0", ty)) }
+            let elem_ty = g.atomic_elem_ty(n, args[0])
+            if elem_ty == T_BAD { return .Some(atom("0", ty)) }
+            let bt = g.y.blood(elem_ty)
+            let pa = g.value(args[0])
+            let ov = g.convert(g.value(args[1]), elem_ty)
+            let nv = g.convert(g.value(args[2]), elem_ty)
+            let vp = g.fresh()
+            let vo = g.fresh()
+            let vn = g.fresh()
+            let vc = g.fresh()
+            let st = g.emit_store(bt, vp, vn)
+            let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vo: $bt = ${ov.typed(g.y)}; let $vn: $bt = ${nv.typed(g.y)}; let $vc: $bt = ${g.emit_load(bt, vp)}; if $vc == $vo { $st }; $vc }"
+            return .Some(g.convert(atom(move body, elem_ty), ty))
+        }
+        "__sync_lock_test_and_set" | "__sync_swap" => {
+            if args.len() < 2u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("0", ty)) }
+            let elem_ty = g.atomic_elem_ty(n, args[0])
+            if elem_ty == T_BAD { return .Some(atom("0", ty)) }
+            let bt = g.y.blood(elem_ty)
+            let pa = g.value(args[0])
+            let nv = g.convert(g.value(args[1]), elem_ty)
+            let vp = g.fresh()
+            let vn = g.fresh()
+            let vo = g.fresh()
+            let st = g.emit_store(bt, vp, vn)
+            let body = "{ let $vp: u32 = ${pa.typed_addr()}; let $vn: $bt = ${nv.typed(g.y)}; let $vo: $bt = ${g.emit_load(bt, vp)}; $st; $vo }"
+            return .Some(g.convert(atom(move body, elem_ty), ty))
+        }
+        "__sync_lock_release" => {
+            if args.len() < 1u64 { g.trouble(n, "unsupported builtin $name"); return .Some(atom("()", T_VOID)) }
+            let elem_ty = g.atomic_elem_ty(n, args[0])
+            if elem_ty == T_BAD { return .Some(atom("()", T_VOID)) }
+            let bt = g.y.blood(elem_ty)
+            let pa = g.value(args[0])
+            let zero = g.lit(0i64, elem_ty)
+            return .Some(atom(g.emit_store(bt, pa.typed_addr(), zero.typed(g.y)), T_VOID))
+        }
+        _ => {}
+    }
+    .None
 }
 
 fn kind_name(k: K) -> str { match k { .InitList => "initializer", .AddrLabel => "address of a label", .Choose => "choose", .Null => "nothing", .TypeNode => "type", _ => "other" } }
@@ -1258,7 +1697,7 @@ pub fn G.effect(mut g: G, n: u32) -> str {
             let ty = g.type_of(n)
             let e = g.call(n, ty)
             // the mark becomes `let _ = ` where the call ends a block and would be its value
-            let s = if e.s == "()" || (g.y.at(ty).shape == .Void && !e.s.starts_with("c.call(") && !e.s.starts_with("c.call6(")) { e.s.clone() } else { "\x02${e.s}" }
+            let s = if e.s == "()" || (g.y.at(ty).shape == .Void && !e.s.starts_with("c.call(") && !e.s.starts_with("c.call6(")) { e.s.clone() } else if e.s.starts_with("{") { "let _ = ${e.s}" } else { "\x02${e.s}" }
             if is_fatal_call(g.callee(n)) { return "$s; ${g.terminal_return()}" }
             s
         }
@@ -1638,7 +2077,7 @@ pub fn method(name: str) -> str { if machine_own(name) { "${name}_" } else { saf
 /// name is not written by hand in `rt`, though a method is called so.
 pub fn machine_own(name: str) -> bool {
     match name {
-        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "call6" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "fault_code" | "fault_addr" | "trip" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle" | "limit" | "jump_seq" | "set_memory_limit"
+        "enter" | "leave" | "release_array" | "array_bytes" | "call" | "call6" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "fault_code" | "fault_addr" | "trip" | "fuel" | "set_step_budget" | "step" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle" | "limit" | "jump_seq" | "set_memory_limit"
         | "bad_call" | "captured" | "new_machine" | "mem_len" | "all" | "all_mut"
         | "set_u8" | "set_u16" | "set_u32" | "set_u64" | "set_i8" | "set_i16" | "set_i32" | "set_i64" | "set_f32" | "set_f64" | "set_bool"
         | "landed" | "may_throw" | "bits_signed" | "enter_va" | "set_errno" | "add_overflow" | "sub_overflow" | "mul_overflow"
@@ -1733,6 +2172,9 @@ priv fn G.real(mut g: G, n: u32) -> E { let e = g.value(n); g.convert(e, T_F64) 
 priv fn G.given(mut g: G, move s: str, of: u32, ty: u32) -> Option<E> { .Some(g.convert(ranked(move s, if of == T_BOOL { 8u8 } else { 0u8 }, of), ty)) }
 
 priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    if name.starts_with("__atomic_") || name.starts_with("__c11_atomic_") || name.starts_with("__sync_") {
+        return g.atomic_call(n, name, args, ty)
+    }
     match name {
         "__builtin_va_start" => { let p = g.place(g.past_decay(args[0])); return .Some(atom(g.store(p, atom("va", T_U32)), ty)) }
         "__builtin_va_end" | "__builtin_prefetch" => return .Some(atom(g.effect_line(args[0]), ty))

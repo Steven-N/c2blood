@@ -70,9 +70,12 @@ def audit_file(name, data):
     require(str(ROOT) not in text and not FORBIDDEN.search(text),
             f"private data or host-dependent path in {name}")
     if name.startswith("catalog/") and name.endswith(".blood"):
-        require(not any(mark in text for mark in ("allow_ffi", "extern service", "std.sys.Fs",
-                                                "std.sys.Process", "std.sys.Net", "std.sys.Env")),
+        require(not any(mark in text for mark in ("allow_ffi", "extern service",
+                                                "std.sys.Process", "std.sys.Net")),
                 f"unexpected host dependency in {name}")
+        if not name.startswith(("catalog/packages/sqlite_fs/", "catalog/examples/sql_disk/")):
+            require(not any(mark in text for mark in ("std.sys.Fs", "std.sys.Env")),
+                    f"unexpected host dependency in {name}")
 
 
 def inspect(archive, dest=None):

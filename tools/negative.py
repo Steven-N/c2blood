@@ -183,23 +183,23 @@ def check():
         api.write_text(api.read_text().replace("== 42", "== 49"))
         run(["blood", "--db", p / ".local/patch-db", "test", "."], cwd=copy,
             env={"BLOOD_NO_VERDICT_CACHE": "1"})
-        # Explicit opt-in single_threaded_atomics lowers scalar load/store while still rejecting RMW/CAS/_Atomic.
+        # Explicit opt-in single_threaded_atomics lowers scalar C11/_Atomic/RMW/CAS while still rejecting non-scalar and 16-byte _Atomic.
         save_json(manifest, dict(m, single_threaded_atomics=True))
         for name, invalid, diagnostic in [
-                ("sta-fetch-add", "int answer(int i){return __atomic_fetch_add(&i, 1, __ATOMIC_RELAXED);}", "atomic operations"),
-                ("sta-cas", "int answer(int i){int e=i; return __atomic_compare_exchange_n(&i,&e,1,0,__ATOMIC_SEQ_CST,__ATOMIC_RELAXED);}", "atomic operations"),
-                ("sta-atomic-type", "int answer(int i){_Atomic(int) x=i; return x;}", "unsupported type")]:
+                ("sta-atomic-struct", "struct P { int a, b; }; int answer(int i){ _Atomic(struct P) x; (void)x; return i; }", "unsupported type"),
+                ("sta-atomic-ldouble", "int answer(int i){ _Atomic(long double) x = i; return i; }", "unsupported type")]:
             source.write_text(invalid)
             bad(name, diagnostic)
         source.write_text(
-            "static int st_cell = 0;\n"
+            "#include <stdatomic.h>\n"
+            "static atomic_int st_cell = ATOMIC_VAR_INIT(0);\n"
+            "static int st_exp = 0;\n"
             "int answer(int i){\n"
-            "  int sum = 0;\n"
-            "  for (int k = 0; k < 4; k++) {\n"
-            "    __atomic_store_n(&st_cell, i + k, __ATOMIC_RELAXED);\n"
-            "    sum += __atomic_load_n(&st_cell, __ATOMIC_ACQUIRE);\n"
-            "  }\n"
-            "  return sum;\n"
+            "  atomic_store(&st_cell, i);\n"
+            "  int prev = atomic_fetch_add(&st_cell, 5);\n"
+            "  st_exp = i + 5;\n"
+            "  int ok = atomic_compare_exchange_strong(&st_cell, &st_exp, i + 10);\n"
+            "  return prev + (ok ? atomic_load(&st_cell) : -100);\n"
             "}\n"
         )
         run([cli, "build", "answer", "--out", "sta copy"], cwd=BUILD, env=env)

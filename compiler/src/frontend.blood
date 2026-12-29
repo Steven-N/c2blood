@@ -1,0 +1,183 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// C frontend seam: target flags, probing, VFS containment, and AST dumping
+// ============================================================================
+//
+// All external C-frontend coupling (`clang --version`, `-ivfsoverlay`,
+// `-Xclang -ast-dump=json`, and `-MD -MF` depfiles) is isolated in this module.
+// Integrating Anomaly's upcoming Blood-native C frontend dispatches inside
+// these entry points to populate `Tree` (`tree.blood`) directly without
+// spawning a subprocess or serializing JSON.
+
+pub const FRONTEND_TARGET: str = "wasm32-unknown-unknown"
+
+pub struct FrontendInfo {
+    pub name: str
+    pub version: str
+    pub target: str
+}
+
+pub struct FrontendUnit {
+    pub name: str
+    pub path: str
+    pub flags: Vec<str>
+    pub ast_out: str
+    pub depfile: Option<str>
+}
+
+/// Target and diagnostic flags passed to the C frontend for every translation unit.
+pub fn frontend_base_flags() -> Vec<str> {
+    [
+        "-target", FRONTEND_TARGET, "-x", "c", "-std=gnu11",
+        "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
+        "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
+        "-Werror=date-time", "-Werror=implicit-function-declaration",
+        "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
+        "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"
+    ]
+}
+
+/// Probes the configured C frontend and returns its identity, version string, and target triple.
+pub fn frontend_probe(ws: Workspace) -> FrontendInfo needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    // Dispatch point for a future in-process Blood-native C frontend.
+    let out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
+    let lines = out.lines()
+    let ver = if lines.is_empty() { "" } else { lines[0].trim() }
+    if ver.is_empty() {
+        fail CliError { msg: "clang --version produced empty output" }
+    }
+    FrontendInfo { name: "clang", version: ver, target: FRONTEND_TARGET }
+}
+
+/// Writes a redirect-only VFS overlay under `work` listing every staged file in `src`,
+/// preventing `#include` directives from escaping the isolated source tree.
+pub fn frontend_write_vfs_overlay(src: str, work: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let staged_files = list_files_sorted(src)?
+    let vfs_roots: Vec<std.json.Value> = []
+    for rel in staged_files {
+        let full = path_join(src, rel)
+        vfs_roots.push(json_obj([
+            ("type", std.json.Value.Str { value: "file" }),
+            ("name", std.json.Value.Str { value: full.clone() }),
+            ("external-contents", std.json.Value.Str { value: full })
+        ]))
+    }
+    let overlay = path_join(work, "headers.json")
+    save_json(overlay, json_obj([
+        ("version", std.json.Value.from_i64(0i64)),
+        ("use-external-names", std.json.Value.Bool { value: false }),
+        ("redirecting-with", std.json.Value.Str { value: "redirect-only" }),
+        ("roots", json_arr(vfs_roots))
+    ]))?
+    overlay
+}
+
+priv fn clang_ast_argv(flags: Vec<str>, overlay: str, depfile: Option<str>, src_path: str) -> Vec<str> {
+    let argv: Vec<str> = ["clang"]
+    for f in frontend_base_flags() { argv.push(f.clone()) }
+    for f in flags { argv.push(f.clone()) }
+    argv.push("-ivfsoverlay")
+    argv.push(overlay.clone())
+    if depfile is .Some(df) {
+        argv.push("-MD")
+        argv.push("-MF")
+        argv.push(df.clone())
+        argv.push("-MT")
+        argv.push("unit")
+    }
+    argv.push("-Xclang")
+    argv.push("-ast-dump=json")
+    argv.push(src_path.clone())
+    argv
+}
+
+/// Dumps a single translation unit's normalized AST JSON to `unit.ast_out`, returning elapsed nanoseconds.
+pub fn frontend_dump_unit(
+    ws: Workspace,
+    src: str,
+    overlay: str,
+    unit: FrontendUnit
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let argv = clang_ast_argv(unit.flags, overlay, unit.depfile, unit.path)
+    let t0 = std.perf.now_ns()
+    let _ = run_cmd(ws, argv, src, [], 180u64, .Some(unit.ast_out.clone()))?
+    std.perf.now_ns() - t0
+}
+
+/// Dumps a batch of translation units in parallel (up to `width` workers, scheduled largest-first)
+/// and returns elapsed nanoseconds aligned with the input `units` order. Diagnostics are reported
+/// in deterministic input order.
+pub fn frontend_dump_batch(
+    ws: Workspace,
+    src: str,
+    overlay: str,
+    units: Vec<FrontendUnit>,
+    width: u64
+) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if units.is_empty() { return [] }
+    if units.len() == 1u64 {
+        let ns = frontend_dump_unit(ws, src, overlay, units[0])?
+        return [ns]
+    }
+    let sizes: Vec<u64> = []
+    for u in units {
+        let sz = try { std.sys.Fs.lstat(path_join(src, u.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+        sizes.push(sz)
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..units.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
+    }
+    let cmds: Vec<std.sys.Command> = []
+    let progs: Vec<str> = []
+    let arg_lists: Vec<Vec<str>> = []
+    for idx in order {
+        let u = units[idx]
+        let argv = clang_ast_argv(u.flags, overlay, u.depfile, u.path)
+        let cmd = build_command(ws, argv, src, [], 180u64, .Some(u.ast_out.clone()))?
+        progs.push(cmd.program.clone())
+        arg_lists.push(cmd.args.clone())
+        cmds.push(move cmd)
+    }
+    let eff_width = if width == 0u64 {
+        1u64
+    } else if units.len() < width {
+        units.len()
+    } else {
+        width
+    }
+    let outs = std.sys.run_batch(cmds, eff_width) catch {
+        e => { fail io_err(e, "missing tool or failed to launch clang") }
+    }
+    let pos_of = Map.new<u64, u64>()
+    for k in 0u64..order.len() { pos_of.insert(order[k], k) }
+    let elapsed: Vec<u64> = []
+    for i in 0u64..units.len() {
+        let k = pos_of.lookup(i) ?? 0u64
+        let out_k = outs[k]
+        if out_k.timed_out { fail CliError { msg: "clang exceeded 180s" } }
+        if !(out_k.status is .Code { code: 0u8 }) {
+            fail format_cmd_failure(progs[k], arg_lists[k], out_k)
+        }
+        elapsed.push(out_k.elapsed_ms * 1_000_000u64)
+    }
+    elapsed
+}
+
+/// Dumps the synthetic layout probe unit (`layout_src`, relative to `src`) to `out_ast`.
+pub fn frontend_dump_layout(
+    ws: Workspace,
+    src: str,
+    overlay: str,
+    layout_src: str,
+    flags: Vec<str>,
+    out_ast: str
+) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let argv = clang_ast_argv(flags, overlay, .None, layout_src)
+    let _ = run_cmd(ws, argv, src, [], 180u64, .Some(out_ast.clone()))?
+}

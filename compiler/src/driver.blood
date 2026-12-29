@@ -25,17 +25,6 @@ pub fn is_tested_blood_version(raw: str) -> bool {
     parse_blood_version(raw) == TESTED_BLOOD_VERSION
 }
 
-pub fn base_clang_flags() -> Vec<str> {
-    [
-        "-target", "wasm32-unknown-unknown", "-x", "c", "-std=gnu11",
-        "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
-        "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
-        "-Werror=date-time", "-Werror=implicit-function-declaration",
-        "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
-        "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"
-    ]
-}
-
 @derive(Copy, Eq)
 pub enum TranslateMode {
     Analyze,
@@ -554,8 +543,13 @@ priv fn emit_generated(
                 std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $dir/$name" } }
             }
             let out_text = specialize(text, recipe.ns)
-            if prefix == "runtime" && name == "cx.blood" && recipe.compact_memory {
-                out_text = out_text.replace("pub const DYN_MEM: bool = false", "pub const DYN_MEM: bool = true")
+            if prefix == "runtime" && name == "cx.blood" {
+                if recipe.compact_memory {
+                    out_text = out_text.replace("pub const DYN_MEM: bool = false", "pub const DYN_MEM: bool = true")
+                }
+                if recipe.debug_safety {
+                    out_text = out_text.replace("pub const DEBUG_SAFETY: bool = false", "pub const DEBUG_SAFETY: bool = true")
+                }
             }
             write_scratch_text(path_join(gen, "${prefix}_$name"), out_text) catch {
                 e => { fail io_err(e, "cannot write emitted Blood file") }
@@ -582,7 +576,7 @@ priv fn emit_generated(
 priv fn driver_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
     match ws.root {
         .Some(r) => {
-            let stems = ["bundle.blood", "cache.blood", "cli.blood", "driver.blood", "env.blood", "import_db.blood", "json.blood", "main.blood", "recipe.blood", "scaffold.blood", "suggest.blood", "tar.blood"]
+            let stems = ["bundle.blood", "cache.blood", "cli.blood", "driver.blood", "env.blood", "frontend.blood", "import_db.blood", "json.blood", "main.blood", "recipe.blood", "scaffold.blood", "suggest.blood", "tar.blood"]
             let entries: Vec<(str, str)> = []
             for s in stems {
                 let p = path_join(r, "compiler/src/$s")
@@ -717,18 +711,14 @@ pub fn run_doctor(ws: Workspace) -> (bool, std.json.Value, str) needs { std.sys.
         CliError { msg } => { blood_err = .Some(msg) }
     }
 
-    // Probe Clang frontend
+    // Probe C frontend
     let clang_ok = false
     let clang_ver = ""
     let clang_err: Option<str> = .None
     try {
-        let out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
-        let lines = out.lines()
-        clang_ver = if lines.is_empty() { "" } else { lines[0].trim() }
-        clang_ok = !clang_ver.is_empty()
-        if !clang_ok {
-            clang_err = .Some("clang --version produced empty output")
-        }
+        let info = frontend_probe(ws)?
+        clang_ver = info.version
+        clang_ok = true
     } catch {
         CliError { msg } => { clang_err = .Some(msg) }
     }
@@ -1052,9 +1042,8 @@ priv fn compile_recipe_units(
     if !blood_ver.is_empty() && !is_tested_blood_version(blood_ver) {
         std.sys.Stdio.eprintln("warning: untested Blood version '$blood_ver' (c2blood $C2BLOOD_VERSION is tested with Blood $TESTED_BLOOD_VERSION)")
     }
-    let clang_out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
-    let clang_lines = clang_out.lines()
-    let clang_ver = if clang_lines.is_empty() { "" } else { clang_lines[0].clone() }
+    let frontend = frontend_probe(ws)?
+    let clang_ver = frontend.version
 
     let src = recipe.stage(path_join(work, "src"), true)?
     let sources = hashes(src)?
@@ -1076,7 +1065,7 @@ priv fn compile_recipe_units(
     if recipe.prune_unexported {
         rt_env.push("C2BLOOD_ROOTS=${std.text.join(recipe.exports, ",")}")
     }
-    let eff_cache: CacheMode = if recipe.prune_unexported { .Disabled } else { cache_mode }
+    let eff_cache: CacheMode = if recipe.prune_unexported || recipe.step_budget { .Disabled } else { cache_mode }
     stage_includes(ws, path_join(src, "__c2include"))?
 
     let layout_unit: Option<str> = if !recipe.layouts.is_empty() {
@@ -1091,29 +1080,12 @@ priv fn compile_recipe_units(
         .Some(lu)
     } else { .None }
 
-    // Redirect-only Clang VFS overlay prevents includes from escaping staged files.
-    let staged_files = list_files_sorted(src)?
-    let vfs_roots: Vec<std.json.Value> = []
-    for rel in staged_files {
-        let full = path_join(src, rel)
-        vfs_roots.push(json_obj([
-            ("type", std.json.Value.Str { value: "file" }),
-            ("name", std.json.Value.Str { value: full.clone() }),
-            ("external-contents", std.json.Value.Str { value: full })
-        ]))
-    }
-    let overlay = path_join(work, "headers.json")
-    save_json(overlay, json_obj([
-        ("version", std.json.Value.from_i64(0i64)),
-        ("use-external-names", std.json.Value.Bool { value: false }),
-        ("redirecting-with", std.json.Value.Str { value: "redirect-only" }),
-        ("roots", json_arr(vfs_roots))
-    ]))?
+    let overlay = frontend_write_vfs_overlay(src, work)?
 
     let objects = path_join(work, "obj")
     std.sys.Fs.make_dir_all(objects) catch { e => { fail io_err(e, "cannot create obj dir") } }
     let linked = path_join(work, "linked")
-    let base_flags = base_clang_flags()
+    let base_flags = frontend_base_flags()
 
     for u in recipe.units { ensure_unit_inputs(src, u)? }
 
@@ -1173,29 +1145,20 @@ priv fn compile_recipe_units(
         let u = recipe.units[idx]
         let tree = path_join(objects, "${u.name}.json")
         let depfile = path_join(objects, "${u.name}.d")
-        let clang_argv: Vec<str> = ["clang"]
-        for f in base_flags { clang_argv.push(f.clone()) }
-        for f in u.flags { clang_argv.push(f.clone()) }
-        clang_argv.push("-ivfsoverlay")
-        clang_argv.push(overlay.clone())
-        if eff_cache != .Disabled {
-            clang_argv.push("-MD")
-            clang_argv.push("-MF")
-            clang_argv.push(depfile.clone())
-            clang_argv.push("-MT")
-            clang_argv.push("unit")
+        let fe_unit = FrontendUnit {
+            name: u.name.clone(),
+            path: u.path.clone(),
+            flags: u.flags.clone(),
+            ast_out: tree.clone(),
+            depfile: if eff_cache != .Disabled { .Some(depfile.clone()) } else { .None }
         }
-        clang_argv.push("-Xclang")
-        clang_argv.push("-ast-dump=json")
-        clang_argv.push(u.path.clone())
-        let t0 = std.perf.now_ns()
-        let _ = run_cmd(ws, clang_argv, src, [], 180u64, .Some(tree.clone()))?
+        clang_ns = frontend_dump_unit(ws, src, overlay, fe_unit)?
         let t1 = std.perf.now_ns()
-        clang_ns = t1 - t0
         let obj_prefix = path_join(objects, u.name)
         let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree.clone(), u.name.clone(), u.path.clone(), obj_prefix.clone()]
         if u.isolate { unit_argv.push("alone") }
         if recipe.single_threaded_atomics { unit_argv.push("--single-threaded-atomics") }
+        if recipe.step_budget { unit_argv.push("--step-budget") }
         let _ = run_cmd(ws, unit_argv, src, rt_env, 180u64, .None)?
         unit_ns = std.perf.now_ns() - t1
         std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
@@ -1204,50 +1167,27 @@ priv fn compile_recipe_units(
             std.sys.Fs.remove(depfile) catch { e => { fail io_err(e, "cannot remove temporary depfile") } }
         }
     } else if misses.len() > 1u64 {
-        // Phase A: parallel Clang AST dumps (up to 4 workers, largest first).
-        let clang_cmds: Vec<std.sys.Command> = []
-        let clang_progs: Vec<str> = []
-        let clang_arg_lists: Vec<Vec<str>> = []
-        for idx in order {
+        // Phase A: parallel C frontend AST dumps (up to 4 workers, largest first).
+        let fe_units: Vec<FrontendUnit> = []
+        for idx in misses {
             let u = recipe.units[idx]
             let tree = path_join(objects, "${u.name}.json")
             let depfile = path_join(objects, "${u.name}.d")
-            let argv: Vec<str> = ["clang"]
-            for f in base_flags { argv.push(f.clone()) }
-            for f in u.flags { argv.push(f.clone()) }
-            argv.push("-ivfsoverlay")
-            argv.push(overlay.clone())
-            if eff_cache != .Disabled {
-                argv.push("-MD")
-                argv.push("-MF")
-                argv.push(depfile)
-                argv.push("-MT")
-                argv.push("unit")
-            }
-            argv.push("-Xclang")
-            argv.push("-ast-dump=json")
-            argv.push(u.path.clone())
-            let cmd = build_command(ws, argv, src, [], 180u64, .Some(tree))?
-            clang_progs.push(cmd.program.clone())
-            clang_arg_lists.push(cmd.args.clone())
-            clang_cmds.push(move cmd)
+            fe_units.push(FrontendUnit {
+                name: u.name.clone(),
+                path: u.path.clone(),
+                flags: u.flags.clone(),
+                ast_out: tree,
+                depfile: if eff_cache != .Disabled { .Some(depfile) } else { .None }
+            })
         }
         let width = if misses.len() < 4u64 { misses.len() } else { 4u64 }
-        let clang_outs = std.sys.run_batch(clang_cmds, width) catch {
-            e => { fail io_err(e, "missing tool or failed to launch clang") }
-        }
+        let dump_times = frontend_dump_batch(ws, src, overlay, fe_units, width)?
+        for dt in dump_times { clang_ns += dt }
+
         // Map back to manifest order for deterministic diagnostics.
         let pos_of = Map.new<u64, u64>()
         for k in 0u64..order.len() { pos_of.insert(order[k], k) }
-        for idx in misses {
-            let k = pos_of.lookup(idx) ?? 0u64
-            let out_k = clang_outs[k]
-            clang_ns += out_k.elapsed_ms * 1_000_000u64
-            if out_k.timed_out { fail CliError { msg: "clang exceeded 180s" } }
-            if !(out_k.status is .Code { code: 0u8 }) {
-                fail format_cmd_failure(clang_progs[k], clang_arg_lists[k], out_k)
-            }
-        }
 
         // Phase B: parallel Blood unit lowering (up to 4 workers, largest first).
         let unit_cmds: Vec<std.sys.Command> = []
@@ -1259,6 +1199,7 @@ priv fn compile_recipe_units(
             let argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), path_join(objects, u.name)]
             if u.isolate { argv.push("alone") }
             if recipe.single_threaded_atomics { argv.push("--single-threaded-atomics") }
+            if recipe.step_budget { argv.push("--step-budget") }
             let cmd = build_command(ws, argv, src, rt_env, 180u64, .None)?
             unit_progs.push(cmd.program.clone())
             unit_arg_lists.push(cmd.args.clone())
@@ -1322,16 +1263,8 @@ priv fn compile_recipe_units(
 priv fn generate_layout_file(ws: Workspace, recipe: Recipe, cu: CompiledUnits) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if cu.layout_unit is .Some(lu) {
         let ltree = path_join(cu.objects, "__c2layout.json")
-        let largv: Vec<str> = ["clang"]
-        for f in cu.base_flags { largv.push(f.clone()) }
         let layout_opts = layout_clang_options(recipe, cu.src)?
-        for f in layout_opts { largv.push(f.clone()) }
-        largv.push("-ivfsoverlay")
-        largv.push(cu.overlay.clone())
-        largv.push("-Xclang")
-        largv.push("-ast-dump=json")
-        largv.push(path_name(lu))
-        let _ = run_cmd(ws, largv, cu.src, [], 180u64, .Some(ltree.clone()))?
+        frontend_dump_layout(ws, cu.src, cu.overlay, path_name(lu), layout_opts, ltree)?
         let _ = run_cmd(ws, [ws.self_bin.clone(), "layout", ltree.clone(), path_join(cu.linked, "layout.blood")], cu.src, cu.rt_env, 180u64, .None)?
         std.sys.Fs.remove(ltree) catch { e => { fail io_err(e, "cannot remove temporary layout AST") } }
         std.sys.Fs.remove(lu) catch { e => { fail io_err(e, "cannot remove temporary layout unit") } }
@@ -1599,6 +1532,12 @@ pub fn translate_recipe(
     record_fields.push(("patches", json_str_map(patch_hashes)))
     if recipe.single_threaded_atomics {
         record_fields.push(("single_threaded_atomics", std.json.Value.Bool { value: true }))
+    }
+    if recipe.step_budget {
+        record_fields.push(("step_budget", std.json.Value.Bool { value: true }))
+    }
+    if recipe.debug_safety {
+        record_fields.push(("debug_safety", std.json.Value.Bool { value: true }))
     }
     record_fields.push(("generated", json_str_map(hashes(gen)?)))
     save_json(path_join(gen, "provenance.json"), json_obj(record_fields))?

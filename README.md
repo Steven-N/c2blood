@@ -35,7 +35,8 @@ Each package in [catalog/packages](catalog/packages) is self-contained — gener
 | [cjson](catalog/packages/cjson) | cJSON 1.7.19 | Ordered JSON tree parser and serializer | [tree](catalog/examples/tree) |
 | [lua](catalog/packages/lua) | Lua 5.5.1 (20 C files + adapter) | Embedded VM, coroutines, and pure Blood callbacks | [script](catalog/examples/script) |
 | [atlas](catalog/packages/atlas) | `stb_rect_pack` 1.02 | 2D skyline rectangle packing (`BottomLeft`, `BestFit`) | [sprites](catalog/examples/sprites) |
-| [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K-line source + minimal in-memory filesystem adapter, all translated to Blood) | Single-threaded, in-memory SQL engine (recursive queries, window functions, JSON/JSONB, `STRICT`, `UPSERT`, memory caps); no disk files yet | [sql](catalog/examples/sql) |
+| [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K-line source + in-memory adapter, all translated to Blood) | Zero-permission in-memory SQL engine (FTS5, R-Tree, math functions, JSON/JSONB, window functions, `serialize`/`from_bytes`, streaming `Stmt`, memory caps) | [sql](catalog/examples/sql) |
+| [sqlite_fs](catalog/packages/sqlite_fs) | SQLite 3.55.0 (276K-line source + crash-safe disk VFS, all translated to Blood) | Disk-backed SQL engine with real `.db` files, real system clock/randomness, FTS5/R-Tree/math, streaming `Stmt`, and rollback-journal crash recovery (`caps: [.Clock, .Fs, .Random]`) | [sql_disk](catalog/examples/sql_disk) |
 
 To use one in your own Blood workspace, copy its directory from [catalog/packages](catalog/packages) (keeping `generated/`, the wrapper files, and the notices together) and add a path dependency in `package.blood`:
 
@@ -81,9 +82,12 @@ Install a standalone `c2blood` binary (bundles the compiler, runtime, freestandi
 Then, from any Blood workspace (no `c2blood` checkout required):
 
 ```sh
-c2blood init mylib
-c2blood analyze ./ports/mylib
+c2blood doctor                                  # verify blood, clang, linkage tool, and bundled assets
+c2blood init mylib                              # create starter recipe and package wrapper
+c2blood import build/compile_commands.json --name mylib  # import recipe from CMake/Meson/Bear
+c2blood analyze ./ports/mylib --suggest         # diagnose missing runtime modules or C files
 c2blood build ./ports/mylib --dest ./packages/mylib
+c2blood scaffold ./ports/mylib --dest ./packages/mylib   # generate starter Blood wrapper
 c2blood test ./ports/mylib --dest ./packages/mylib
 c2blood verify ./ports/mylib --dest ./packages/mylib
 ```
@@ -148,7 +152,7 @@ Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, 
 | LZ4 `records64k` (enc / dec) | 2,273 / 8,749 MiB/s | 1,518 / 8,061 MiB/s | Guest buffers (public API: 1,502 / 7,335) |
 | LZ4 `random64k` (enc / dec) | 34,009 / 61,381 MiB/s | 18,364 / 94,395 MiB/s | Guest buffers (public API: 11,295 / 16,966) |
 | LZ4 `mixed256k` (enc / dec) | 27,561 / 53,665 MiB/s | 14,139 / 31,033 MiB/s | Guest buffers (public API: 11,655 / 20,645) |
-| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`) | 34.7 ms | 53.9 ms (1.55×) | 2.91 MiB pure Blood binary (zero OS permissions); `1.39×` across 113,008 `sqllogictest` queries |
+| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`, with FTS5/R-Tree/math enabled) | 35.4 ms | 61.7 ms (1.74×) | 3.82 MiB pure Blood binary (zero OS permissions); `1.39×` across 113,008 `sqllogictest` queries |
 | 4-library `job` (320×192 RGBA) | — | 0.78 ms steady-state | 6.4 MiB peak RSS across 5 guests, 884 KiB binary |
 | Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; pass `--no-cache` to bypass) |
 
@@ -165,24 +169,25 @@ Throughput ratios depend heavily on compressibility and buffer-copy overhead (ro
 ## What c2blood can and cannot do today
 
 ### What works well today
-- **Pure computation C libraries (C99/C11/C17):** Parsers, codecs, compression, image/audio processing, layout engines, scripting VMs, and embedded query engines translate into 100% pure Blood source with no C libraries linked into the final binary.
-- **Zero OS permissions by default:** Generated packages request an empty Blood capability list (`caps: []`), meaning they cannot touch the filesystem, network, clock, or processes unless a wrapper explicitly wires in Blood callbacks.
-- **Real-world C features:** Multi-file projects, pointers, structs, unions, bit-fields, function pointers, variadic functions (`va_arg`), `setjmp`/`longjmp` error recovery, heap allocation (`malloc`/`free` with optional memory caps), and core in-memory C standard library routines (string, formatting, `sscanf`, math, sorting).
+- **Pure computation C libraries (C99/C11/C17):** Parsers, codecs, compression, image/audio processing, layout engines, scripting VMs, and embedded databases translate into 100% pure Blood source with no C libraries linked into the final binary.
+- **Zero OS permissions by default, opt-in OS modules when needed:** Pure packages request an empty Blood capability list (`caps: []`) and include optional pure in-memory `stdio` (`FILE*`/`stderr`/`fmemopen`/`open_memstream`), UTC calendar `time`, `wchar`, and single-threaded `st_pthread` mutex/rwlock/once/key modules. When a library genuinely needs OS services, opt-in runtime modules (`os_clock`, `os_random`, `os_env`, `os_fs`, `os_stdio`) wire standard C calls directly onto Blood's capability-checked `std.sys` services—including real disk-backed `.db` files in [catalog/packages/sqlite_fs](catalog/packages/sqlite_fs).
+- **Real-world C features:** Multi-file projects, pointers, structs, unions, packed bit-fields, function pointers, variadic functions (`va_arg`), `setjmp`/`longjmp` error recovery, reachability-scoped validation and optional export dead-code elimination (`prune_unexported`), opt-in single-threaded C11 `<stdatomic.h>` / `_Atomic` / read-modify-write / compare-and-swap (`single_threaded_atomics`), heap allocation with optional memory caps and opt-in compact/growable memory (`compact_memory`), plus opt-in `debug_safety` (null-page write trap + heap poisoning) and `step_budget` loop limits.
+- **Porting workflow automation:** `c2blood import` reads `compile_commands.json` from CMake/Meson/Bear, `c2blood analyze --suggest` recommends missing runtime modules or C files, `c2blood scaffold` generates starter Blood wrappers, and `c2blood doctor` checks toolchain health.
 - **Multiple libraries side-by-side:** Each translated package gets its own isolated memory space and function table, so several ported C libraries can run in the same Blood program without symbol or state collisions.
 
 ### What does not work today
-- **No direct OS access from C:** Standard C/POSIX calls for files (`fopen`/`read`/`write`), sockets, processes, environment variables, signals, real system time, and dynamic library loading (`dlopen`) are not provided by the bundled C runtime. Libraries like SQLite can still be ported in-memory (or bridged to Blood's own file/clock APIs via callbacks), but they are not automatic drop-in replacements for OS-backed C builds.
-- **Single-threaded only:** No OS threads (`pthreads`), thread-local storage, or real multi-threaded atomic operations (compare-and-swap / read-modify-write). Recipes may opt into single-threaded scalar atomic loads/stores (`"single_threaded_atomics": true`), which is not safe for concurrent access.
-- **Unsupported language and hardware features:** No C++, inline assembly, CPU SIMD intrinsics, computed `goto`, weak symbols, `long double` arithmetic, or arbitrary build systems (`configure`/CMake). Unsupported constructs that are reachable from your exported functions fail strictly at compile time; see [docs/compatibility.md](docs/compatibility.md).
-- **32-bit guest memory model:** Each live instance runs in a 32-bit flat byte vector reserving ~4 GiB (`0x100000010` bytes) of virtual address space. Real RAM usage stays small (around 5–6 MiB for five simultaneous instances in `job`), so reuse or close instances rather than keeping hundreds open at once, and note that a single instance cannot exceed ~4 GiB.
-- **Not a hostile-code sandbox:** Translated C memory is a flat array without per-object bounds enforcement, null-pointer trap guarantees, or instruction budgets. Only translate reviewed C code and bound untrusted inputs in your Blood wrapper.
-- **Included SQLite package scope:** [catalog/packages/sqlite](catalog/packages/sqlite) translates the full unmodified SQLite 3.55.0 engine into Blood, but currently runs single-threaded and in-memory only (no `.db` disk files, no write-ahead log, fixed clock/random seed, and a compact 26-function Blood wrapper).
-- **Platform coverage:** Local verification and benchmarks were run on macOS 15.4.1 (Apple Silicon). Linux x86_64 is wired into [CI](.github/workflows/ci.yml); Windows runtime code exists in the tree but is untested.
+- **Single-threaded only:** No concurrent multi-threaded OS threads (`pthread_create` fails closed in `st_pthread`), no thread-local storage across threads, and no multi-process SQLite write-ahead log (WAL) shared-memory locking. Single-threaded `single_threaded_atomics` and `st_pthread` are explicitly for single-threaded execution only.
+- **Partial OS surface:** Opt-in OS modules cover common files, directories, file locking, console I/O, real clocks, randomness, and `getenv`, but do not implement processes (`fork`/`exec`/`system`), OS signals, sockets, `mmap`, terminal `ioctl`/`termios`, or dynamic library loading (`dlopen`).
+- **Unsupported language and hardware features:** No C++, inline CPU assembly, CPU SIMD intrinsics, computed `goto`, weak symbols, `long double` arithmetic, or `__int128`. Unsupported constructs that are reachable from your code fail strictly at compile time; see [docs/compatibility.md](docs/compatibility.md).
+- **32-bit guest memory model:** Instances use a 32-bit address space (up to ~4 GiB per instance). Default builds reserve ~4 GiB of virtual address space for maximum speed (resident RAM stays small); set `"compact_memory": true` in `recipe.json` to start at 16 MiB and grow on demand when holding many simultaneous instances.
+- **Not a hostile-code sandbox:** Even with opt-in `debug_safety` and `step_budget`, translated C memory is a flat array without per-object bounds proofs. Only translate reviewed C code and bound untrusted inputs in your Blood wrapper.
+- **Platform coverage:** Local verification and benchmarks were run on macOS 15.4.1 (Apple Silicon). Linux x86_64 and Linux arm64 are wired into [CI](.github/workflows/ci.yml); Windows CLI/tooling is untested.
 
 ## Documentation and license
 
 - [docs/porting.md](docs/porting.md) — porting a new C library, manifest reference, and native differential tests
 - [docs/compatibility.md](docs/compatibility.md) — public package interfaces, target ABI, and C language boundaries
+- [docs/frontend-ir.md](docs/frontend-ir.md) — `Frontend` contract and normalized `Tree` IR specification
 - [docs/troubleshooting.md](docs/troubleshooting.md) — diagnostics and recovery
 - [REPORT.md](REPORT.md) — full verification ledger, benchmarks, and release procedure
 - [PROVENANCE.md](PROVENANCE.md) — source provenance, licensing details, and upstream notices

@@ -48,6 +48,8 @@ pub struct Types {
     hidden: Vec<(bool, str, u32)>
     /// What was read and cannot be translated.
     odd: Vec<str>
+    /// Opt-in flag allowing 1/2/4/8-byte scalar `_Atomic(T)` types.
+    pub single_threaded_atomics: bool
 }
 
 pub const T_VOID: u32 = 0u32
@@ -80,6 +82,7 @@ pub fn Types.new() -> Types {
     Types {
         all: move all, params: Vec.new<u32>(), recs: Vec.new<Rec>(), known: Map.new<str, u32>(), typedefs: Map.new<str, u32>(),
         tags: Map.new<str, u32>(), rec_of: Map.new<u64, u32>(), enum_of: Map.new<u64, u32>(), field_of: Map.new<u64, (u32, u32)>(), spare: T_BAD, shared: Set.new<str>(), hidden: [], odd: [],
+        single_threaded_atomics: false,
     }
 }
 
@@ -114,6 +117,16 @@ pub fn Types.blood(t: Types, i: u32) -> str {
 
 pub fn Types.is_scalar(t: Types, i: u32) -> bool {
     match t.at(i).shape { .Bool | .Int | .Float | .Ptr => true, _ => false }
+}
+
+/// Whether `i` is a 1/2/4/8-byte scalar supported inside `_Atomic(T)` and atomic operations.
+pub fn Types.is_atomic_scalar(t: Types, i: u32) -> bool {
+    if i == T_BAD || i == T_WIDE_STORAGE { return false }
+    let x = t.at(i)
+    match x.shape {
+        .Bool | .Int | .Float | .Ptr => x.size == 1u32 || x.size == 2u32 || x.size == 4u32 || x.size == 8u32
+        _ => false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +226,7 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
     let sign: u32 = 0u32
     let is_char = false
     let is_int = false
+    let is_atomic = false
     let got = T_BAD
     while true {
         r.ws()
@@ -257,7 +271,23 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
         }
         if got != T_BAD || longs > 0u32 || short || sign != 0u32 || is_char || is_int { r.p = mark; break }
         if w == "__attribute__" { r.ws(); r.skip(); continue }
-        if w == "_Atomic" { if r.eat('(') { got = t.read_type(g, mut r); let _ = r.eat(')') }; continue }
+        if w == "_Atomic" {
+            if !t.single_threaded_atomics {
+                t.odd.push("unsupported type _Atomic")
+                return T_BAD
+            }
+            if r.eat('(') {
+                got = t.read_type(g, mut r)
+                let _ = r.eat(')')
+                if !t.is_atomic_scalar(got) {
+                    if got != T_BAD { t.odd.push("unsupported type _Atomic (requires 1/2/4/8-byte scalar)") }
+                    return T_BAD
+                }
+            } else {
+                is_atomic = true
+            }
+            continue
+        }
         if w == "typeof" || w == "__typeof__" {
             if r.eat('(') { got = t.read_type(g, mut r); let _ = r.eat(')') }
             continue
@@ -265,12 +295,17 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
         got = t.typedefs.lookup(w) ?? builtin_type(w)
         if got == T_BAD { return T_BAD }
     }
-    if longs > 0u32 && got == T_F64 { return T_WIDE_STORAGE }
-    if longs >= 2u32 { return if sign == 1u32 { T_U64 } else { T_I64 } }
-    if short { return if sign == 1u32 { T_U16 } else { T_I16 } }
-    if is_char { return if sign == 1u32 { T_U8 } else { T_I8 } }
-    if longs == 1u32 || is_int || sign != 0u32 { return if sign == 1u32 { T_U32 } else { T_I32 } }
-    got
+    let res = if longs > 0u32 && got == T_F64 { T_WIDE_STORAGE }
+        else if longs >= 2u32 { if sign == 1u32 { T_U64 } else { T_I64 } }
+        else if short { if sign == 1u32 { T_U16 } else { T_I16 } }
+        else if is_char { if sign == 1u32 { T_U8 } else { T_I8 } }
+        else if longs == 1u32 || is_int || sign != 0u32 { if sign == 1u32 { T_U32 } else { T_I32 } }
+        else { got }
+    if is_atomic && !t.is_atomic_scalar(res) {
+        if res != T_BAD { t.odd.push("unsupported type _Atomic (requires 1/2/4/8-byte scalar)") }
+        return T_BAD
+    }
+    res
 }
 
 priv fn builtin_type(w: str) -> u32 {
@@ -570,7 +605,7 @@ pub fn Types.lay_out(mut t: Types, g: Tree, rec: u32) {
 pub fn Types.read_of(mut t: Types, g: Tree, ty: Span, dty: Span) -> u32 {
     if ty.len == 0u32 { return T_BAD }
     let a = t.read(g, g.text(ty))
-    if a != T_BAD || dty.len == 0u32 { return a }
+    if a != T_BAD || dty.len == 0u32 || (dty.at == ty.at && dty.len == ty.len) { return a }
     t.read(g, g.text(dty))
 }
 

@@ -23,6 +23,7 @@ MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "marshal", "ops", 
            "text": ["strings", "ctype", "format", "number", "real_text"],
            "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"],
            "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"],
+           "st_pthread": ["st_pthread"],
            "os_clock": ["os_clock"], "os_random": ["os_random"], "os_env": ["os_env"],
            "os_fs": ["os_fd", "os_fs"], "os_stdio": ["os_fd", "os_fs", "os_stdio"]}
 
@@ -189,16 +190,22 @@ class Recipe(Source):
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
                "patches notices extra support layouts single_threaded_atomics compact_memory "
-               "prune_unexported", label)
+               "prune_unexported step_budget debug_safety", label)
         require(type(m.get("single_threaded_atomics", False)) is bool,
                 "single_threaded_atomics must be boolean")
         require(type(m.get("compact_memory", False)) is bool,
                 "compact_memory must be boolean")
         require(type(m.get("prune_unexported", False)) is bool,
                 "prune_unexported must be boolean")
+        require(type(m.get("step_budget", False)) is bool,
+                "step_budget must be boolean")
+        require(type(m.get("debug_safety", False)) is bool,
+                "debug_safety must be boolean")
         self.single_threaded_atomics = m.get("single_threaded_atomics", False)
         self.compact_memory = m.get("compact_memory", False)
         self.prune_unexported = m.get("prune_unexported", False)
+        self.step_budget = m.get("step_budget", False)
+        self.debug_safety = m.get("debug_safety", False)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:

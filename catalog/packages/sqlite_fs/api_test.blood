@@ -1,0 +1,264 @@
+namespace sqlite_fs
+
+test "disk persistence, FTS5, R-Tree, integrity check, and readonly enforcement" {
+    provide { std.sys.Host } {
+        assert version() == "3.55.0"
+        let dir = std.r#test.TempDir.new_in("/tmp", "c2blood_sqlite_fs_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("persist.db")?
+
+        // Create database on real host disk, populate regular table + FTS5 + R-Tree, and close.
+        let writer = Database.open_file(db_path)?
+        writer.exec("""
+            CREATE TABLE items(
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                score REAL,
+                raw BLOB,
+                note TEXT
+            ) STRICT;
+            CREATE VIRTUAL TABLE docs USING fts5(title, body);
+            CREATE VIRTUAL TABLE boxes USING rtree(id, minX, maxX, minY, maxY);
+        """)?
+        let _ = writer.query_params(
+            "INSERT INTO items(name, score, raw, note) VALUES (?, ?, ?, ?)",
+            [.Text("alpha"), .Real(12.5), .Blob([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]), .Null]
+        )?
+        let _ = writer.query_params(
+            "INSERT INTO items(name, score, raw, note) VALUES (?, ?, ?, ?)",
+            [.Text("beta"), .Real(-3.25), .Blob([]), .Text("persisted")]
+        )?
+        assert writer.changes()? == 1i32
+        assert writer.last_insert_rowid()? == 2i64
+
+        writer.exec("""
+            INSERT INTO docs(title, body) VALUES
+                ('Storage', 'SQLite persists B-tree pages and rollback journals on disk'),
+                ('Search', 'FTS5 full-text search index survives close and reopen'),
+                ('Other', 'Unrelated topic without matching terms')
+        """)?
+        writer.exec("""
+            INSERT INTO boxes VALUES
+                (1, 0.0, 10.0, 0.0, 10.0),
+                (2, 5.0, 15.0, 5.0, 15.0),
+                (3, 25.0, 35.0, 25.0, 35.0)
+        """)?
+        writer.close()?
+        assert (try writer.exec("SELECT 1")) is .Err(Error.Closed)
+
+        // Verify the on-disk file starts with the standard SQLite 3 header.
+        let raw_file = std.sys.Fs.read(db_path)?
+        assert raw_file.len() >= 100u64
+        assert raw_file.view_of()[0u64..16u64] == b"SQLite format 3\x00"
+
+        // Reopen in a brand-new Database instance and verify every table, index, and integrity_check.
+        let reopened = Database.open_file(db_path)?
+        let chk = reopened.query("PRAGMA integrity_check")?
+        assert chk.rows.len() == 1u64 && chk.rows[0].values[0] is .Text("ok")
+
+        let rows = reopened.query("SELECT id, name, score, raw, note FROM items ORDER BY id")?
+        assert rows.columns.len() == 5u64
+        assert rows.rows.len() == 2u64
+        assert rows.rows[0].values[0] is .Integer(1i64)
+        assert rows.rows[0].values[1] is .Text("alpha")
+        assert rows.rows[0].values[2] is .Real(sc0) && sc0 == 12.5
+        assert rows.rows[0].values[3] is .Blob(raw0) && raw0.view_of() == b"\xde\xad\xbe\xef"
+        assert rows.rows[0].values[4] is .Null
+        assert rows.rows[1].values[1] is .Text("beta")
+        assert rows.rows[1].values[4] is .Text("persisted")
+
+        let fts = reopened.query("SELECT title FROM docs WHERE docs MATCH 'SQLite OR FTS5' ORDER BY title")?
+        assert fts.rows.len() == 2u64
+        assert fts.rows[0].values[0] is .Text("Search")
+        assert fts.rows[1].values[0] is .Text("Storage")
+
+        let spatial = reopened.query("""
+            SELECT id FROM boxes
+            WHERE maxX >= 4.0 AND minX <= 12.0 AND maxY >= 4.0 AND minY <= 12.0
+            ORDER BY id
+        """)?
+        assert spatial.rows.len() == 2u64
+        assert spatial.rows[0].values[0] is .Integer(1i64)
+        assert spatial.rows[1].values[0] is .Integer(2i64)
+        reopened.close()?
+
+        // Open read-only and verify reads succeed while writes fail with SQLITE_READONLY (8).
+        let ro = Database.open_readonly(db_path)?
+        let ro_cnt = ro.query("SELECT COUNT(*) FROM items")?
+        assert ro_cnt.rows[0].values[0] is .Integer(2i64)
+        let denied = try ro.exec("INSERT INTO items(name, score, raw, note) VALUES ('nope', 0.0, X'', NULL)")
+        assert denied is .Err(Error.Sql { code: 8i32, .. })
+        ro.close()?
+    }
+}
+
+test "real system clock and randomness under Host vs deterministic Clock.Fixed and Random.Fixed" {
+    // Live host clock (>= 2026) and live OS entropy.
+    provide { std.sys.Host } {
+        let db = Database.open_memory()?
+        let res = db.query("SELECT datetime('now'), randomblob(16), randomblob(16), random()")?
+        assert res.rows.len() == 1u64
+        assert res.rows[0].values[0] is .Text(now_str) && now_str >= "2026-01-01 00:00:00"
+        assert res.rows[0].values[1] is .Blob(b1) && res.rows[0].values[2] is .Blob(b2) &&
+            b1.len() == 16u64 && b2.len() == 16u64 && b1 != b2
+        assert res.rows[0].values[3] is .Integer(_)
+        db.close()?
+    }
+
+    // Deterministic virtual clock (Unix epoch) and deterministic RNG across isolated runs.
+    let run_fixed_a: (str, i64) = provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = Database.open_file("/det.db")?
+        let r = db.query("SELECT datetime('now'), random()")?
+        let ts = if r.rows[0].values[0] is .Text(s) { s.clone() } else { "" }
+        let rnd = if r.rows[0].values[1] is .Integer(v) { v } else { 0i64 }
+        db.close()?
+        (ts, rnd)
+    }
+    let run_fixed_b: (str, i64) = provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = Database.open_file("/det.db")?
+        let r = db.query("SELECT datetime('now'), random()")?
+        let ts = if r.rows[0].values[0] is .Text(s) { s.clone() } else { "" }
+        let rnd = if r.rows[0].values[1] is .Integer(v) { v } else { 0i64 }
+        db.close()?
+        (ts, rnd)
+    }
+    assert run_fixed_a.0 == "1970-01-01 00:00:00"
+    assert run_fixed_b.0 == "1970-01-01 00:00:00"
+    assert run_fixed_a.1 == run_fixed_b.1
+}
+
+test "SimFs rollback-journal crash recovery across power-loss seeds" {
+    for seed in 0u64..8u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let db1 = Database.open_file("/crash.db")?
+            db1.exec("""
+                PRAGMA page_size = 4096;
+                PRAGMA cache_size = 5;
+                PRAGMA cache_spill = 5;
+                PRAGMA synchronous = FULL;
+                PRAGMA journal_mode = DELETE;
+            """)?
+
+            // TX1: commit baseline rows across multiple pages.
+            db1.begin()?
+            db1.exec("CREATE TABLE accounts(id INTEGER PRIMARY KEY, label TEXT NOT NULL, val INT NOT NULL, pad TEXT NOT NULL)")?
+            db1.exec("""
+                WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10)
+                INSERT INTO accounts SELECT n, printf('tx1_%d', n), n * 10, printf('%0500d', n) FROM c
+            """)?
+            db1.commit()?
+            assert !db1.in_transaction()?
+
+            // TX2: mutate committed pages and insert enough rows to force pager cache spill,
+            // materializing `/crash.db-journal` and writing dirty uncommitted pages to `/crash.db`.
+            db1.begin()?
+            assert db1.in_transaction()?
+            db1.exec("UPDATE accounts SET val = val + 1000 WHERE id <= 5")?
+            db1.exec("""
+                WITH RECURSIVE c(n) AS (SELECT 11 UNION ALL SELECT n + 1 FROM c WHERE n < 70)
+                INSERT INTO accounts SELECT n, printf('tx2_%d', n), 9999, printf('%02000d', n) FROM c
+            """)?
+            assert std.sys.Fs.exists("/crash.db-journal")?
+
+            // Simulate a hard process crash + sudden power loss before COMMIT.
+            Database.abandon(move db1)
+            std.sim.Disk.crash(seed)
+
+            // Reopen after power loss: SQLite must detect the hot rollback journal,
+            // roll back TX2 cleanly, preserve TX1 intact, and pass PRAGMA integrity_check.
+            let db2 = Database.open_file("/crash.db")?
+            let summary = db2.query("SELECT COUNT(*), SUM(val) FROM accounts")?
+            assert summary.rows.len() == 1u64
+            assert summary.rows[0].values[0] is .Integer(10i64)
+            assert summary.rows[0].values[1] is .Integer(550i64)
+            let chk = db2.query("PRAGMA integrity_check")?
+            assert chk.rows[0].values[0] is .Text("ok")
+            assert !std.sys.Fs.exists("/crash.db-journal")?
+
+            // Verify the recovered database accepts new committed transactions cleanly.
+            db2.begin()?
+            db2.exec("INSERT INTO accounts VALUES (11, 'tx3_ok', 110, 'recovered')")?
+            db2.commit()?
+            db2.close()?
+
+            let db3 = Database.open_file("/crash.db")?
+            let after = db3.query("SELECT COUNT(*), SUM(val) FROM accounts")?
+            assert after.rows[0].values[0] is .Integer(11i64)
+            assert after.rows[0].values[1] is .Integer(660i64)
+            let chk2 = db3.query("PRAGMA integrity_check")?
+            assert chk2.rows[0].values[0] is .Text("ok")
+            db3.close()?
+        }
+    }
+}
+
+test "prepared statements, query_each, serialize/from_bytes, and memory limit under MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = Database.open_file("/ledger.db")?
+        db.exec("CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT UNIQUE, amount INT)")?
+        db.begin()?
+        let ins = db.prepare("INSERT INTO ledger(id, label, amount) VALUES (:id, :label, :amt)")?
+        assert !db.stmt_readonly(ins)?
+        assert db.stmt_param_count(ins)? == 3i32
+        assert db.stmt_param_index(ins, ":label")? == 2i32
+        assert db.stmt_param_name(ins, 2i32)? is .Some(":label")
+        assert db.stmt_sql(ins)? == "INSERT INTO ledger(id, label, amount) VALUES (:id, :label, :amt)"
+        for i in 1i64..5i64 {
+            db.bind(ins, [.Integer(i), .Text("row_$i"), .Integer(i * 10i64)])?
+            assert db.step(ins)? is .None
+            db.reset(ins)?
+        }
+        db.clear_bindings(ins)?
+        db.bind_param(ins, 1i32, .Integer(5i64))?
+        db.bind_param(ins, 2i32, .Text("row_5"))?
+        db.bind_param(ins, 3i32, .Integer(50i64))?
+        assert db.step(ins)? is .None
+        db.finalize(ins)?
+        db.commit()?
+        assert db.changes64()? == 1i64
+        assert db.total_changes()? >= 5i64
+
+        let sel = db.prepare("SELECT id, amount FROM ledger WHERE amount >= ? ORDER BY id")?
+        assert db.stmt_readonly(sel)?
+        let cols = db.stmt_columns(sel)?
+        assert cols.len() == 2u64 && cols[0] == "id" && cols[1] == "amount"
+        db.bind(sel, [.Integer(30i64)])?
+        let sum = 0i64
+        while db.step(sel)? is .Some(row) {
+            assert db.stmt_busy(sel)?
+            if row.values[1] is .Integer(v) { sum += v }
+        }
+        assert !db.stmt_busy(sel)?
+        assert sum == 120i64
+
+        let visited = 0i32
+        db.query_each("SELECT id FROM ledger ORDER BY id", [], { row =>
+            let _ = row
+            visited += 1i32
+            visited < 2i32
+        })?
+        assert visited == 2i32
+
+        let dup = try db.exec("INSERT INTO ledger VALUES (9, 'row_1', 1)")
+        assert dup is .Err(Error.Sql { code: 19i32, .. })
+        assert db.extended_errcode()? == 2067i32
+        let bad = try db.exec("SELECT 1 FROMM ledger")
+        assert bad is .Err(Error.Sql { code: 1i32, .. })
+        assert db.error_offset()? == 15i32
+
+        let bytes = db.serialize()?
+        assert bytes.len() >= 100u64
+        db.close()?
+
+        let restored = Database.from_bytes(bytes.view_of())?
+        let cnt = restored.query("SELECT COUNT(*) FROM ledger")?
+        assert cnt.rows[0].values[0] is .Integer(5i64)
+        restored.close()?
+
+        let capped = Database.open_file_with_memory_limit("/capped.db", 2097152u64)?
+        capped.exec("CREATE TABLE ok(x INT); INSERT INTO ok VALUES (42)")?
+        let r = capped.query("SELECT x FROM ok")?
+        assert r.rows[0].values[0] is .Integer(42i64)
+        capped.close()?
+    }
+}

@@ -164,6 +164,11 @@ fn G.close_loop(mut g: G, move before: std.bytes.Bytes, cond: str) {
     let f = g.frames.pop() catch { NotFound => { return } }
     if f.used { g.line("let ${f.var}: u32 = 0") }
     g.line("while ${head(cond)} {")
+    if g.step_budget {
+        g.depth += 1u64
+        g.line("c.step()?")
+        g.depth -= 1u64
+    }
     g.out.push_bytes(body.view_of())
     g.line("}")
     let top = g.frames.len()
@@ -624,7 +629,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
     let x = g.t.at(n)
     match x.kind {
         .Asm | .Record | .Enum | .Typedef => return false
-        .LabelStmt => { if !allow_labels && g.label_live(n) { return false } }
+        .LabelStmt => { if g.step_budget || (!allow_labels && g.label_live(n)) { return false } }
         .Goto => {
             if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
                 g.inlining_labels.push(x.to)
@@ -637,7 +642,13 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
             }
             return true
         }
-        .While | .Do | .For => { s.has_loop = true }
+        .While | .Do | .For => {
+            if g.step_budget { return false }
+            s.has_loop = true
+        }
+        .Switch => {
+            if g.step_budget { return false }
+        }
         .If => {
             if !g.hoist_scan(x.child, allow_labels, mut s) { return false }
             let yes = g.t.at(x.child).next

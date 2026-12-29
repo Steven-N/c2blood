@@ -29,6 +29,11 @@ pub const MEMORY: u64 = 0x100000010u64
 /// Rewritten to `true` by `driver.blood:specialize` when a recipe enables compact memory;
 /// when `false` on POSIX, LLVM constant-folds `DYN_MEM || std.os.target() is .Windows` to `false`.
 pub const DYN_MEM: bool = false
+/// Opt-in debug safety mode: traps writes into the 4 KiB null guard page (`0..RT_LO`)
+/// with `FAULT_NULL_DEREF`, poisons newly `malloc`ed bytes with `0xCD`, and poisons
+/// freed user bytes with `0xDD`. Rewritten to `true` by `driver.blood:emit_generated`
+/// when a recipe enables `debug_safety`; constant-folded away when `false`.
+pub const DEBUG_SAFETY: bool = false
 /// Initial backing size (16 MiB) in compact/dynamic memory mode, avoiding 4 GiB upfront commit.
 pub const INIT_MEM: u64 = 0x1000000u64
 /// Minimum spare zero-filled padding kept past `c.brk` in compact/dynamic memory mode so
@@ -49,6 +54,8 @@ pub const FAULT_CALL: u8 = 3u8
 pub const FAULT_BAD_FREE: u8 = 4u8
 pub const FAULT_DOUBLE_FREE: u8 = 5u8
 pub const FAULT_HEAP: u8 = 6u8
+pub const FAULT_STEP_LIMIT: u8 = 7u8
+pub const FAULT_NULL_DEREF: u8 = 8u8
 
 pub struct Cx {
     pub host: Host = Host.new()
@@ -59,6 +66,8 @@ pub struct Cx {
     pub brk: u64
     /// Optional logical heap byte cap (0 = unlimited up to HEAP_MAX).
     pub limit: u64
+    /// Optional cooperative loop step budget (0 = unlimited).
+    pub fuel: u64
     /// The top of the shadow stack.
     pub sp: u32
     /// Monotonic counter identifying each dynamic setjmp invocation.
@@ -86,6 +95,27 @@ pub struct Cx {
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
 @inline pub fn Cx.set_memory_limit(mut c: Cx, max_bytes: u64) { c.limit = max_bytes }
+
+/// Sets an optional cooperative loop step budget (0 removes the cap).
+@inline pub fn Cx.set_step_budget(mut c: Cx, steps: u64) { c.fuel = steps }
+
+/// Consumes one loop step when a step budget (`c.fuel != 0`) is armed,
+/// tripping `FAULT_STEP_LIMIT` and throwing `Thrown` when exhausted.
+@inline pub fn Cx.step(mut c: Cx) fails { Thrown } {
+    if c.fuel != 0u64 {
+        if c.fuel == 1u64 { c.step_exhausted()? }
+        c.fuel -= 1u64
+    }
+}
+
+@cold priv fn Cx.step_exhausted(mut c: Cx) fails { Thrown } {
+    c.trip(FAULT_STEP_LIMIT, 0u32)
+    c.exc_group = 1u32
+    c.exc_code = FAULT_STEP_LIMIT.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    fail Thrown {}
+}
 
 // ---------------------------------------------------------------------------
 // Reading and writing
@@ -152,6 +182,7 @@ pub struct Cx {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -161,6 +192,7 @@ pub struct Cx {
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -170,6 +202,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -179,6 +212,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -236,6 +270,7 @@ pub struct Cx {
 @inline(always) pub fn m_f64(p: u32, m: [u8]) -> f64 { std.f64.from_bits(m_u64(p, m)) }
 
 @inline(always) pub fn m_set_u8(p: u32, v: u8, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i < m.len() { m[i] = v } else { fault = true }
@@ -244,6 +279,7 @@ pub struct Cx {
     m[p.to_u64()] = v
 }
 @inline(always) @overflow(wrap) pub fn m_set_u16(p: u32, v: u16, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 2u64 <= m.len() { std.bytes.store_u16_le_slice(mut m, i, v) } else { fault = true }
@@ -252,6 +288,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u32(p: u32, v: u32, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 4u64 <= m.len() { std.bytes.store_u32_le_slice(mut m, i, v) } else { fault = true }
@@ -260,6 +297,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u64(p: u32, v: u64, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 8u64 <= m.len() { std.bytes.store_u64_le_slice(mut m, i, v) } else { fault = true }

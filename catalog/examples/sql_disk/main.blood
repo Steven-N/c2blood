@@ -1,0 +1,47 @@
+namespace sql_disk
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { sqlite_fs.Error, std.sys.IoError }
+{
+    let dir = std.r#test.TempDir.with_prefix("c2blood_sql_disk_")?
+    defer dir.close_quiet()
+    let db_path = dir.join("demo.db")?
+
+    let writer = sqlite_fs.Database.open_file(db_path)?
+    writer.exec("""
+        CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, score REAL NOT NULL) STRICT;
+        CREATE VIRTUAL TABLE notes_fts USING fts5(title, body);
+    """)?
+    let _ = writer.query_params(
+        "INSERT INTO notes(title, score) VALUES (?, ?), (?, ?), (?, ?)",
+        [
+            .Text("disk"), .Real(9.0),
+            .Text("journal"), .Real(16.0),
+            .Text("fts"), .Real(25.0)
+        ]
+    )?
+    writer.exec("""
+        INSERT INTO notes_fts(title, body) VALUES
+            ('Disk VFS', 'Pure Blood SQLite persists B-tree pages to disk'),
+            ('Crash Safety', 'Rollback journals recover cleanly after power loss'),
+            ('Full Text', 'FTS5 indexes documents for fast ranked search')
+    """)?
+    writer.close()?
+
+    let reader = sqlite_fs.Database.open_file(db_path)?
+    let stats = reader.query("SELECT COUNT(*), ROUND(SUM(sqrt(score)), 1) FROM notes")?
+    let fts = reader.query("SELECT COUNT(*) FROM notes_fts WHERE notes_fts MATCH 'disk OR journals'")?
+    let chk = reader.query("PRAGMA integrity_check")?
+    reader.close()?
+
+    let count = if stats.rows[0].values[0] is .Integer(n) { n } else { 0i64 }
+    let root_sum = if stats.rows[0].values[1] is .Real(v) { v } else { 0.0 }
+    let matches = if fts.rows[0].values[0] is .Integer(n) { n } else { 0i64 }
+    let integrity = if chk.rows[0].values[0] is .Text(s) { s } else { "error" }
+
+    std.sys.Stdio.write_out(
+        "SQLite ${sqlite_fs.version()} disk: rows=$count sqrt_sum=$root_sum fts_matches=$matches integrity=$integrity\n"
+    )?
+    0u8
+}

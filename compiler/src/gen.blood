@@ -147,8 +147,10 @@ pub struct G {
     /// Clang file index of the input translation unit.
     main_file: u16
     note_from: u32
-    /// Explicit opt-in for lowering scalar __atomic_load_n / __atomic_store_n in single-threaded Cx.
+    /// Explicit opt-in for lowering scalar C11/_Atomic/__atomic_*/__sync_* ops in single-threaded Cx.
     single_threaded_atomics: bool = false
+    /// Opt-in cooperative loop step budget (`c.step()?` at every loop head).
+    step_budget: bool = false
 }
 
 /// A comment of the C file.
@@ -227,12 +229,9 @@ priv fn push_source_excerpt(mut out: std.bytes.Bytes, line_text: str, line: u32,
 priv fn trouble_help(what: str, src_line: str, single_threaded_atomics: bool) -> Option<str> {
     if what.contains("atomic") || what.contains("_Atomic") || (what.contains("unsupported type") && src_line.contains("_Atomic")) {
         if !single_threaded_atomics {
-            if what.contains("_Atomic") || src_line.contains("_Atomic") {
-                return .Some("_Atomic types are unsupported; disable threading via recipe defines, or use scalar __atomic_load_n/__atomic_store_n with \"single_threaded_atomics\": true in recipe.json")
-            }
-            return .Some("for single-threaded scalar __atomic_load_n/__atomic_store_n, set \"single_threaded_atomics\": true in recipe.json (or disable threading via recipe defines)")
+            return .Some("for single-threaded scalar C11/<stdatomic.h>/__atomic_*/__sync_* operations, set \"single_threaded_atomics\": true in recipe.json (or disable threading via recipe defines)")
         }
-        return .Some("\"single_threaded_atomics\": true only lowers scalar __atomic_load_n/__atomic_store_n; disable RMW/CAS or _Atomic via recipe defines or a patch")
+        return .Some("\"single_threaded_atomics\": true supports 1/2/4/8-byte scalar _Atomic types and atomic ops; non-scalar structs and 16-byte types remain unsupported")
     }
     if what.contains("inline assembly") || what.contains("Asm") {
         return .Some("inline assembly cannot be translated; enable a portable C fallback macro in recipe.json defines")

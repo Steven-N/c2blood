@@ -29,6 +29,7 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "real_text.blood",
         "scan.blood",
         "sort.blood",
+        "st_pthread.blood",
         "stdio.blood",
         "strings.blood",
         "time.blood",
@@ -383,8 +384,13 @@ priv const S_KEY: u32 = 28u32
 
 @inline @overflow(wrap)
 pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
-    if n > SMALL_MAX { return alloc_block(mut c, n) }
+    if n > SMALL_MAX {
+        let p = alloc_block(mut c, n)
+        if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
+        return p
+    }
     let class = if n == 0u32 { 1u32 } else { (n + 15u32) >> 4u32 }
+    let got = 0u32
     {
         let m = c.all_mut()
         let slab = m.load_u32_le((SLABS + class * 4u32).to_u64())
@@ -394,11 +400,21 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
                 std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
-                return p
+                if DEBUG_SAFETY {
+                    got = p
+                } else {
+                    return p
+                }
             }
         }
     }
-    alloc_small_slow(mut c, class)
+    if DEBUG_SAFETY && got != 0u32 {
+        fill(mut c, got, 0xCDu8, n)
+        return got
+    }
+    let p = alloc_small_slow(mut c, class)
+    if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
+    p
 }
 
 @inline @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
@@ -417,6 +433,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let slab = 0u32
     let used = 0u32
     let slow = false
+    let poison_len = 0u32
     let fault_kind = FAULT_NONE
     {
         let m = c.all_mut()
@@ -439,6 +456,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
                     std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
+                    if DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
                     slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
                 }
             }
@@ -446,6 +464,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     }
     if fault_kind != FAULT_NONE { c.trip(fault_kind, p); return }
     if !small { free_block(mut c, p); return }
+    if DEBUG_SAFETY && poison_len > 0u32 { fill(mut c, p + 8u32, 0xDDu8, poison_len) }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
@@ -459,6 +478,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let sz = tag & ~15u32
     if p.to_u64() + sz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return }
     if (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
+    if DEBUG_SAFETY && sz > 8u32 { fill(mut c, p, 0xDDu8, sz - 8u32) }
     release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
@@ -571,6 +591,7 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
             take_block(mut c, next)
             c.set_u32(p - 4u32, c.u32(p - 4u32) + room)
             trim_block(mut c, p, size)
+            if DEBUG_SAFETY && n > had { fill(mut c, p + had, 0xCDu8, n - had) }
             return p
         }
     }
@@ -618,7 +639,9 @@ pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
 pub fn Cx.aligned_alloc(mut c: Cx, align: u32, n: u32) -> u32 {
     if align == 0u32 || (align & (align - 1u32)) != 0u32 { c.set_errno(EINVAL); return 0u32 }
     if align <= 16u32 { return c.malloc(n) }
-    alloc_aligned(mut c, align, n)
+    let p = alloc_aligned(mut c, align, n)
+    if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
+    p
 }
 pub fn Cx.memalign(mut c: Cx, align: u32, n: u32) -> u32 { c.aligned_alloc(align, n) }
 pub fn Cx.valloc(mut c: Cx, n: u32) -> u32 { c.aligned_alloc(4096u32, n) }
@@ -673,7 +696,7 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if DYN_MEM || std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, sp: STACK_LO, jump_seq: 0u32,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u32,
         fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
     }
@@ -1504,6 +1527,11 @@ pub const MEMORY: u64 = 0x100000010u64
 /// Rewritten to `true` by `driver.blood:specialize` when a recipe enables compact memory;
 /// when `false` on POSIX, LLVM constant-folds `DYN_MEM || std.os.target() is .Windows` to `false`.
 pub const DYN_MEM: bool = false
+/// Opt-in debug safety mode: traps writes into the 4 KiB null guard page (`0..RT_LO`)
+/// with `FAULT_NULL_DEREF`, poisons newly `malloc`ed bytes with `0xCD`, and poisons
+/// freed user bytes with `0xDD`. Rewritten to `true` by `driver.blood:emit_generated`
+/// when a recipe enables `debug_safety`; constant-folded away when `false`.
+pub const DEBUG_SAFETY: bool = false
 /// Initial backing size (16 MiB) in compact/dynamic memory mode, avoiding 4 GiB upfront commit.
 pub const INIT_MEM: u64 = 0x1000000u64
 /// Minimum spare zero-filled padding kept past `c.brk` in compact/dynamic memory mode so
@@ -1524,6 +1552,8 @@ pub const FAULT_CALL: u8 = 3u8
 pub const FAULT_BAD_FREE: u8 = 4u8
 pub const FAULT_DOUBLE_FREE: u8 = 5u8
 pub const FAULT_HEAP: u8 = 6u8
+pub const FAULT_STEP_LIMIT: u8 = 7u8
+pub const FAULT_NULL_DEREF: u8 = 8u8
 
 pub struct Cx {
     pub host: Host = Host.new()
@@ -1534,6 +1564,8 @@ pub struct Cx {
     pub brk: u64
     /// Optional logical heap byte cap (0 = unlimited up to HEAP_MAX).
     pub limit: u64
+    /// Optional cooperative loop step budget (0 = unlimited).
+    pub fuel: u64
     /// The top of the shadow stack.
     pub sp: u32
     /// Monotonic counter identifying each dynamic setjmp invocation.
@@ -1561,6 +1593,27 @@ pub struct Cx {
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
 @inline pub fn Cx.set_memory_limit(mut c: Cx, max_bytes: u64) { c.limit = max_bytes }
+
+/// Sets an optional cooperative loop step budget (0 removes the cap).
+@inline pub fn Cx.set_step_budget(mut c: Cx, steps: u64) { c.fuel = steps }
+
+/// Consumes one loop step when a step budget (`c.fuel != 0`) is armed,
+/// tripping `FAULT_STEP_LIMIT` and throwing `Thrown` when exhausted.
+@inline pub fn Cx.step(mut c: Cx) fails { Thrown } {
+    if c.fuel != 0u64 {
+        if c.fuel == 1u64 { c.step_exhausted()? }
+        c.fuel -= 1u64
+    }
+}
+
+@cold priv fn Cx.step_exhausted(mut c: Cx) fails { Thrown } {
+    c.trip(FAULT_STEP_LIMIT, 0u32)
+    c.exc_group = 1u32
+    c.exc_code = FAULT_STEP_LIMIT.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    fail Thrown {}
+}
 
 // ---------------------------------------------------------------------------
 // Reading and writing
@@ -1627,6 +1680,7 @@ pub struct Cx {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1636,6 +1690,7 @@ pub struct Cx {
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1645,6 +1700,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1654,6 +1710,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
+    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
@@ -1711,6 +1768,7 @@ pub struct Cx {
 @inline(always) pub fn m_f64(p: u32, m: [u8]) -> f64 { std.f64.from_bits(m_u64(p, m)) }
 
 @inline(always) pub fn m_set_u8(p: u32, v: u8, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i < m.len() { m[i] = v } else { fault = true }
@@ -1719,6 +1777,7 @@ pub struct Cx {
     m[p.to_u64()] = v
 }
 @inline(always) @overflow(wrap) pub fn m_set_u16(p: u32, v: u16, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 2u64 <= m.len() { std.bytes.store_u16_le_slice(mut m, i, v) } else { fault = true }
@@ -1727,6 +1786,7 @@ pub struct Cx {
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u32(p: u32, v: u32, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 4u64 <= m.len() { std.bytes.store_u32_le_slice(mut m, i, v) } else { fault = true }
@@ -1735,6 +1795,7 @@ pub struct Cx {
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn m_set_u64(p: u32, v: u64, mut m: [u8], mut fault: bool) {
+    if DEBUG_SAFETY && p < RT_LO { fault = true; return }
     if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         if i + 8u64 <= m.len() { std.bytes.store_u64_le_slice(mut m, i, v) } else { fault = true }
@@ -7773,6 +7834,373 @@ pub fn Cx.bsearch(mut c: Cx, key: u32, from: u32, count: u32, size: u32, by: u32
     0u32
 }
 "#)
+        "st_pthread.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Opt-in single-threaded pthread stub (zero OS capabilities, caps: [])
+// ============================================================================
+//
+// RT_LO 0xe000..0xe3ff (1024 bytes):
+//   64 thread-specific key slots, 16 bytes each:
+//     +0  used (u32: 0 = free, 1 = allocated)
+//     +4  value (u32: guest void* stored by pthread_setspecific)
+//     +8  dtor (u32: guest destructor function pointer)
+//     +12 reserved (u32)
+
+priv const PTHREAD_KEYS_BASE: u32 = 0xe000u32
+priv const PTHREAD_KEYS_MAX: u32 = 64u32
+priv const PTHREAD_KEY_STRIDE: u32 = 16u32
+
+priv const PTHREAD_MUTEX_NORMAL: i32 = 0i32
+priv const PTHREAD_MUTEX_ERRORCHECK: i32 = 1i32
+priv const PTHREAD_MUTEX_RECURSIVE: i32 = 2i32
+
+priv const PTHREAD_CREATE_JOINABLE: i32 = 0i32
+priv const PTHREAD_CREATE_DETACHED: i32 = 1i32
+
+// ---------------------------------------------------------------------------
+// Thread identity and fail-closed thread spawning
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_self(c: Cx) -> u32 {
+    let _ = c
+    1u32
+}
+
+pub fn Cx.pthread_equal(c: Cx, a: u32, b: u32) -> i32 {
+    let _ = c
+    if a == b { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.pthread_create(c: Cx, tid: u32, attr: u32, start_fn: u32, arg: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    let _ = attr
+    let _ = start_fn
+    let _ = arg
+    ENOSYS
+}
+
+pub fn Cx.pthread_join(c: Cx, tid: u32, retval: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    let _ = retval
+    ESRCH
+}
+
+pub fn Cx.pthread_detach(c: Cx, tid: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    ESRCH
+}
+
+// ---------------------------------------------------------------------------
+// Thread attributes
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_attr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, PTHREAD_CREATE_JOINABLE)
+    c.set_u32(attr + 4u32, 0u32)
+    0i32
+}
+
+pub fn Cx.pthread_attr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_attr_setdetachstate(mut c: Cx, attr: u32, state: i32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    if state != PTHREAD_CREATE_JOINABLE && state != PTHREAD_CREATE_DETACHED { return EINVAL }
+    c.set_i32(attr, state)
+    0i32
+}
+
+pub fn Cx.pthread_attr_getdetachstate(mut c: Cx, attr: u32, out: u32) -> i32 {
+    if attr == 0u32 || out == 0u32 { return EINVAL }
+    c.set_i32(out, c.i32(attr))
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Mutex attributes and mutexes: struct { int _type; int _count; }
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_mutexattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, PTHREAD_MUTEX_NORMAL)
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_settype(mut c: Cx, attr: u32, kind: i32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    if kind != PTHREAD_MUTEX_NORMAL && kind != PTHREAD_MUTEX_ERRORCHECK && kind != PTHREAD_MUTEX_RECURSIVE {
+        return EINVAL
+    }
+    c.set_i32(attr, kind)
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_gettype(mut c: Cx, attr: u32, out: u32) -> i32 {
+    if attr == 0u32 || out == 0u32 { return EINVAL }
+    c.set_i32(out, c.i32(attr))
+    0i32
+}
+
+pub fn Cx.pthread_mutex_init(mut c: Cx, m: u32, attr: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = if attr != 0u32 { c.i32(attr) } else { PTHREAD_MUTEX_NORMAL }
+    if kind != PTHREAD_MUTEX_NORMAL && kind != PTHREAD_MUTEX_ERRORCHECK && kind != PTHREAD_MUTEX_RECURSIVE {
+        return EINVAL
+    }
+    c.set_i32(m, kind)
+    c.set_i32(m + 4u32, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_mutex_destroy(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    if c.i32(m + 4u32) != 0i32 { return EBUSY }
+    c.set_i32(m, 0i32)
+    c.set_i32(m + 4u32, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_mutex_lock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = c.i32(m)
+    let count = c.i32(m + 4u32)
+    if count == 0i32 {
+        c.set_i32(m + 4u32, 1i32)
+        return 0i32
+    }
+    if kind == PTHREAD_MUTEX_RECURSIVE {
+        if count == 0x7fffffffi32 { return EAGAIN }
+        c.set_i32(m + 4u32, count + 1i32)
+        return 0i32
+    }
+    EDEADLK
+}
+
+pub fn Cx.pthread_mutex_trylock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = c.i32(m)
+    let count = c.i32(m + 4u32)
+    if count == 0i32 {
+        c.set_i32(m + 4u32, 1i32)
+        return 0i32
+    }
+    if kind == PTHREAD_MUTEX_RECURSIVE {
+        if count == 0x7fffffffi32 { return EAGAIN }
+        c.set_i32(m + 4u32, count + 1i32)
+        return 0i32
+    }
+    EBUSY
+}
+
+pub fn Cx.pthread_mutex_unlock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let count = c.i32(m + 4u32)
+    if count <= 0i32 { return EPERM }
+    c.set_i32(m + 4u32, count - 1i32)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Read-write locks: struct { int _state; } (0 unlocked, >0 readers, -1 writer)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_rwlockattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlockattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_init(mut c: Cx, rw: u32, attr: u32) -> i32 {
+    let _ = attr
+    if rw == 0u32 { return EINVAL }
+    c.set_i32(rw, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_destroy(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EBUSY }
+    c.set_i32(rw, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_rdlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st < 0i32 { return EDEADLK }
+    if st == 0x7fffffffi32 { return EAGAIN }
+    c.set_i32(rw, st + 1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_tryrdlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st < 0i32 { return EBUSY }
+    if st == 0x7fffffffi32 { return EAGAIN }
+    c.set_i32(rw, st + 1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_wrlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EDEADLK }
+    c.set_i32(rw, -1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_trywrlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EBUSY }
+    c.set_i32(rw, -1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_unlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st == 0i32 { return EPERM }
+    if st < 0i32 { c.set_i32(rw, 0i32) } else { c.set_i32(rw, st - 1i32) }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Condition variables
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_condattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_condattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_init(mut c: Cx, cond: u32, attr: u32) -> i32 {
+    let _ = attr
+    if cond == 0u32 { return EINVAL }
+    c.set_i32(cond, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_cond_destroy(mut c: Cx, cond: u32) -> i32 {
+    if cond == 0u32 { return EINVAL }
+    c.set_i32(cond, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_cond_signal(c: Cx, cond: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_broadcast(c: Cx, cond: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_wait(c: Cx, cond: u32, m: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 || m == 0u32 { return EINVAL }
+    EDEADLK
+}
+
+pub fn Cx.pthread_cond_timedwait(c: Cx, cond: u32, m: u32, abstime: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 || m == 0u32 || abstime == 0u32 { return EINVAL }
+    ETIMEDOUT
+}
+
+// ---------------------------------------------------------------------------
+// One-time initialization
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_once(mut c: Cx, once_ptr: u32, init_fn: u32) -> i32 needs { World } fails { Thrown } {
+    if once_ptr == 0u32 { return EINVAL }
+    if c.i32(once_ptr) == 0i32 {
+        c.set_i32(once_ptr, 1i32)
+        if init_fn != 0u32 {
+            let _ = c.call6(init_fn, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+        }
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Thread-specific data keys (64 slots in RT_LO 0xe000..0xe3ff)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_key_create(mut c: Cx, key_out: u32, dtor: u32) -> i32 {
+    if key_out == 0u32 { return EINVAL }
+    for k in 0u32..PTHREAD_KEYS_MAX {
+        let slot = PTHREAD_KEYS_BASE + k * PTHREAD_KEY_STRIDE
+        if c.u32(slot) == 0u32 {
+            c.set_u32(slot, 1u32)
+            c.set_u32(slot + 4u32, 0u32)
+            c.set_u32(slot + 8u32, dtor)
+            c.set_u32(slot + 12u32, 0u32)
+            c.set_u32(key_out, k)
+            return 0i32
+        }
+    }
+    EAGAIN
+}
+
+pub fn Cx.pthread_key_delete(mut c: Cx, key: u32) -> i32 {
+    if key >= PTHREAD_KEYS_MAX { return EINVAL }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return EINVAL }
+    c.set_u32(slot, 0u32)
+    c.set_u32(slot + 4u32, 0u32)
+    c.set_u32(slot + 8u32, 0u32)
+    c.set_u32(slot + 12u32, 0u32)
+    0i32
+}
+
+pub fn Cx.pthread_getspecific(c: Cx, key: u32) -> u32 {
+    if key >= PTHREAD_KEYS_MAX { return 0u32 }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return 0u32 }
+    c.u32(slot + 4u32)
+}
+
+pub fn Cx.pthread_setspecific(mut c: Cx, key: u32, val: u32) -> i32 {
+    if key >= PTHREAD_KEYS_MAX { return EINVAL }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return EINVAL }
+    c.set_u32(slot + 4u32, val)
+    0i32
+}
+"#)
         "stdio.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -10207,9 +10635,11 @@ pub fn embedded_include_names() -> Vec<str> {
         "malloc.h",
         "math.h",
         "memory.h",
+        "pthread.h",
         "setjmp.h",
         "stdalign.h",
         "stdarg.h",
+        "stdatomic.h",
         "stdbool.h",
         "stddef.h",
         "stdint.h",
@@ -10945,6 +11375,83 @@ long double modfl(long double, long double *); long double roundl(long double); 
 #pragma once
 #include <string.h>
 "#)
+        "pthread.h" => .Some(r#"/* cenv/include/pthread.h: minimal single-threaded pthread declarations for c2blood. */
+#pragma once
+#include <_types.h>
+
+typedef unsigned int pthread_t;
+typedef struct { int _detach; size_t _stack; } pthread_attr_t;
+typedef struct { int _type; } pthread_mutexattr_t;
+typedef struct { int _type; int _count; } pthread_mutex_t;
+typedef struct { int _pshared; } pthread_rwlockattr_t;
+typedef struct { int _state; } pthread_rwlock_t;
+typedef struct { int _clock; } pthread_condattr_t;
+typedef struct { int _state; } pthread_cond_t;
+typedef struct { int _done; } pthread_once_t;
+typedef unsigned int pthread_key_t;
+
+#define PTHREAD_MUTEX_NORMAL 0
+#define PTHREAD_MUTEX_ERRORCHECK 1
+#define PTHREAD_MUTEX_RECURSIVE 2
+#define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
+
+#define PTHREAD_CREATE_JOINABLE 0
+#define PTHREAD_CREATE_DETACHED 1
+#define PTHREAD_KEYS_MAX 64
+
+#define PTHREAD_MUTEX_INITIALIZER { 0, 0 }
+#define PTHREAD_RWLOCK_INITIALIZER { 0 }
+#define PTHREAD_COND_INITIALIZER { 0 }
+#define PTHREAD_ONCE_INIT { 0 }
+
+int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int pthread_join(pthread_t, void **);
+int pthread_detach(pthread_t);
+pthread_t pthread_self(void);
+int pthread_equal(pthread_t, pthread_t);
+
+int pthread_attr_init(pthread_attr_t *);
+int pthread_attr_destroy(pthread_attr_t *);
+int pthread_attr_setdetachstate(pthread_attr_t *, int);
+int pthread_attr_getdetachstate(const pthread_attr_t *, int *);
+
+int pthread_mutexattr_init(pthread_mutexattr_t *);
+int pthread_mutexattr_destroy(pthread_mutexattr_t *);
+int pthread_mutexattr_settype(pthread_mutexattr_t *, int);
+int pthread_mutexattr_gettype(const pthread_mutexattr_t *, int *);
+
+int pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);
+int pthread_mutex_destroy(pthread_mutex_t *);
+int pthread_mutex_lock(pthread_mutex_t *);
+int pthread_mutex_trylock(pthread_mutex_t *);
+int pthread_mutex_unlock(pthread_mutex_t *);
+
+int pthread_rwlockattr_init(pthread_rwlockattr_t *);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t *);
+int pthread_rwlock_init(pthread_rwlock_t *, const pthread_rwlockattr_t *);
+int pthread_rwlock_destroy(pthread_rwlock_t *);
+int pthread_rwlock_rdlock(pthread_rwlock_t *);
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *);
+int pthread_rwlock_wrlock(pthread_rwlock_t *);
+int pthread_rwlock_trywrlock(pthread_rwlock_t *);
+int pthread_rwlock_unlock(pthread_rwlock_t *);
+
+int pthread_condattr_init(pthread_condattr_t *);
+int pthread_condattr_destroy(pthread_condattr_t *);
+int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);
+int pthread_cond_destroy(pthread_cond_t *);
+int pthread_cond_signal(pthread_cond_t *);
+int pthread_cond_broadcast(pthread_cond_t *);
+int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
+int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+
+int pthread_once(pthread_once_t *, void (*)(void));
+
+int pthread_key_create(pthread_key_t *, void (*)(void *));
+int pthread_key_delete(pthread_key_t);
+void *pthread_getspecific(pthread_key_t);
+int pthread_setspecific(pthread_key_t, const void *);
+"#)
         "setjmp.h" => .Some(r#"/* cenv/include/setjmp.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once
 /* c2blood supports structured if (setjmp(env)) landing pads. */
@@ -10973,6 +11480,71 @@ typedef __builtin_va_list __gnuc_va_list;
 #define va_arg(ap, type) __builtin_va_arg(ap, type)
 #define va_copy(d, s) __builtin_va_copy(d, s)
 #define __va_copy(d, s) __builtin_va_copy(d, s)
+"#)
+        "stdatomic.h" => .Some(r#"/* cenv/include/stdatomic.h: minimal freestanding C11 atomics for c2blood single-threaded mode. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum memory_order {
+    memory_order_relaxed = 0,
+    memory_order_consume = 1,
+    memory_order_acquire = 2,
+    memory_order_release = 3,
+    memory_order_acq_rel = 4,
+    memory_order_seq_cst = 5
+} memory_order;
+
+typedef _Atomic(_Bool) atomic_bool;
+typedef _Atomic(char) atomic_char;
+typedef _Atomic(signed char) atomic_schar;
+typedef _Atomic(unsigned char) atomic_uchar;
+typedef _Atomic(short) atomic_short;
+typedef _Atomic(unsigned short) atomic_ushort;
+typedef _Atomic(int) atomic_int;
+typedef _Atomic(unsigned int) atomic_uint;
+typedef _Atomic(long) atomic_long;
+typedef _Atomic(unsigned long) atomic_ulong;
+typedef _Atomic(long long) atomic_llong;
+typedef _Atomic(unsigned long long) atomic_ullong;
+typedef _Atomic(intptr_t) atomic_intptr_t;
+typedef _Atomic(uintptr_t) atomic_uintptr_t;
+typedef _Atomic(size_t) atomic_size_t;
+typedef _Atomic(ptrdiff_t) atomic_ptrdiff_t;
+
+typedef struct atomic_flag { _Atomic unsigned char _v; } atomic_flag;
+
+#define ATOMIC_FLAG_INIT { 0 }
+#define ATOMIC_VAR_INIT(v) (v)
+
+#define atomic_init(p, v) __c11_atomic_init((p), (v))
+#define atomic_load(p) __c11_atomic_load((p), memory_order_seq_cst)
+#define atomic_load_explicit(p, o) __c11_atomic_load((p), (o))
+#define atomic_store(p, v) __c11_atomic_store((p), (v), memory_order_seq_cst)
+#define atomic_store_explicit(p, v, o) __c11_atomic_store((p), (v), (o))
+#define atomic_exchange(p, v) __c11_atomic_exchange((p), (v), memory_order_seq_cst)
+#define atomic_exchange_explicit(p, v, o) __c11_atomic_exchange((p), (v), (o))
+#define atomic_compare_exchange_strong(p, e, d) __c11_atomic_compare_exchange_strong((p), (e), (d), memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_compare_exchange_strong_explicit(p, e, d, s, f) __c11_atomic_compare_exchange_strong((p), (e), (d), (s), (f))
+#define atomic_compare_exchange_weak(p, e, d) __c11_atomic_compare_exchange_weak((p), (e), (d), memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_compare_exchange_weak_explicit(p, e, d, s, f) __c11_atomic_compare_exchange_weak((p), (e), (d), (s), (f))
+#define atomic_fetch_add(p, v) __c11_atomic_fetch_add((p), (v), memory_order_seq_cst)
+#define atomic_fetch_add_explicit(p, v, o) __c11_atomic_fetch_add((p), (v), (o))
+#define atomic_fetch_sub(p, v) __c11_atomic_fetch_sub((p), (v), memory_order_seq_cst)
+#define atomic_fetch_sub_explicit(p, v, o) __c11_atomic_fetch_sub((p), (v), (o))
+#define atomic_fetch_or(p, v) __c11_atomic_fetch_or((p), (v), memory_order_seq_cst)
+#define atomic_fetch_or_explicit(p, v, o) __c11_atomic_fetch_or((p), (v), (o))
+#define atomic_fetch_xor(p, v) __c11_atomic_fetch_xor((p), (v), memory_order_seq_cst)
+#define atomic_fetch_xor_explicit(p, v, o) __c11_atomic_fetch_xor((p), (v), (o))
+#define atomic_fetch_and(p, v) __c11_atomic_fetch_and((p), (v), memory_order_seq_cst)
+#define atomic_fetch_and_explicit(p, v, o) __c11_atomic_fetch_and((p), (v), (o))
+#define atomic_thread_fence(o) __c11_atomic_thread_fence((o))
+#define atomic_signal_fence(o) __c11_atomic_signal_fence((o))
+#define atomic_is_lock_free(p) __c11_atomic_is_lock_free(sizeof(*(p)))
+#define atomic_flag_test_and_set(p) ((_Bool)(__c11_atomic_exchange(&(p)->_v, 1, memory_order_seq_cst) != 0))
+#define atomic_flag_test_and_set_explicit(p, o) ((_Bool)(__c11_atomic_exchange(&(p)->_v, 1, (o)) != 0))
+#define atomic_flag_clear(p) __c11_atomic_store(&(p)->_v, 0, memory_order_seq_cst)
+#define atomic_flag_clear_explicit(p, o) __c11_atomic_store(&(p)->_v, 0, (o))
 "#)
         "stdbool.h" => .Some(r#"/* cenv/include/stdbool.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
 #pragma once

@@ -1,0 +1,655 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace sqlite_fs.mem
+
+// ============================================================================
+// Capability-gated OS time.h & sys/time.h backed by `std.sys.Clock`
+// ============================================================================
+//
+// RT_LO 0x9900..0x99ff:
+//   0x9900..0x993f  static struct tm (44 bytes on wasm32)
+//   0x9940..0x997f  static asctime/ctime buffer (64 bytes)
+//   0x9980..0x9987  "UTC\0" zone string
+//   0x9988..0x998f  "LOCAL\0" zone string
+//   0x9990..0x9997  tzname[2]
+//   0x9998..0x999b  timezone (long: seconds west of UTC)
+//   0x999c..0x999f  daylight (int)
+//   0x99a0..0x99a7  monotonic baseline captured on first `clock()` call (ns)
+//   0x99a8..0x99ab  monotonic baseline initialized flag
+//   0x99b0..0x99df  scratch struct tm for reentrant `ctime_r` (44 bytes)
+
+pub const var_tzname: u32 = 0x9990u32
+pub const var_timezone: u32 = 0x9998u32
+pub const var_daylight: u32 = 0x999cu32
+
+priv const OS_TM_STATIC: u32 = 0x9900u32
+priv const OS_TIME_STR_BUF: u32 = 0x9940u32
+priv const OS_TZ_UTC_STR: u32 = 0x9980u32
+priv const OS_TZ_LOCAL_STR: u32 = 0x9988u32
+priv const OS_CLOCK_START_NS: u32 = 0x99a0u32
+priv const OS_CLOCK_INIT: u32 = 0x99a8u32
+priv const OS_TM_CTIME: u32 = 0x99b0u32
+
+// struct tm field offsets on wasm32 (44 bytes total).
+priv const OS_TM_SEC: u32 = 0u32
+priv const OS_TM_MIN: u32 = 4u32
+priv const OS_TM_HOUR: u32 = 8u32
+priv const OS_TM_MDAY: u32 = 12u32
+priv const OS_TM_MON: u32 = 16u32
+priv const OS_TM_YEAR: u32 = 20u32
+priv const OS_TM_WDAY: u32 = 24u32
+priv const OS_TM_YDAY: u32 = 28u32
+priv const OS_TM_ISDST: u32 = 32u32
+priv const OS_TM_GMTOFF: u32 = 36u32
+priv const OS_TM_ZONE: u32 = 40u32
+
+// Clock IDs matching include/time.h (macOS values).
+priv const OS_CLK_REALTIME: i32 = 0i32
+priv const OS_CLK_MONOTONIC_RAW: i32 = 4i32
+priv const OS_CLK_MONOTONIC: i32 = 6i32
+priv const OS_CLK_UPTIME_RAW: i32 = 8i32
+priv const OS_CLK_PROCESS_CPUTIME_ID: i32 = 12i32
+priv const OS_CLK_THREAD_CPUTIME_ID: i32 = 16i32
+
+priv const OS_NS_PER_SEC: i64 = 1_000_000_000i64
+priv const OS_MAX_TS_SEC: i64 = 9_223_372_036i64
+
+priv const OS_MONTH_YDAY: [i32; 12] = [0i32, 31i32, 59i32, 90i32, 120i32, 151i32, 181i32, 212i32, 243i32, 273i32, 304i32, 334i32]
+
+@inline @overflow(wrap) priv fn os_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@inline priv fn os_is_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn os_ensure_tz_strings(mut c: Cx) {
+    if c.u8(OS_TZ_UTC_STR) == 'U' { return }
+    c.set_u8(OS_TZ_UTC_STR, 'U')
+    c.set_u8(OS_TZ_UTC_STR + 1u32, 'T')
+    c.set_u8(OS_TZ_UTC_STR + 2u32, 'C')
+    c.set_u8(OS_TZ_UTC_STR + 3u32, 0u8)
+    c.set_u8(OS_TZ_LOCAL_STR, 'L')
+    c.set_u8(OS_TZ_LOCAL_STR + 1u32, 'O')
+    c.set_u8(OS_TZ_LOCAL_STR + 2u32, 'C')
+    c.set_u8(OS_TZ_LOCAL_STR + 3u32, 'A')
+    c.set_u8(OS_TZ_LOCAL_STR + 4u32, 'L')
+    c.set_u8(OS_TZ_LOCAL_STR + 5u32, 0u8)
+    c.set_u32(var_tzname, OS_TZ_UTC_STR)
+    c.set_u32(var_tzname + 4u32, OS_TZ_UTC_STR)
+    c.set_i32(var_timezone, 0i32)
+    c.set_i32(var_daylight, 0i32)
+}
+
+priv fn os_wall_sec_nsec() -> (i64, i32) needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let sec = os_floor_div(ts.ns, OS_NS_PER_SEC)
+    let nsec = (ts.ns - sec * OS_NS_PER_SEC).to_i32()
+    (sec, nsec)
+}
+
+priv fn os_zone_offset(sec: i64) -> i64 needs { std.sys.Clock } {
+    if sec < -OS_MAX_TS_SEC || sec > OS_MAX_TS_SEC { return 0i64 }
+    let ts = std.time.Timestamp { ns: sec * OS_NS_PER_SEC }
+    try { std.sys.Clock.zone_offset(ts)? } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+/// Howard Hinnant civil-from-days breakdown of `utc_sec + gmtoff` into a guest `struct tm`.
+@overflow(wrap) priv fn os_civil_into_tm(mut c: Cx, utc_sec: i64, gmtoff: i64, out: u32) -> u32 {
+    os_ensure_tz_strings(mut c)
+    let s = utc_sec + gmtoff
+    let z = os_floor_div(s, 86400i64)
+    let rem = s - z * 86400i64
+    let w = (z + 4i64) % 7i64
+    let wday = (if w < 0i64 { w + 7i64 } else { w }).to_i32()
+
+    let zz = z + 719468i64
+    let era = os_floor_div(zz, 146097i64)
+    let doe = (zz - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    if m <= 2u64 { y = y + 1i64 }
+
+    let tm_year = y - 1900i64
+    if tm_year < -2147483648i64 || tm_year > 2147483647i64 {
+        c.set_errno(EOVERFLOW)
+        return 0u32
+    }
+    let yday = OS_MONTH_YDAY[m - 1u64] + (d - 1u64).to_i32() + (if m > 2u64 && os_is_leap(y) { 1i32 } else { 0i32 })
+
+    c.set_i32(out + OS_TM_SEC, (rem % 60i64).to_i32())
+    c.set_i32(out + OS_TM_MIN, ((rem / 60i64) % 60i64).to_i32())
+    c.set_i32(out + OS_TM_HOUR, (rem / 3600i64).to_i32())
+    c.set_i32(out + OS_TM_MDAY, d.to_i32())
+    c.set_i32(out + OS_TM_MON, (m - 1u64).to_i32())
+    c.set_i32(out + OS_TM_YEAR, tm_year.to_i32())
+    c.set_i32(out + OS_TM_WDAY, wday)
+    c.set_i32(out + OS_TM_YDAY, yday)
+    c.set_i32(out + OS_TM_ISDST, 0i32)
+    c.set_i32(out + OS_TM_GMTOFF, gmtoff.to_i32())
+    c.set_u32(out + OS_TM_ZONE, if gmtoff == 0i64 { OS_TZ_UTC_STR } else { OS_TZ_LOCAL_STR })
+    out
+}
+
+/// Howard Hinnant days-from-civil (1970-01-01 = 0). `m` in 1..=12, `d` in 1..=31.
+@overflow(wrap) priv fn os_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = os_floor_div(y, 400i64)
+    let yoe = (y - era * 400i64).to_u64()
+    let mp = (if m > 2i64 { m - 3i64 } else { m + 9i64 }).to_u64()
+    let doy = (153u64 * mp + 2u64) / 5u64 + (d - 1i64).to_u64()
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146097i64 + doe.to_i64() - 719468i64
+}
+
+@overflow(wrap) priv fn os_tm_to_epoch(c: Cx, tm: u32) -> i64 {
+    let sec = c.i32(tm + OS_TM_SEC).to_i64()
+    let min = c.i32(tm + OS_TM_MIN).to_i64()
+    let hour = c.i32(tm + OS_TM_HOUR).to_i64()
+    let mday = c.i32(tm + OS_TM_MDAY).to_i64()
+    let mon = c.i32(tm + OS_TM_MON).to_i64()
+    let year = c.i32(tm + OS_TM_YEAR).to_i64() + 1900i64
+    let y_adj = os_floor_div(mon, 12i64)
+    year = year + y_adj
+    mon = mon - y_adj * 12i64
+    let days = os_days_from_civil(year, mon + 1i64, 1i64) + (mday - 1i64)
+    days * 86400i64 + hour * 3600i64 + min * 60i64 + sec
+}
+
+// ---------------------------------------------------------------------------
+// Calendar conversions
+// ---------------------------------------------------------------------------
+
+pub fn Cx.gmtime_r(mut c: Cx, tloc: u32, out: u32) -> u32 {
+    if tloc == 0u32 || out == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    os_civil_into_tm(mut c, c.i64(tloc), 0i64, out)
+}
+
+pub fn Cx.gmtime(mut c: Cx, tloc: u32) -> u32 {
+    if tloc == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    os_civil_into_tm(mut c, c.i64(tloc), 0i64, OS_TM_STATIC)
+}
+
+pub fn Cx.localtime_r(mut c: Cx, tloc: u32, out: u32) -> u32 needs { std.sys.Clock } {
+    if tloc == 0u32 || out == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let sec = c.i64(tloc)
+    let off = os_zone_offset(sec)
+    os_civil_into_tm(mut c, sec, off, out)
+}
+
+pub fn Cx.localtime(mut c: Cx, tloc: u32) -> u32 needs { std.sys.Clock } {
+    if tloc == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    c.localtime_r(tloc, OS_TM_STATIC)
+}
+
+pub fn Cx.timegm(mut c: Cx, tm: u32) -> i64 {
+    if tm == 0u32 { c.set_errno(EINVAL); return -1i64 }
+    let s = os_tm_to_epoch(c, tm)
+    if os_civil_into_tm(mut c, s, 0i64, tm) == 0u32 { return -1i64 }
+    s
+}
+
+pub fn Cx.mktime(mut c: Cx, tm: u32) -> i64 needs { std.sys.Clock } {
+    if tm == 0u32 { c.set_errno(EINVAL); return -1i64 }
+    let local_sec = os_tm_to_epoch(c, tm)
+    let off1 = os_zone_offset(local_sec)
+    let utc1 = local_sec - off1
+    let off2 = os_zone_offset(utc1)
+    let utc = local_sec - off2
+    if os_civil_into_tm(mut c, utc, off2, tm) == 0u32 { return -1i64 }
+    utc
+}
+
+pub fn Cx.timelocal(mut c: Cx, tm: u32) -> i64 needs { std.sys.Clock } { c.mktime(tm) }
+
+pub fn Cx.difftime(mut c: Cx, t1: i64, t0: i64) -> f64 {
+    let _ = c
+    t1.to_f64() - t0.to_f64()
+}
+
+pub fn Cx.tzset(mut c: Cx) needs { std.sys.Clock } {
+    os_ensure_tz_strings(mut c)
+    let (sec, _) = os_wall_sec_nsec()
+    let off = os_zone_offset(sec)
+    let name = if off == 0i64 { OS_TZ_UTC_STR } else { OS_TZ_LOCAL_STR }
+    c.set_u32(var_tzname, name)
+    c.set_u32(var_tzname + 4u32, name)
+    c.set_i32(var_timezone, (0i64 - off).to_i32())
+    c.set_i32(var_daylight, 0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (strftime, asctime, ctime)
+// ---------------------------------------------------------------------------
+
+@derive(Copy) priv struct OsStrfOut { buf: u32, pos: u32, max: u32, ok: bool }
+
+@inline @overflow(wrap) priv fn os_sf_put(mut c: Cx, mut o: OsStrfOut, ch: u8) {
+    if !o.ok { return }
+    if o.pos + 1u32 >= o.max { o.ok = false; return }
+    c.set_u8(o.buf + o.pos, ch)
+    o.pos = o.pos + 1u32
+}
+
+@overflow(wrap) priv fn os_sf_str(mut c: Cx, mut o: OsStrfOut, s: str) {
+    for i in 0u64..s.len() { os_sf_put(mut c, mut o, s.byte(i)) }
+}
+
+@overflow(wrap) priv fn os_sf_cstr(mut c: Cx, mut o: OsStrfOut, p: u32) {
+    if p == 0u32 { return }
+    let i = 0u32
+    while true {
+        let ch = c.u8(p + i)
+        if ch == 0u8 { break }
+        os_sf_put(mut c, mut o, ch)
+        i = i + 1u32
+    }
+}
+
+@overflow(wrap) priv fn os_sf_2(mut c: Cx, mut o: OsStrfOut, v: i32, pad: u8) {
+    let x = if v < 0i32 { 0u32 - v.to_u32() } else { v.to_u32() }
+    let hi = (x / 10u32) % 10u32
+    let lo = x % 10u32
+    os_sf_put(mut c, mut o, if hi == 0u32 { pad } else { 48u8 + hi.to_u8() })
+    os_sf_put(mut c, mut o, 48u8 + lo.to_u8())
+}
+
+@overflow(wrap) priv fn os_sf_num(mut c: Cx, mut o: OsStrfOut, v: i64, min_width: u32, pad: u8) {
+    let u = if v < 0i64 { os_sf_put(mut c, mut o, '-'); 0u64 - v.to_u64() } else { v.to_u64() }
+    let tmp: [u8; 24] = [0u8; 24]
+    let n = 0u32
+    if u == 0u64 {
+        tmp[0] = '0'
+        n = 1u32
+    } else {
+        let x = u
+        while x > 0u64 && n < 24u32 {
+            tmp[n.to_u64()] = 48u8 + (x % 10u64).to_u8()
+            x = x / 10u64
+            n = n + 1u32
+        }
+    }
+    let p = n
+    while p < min_width { os_sf_put(mut c, mut o, pad); p = p + 1u32 }
+    while n > 0u32 {
+        n = n - 1u32
+        os_sf_put(mut c, mut o, tmp[n.to_u64()])
+    }
+}
+
+priv fn os_wday_short(w: i32) -> str {
+    match w {
+        0i32 => "Sun"
+        1i32 => "Mon"
+        2i32 => "Tue"
+        3i32 => "Wed"
+        4i32 => "Thu"
+        5i32 => "Fri"
+        6i32 => "Sat"
+        _ => "?"
+    }
+}
+
+priv fn os_wday_long(w: i32) -> str {
+    match w {
+        0i32 => "Sunday"
+        1i32 => "Monday"
+        2i32 => "Tuesday"
+        3i32 => "Wednesday"
+        4i32 => "Thursday"
+        5i32 => "Friday"
+        6i32 => "Saturday"
+        _ => "?"
+    }
+}
+
+priv fn os_mon_short(m: i32) -> str {
+    match m {
+        0i32 => "Jan"
+        1i32 => "Feb"
+        2i32 => "Mar"
+        3i32 => "Apr"
+        4i32 => "May"
+        5i32 => "Jun"
+        6i32 => "Jul"
+        7i32 => "Aug"
+        8i32 => "Sep"
+        9i32 => "Oct"
+        10i32 => "Nov"
+        11i32 => "Dec"
+        _ => "?"
+    }
+}
+
+priv fn os_mon_long(m: i32) -> str {
+    match m {
+        0i32 => "January"
+        1i32 => "February"
+        2i32 => "March"
+        3i32 => "April"
+        4i32 => "May"
+        5i32 => "June"
+        6i32 => "July"
+        7i32 => "August"
+        8i32 => "September"
+        9i32 => "October"
+        10i32 => "November"
+        11i32 => "December"
+        _ => "?"
+    }
+}
+
+priv fn os_iso_week(year: i64, yday: i32, wday: i32) -> (i64, i32) {
+    let iso_wday = if wday == 0i32 { 7i32 } else { wday }
+    let jan4_days = yday + 4i32 - iso_wday
+    if jan4_days < 0i32 {
+        let prev_year = year - 1i64
+        let prev_len = if os_is_leap(prev_year) { 366i32 } else { 365i32 }
+        return (prev_year, (yday + prev_len + 4i32 - iso_wday) / 7i32 + 1i32)
+    }
+    let year_len = if os_is_leap(year) { 366i32 } else { 365i32 }
+    let week = jan4_days / 7i32 + 1i32
+    if week == 53i32 {
+        let dec31_wday = (iso_wday + (year_len - 1i32 - yday) - 1i32) % 7i32 + 1i32
+        if dec31_wday < 4i32 { return (year + 1i64, 1i32) }
+    }
+    (year, week)
+}
+
+@overflow(wrap) priv fn os_sf_spec(mut c: Cx, mut o: OsStrfOut, ch: u8, tm: u32) {
+    let sec = c.i32(tm + OS_TM_SEC)
+    let min = c.i32(tm + OS_TM_MIN)
+    let hour = c.i32(tm + OS_TM_HOUR)
+    let mday = c.i32(tm + OS_TM_MDAY)
+    let mon = c.i32(tm + OS_TM_MON)
+    let year = c.i32(tm + OS_TM_YEAR).to_i64() + 1900i64
+    let wday = c.i32(tm + OS_TM_WDAY)
+    let yday = c.i32(tm + OS_TM_YDAY)
+    let hour12 = hour % 12i32
+    if hour12 == 0i32 { hour12 = 12i32 }
+    match ch {
+        '%' => os_sf_put(mut c, mut o, '%')
+        'n' => os_sf_put(mut c, mut o, '\n')
+        't' => os_sf_put(mut c, mut o, '\t')
+        'Y' => os_sf_num(mut c, mut o, year, 4u32, '0')
+        'y' => {
+            let yy = year % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            os_sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        'C' => os_sf_num(mut c, mut o, os_floor_div(year, 100i64), 2u32, '0')
+        'm' => os_sf_2(mut c, mut o, mon + 1i32, '0')
+        'd' => os_sf_2(mut c, mut o, mday, '0')
+        'e' => os_sf_2(mut c, mut o, mday, ' ')
+        'H' => os_sf_2(mut c, mut o, hour, '0')
+        'k' => os_sf_2(mut c, mut o, hour, ' ')
+        'I' => os_sf_2(mut c, mut o, hour12, '0')
+        'l' => os_sf_2(mut c, mut o, hour12, ' ')
+        'M' => os_sf_2(mut c, mut o, min, '0')
+        'S' => os_sf_2(mut c, mut o, sec, '0')
+        'j' => os_sf_num(mut c, mut o, (yday + 1i32).to_i64(), 3u32, '0')
+        'w' => os_sf_put(mut c, mut o, 48u8 + (if wday >= 0i32 && wday <= 6i32 { wday } else { 0i32 }).to_u8())
+        'u' => {
+            let u = if wday == 0i32 { 7i32 } else { wday }
+            os_sf_put(mut c, mut o, 48u8 + u.to_u8())
+        }
+        'a' => os_sf_str(mut c, mut o, os_wday_short(wday))
+        'A' => os_sf_str(mut c, mut o, os_wday_long(wday))
+        'b' | 'h' => os_sf_str(mut c, mut o, os_mon_short(mon))
+        'B' => os_sf_str(mut c, mut o, os_mon_long(mon))
+        'p' => os_sf_str(mut c, mut o, if hour < 12i32 { "AM" } else { "PM" })
+        'P' => os_sf_str(mut c, mut o, if hour < 12i32 { "am" } else { "pm" })
+        'F' => {
+            os_sf_num(mut c, mut o, year, 4u32, '0')
+            os_sf_put(mut c, mut o, '-')
+            os_sf_2(mut c, mut o, mon + 1i32, '0')
+            os_sf_put(mut c, mut o, '-')
+            os_sf_2(mut c, mut o, mday, '0')
+        }
+        'T' | 'X' => {
+            os_sf_2(mut c, mut o, hour, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, min, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, sec, '0')
+        }
+        'R' => {
+            os_sf_2(mut c, mut o, hour, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, min, '0')
+        }
+        'D' | 'x' => {
+            os_sf_2(mut c, mut o, mon + 1i32, '0')
+            os_sf_put(mut c, mut o, '/')
+            os_sf_2(mut c, mut o, mday, '0')
+            os_sf_put(mut c, mut o, '/')
+            let yy = year % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            os_sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        'r' => {
+            os_sf_2(mut c, mut o, hour12, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, min, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, sec, '0')
+            os_sf_put(mut c, mut o, ' ')
+            os_sf_str(mut c, mut o, if hour < 12i32 { "AM" } else { "PM" })
+        }
+        'c' => {
+            os_sf_str(mut c, mut o, os_wday_short(wday))
+            os_sf_put(mut c, mut o, ' ')
+            os_sf_str(mut c, mut o, os_mon_short(mon))
+            os_sf_put(mut c, mut o, ' ')
+            os_sf_2(mut c, mut o, mday, ' ')
+            os_sf_put(mut c, mut o, ' ')
+            os_sf_2(mut c, mut o, hour, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, min, '0')
+            os_sf_put(mut c, mut o, ':')
+            os_sf_2(mut c, mut o, sec, '0')
+            os_sf_put(mut c, mut o, ' ')
+            os_sf_num(mut c, mut o, year, 4u32, '0')
+        }
+        'Z' => {
+            let z = c.u32(tm + OS_TM_ZONE)
+            if z != 0u32 { os_sf_cstr(mut c, mut o, z) } else { os_sf_str(mut c, mut o, "UTC") }
+        }
+        'z' => {
+            let off = c.i32(tm + OS_TM_GMTOFF)
+            let neg = off < 0i32
+            let mag = if neg { 0u32 - off.to_u32() } else { off.to_u32() }
+            os_sf_put(mut c, mut o, if neg { '-' } else { '+' })
+            os_sf_2(mut c, mut o, (mag / 3600u32).to_i32(), '0')
+            os_sf_2(mut c, mut o, ((mag / 60u32) % 60u32).to_i32(), '0')
+        }
+        's' => {
+            let off = c.i32(tm + OS_TM_GMTOFF).to_i64()
+            os_sf_num(mut c, mut o, os_tm_to_epoch(c, tm) - off, 1u32, '0')
+        }
+        'U' => os_sf_2(mut c, mut o, (yday + 7i32 - wday) / 7i32, '0')
+        'W' => {
+            let mon_wday = if wday == 0i32 { 6i32 } else { wday - 1i32 }
+            os_sf_2(mut c, mut o, (yday + 7i32 - mon_wday) / 7i32, '0')
+        }
+        'V' => {
+            let (_, w) = os_iso_week(year, yday, wday)
+            os_sf_2(mut c, mut o, w, '0')
+        }
+        'G' => {
+            let (gy, _) = os_iso_week(year, yday, wday)
+            os_sf_num(mut c, mut o, gy, 4u32, '0')
+        }
+        'g' => {
+            let (gy, _) = os_iso_week(year, yday, wday)
+            let yy = gy % 100i64
+            if yy < 0i64 { yy = yy + 100i64 }
+            os_sf_2(mut c, mut o, yy.to_i32(), '0')
+        }
+        _ => {
+            os_sf_put(mut c, mut o, '%')
+            os_sf_put(mut c, mut o, ch)
+        }
+    }
+}
+
+@overflow(wrap) pub fn Cx.strftime(mut c: Cx, buf: u32, maxsize: u32, fmt: u32, tm: u32) -> u32 {
+    if buf == 0u32 || maxsize == 0u32 || fmt == 0u32 || tm == 0u32 { return 0u32 }
+    os_ensure_tz_strings(mut c)
+    let o = OsStrfOut { buf, pos: 0u32, max: maxsize, ok: true }
+    let f = fmt
+    while o.ok {
+        let ch = c.u8(f)
+        if ch == 0u8 { break }
+        f = f + 1u32
+        if ch != '%' {
+            os_sf_put(mut c, mut o, ch)
+            continue
+        }
+        let spec = c.u8(f)
+        if spec == 0u8 { os_sf_put(mut c, mut o, '%'); break }
+        f = f + 1u32
+        if (spec == 'E' || spec == 'O') && c.u8(f) != 0u8 {
+            spec = c.u8(f)
+            f = f + 1u32
+        }
+        os_sf_spec(mut c, mut o, spec, tm)
+    }
+    if !o.ok { return 0u32 }
+    c.set_u8(buf + o.pos, 0u8)
+    o.pos
+}
+
+@overflow(wrap) pub fn Cx.asctime_r(mut c: Cx, tm: u32, buf: u32) -> u32 {
+    if tm == 0u32 || buf == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let o = OsStrfOut { buf, pos: 0u32, max: 32u32, ok: true }
+    os_sf_spec(mut c, mut o, 'c', tm)
+    os_sf_put(mut c, mut o, '\n')
+    if !o.ok { return 0u32 }
+    c.set_u8(buf + o.pos, 0u8)
+    buf
+}
+
+pub fn Cx.asctime(mut c: Cx, tm: u32) -> u32 { c.asctime_r(tm, OS_TIME_STR_BUF) }
+
+pub fn Cx.ctime_r(mut c: Cx, tloc: u32, buf: u32) -> u32 needs { std.sys.Clock } {
+    if tloc == 0u32 || buf == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let tm = c.localtime_r(tloc, OS_TM_CTIME)
+    if tm == 0u32 { return 0u32 }
+    c.asctime_r(tm, buf)
+}
+
+pub fn Cx.ctime(mut c: Cx, tloc: u32) -> u32 needs { std.sys.Clock } { c.ctime_r(tloc, OS_TIME_STR_BUF) }
+
+// ---------------------------------------------------------------------------
+// Live OS clocks and sleep (`std.sys.Clock`)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.time(mut c: Cx, tloc: u32) -> i64 needs { std.sys.Clock } {
+    let (sec, _) = os_wall_sec_nsec()
+    if tloc != 0u32 { c.set_i64(tloc, sec) }
+    sec
+}
+
+@overflow(wrap) pub fn Cx.clock(mut c: Cx) -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.u32(OS_CLOCK_INIT) == 0u32 {
+        c.set_u64(OS_CLOCK_START_NS, now)
+        c.set_u32(OS_CLOCK_INIT, 1u32)
+        return 0u32
+    }
+    let start = c.u64(OS_CLOCK_START_NS)
+    let elapsed = if now >= start { now - start } else { 0u64 }
+    (elapsed / 1000u64).to_u32()
+}
+
+pub fn Cx.gettimeofday(mut c: Cx, tv: u32, tz: u32) -> i32 needs { std.sys.Clock } {
+    let (sec, nsec) = os_wall_sec_nsec()
+    if tv != 0u32 {
+        c.set_i64(tv, sec)
+        c.set_i32(tv + 8u32, nsec / 1000i32)
+    }
+    if tz != 0u32 {
+        let off = os_zone_offset(sec)
+        c.set_i32(tz, ((0i64 - off) / 60i64).to_i32())
+        c.set_i32(tz + 4u32, 0i32)
+    }
+    0i32
+}
+
+priv fn os_valid_clock(clk: i32) -> bool {
+    clk == OS_CLK_REALTIME || clk == OS_CLK_MONOTONIC || clk == OS_CLK_MONOTONIC_RAW ||
+        clk == OS_CLK_UPTIME_RAW || clk == OS_CLK_PROCESS_CPUTIME_ID || clk == OS_CLK_THREAD_CPUTIME_ID
+}
+
+@overflow(wrap) pub fn Cx.clock_gettime(mut c: Cx, clk: i32, ts: u32) -> i32 needs { std.sys.Clock } {
+    if ts == 0u32 || !os_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if clk == OS_CLK_REALTIME {
+        let (sec, nsec) = os_wall_sec_nsec()
+        c.set_i64(ts, sec)
+        c.set_i32(ts + 8u32, nsec)
+        return 0i32
+    }
+    let ns = std.sys.Clock.now()
+    c.set_i64(ts, (ns / 1_000_000_000u64).to_i64())
+    c.set_i32(ts + 8u32, (ns % 1_000_000_000u64).to_i32())
+    0i32
+}
+
+pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
+    if !os_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if ts != 0u32 {
+        c.set_i64(ts, 0i64)
+        c.set_i32(ts + 8u32, 1000i32)
+    }
+    0i32
+}
+
+pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 needs { std.sys.Clock } {
+    if ts == 0u32 || base != 1i32 { return 0i32 }
+    let (sec, nsec) = os_wall_sec_nsec()
+    c.set_i64(ts, sec)
+    c.set_i32(ts + 8u32, nsec)
+    base
+}
+
+pub fn Cx.nanosleep(mut c: Cx, req: u32, rem: u32) -> i32 needs { std.sys.Clock } {
+    if req == 0u32 { c.set_errno(EINVAL); return -1i32 }
+    let sec = c.i64(req)
+    let nsec = c.i32(req + 8u32)
+    if sec < 0i64 || nsec < 0i32 || nsec >= 1_000_000_000i32 {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    let ns = if sec >= OS_MAX_TS_SEC {
+        std.i64.MAX
+    } else {
+        sec * OS_NS_PER_SEC + nsec.to_i64()
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns })
+    if rem != 0u32 {
+        c.set_i64(rem, 0i64)
+        c.set_i32(rem + 8u32, 0i32)
+    }
+    0i32
+}
+
+pub fn Cx.usleep(mut c: Cx, usec: u32) -> i32 needs { std.sys.Clock } {
+    let _ = c
+    std.sys.Clock.sleep(std.time.Duration { ns: usec.to_i64() * 1000i64 })
+    0i32
+}
+
+pub fn Cx.sleep(mut c: Cx, sec: u32) -> u32 needs { std.sys.Clock } {
+    let _ = c
+    std.sys.Clock.sleep(std.time.Duration { ns: sec.to_i64() * OS_NS_PER_SEC })
+    0u32
+}

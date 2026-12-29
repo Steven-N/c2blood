@@ -1,0 +1,861 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace sqlite_fs.mem
+
+// ============================================================================
+// Capability-gated POSIX filesystem operations backed by `std.sys.Fs`
+// ============================================================================
+//
+// Depends only on `core` + `os_fd` (zero dependency on optional `text`).
+// RT_LO 0xc400..0xcfff is reserved for `os_fs` (dynamic `DIR*` streams live
+// on the guest heap so multiple concurrent directory scans never collide).
+
+priv const OS_PATH_MAX: u32 = 1024u32
+priv const OS_RW_CHUNK: u64 = 65536u64
+
+// struct stat layout on wasm32 (96 bytes, matching include/sys/stat.h).
+priv const ST_DEV: u32 = 0u32
+priv const ST_MODE: u32 = 4u32
+priv const ST_NLINK: u32 = 6u32
+priv const ST_INO: u32 = 8u32
+priv const ST_UID: u32 = 16u32
+priv const ST_GID: u32 = 20u32
+priv const ST_RDEV: u32 = 24u32
+priv const ST_BLKSIZE: u32 = 28u32
+priv const ST_SIZE: u32 = 32u32
+priv const ST_BLOCKS: u32 = 40u32
+priv const ST_ATIM_SEC: u32 = 48u32
+priv const ST_ATIM_NSEC: u32 = 56u32
+priv const ST_MTIM_SEC: u32 = 64u32
+priv const ST_MTIM_NSEC: u32 = 72u32
+priv const ST_CTIM_SEC: u32 = 80u32
+priv const ST_CTIM_NSEC: u32 = 88u32
+priv const ST_TOTAL: u32 = 96u32
+
+// POSIX mode bits matching include/sys/stat.h.
+priv const OS_S_IFCHR: u16 = 0o020000u16
+priv const OS_S_IFDIR: u16 = 0o040000u16
+priv const OS_S_IFREG: u16 = 0o100000u16
+priv const OS_S_IFLNK: u16 = 0o120000u16
+
+// flock(2) operation flags matching include/sys/file.h.
+priv const OS_LOCK_SH: i32 = 1i32
+priv const OS_LOCK_EX: i32 = 2i32
+priv const OS_LOCK_NB: i32 = 4i32
+priv const OS_LOCK_UN: i32 = 8i32
+
+// dirent d_type constants matching include/dirent.h.
+priv const OS_DT_UNKNOWN: u8 = 0u8
+priv const OS_DT_DIR: u8 = 4u8
+priv const OS_DT_REG: u8 = 8u8
+priv const OS_DT_LNK: u8 = 10u8
+
+// struct dirent layout on wasm32 (272 bytes, matching include/dirent.h).
+priv const DE_INO: u32 = 0u32
+priv const DE_RECLEN: u32 = 8u32
+priv const DE_TYPE: u32 = 10u32
+priv const DE_NAMLEN: u32 = 11u32
+priv const DE_NAME: u32 = 12u32
+priv const DE_SIZE: u32 = 272u32
+
+// Guest DIR handle layout (heap allocated, 304 bytes).
+priv const DIR_MAGIC: u32 = 0x44495221u32
+priv const DIR_OFF_MAGIC: u32 = 0u32
+priv const DIR_OFF_DATA: u32 = 4u32
+priv const DIR_OFF_LEN: u32 = 8u32
+priv const DIR_OFF_POS: u32 = 12u32
+priv const DIR_OFF_INDEX: u32 = 16u32
+priv const DIR_OFF_ENTRY: u32 = 24u32
+priv const DIR_STRUCT_SIZE: u32 = 304u32
+
+@overflow(wrap) priv fn os_fs_read_path(mut c: Cx, p: u32) -> Option<str> {
+    if p == 0u32 { c.set_errno(EFAULT); return .None }
+    let start = p.to_u64()
+    let mlen = c.mem_len()
+    if start >= mlen { c.set_errno(EFAULT); return .None }
+    let limit = std.num.min(mlen - start, 4096u64)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if n == limit && (start + n >= mlen || c.m[start + n] != 0u8) {
+        c.set_errno(ENAMETOOLONG)
+        return .None
+    }
+    if n == 0u64 { c.set_errno(ENOENT); return .None }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch {
+        std.Malformed { .. } => {
+            c.set_errno(EINVAL)
+            .None
+        }
+    }
+}
+
+@inline @overflow(wrap) priv fn os_fs_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@overflow(wrap) priv fn os_fs_write_ts(mut c: Cx, at_sec: u32, at_nsec: u32, ts: std.time.Timestamp) {
+    let sec = os_fs_floor_div(ts.ns, 1_000_000_000i64)
+    let nsec = (ts.ns - sec * 1_000_000_000i64).to_i32()
+    c.set_i64(at_sec, sec)
+    c.set_i32(at_nsec, nsec)
+}
+
+@overflow(wrap) priv fn os_fs_write_stat(mut c: Cx, out: u32, st: std.sys.Stat) {
+    fill(mut c, out, 0u8, ST_TOTAL)
+    let mode = if st.mode != 0u16 {
+        st.mode
+    } else {
+        match st.kind {
+            .File => OS_S_IFREG | 0o644u16
+            .Dir => OS_S_IFDIR | 0o755u16
+            .Symlink => OS_S_IFLNK | 0o777u16
+            .Other => 0u16
+        }
+    }
+    let nlink = if st.nlink == 0u64 { 1u16 } else { std.num.min(st.nlink, 65535u64).to_u16() }
+    c.set_i32(out + ST_DEV, st.dev.to_i32())
+    c.set_u16(out + ST_MODE, mode)
+    c.set_u16(out + ST_NLINK, nlink)
+    c.set_u64(out + ST_INO, st.inode)
+    c.set_u32(out + ST_UID, 0u32)
+    c.set_u32(out + ST_GID, 0u32)
+    c.set_i32(out + ST_RDEV, 0i32)
+    c.set_i32(out + ST_BLKSIZE, 4096i32)
+    c.set_i64(out + ST_SIZE, st.len.to_i64())
+    c.set_i64(out + ST_BLOCKS, ((st.len + 511u64) / 512u64).to_i64())
+    os_fs_write_ts(mut c, out + ST_ATIM_SEC, out + ST_ATIM_NSEC, st.modified)
+    os_fs_write_ts(mut c, out + ST_MTIM_SEC, out + ST_MTIM_NSEC, st.modified)
+    let ctim = if st.changed.ns != 0i64 { st.changed } else { st.modified }
+    os_fs_write_ts(mut c, out + ST_CTIM_SEC, out + ST_CTIM_NSEC, ctim)
+}
+
+// ---------------------------------------------------------------------------
+// Open / close
+// ---------------------------------------------------------------------------
+
+/// Shared open helper (also callable from `os_stdio` without variadic `va`).
+@overflow(wrap) pub fn os_open_mode(mut c: Cx, path: u32, flags: i32, mode: u32) -> i32 needs { std.sys.Fs } {
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let uflags = flags.to_u32()
+    let acc = uflags & OS_O_ACCMODE
+    let creat = (uflags & OS_O_CREAT) != 0u32
+    let trunc = (uflags & OS_O_TRUNC) != 0u32
+    let excl = (uflags & OS_O_EXCL) != 0u32
+    let append = (uflags & OS_O_APPEND) != 0u32
+    let nofollow = (uflags & OS_O_NOFOLLOW) != 0u32
+    let nonblock = (uflags & OS_O_NONBLOCK) != 0u32
+
+    let how = std.sys.OpenHow.Read
+    let need_trunc = false
+    let host_append = false
+
+    if acc == OS_O_RDONLY {
+        if creat && excl { how = std.sys.OpenHow.ReadWriteCreateNew }
+        else if creat { how = std.sys.OpenHow.ReadCreate }
+        else if nonblock && nofollow { how = std.sys.OpenHow.ReadNonBlockNoFollow }
+        else if nonblock { how = std.sys.OpenHow.ReadNonBlock }
+        else if nofollow { how = std.sys.OpenHow.ReadNonBlockNoFollow }
+        else { how = std.sys.OpenHow.Read }
+    } else if acc == OS_O_WRONLY {
+        if creat && excl { how = std.sys.OpenHow.CreateNew }
+        else if append {
+            if creat {
+                how = std.sys.OpenHow.Append
+                host_append = true
+                if trunc { need_trunc = true }
+            } else {
+                how = if nofollow { std.sys.OpenHow.WriteOnlyNoFollow } else { std.sys.OpenHow.WriteOnly }
+                if trunc { need_trunc = true }
+            }
+        } else if creat && trunc {
+            how = std.sys.OpenHow.Truncate
+        } else if creat {
+            how = if nofollow { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteCreate }
+        } else {
+            how = if nofollow { std.sys.OpenHow.WriteOnlyNoFollow } else { std.sys.OpenHow.WriteOnly }
+            if trunc { need_trunc = true }
+        }
+    } else if acc == OS_O_RDWR {
+        if creat && excl { how = std.sys.OpenHow.ReadWriteCreateNew }
+        else if creat && trunc { how = std.sys.OpenHow.ReadWriteCreateTrunc }
+        else if creat && nofollow { how = std.sys.OpenHow.ReadWriteCreateNoFollow }
+        else if creat { how = std.sys.OpenHow.ReadWriteCreate }
+        else {
+            how = if nofollow { std.sys.OpenHow.ReadWriteNoFollow } else { std.sys.OpenHow.ReadWrite }
+            if trunc { need_trunc = true }
+        }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    let eff_mode = if mode == 0u32 { 0o644u32 } else { mode & 0o7777u32 }
+    let opened = try {
+        if creat {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), how, eff_mode)?
+        } else {
+            std.sys.Fs.open(p, how)?
+        }
+    }
+    let h = match opened {
+        .Ok(fd_h) => fd_h
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            return -1i32
+        }
+    }
+
+    if need_trunc {
+        let tr = try { std.sys.Fs.truncate(h, 0u64)? }
+        if tr is .Err(e) {
+            std.sys.Fs.close_quiet(move h)
+            c.set_errno(errno_from_io(e))
+            return -1i32
+        }
+    }
+
+    let raw = std.os.into_raw(move h)
+    let stored_flags = uflags | (if host_append { OS_FD_HOST_APPEND } else { 0u32 })
+    let fd = os_fd_alloc(mut c, OS_FD_FILE, raw, stored_flags)
+    if fd < 0i32 {
+        let h_close = os_fd_borrow(raw)
+        std.sys.Fs.close_quiet(move h_close)
+        c.set_errno(EMFILE)
+        return -1i32
+    }
+    fd
+}
+
+@overflow(wrap) pub fn Cx.open(mut c: Cx, path: u32, flags: i32, va: u32) -> i32 needs { std.sys.Fs } {
+    let mode = if (flags.to_u32() & OS_O_CREAT) != 0u32 && va != 0u32 {
+        c.u32(va) & 0o7777u32
+    } else {
+        0o644u32
+    }
+    os_open_mode(mut c, path, flags, mode)
+}
+
+pub fn Cx.creat(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
+    os_open_mode(mut c, path, (OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC).to_i32(), mode.to_u32())
+}
+
+pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if kind != OS_FD_FILE {
+        os_fd_clear(mut c, fd)
+        return 0i32
+    }
+    let raw = os_fd_raw(mut c, fd)
+    os_fd_clear(mut c, fd)
+    let h = os_fd_borrow(raw)
+    try {
+        std.sys.Fs.close(move h)?
+        0i32
+    } catch {
+        e => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read / write / pread / pwrite / lseek
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.pread(mut c: Cx, fd: i32, buf: u32, count: u32, offset: i64) -> i32 needs { std.sys.Fs } {
+    if offset < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
+    if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
+    if count == 0u32 { return 0i32 }
+    if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+
+    let raw = os_fd_raw(mut c, fd)
+    let want = std.num.min(count.to_u64(), 0x7fffffffu64)
+    let tmp = std.bytes.Bytes.with_capacity(std.num.min(want, OS_RW_CHUNK))
+    let total = 0u64
+    let cur_off = offset.to_u64()
+
+    while total < want {
+        let chunk = std.num.min(want - total, OS_RW_CHUNK)
+        tmp.clear()
+        let h = os_fd_borrow(raw)
+        let r = try { std.sys.Fs.read_at(h, cur_off, chunk, mut tmp)? }
+        os_fd_release(move h)
+        match r {
+            .Ok(got) => {
+                if got == 0u64 { break }
+                if !put_bytes(mut c, buf + total.to_u32(), tmp.view_of()[0u64..got]) {
+                    c.set_errno(EFAULT)
+                    return -1i32
+                }
+                total += got
+                cur_off += got
+                if got < chunk { break }
+            }
+            .Err(e) => {
+                if total > 0u64 { break }
+                c.set_errno(errno_from_io(e))
+                return -1i32
+            }
+        }
+    }
+    total.to_i32()
+}
+
+@overflow(wrap) pub fn Cx.read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind == OS_FD_FILE {
+        if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
+        let off = os_fd_offset(mut c, fd)
+        let n = c.pread(fd, buf, count, off.to_i64())
+        if n > 0i32 { os_fd_set_offset(mut c, fd, off + n.to_u64()) }
+        return n
+    }
+    if kind == OS_FD_STDIN {
+        if count == 0u32 { return 0i32 }
+        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        let raw = os_fd_raw(mut c, fd)
+        let want = std.num.min(count.to_u64(), OS_RW_CHUNK)
+        let tmp = std.bytes.Bytes.with_capacity(want)
+        let h = os_fd_borrow(raw)
+        let r = try { std.sys.Fs.read_some_max(h, mut tmp, want)? }
+        os_fd_release(move h)
+        match r {
+            .Ok(got) => {
+                if got > 0u64 && !put_bytes(mut c, buf, tmp.view_of()[0u64..got]) {
+                    c.set_errno(EFAULT)
+                    return -1i32
+                }
+                return got.to_i32()
+            }
+            .Err(e) => {
+                c.set_errno(errno_from_io(e))
+                return -1i32
+            }
+        }
+    }
+    c.set_errno(EBADF)
+    -1i32
+}
+
+@overflow(wrap) pub fn Cx.pwrite(mut c: Cx, fd: i32, buf: u32, count: u32, offset: i64) -> i32 needs { std.sys.Fs } {
+    if offset < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
+    if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EBADF); return -1i32 }
+    if count == 0u32 { return 0i32 }
+    if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+
+    let raw = os_fd_raw(mut c, fd)
+    let want = std.num.min(count.to_u64(), 0x7fffffffu64)
+    let start = buf.to_u64()
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.write_at(h, offset.to_u64(), c.m[start..start + want])? }
+    os_fd_release(move h)
+    match r {
+        .Ok(wrote) => wrote.to_i32()
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+@overflow(wrap) pub fn Cx.write(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
+    if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
+        if count == 0u32 { return 0i32 }
+        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        let raw = os_fd_raw(mut c, fd)
+        let want = std.num.min(count.to_u64(), 0x7fffffffu64)
+        let start = buf.to_u64()
+        let h = os_fd_borrow(raw)
+        let r = try { std.sys.Fs.write_all(h, c.m[start..start + want])? }
+        os_fd_release(move h)
+        return match r {
+            .Ok(_) => want.to_i32()
+            .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+        }
+    }
+    let flags = os_fd_flags(mut c, fd)
+    if (flags & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EBADF); return -1i32 }
+    if count == 0u32 { return 0i32 }
+    if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+
+    let raw = os_fd_raw(mut c, fd)
+    let want = std.num.min(count.to_u64(), 0x7fffffffu64)
+    let start = buf.to_u64()
+
+    if (flags & OS_FD_HOST_APPEND) != 0u32 {
+        let h = os_fd_borrow(raw)
+        let r = try { std.sys.Fs.write_all(h, c.m[start..start + want])? }
+        let new_sz: Option<u64> = if r is .Ok(_) {
+            try { .Some(std.sys.Fs.size(h)?) } catch { std.sys.IoError { .. } => .None }
+        } else {
+            .None
+        }
+        os_fd_release(move h)
+        return match r {
+            .Ok(_) => {
+                if new_sz is .Some(sz) { os_fd_set_offset(mut c, fd, sz) }
+                want.to_i32()
+            }
+            .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+        }
+    }
+    if (flags & OS_O_APPEND) != 0u32 {
+        let h = os_fd_borrow(raw)
+        let sz_r = try { std.sys.Fs.size(h)? }
+        let end = match sz_r {
+            .Ok(sz) => sz
+            .Err(e) => {
+                os_fd_release(move h)
+                c.set_errno(errno_from_io(e))
+                return -1i32
+            }
+        }
+        let r = try { std.sys.Fs.write_at(h, end, c.m[start..start + want])? }
+        os_fd_release(move h)
+        return match r {
+            .Ok(wrote) => {
+                os_fd_set_offset(mut c, fd, end + wrote)
+                wrote.to_i32()
+            }
+            .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+        }
+    }
+    let off = os_fd_offset(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.write_at(h, off, c.m[start..start + want])? }
+    os_fd_release(move h)
+    match r {
+        .Ok(wrote) => {
+            os_fd_set_offset(mut c, fd, off + wrote)
+            wrote.to_i32()
+        }
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.lseek(mut c: Cx, fd: i32, offset: i64, whence: i32) -> i64 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i64 }
+    if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i64 }
+    let base = if whence == 0i32 {
+        0i64
+    } else if whence == 1i32 {
+        os_fd_offset(mut c, fd).to_i64()
+    } else if whence == 2i32 {
+        let raw = os_fd_raw(mut c, fd)
+        let h = os_fd_borrow(raw)
+        let sz_r = try { std.sys.Fs.size(h)? }
+        os_fd_release(move h)
+        match sz_r {
+            .Ok(sz) => sz.to_i64()
+            .Err(e) => { c.set_errno(errno_from_io(e)); return -1i64 }
+        }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i64
+    }
+    if offset > 0i64 && base > std.i64.MAX - offset {
+        c.set_errno(EOVERFLOW)
+        return -1i64
+    }
+    if offset < 0i64 && base < 0i64 - offset {
+        c.set_errno(EINVAL)
+        return -1i64
+    }
+    let target = base + offset
+    if target < 0i64 {
+        c.set_errno(EINVAL)
+        return -1i64
+    }
+    os_fd_set_offset(mut c, fd, target.to_u64())
+    target
+}
+
+// ---------------------------------------------------------------------------
+// Truncate / sync / lock
+// ---------------------------------------------------------------------------
+
+pub fn Cx.ftruncate(mut c: Cx, fd: i32, length: i64) -> i32 needs { std.sys.Fs } {
+    if length < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    let kind = os_fd_kind(mut c, fd)
+    if kind != OS_FD_FILE { c.set_errno(EBADF); return -1i32 }
+    if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EINVAL); return -1i32 }
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.truncate(h, length.to_u64())? }
+    os_fd_release(move h)
+    match r {
+        .Ok(_) => 0i32
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+pub fn Cx.truncate(mut c: Cx, path: u32, length: i64) -> i32 needs { std.sys.Fs } {
+    if length < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let opened = try { std.sys.Fs.open(p, std.sys.OpenHow.WriteOnly)? }
+    let h = match opened {
+        .Ok(fd_h) => fd_h
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            return -1i32
+        }
+    }
+    let tr = try { std.sys.Fs.truncate(h, length.to_u64())? }
+    let cr = try { std.sys.Fs.close(move h)? }
+    if tr is .Err(e) { c.set_errno(errno_from_io(e)); return -1i32 }
+    if cr is .Err(e) { c.set_errno(errno_from_io(e)); return -1i32 }
+    0i32
+}
+
+priv fn os_fs_sync_fd(mut c: Cx, fd: i32, mode: std.os.SyncMode) -> i32 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(EINVAL); return -1i32 }
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.sync(h, mode)? }
+    os_fd_release(move h)
+    match r {
+        .Ok(_) => 0i32
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+pub fn Cx.fsync(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
+    os_fs_sync_fd(mut c, fd, std.os.SyncMode.Stable)
+}
+
+pub fn Cx.fdatasync(mut c: Cx, fd: i32) -> i32 needs { std.sys.Fs } {
+    os_fs_sync_fd(mut c, fd, std.os.SyncMode.Ordered)
+}
+
+pub fn Cx.flock(mut c: Cx, fd: i32, operation: i32) -> i32 needs { std.sys.Fs } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(EOPNOTSUPP); return -1i32 }
+    let mode = if operation == OS_LOCK_SH {
+        std.os.FlockMode.Shared
+    } else if operation == (OS_LOCK_SH | OS_LOCK_NB) {
+        std.os.FlockMode.SharedNonBlocking
+    } else if operation == OS_LOCK_EX {
+        std.os.FlockMode.Exclusive
+    } else if operation == (OS_LOCK_EX | OS_LOCK_NB) {
+        std.os.FlockMode.ExclusiveNonBlocking
+    } else if operation == OS_LOCK_UN || operation == (OS_LOCK_UN | OS_LOCK_NB) {
+        std.os.FlockMode.Unlock
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.lock(h, mode)? }
+    os_fd_release(move h)
+    match r {
+        .Ok(_) => 0i32
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stat / path metadata / namespace mutations
+// ---------------------------------------------------------------------------
+
+pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
+    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+    match r {
+        .Ok(st) => { os_fs_write_stat(mut c, out, st); 0i32 }
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
+    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.lstat(p)? }
+    match r {
+        .Ok(st) => { os_fs_write_stat(mut c, out, st); 0i32 }
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+@overflow(wrap) pub fn Cx.fstat(mut c: Cx, fd: i32, out: u32) -> i32 needs { std.sys.Fs } {
+    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE {
+        fill(mut c, out, 0u8, ST_TOTAL)
+        c.set_u16(out + ST_MODE, OS_S_IFCHR | 0o600u16)
+        c.set_u16(out + ST_NLINK, 1u16)
+        c.set_i32(out + ST_BLKSIZE, 4096i32)
+        return 0i32
+    }
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.stat_fd(h)? }
+    os_fd_release(move h)
+    match r {
+        .Ok(st) => { os_fs_write_stat(mut c, out, st); 0i32 }
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
+pub fn Cx.unlink(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let st_r = try { std.sys.Fs.lstat(p)? }
+    match st_r {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                c.set_errno(EISDIR)
+                return -1i32
+            }
+        }
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            return -1i32
+        }
+    }
+    try {
+        std.sys.Fs.remove(p)?
+        0i32
+    } catch {
+        e => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.rmdir(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let st_r = try { std.sys.Fs.lstat(p)? }
+    match st_r {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                c.set_errno(ENOTDIR)
+                return -1i32
+            }
+        }
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            return -1i32
+        }
+    }
+    try {
+        std.sys.Fs.remove(p)?
+        0i32
+    } catch {
+        e => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 needs { std.sys.Fs } {
+    let .Some(src) = os_fs_read_path(mut c, old_path) else { return -1i32 }
+    let .Some(dst) = os_fs_read_path(mut c, new_path) else { return -1i32 }
+    try {
+        std.sys.Fs.rename(src, dst)?
+        0i32
+    } catch {
+        e => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.mkdir(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    try {
+        std.sys.Fs.create_dir_mode(p, mode.to_u32())?
+        0i32
+    } catch {
+        e => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.access(mut c: Cx, path: u32, amode: i32) -> i32 needs { std.sys.Fs } {
+    if (amode & ~7i32) != 0i32 { c.set_errno(EINVAL); return -1i32 }
+    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+    let st = match r {
+        .Ok(s) => s
+        .Err(e) => { c.set_errno(errno_from_io(e)); return -1i32 }
+    }
+    if amode != 0i32 && st.mode != 0u16 {
+        if (amode & 4i32) != 0i32 && (st.mode & 0o444u16) == 0u16 { c.set_errno(EACCES); return -1i32 }
+        if (amode & 2i32) != 0i32 && (st.mode & 0o222u16) == 0u16 { c.set_errno(EACCES); return -1i32 }
+        if (amode & 1i32) != 0i32 && (st.mode & 0o111u16) == 0u16 { c.set_errno(EACCES); return -1i32 }
+    }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.realpath(mut c: Cx, path: u32, resolved_path: u32) -> u32 needs { std.sys.Fs } {
+    if path == 0u32 { c.set_errno(EINVAL); return 0u32 }
+    let .Some(p) = os_fs_read_path(mut c, path) else { return 0u32 }
+    let r = try { std.sys.Fs.resolve(p)? }
+    let resolved = match r {
+        .Ok(s) => s
+        .Err(e) => { c.set_errno(errno_from_io(e)); return 0u32 }
+    }
+    let st_r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? }
+    if st_r is .Err(e) {
+        c.set_errno(errno_from_io(e))
+        return 0u32
+    }
+    let raw = std.bytes.of_str(resolved)
+    let len = raw.len()
+    if resolved_path != 0u32 {
+        if len + 1u64 > OS_PATH_MAX.to_u64() {
+            c.set_errno(ENAMETOOLONG)
+            return 0u32
+        }
+        if resolved_path < RT_LO || !fits(c, resolved_path, (len + 1u64).to_u32()) {
+            c.set_errno(EFAULT)
+            return 0u32
+        }
+        if len > 0u64 && !put_bytes(mut c, resolved_path, raw.view_of()) {
+            c.set_errno(EFAULT)
+            return 0u32
+        }
+        c.set_u8(resolved_path + len.to_u32(), 0u8)
+        return resolved_path
+    }
+    if len > 0x7ffffffeu64 { c.set_errno(ENOMEM); return 0u32 }
+    let out = c.malloc(len.to_u32() + 1u32)
+    if out == 0u32 { return 0u32 }
+    if len > 0u64 && !put_bytes(mut c, out, raw.view_of()) {
+        c.free(out)
+        c.set_errno(EFAULT)
+        return 0u32
+    }
+    c.set_u8(out + len.to_u32(), 0u8)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Directory iteration (opendir / readdir / rewinddir / closedir)
+// ---------------------------------------------------------------------------
+
+priv fn os_dir_valid(c: Cx, dirp: u32) -> bool {
+    if dirp < RT_LO || dirp.to_u64() + DIR_STRUCT_SIZE.to_u64() > c.mem_len() { return false }
+    c.u32(dirp + DIR_OFF_MAGIC) == DIR_MAGIC
+}
+
+@overflow(wrap) pub fn Cx.opendir(mut c: Cx, path: u32) -> u32 needs { std.sys.Fs } {
+    let .Some(p) = os_fs_read_path(mut c, path) else { return 0u32 }
+    let r = try { std.sys.Fs.list(p)? }
+    let entries = match r {
+        .Ok(es) => es
+        .Err(e) => { c.set_errno(errno_from_io(e)); return 0u32 }
+    }
+    let packed = std.bytes.Bytes.new()
+    for e in entries {
+        let dtype = match e.kind {
+            .File => OS_DT_REG
+            .Dir => OS_DT_DIR
+            .Symlink => OS_DT_LNK
+            .Other => OS_DT_UNKNOWN
+        }
+        let nb = std.bytes.of_str(e.name)
+        let nlen = std.num.min(nb.len(), 255u64)
+        packed.push_byte(dtype)
+        packed.push_byte(nlen.to_u8())
+        if nlen > 0u64 { packed.push_bytes(nb.view_of()[0u64..nlen]) }
+    }
+    let dirp = c.calloc(1u32, DIR_STRUCT_SIZE)
+    if dirp == 0u32 { return 0u32 }
+    let plen = packed.len()
+    let data = 0u32
+    if plen > 0u64 {
+        if plen > 0x7fffffffu64 {
+            c.free(dirp)
+            c.set_errno(ENOMEM)
+            return 0u32
+        }
+        data = c.malloc(plen.to_u32())
+        if data == 0u32 {
+            c.free(dirp)
+            return 0u32
+        }
+        if !put_bytes(mut c, data, packed.view_of()) {
+            c.free(data)
+            c.free(dirp)
+            c.set_errno(EFAULT)
+            return 0u32
+        }
+    }
+    c.set_u32(dirp + DIR_OFF_MAGIC, DIR_MAGIC)
+    c.set_u32(dirp + DIR_OFF_DATA, data)
+    c.set_u32(dirp + DIR_OFF_LEN, plen.to_u32())
+    c.set_u32(dirp + DIR_OFF_POS, 0u32)
+    c.set_u32(dirp + DIR_OFF_INDEX, 0u32)
+    dirp
+}
+
+@overflow(wrap) pub fn Cx.readdir(mut c: Cx, dirp: u32) -> u32 {
+    if !os_dir_valid(c, dirp) { c.set_errno(EBADF); return 0u32 }
+    let pos = c.u32(dirp + DIR_OFF_POS)
+    let total = c.u32(dirp + DIR_OFF_LEN)
+    if pos + 2u32 > total { return 0u32 }
+    let data = c.u32(dirp + DIR_OFF_DATA)
+    if data == 0u32 { return 0u32 }
+    let dtype = c.u8(data + pos)
+    let nlen = c.u8(data + pos + 1u32).to_u32()
+    if pos + 2u32 + nlen > total { return 0u32 }
+    let ent = dirp + DIR_OFF_ENTRY
+    fill(mut c, ent, 0u8, DE_SIZE)
+    let idx = c.u32(dirp + DIR_OFF_INDEX) + 1u32
+    c.set_u64(ent + DE_INO, idx.to_u64())
+    c.set_u16(ent + DE_RECLEN, DE_SIZE.to_u16())
+    c.set_u8(ent + DE_TYPE, dtype)
+    c.set_u8(ent + DE_NAMLEN, nlen.to_u8())
+    if nlen > 0u32 { copy(mut c, ent + DE_NAME, data + pos + 2u32, nlen) }
+    c.set_u8(ent + DE_NAME + nlen, 0u8)
+    c.set_u32(dirp + DIR_OFF_POS, pos + 2u32 + nlen)
+    c.set_u32(dirp + DIR_OFF_INDEX, idx)
+    ent
+}
+
+pub fn Cx.rewinddir(mut c: Cx, dirp: u32) {
+    if !os_dir_valid(c, dirp) { return }
+    c.set_u32(dirp + DIR_OFF_POS, 0u32)
+    c.set_u32(dirp + DIR_OFF_INDEX, 0u32)
+}
+
+pub fn Cx.closedir(mut c: Cx, dirp: u32) -> i32 {
+    if !os_dir_valid(c, dirp) { c.set_errno(EBADF); return -1i32 }
+    let data = c.u32(dirp + DIR_OFF_DATA)
+    c.set_u32(dirp + DIR_OFF_MAGIC, 0u32)
+    if data != 0u32 { c.free(data) }
+    c.free(dirp)
+    0i32
+}

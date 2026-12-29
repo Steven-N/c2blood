@@ -1,0 +1,366 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Opt-in single-threaded pthread stub (zero OS capabilities, caps: [])
+// ============================================================================
+//
+// RT_LO 0xe000..0xe3ff (1024 bytes):
+//   64 thread-specific key slots, 16 bytes each:
+//     +0  used (u32: 0 = free, 1 = allocated)
+//     +4  value (u32: guest void* stored by pthread_setspecific)
+//     +8  dtor (u32: guest destructor function pointer)
+//     +12 reserved (u32)
+
+priv const PTHREAD_KEYS_BASE: u32 = 0xe000u32
+priv const PTHREAD_KEYS_MAX: u32 = 64u32
+priv const PTHREAD_KEY_STRIDE: u32 = 16u32
+
+priv const PTHREAD_MUTEX_NORMAL: i32 = 0i32
+priv const PTHREAD_MUTEX_ERRORCHECK: i32 = 1i32
+priv const PTHREAD_MUTEX_RECURSIVE: i32 = 2i32
+
+priv const PTHREAD_CREATE_JOINABLE: i32 = 0i32
+priv const PTHREAD_CREATE_DETACHED: i32 = 1i32
+
+// ---------------------------------------------------------------------------
+// Thread identity and fail-closed thread spawning
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_self(c: Cx) -> u32 {
+    let _ = c
+    1u32
+}
+
+pub fn Cx.pthread_equal(c: Cx, a: u32, b: u32) -> i32 {
+    let _ = c
+    if a == b { 1i32 } else { 0i32 }
+}
+
+pub fn Cx.pthread_create(c: Cx, tid: u32, attr: u32, start_fn: u32, arg: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    let _ = attr
+    let _ = start_fn
+    let _ = arg
+    ENOSYS
+}
+
+pub fn Cx.pthread_join(c: Cx, tid: u32, retval: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    let _ = retval
+    ESRCH
+}
+
+pub fn Cx.pthread_detach(c: Cx, tid: u32) -> i32 {
+    let _ = c
+    let _ = tid
+    ESRCH
+}
+
+// ---------------------------------------------------------------------------
+// Thread attributes
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_attr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, PTHREAD_CREATE_JOINABLE)
+    c.set_u32(attr + 4u32, 0u32)
+    0i32
+}
+
+pub fn Cx.pthread_attr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_attr_setdetachstate(mut c: Cx, attr: u32, state: i32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    if state != PTHREAD_CREATE_JOINABLE && state != PTHREAD_CREATE_DETACHED { return EINVAL }
+    c.set_i32(attr, state)
+    0i32
+}
+
+pub fn Cx.pthread_attr_getdetachstate(mut c: Cx, attr: u32, out: u32) -> i32 {
+    if attr == 0u32 || out == 0u32 { return EINVAL }
+    c.set_i32(out, c.i32(attr))
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Mutex attributes and mutexes: struct { int _type; int _count; }
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_mutexattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, PTHREAD_MUTEX_NORMAL)
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_settype(mut c: Cx, attr: u32, kind: i32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    if kind != PTHREAD_MUTEX_NORMAL && kind != PTHREAD_MUTEX_ERRORCHECK && kind != PTHREAD_MUTEX_RECURSIVE {
+        return EINVAL
+    }
+    c.set_i32(attr, kind)
+    0i32
+}
+
+pub fn Cx.pthread_mutexattr_gettype(mut c: Cx, attr: u32, out: u32) -> i32 {
+    if attr == 0u32 || out == 0u32 { return EINVAL }
+    c.set_i32(out, c.i32(attr))
+    0i32
+}
+
+pub fn Cx.pthread_mutex_init(mut c: Cx, m: u32, attr: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = if attr != 0u32 { c.i32(attr) } else { PTHREAD_MUTEX_NORMAL }
+    if kind != PTHREAD_MUTEX_NORMAL && kind != PTHREAD_MUTEX_ERRORCHECK && kind != PTHREAD_MUTEX_RECURSIVE {
+        return EINVAL
+    }
+    c.set_i32(m, kind)
+    c.set_i32(m + 4u32, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_mutex_destroy(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    if c.i32(m + 4u32) != 0i32 { return EBUSY }
+    c.set_i32(m, 0i32)
+    c.set_i32(m + 4u32, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_mutex_lock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = c.i32(m)
+    let count = c.i32(m + 4u32)
+    if count == 0i32 {
+        c.set_i32(m + 4u32, 1i32)
+        return 0i32
+    }
+    if kind == PTHREAD_MUTEX_RECURSIVE {
+        if count == 0x7fffffffi32 { return EAGAIN }
+        c.set_i32(m + 4u32, count + 1i32)
+        return 0i32
+    }
+    EDEADLK
+}
+
+pub fn Cx.pthread_mutex_trylock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let kind = c.i32(m)
+    let count = c.i32(m + 4u32)
+    if count == 0i32 {
+        c.set_i32(m + 4u32, 1i32)
+        return 0i32
+    }
+    if kind == PTHREAD_MUTEX_RECURSIVE {
+        if count == 0x7fffffffi32 { return EAGAIN }
+        c.set_i32(m + 4u32, count + 1i32)
+        return 0i32
+    }
+    EBUSY
+}
+
+pub fn Cx.pthread_mutex_unlock(mut c: Cx, m: u32) -> i32 {
+    if m == 0u32 { return EINVAL }
+    let count = c.i32(m + 4u32)
+    if count <= 0i32 { return EPERM }
+    c.set_i32(m + 4u32, count - 1i32)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Read-write locks: struct { int _state; } (0 unlocked, >0 readers, -1 writer)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_rwlockattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlockattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_init(mut c: Cx, rw: u32, attr: u32) -> i32 {
+    let _ = attr
+    if rw == 0u32 { return EINVAL }
+    c.set_i32(rw, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_destroy(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EBUSY }
+    c.set_i32(rw, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_rdlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st < 0i32 { return EDEADLK }
+    if st == 0x7fffffffi32 { return EAGAIN }
+    c.set_i32(rw, st + 1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_tryrdlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st < 0i32 { return EBUSY }
+    if st == 0x7fffffffi32 { return EAGAIN }
+    c.set_i32(rw, st + 1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_wrlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EDEADLK }
+    c.set_i32(rw, -1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_trywrlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    if c.i32(rw) != 0i32 { return EBUSY }
+    c.set_i32(rw, -1i32)
+    0i32
+}
+
+pub fn Cx.pthread_rwlock_unlock(mut c: Cx, rw: u32) -> i32 {
+    if rw == 0u32 { return EINVAL }
+    let st = c.i32(rw)
+    if st == 0i32 { return EPERM }
+    if st < 0i32 { c.set_i32(rw, 0i32) } else { c.set_i32(rw, st - 1i32) }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Condition variables
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_condattr_init(mut c: Cx, attr: u32) -> i32 {
+    if attr == 0u32 { return EINVAL }
+    c.set_i32(attr, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_condattr_destroy(c: Cx, attr: u32) -> i32 {
+    let _ = c
+    if attr == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_init(mut c: Cx, cond: u32, attr: u32) -> i32 {
+    let _ = attr
+    if cond == 0u32 { return EINVAL }
+    c.set_i32(cond, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_cond_destroy(mut c: Cx, cond: u32) -> i32 {
+    if cond == 0u32 { return EINVAL }
+    c.set_i32(cond, 0i32)
+    0i32
+}
+
+pub fn Cx.pthread_cond_signal(c: Cx, cond: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_broadcast(c: Cx, cond: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 { return EINVAL }
+    0i32
+}
+
+pub fn Cx.pthread_cond_wait(c: Cx, cond: u32, m: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 || m == 0u32 { return EINVAL }
+    EDEADLK
+}
+
+pub fn Cx.pthread_cond_timedwait(c: Cx, cond: u32, m: u32, abstime: u32) -> i32 {
+    let _ = c
+    if cond == 0u32 || m == 0u32 || abstime == 0u32 { return EINVAL }
+    ETIMEDOUT
+}
+
+// ---------------------------------------------------------------------------
+// One-time initialization
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_once(mut c: Cx, once_ptr: u32, init_fn: u32) -> i32 needs { World } fails { Thrown } {
+    if once_ptr == 0u32 { return EINVAL }
+    if c.i32(once_ptr) == 0i32 {
+        c.set_i32(once_ptr, 1i32)
+        if init_fn != 0u32 {
+            let _ = c.call6(init_fn, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+        }
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Thread-specific data keys (64 slots in RT_LO 0xe000..0xe3ff)
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_key_create(mut c: Cx, key_out: u32, dtor: u32) -> i32 {
+    if key_out == 0u32 { return EINVAL }
+    for k in 0u32..PTHREAD_KEYS_MAX {
+        let slot = PTHREAD_KEYS_BASE + k * PTHREAD_KEY_STRIDE
+        if c.u32(slot) == 0u32 {
+            c.set_u32(slot, 1u32)
+            c.set_u32(slot + 4u32, 0u32)
+            c.set_u32(slot + 8u32, dtor)
+            c.set_u32(slot + 12u32, 0u32)
+            c.set_u32(key_out, k)
+            return 0i32
+        }
+    }
+    EAGAIN
+}
+
+pub fn Cx.pthread_key_delete(mut c: Cx, key: u32) -> i32 {
+    if key >= PTHREAD_KEYS_MAX { return EINVAL }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return EINVAL }
+    c.set_u32(slot, 0u32)
+    c.set_u32(slot + 4u32, 0u32)
+    c.set_u32(slot + 8u32, 0u32)
+    c.set_u32(slot + 12u32, 0u32)
+    0i32
+}
+
+pub fn Cx.pthread_getspecific(c: Cx, key: u32) -> u32 {
+    if key >= PTHREAD_KEYS_MAX { return 0u32 }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return 0u32 }
+    c.u32(slot + 4u32)
+}
+
+pub fn Cx.pthread_setspecific(mut c: Cx, key: u32, val: u32) -> i32 {
+    if key >= PTHREAD_KEYS_MAX { return EINVAL }
+    let slot = PTHREAD_KEYS_BASE + key * PTHREAD_KEY_STRIDE
+    if c.u32(slot) == 0u32 { return EINVAL }
+    c.set_u32(slot + 4u32, val)
+    0i32
+}
