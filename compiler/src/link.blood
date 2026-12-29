@@ -121,36 +121,69 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
     for i in 0u64..k.take_fn.len() { f.push_str("pub const ${safe(k.take_fn[i])}: u32 = ${FN_BASE + i.to_u32()}\n") }
     write_scratch("$linked_dir/f.blood", f.view_of())?
+    // Pre-build outer callback bodies and check whether all fit in 6 register args.
+    let outer_bodies: Vec<str> = []
+    let outer_reg6 = true
+    for i in 0u64..k.take_fn.len() {
+        let w = k.take_fn[i].clone()
+        let body = if natives.lookup(w) is .Some(native) {
+            if k.signatures.lookup(w) is .Some(sig) { thunk_of(sig, "c.${w}(", false, native.fails) }
+            else { say("missing callback signature for $w"); return 1u8 }
+        } else if k.fns.lookup(w) is .Some(t) {
+            if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t }
+        } else { say("unresolved callback $w"); return 1u8 }
+        if !thunk_fits_reg6(body) { outer_reg6 = false }
+        outer_bodies.push(move body)
+    }
+
     let call = std.bytes.Bytes.new()
-    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls {\n    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n}\n")
-    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = f & 16383\n    if f < 4026531840 { return c.bad_call()? }\n    match (f - 4026531840) >> 14 {\n")
+    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls {\n")
+    call.push_str("    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n")
+    call.push_str("    fn call6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { provide { All } { table6(mut c, f, a0, a1, a2, a3, a4, a5)? } }\n")
+    call.push_str("}\n")
+    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
     let parts = (k.take_fn.len() + 999u64) / 1000u64
     let slots = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
-    for s in 0u32..slots { call.push_str("        $s => outer(mut c, f - 4026531840, a)?\n") }
-    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
-    call.push_str("        _ => c.bad_call()?\n    }\n}\n\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
-    for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
+    for s in 0u32..slots {
+        if outer_reg6 { call.push_str("        $s => outer6(mut c, d, a0, a1, a2, a3, a4, a5)?\n") }
+        else { call.push_str("        $s => outer(mut c, d, [a0, a1, a2, a3, a4, a5])?\n") }
+    }
+    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a0, a1, a2, a3, a4, a5)?\n") } } }
     call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
+    for s in 0u32..slots {
+        if outer_reg6 { call.push_str("        $s => outer6(mut c, d, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
+        else { call.push_str("        $s => outer(mut c, d, a)?\n") }
+    }
+    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
+    call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    if outer_reg6 {
+        call.push_str("\npriv fn outer6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
+        for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
+        call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    } else {
+        call.push_str("\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
+        for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
+        call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    }
     call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {\n")
     for s in k.starts {
         let (u, i) = s
         let own = i.byte(0u64) >= '0' && i.byte(0u64) <= '9'
-        call.push_str(if own { "    let _ = c.call(c2gen.at.${k.units[u].name}_fn + $i, rt.NO_ARGS)?\n" } else { "    let _ = c.call(c2gen.f.$i, rt.NO_ARGS)?\n" })
+        call.push_str(if own { "    let _ = c.call6(c2gen.at.${k.units[u].name}_fn + $i, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n" } else { "    let _ = c.call6(c2gen.f.$i, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n" })
     }
     call.push_str("}\n")
     write_scratch("$linked_dir/call.blood", call.view_of())?
 
     for p in 0u64..parts {
         let b = std.bytes.Bytes.new()
-        b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+        if outer_reg6 {
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+        } else {
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+        }
         for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, k.take_fn.len()) {
-            let w = k.take_fn[i].clone()
-            let body = if natives.lookup(w) is .Some(native) {
-                if k.signatures.lookup(w) is .Some(sig) { thunk_of(sig, "c.${w}(", false, native.fails) }
-                else { say("missing callback signature for $w"); return 1u8 }
-            } else if k.fns.lookup(w) is .Some(t) {
-                if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t }
-            } else { say("unresolved callback $w"); return 1u8 }
+            let body = if outer_reg6 { thunk_to_reg6(outer_bodies[i]) } else { outer_bodies[i].clone() }
             b.push_str("        $i => $body\n")
         }
         b.push_str("        _ => c.bad_call()?\n    }\n}\n")
@@ -235,6 +268,33 @@ fn Linker.read(mut k: Linker, text: str) {
 
 /// Strips the trailing `?` from a generated call thunk when its target is proved non-throwing.
 pub fn thunk_without_qmark(t: str) -> str { t.replace(")?", ")") }
+
+/// Whether a generated callback thunk references only argument indices `0..5`.
+priv fn thunk_fits_reg6(t: str) -> bool {
+    let from = 0u64
+    while true {
+        let at = t.find_from("rt.arg(a, ", from) catch { NotFound => { return true } }
+        let p = at + 10u64
+        let idx = 0u64
+        while p < t.len() && t.byte(p) >= '0' && t.byte(p) <= '9' {
+            idx = idx * 10u64 + (t.byte(p) - '0').to_u64()
+            p += 1u64
+        }
+        if idx >= 6u64 { return false }
+        from = p
+    }
+    true
+}
+
+/// Rewrites `rt.arg(a, 0..5)` into direct register arguments `a0..a5`.
+priv fn thunk_to_reg6(t: str) -> str {
+    let s = t.replace("rt.arg(a, 0)", "a0")
+    s = s.replace("rt.arg(a, 1)", "a1")
+    s = s.replace("rt.arg(a, 2)", "a2")
+    s = s.replace("rt.arg(a, 3)", "a3")
+    s = s.replace("rt.arg(a, 4)", "a4")
+    s.replace("rt.arg(a, 5)", "a5")
+}
 
 /// Conservative whole-program fixpoint computing the maximal set of translated functions
 /// guaranteed never to throw `rt.Thrown`.

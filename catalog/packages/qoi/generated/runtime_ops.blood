@@ -209,7 +209,30 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 
 @inline(always) @overflow(wrap) pub fn m_bits(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> u64 {
     let _ = size
-    read_bits_in(m, p, bit, width)
+    let base = p + (bit >> 3u32)
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
+    let raw = if span == 1u32 {
+        m[base.to_u64()].to_u64()
+    } else if span == 2u32 {
+        m.load_u16_le(base.to_u64()).to_u64()
+    } else if span == 4u32 {
+        m.load_u32_le(base.to_u64()).to_u64()
+    } else if span == 8u32 {
+        m.load_u64_le(base.to_u64())
+    } else {
+        let acc = 0u64
+        for i in 0u32..span {
+            acc = acc | (m[(base + i).to_u64()].to_u64() << (i * 8u32).to_u64())
+        }
+        acc
+    }
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let v = raw >> shift.to_u64()
+    if span > 8u32 {
+        v = v | (m[(base + 8u32).to_u64()].to_u64() << (64u32 - shift).to_u64())
+    }
+    v & mask
 }
 @inline(always) @overflow(wrap) pub fn m_bits_signed(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> i64 {
     let v = m_bits(p, size, bit, width, m)
@@ -219,9 +242,41 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 @inline(always) @overflow(wrap) pub fn m_set_bits(p: u32, size: u32, bit: u32, width: u32, v: u64, mut m: [u8], mut fault: bool) {
     let _ = size
     let base = p + (bit >> 3u32)
-    let span = ((bit & 7u32) + width + 7u32) >> 3u32
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
     if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > m.len()) { fault = true; return }
-    write_bits_in(mut m, p, bit, width, v)
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let at = base.to_u64()
+    if span == 1u32 {
+        let km = ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64).to_u8()
+        m[at] = (m[at] & km) | (((v & mask) << shift.to_u64()).to_u8())
+        return
+    }
+    if span == 2u32 {
+        let cur = m.load_u16_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u16_le_slice(mut m, at, u.to_u16())
+        return
+    }
+    if span == 4u32 {
+        let cur = m.load_u32_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u32_le_slice(mut m, at, u.to_u32())
+        return
+    }
+    if span == 8u32 {
+        let cur = m.load_u64_le(at)
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u64_le_slice(mut m, at, u)
+        return
+    }
+    for i in 0u32..width {
+        let pos = shift + i
+        let q = (base + (pos >> 3u32)).to_u64()
+        let bm = 1u8 << (pos & 7u32).to_u8()
+        let old = m[q]
+        m[q] = if ((v >> i.to_u64()) & 1u64) != 0u64 { old | bm } else { old & (bm ^ 0xffu8) }
+    }
 }
 @inline(always) @overflow(wrap) pub fn m_copy_to(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) {
     if n == 1u32 { let _ = m_copy1(to, from, mut m, mut fault); return }
@@ -237,7 +292,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
         std.bytes.store_u64_le_slice(mut m, (to + 16u32).to_u64(), d)
         return
     }
-    let _ = m_copy_dyn(to, from, n, mut m, mut fault)
+    let len = m.len()
+    let _ = m_copy_dyn(to, from, n, mut m[0u64..len], mut fault)
 }
 @inline(always) @overflow(wrap) pub fn m_zero(p: u32, n: u32, mut m: [u8], mut fault: bool) {
     if n == 1u32 { let _ = m_fill1(p, 0u8, mut m, mut fault); return }
@@ -251,7 +307,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
         return
     }
     if n == 32u32 { let _ = m_fill32(p, 0u8, mut m, mut fault); return }
-    let _ = m_fill_dyn(p, 0i32, n, mut m, mut fault)
+    let len = m.len()
+    let _ = m_fill_dyn(p, 0i32, n, mut m[0u64..len], mut fault)
 }
 
 // ---------------------------------------------------------------------------
@@ -347,7 +404,8 @@ priv struct Wide { neg: bool, hi: u64, lo: u64 }
 // ---------------------------------------------------------------------------
 
 /// Dispatch through the layer supplied by this package.
-pub fn Cx.call(mut c: Cx, f: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, f, a)? }
+@inline(always) pub fn Cx.call(mut c: Cx, f: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, f, a)? }
+@inline(always) pub fn Cx.call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Calls } fails { Thrown } { Calls.call6(mut c, f, a0, a1, a2, a3, a4, a5)? }
 
 // ---------------------------------------------------------------------------
 // Rotation

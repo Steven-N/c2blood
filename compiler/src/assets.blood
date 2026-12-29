@@ -403,7 +403,12 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
             let cur_used = m.load_u32_le((slab + S_USED).to_u64())
             let start = slab + SLAB_HEAD
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || (slot_sz > 16u32 && (p - start) % slot_sz != 0u32) {
+            let misaligned = slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
+                ((p - start) & (slot_sz - 1u32)) != 0u32
+            } else {
+                (p - start) % slot_sz != 0u32
+            })
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || misaligned {
                 bad = true
             } else {
                 let key = m.load_u32_le((slab + S_KEY).to_u64())
@@ -463,7 +468,7 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
                 std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 if k == 0u32 { return p }
-                if k <= 128u32 { fill_in(mut m, p, 0u8, k); return p }
+                if k <= 128u32 { c2_fill_in(mut m, p, 0u8, k); return p }
                 got = p
             }
         }
@@ -629,7 +634,7 @@ namespace rt
 @inline @overflow(wrap) priv fn fits(c: Cx, p: u32, n: u32) -> bool { p.to_u64() + n.to_u64() <= c.mem_len() }
 
 /// Sets `n` bytes (`1 <= n <= 128`) in a single already-sliced memory view.
-@inline @overflow(wrap) priv fn fill_in(mut m: [u8], p: u32, v: u8, n: u32) {
+@inline(always) @overflow(wrap) pub fn c2_fill_in(mut m: [u8], p: u32, v: u8, n: u32) {
     let end = p + n
     if n >= 16u32 {
         let q = std.simd.u8x16.splat(v)
@@ -669,20 +674,16 @@ namespace rt
     if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
-    fill_in(mut m, p, v, n)
+    c2_fill_in(mut m, p, v, n)
 }
-@overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
+@cold @overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
     if !fits(c, p, n) { return }
     let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
     std.slice.fill(mut s, v)
 }
 
-/// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
-@inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
-    if n == 0u32 { return }
-    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return }
-    if n > 64u32 { copy_long(mut c, to, from, n); return }
-    let m = c.all_mut()
+/// Overlap-safe copy of `1..=64` bytes inside a mutable slice.
+@inline(always) @overflow(wrap) pub fn c2_copy_in(mut m: [u8], to: u32, from: u32, n: u32) {
     let end = to + n
     let last = from + n
     if n > 32u32 {
@@ -696,38 +697,23 @@ namespace rt
         std.simd.u8x16.store(e, mut m, (end - 16u32).to_u64())
         return
     }
-    if n > 16u32 {
+    if n >= 16u32 {
         let a = std.simd.u8x16.load(m, from.to_u64())
         let b = std.simd.u8x16.load(m, (last - 16u32).to_u64())
         std.simd.u8x16.store(a, mut m, to.to_u64())
         std.simd.u8x16.store(b, mut m, (end - 16u32).to_u64())
         return
     }
-    if n == 16u32 {
-        let a = std.simd.u8x16.load(m, from.to_u64())
-        std.simd.u8x16.store(a, mut m, to.to_u64())
-        return
-    }
-    if n > 8u32 {
+    if n >= 8u32 {
         let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((last - 8u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
         std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), b)
         return
     }
-    if n == 8u32 {
-        let a = m.load_u64_le(from.to_u64())
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        return
-    }
-    if n > 4u32 {
+    if n >= 4u32 {
         let (a, b) = (m.load_u32_le(from.to_u64()), m.load_u32_le((last - 4u32).to_u64()))
         std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
         std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), b)
-        return
-    }
-    if n == 4u32 {
-        let a = m.load_u32_le(from.to_u64())
-        std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
         return
     }
     let (a, b, d) = (m[from.to_u64()], m[(from + (n >> 1u32)).to_u64()], m[(last - 1u32).to_u64()])
@@ -735,7 +721,16 @@ namespace rt
     m[(to + (n >> 1u32)).to_u64()] = b
     m[(end - 1u32).to_u64()] = d
 }
-@overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
+
+/// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
+@inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
+    if n == 0u32 { return }
+    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return }
+    if n > 64u32 { copy_long(mut c, to, from, n); return }
+    let m = c.all_mut()
+    c2_copy_in(mut m, to, from, n)
+}
+@cold @overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
     if !fits(c, to, n) || !fits(c, from, n) { return }
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
 }
@@ -926,72 +921,55 @@ namespace rt
     std.simd.u8x16.store(q, mut m, (p + 16u32).to_u64())
     p
 }
-@overflow(wrap) pub fn m_copy_dyn(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
-    if n == 0u32 { return to }
+@inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
+    if std.os.target() is .Windows && (!fits(c, to, n) || !fits(c, from, n)) { c.fault = true; return to }
+    let m = c.all_mut()
+    c2_copy_in(mut m, to, from, n)
+    to
+}
+@inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
+    if std.os.target() is .Windows && !fits(c, p, n) { c.fault = true; return p }
+    let m = c.all_mut()
+    c2_fill_in(mut m, p, v, n)
+    p
+}
+@inline(always) @overflow(wrap) pub fn m_copy_const(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if std.os.target() is .Windows && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
-    if n <= 64u32 {
-        let end = to + n
-        let last = from + n
-        if n > 32u32 {
-            let a = std.simd.u8x16.load(m, from.to_u64())
-            let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
-            let d = std.simd.u8x16.load(m, (last - 32u32).to_u64())
-            let e = std.simd.u8x16.load(m, (last - 16u32).to_u64())
-            std.simd.u8x16.store(a, mut m, to.to_u64())
-            std.simd.u8x16.store(b, mut m, (to + 16u32).to_u64())
-            std.simd.u8x16.store(d, mut m, (end - 32u32).to_u64())
-            std.simd.u8x16.store(e, mut m, (end - 16u32).to_u64())
-            return to
-        }
-        if n > 16u32 {
-            let a = std.simd.u8x16.load(m, from.to_u64())
-            let b = std.simd.u8x16.load(m, (last - 16u32).to_u64())
-            std.simd.u8x16.store(a, mut m, to.to_u64())
-            std.simd.u8x16.store(b, mut m, (end - 16u32).to_u64())
-            return to
-        }
-        if n == 16u32 {
-            let a = std.simd.u8x16.load(m, from.to_u64())
-            std.simd.u8x16.store(a, mut m, to.to_u64())
-            return to
-        }
-        if n > 8u32 {
-            let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((last - 8u32).to_u64()))
-            std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-            std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), b)
-            return to
-        }
-        if n == 8u32 {
-            let a = m.load_u64_le(from.to_u64())
-            std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-            return to
-        }
-        if n > 4u32 {
-            let (a, b) = (m.load_u32_le(from.to_u64()), m.load_u32_le((last - 4u32).to_u64()))
-            std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
-            std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), b)
-            return to
-        }
-        if n == 4u32 {
-            let a = m.load_u32_le(from.to_u64())
-            std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
-            return to
-        }
-        let (a, b, d) = (m[from.to_u64()], m[(from + (n >> 1u32)).to_u64()], m[(last - 1u32).to_u64()])
-        m[to.to_u64()] = a
-        m[(to + (n >> 1u32)).to_u64()] = b
-        m[(end - 1u32).to_u64()] = d
+    c2_copy_in(mut m, to, from, n)
+    to
+}
+@inline(always) @overflow(wrap) pub fn m_fill_const(p: u32, v: u8, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
+    c2_fill_in(mut m, p, v, n)
+    p
+}
+/// Non-escaping `@inline(always)` wrappers: taking a fresh subslice `m[0..len]` copies `{ptr, len}` into a
+/// local temp so passing `mut` to the out-of-line body never takes the address of the caller's hoisted slice.
+@inline(always) @overflow(wrap) pub fn m_copy_dyn(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    let len = m.len()
+    m_copy_dyn_body(to, from, n, mut m[0u64..len], mut fault)
+}
+@overflow(wrap) priv fn m_copy_dyn_body(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    if n == 0u32 { return to }
+    if std.os.target() is .Windows {
+        if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
+    } else if m.len() < MEMORY {
         return to
     }
+    if n <= 64u32 { c2_copy_in(mut m, to, from, n); return to }
     if !fits_m(m, to, n) || !fits_m(m, from, n) { return to }
     std.slice.copy_within<u8>(mut m, to.to_u64(), from.to_u64(), n.to_u64())
     to
 }
-@overflow(wrap) pub fn m_fill_dyn(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+@inline(always) @overflow(wrap) pub fn m_fill_dyn(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
+    let len = m.len()
+    m_fill_dyn_body(p, v, n, mut m[0u64..len], mut fault)
+}
+@overflow(wrap) priv fn m_fill_dyn_body(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return p }
     if std.os.target() is .Windows && !fits_m(m, p, n) { fault = true; return p }
     let b = v.to_u8()
-    if n <= 128u32 { fill_in(mut m, p, b, n); return p }
+    if n <= 128u32 { c2_fill_in(mut m, p, b, n); return p }
     if !fits_m(m, p, n) { return p }
     let end = p.to_u64() + n.to_u64()
     std.slice.fill<u8>(mut m[p.to_u64()..end], b)
@@ -1096,6 +1074,7 @@ namespace rt
 
 pub shareable service Calls {
     fn call(mut c: Cx, f: u32, a: [u64]) -> u64 fails { Thrown }
+    fn call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { Thrown }
 }
 pub bundle World = { Calls }
 @cold pub fn Cx.bad_call(mut c: Cx) -> u64 fails { Thrown } {
@@ -3263,7 +3242,30 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 
 @inline(always) @overflow(wrap) pub fn m_bits(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> u64 {
     let _ = size
-    read_bits_in(m, p, bit, width)
+    let base = p + (bit >> 3u32)
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
+    let raw = if span == 1u32 {
+        m[base.to_u64()].to_u64()
+    } else if span == 2u32 {
+        m.load_u16_le(base.to_u64()).to_u64()
+    } else if span == 4u32 {
+        m.load_u32_le(base.to_u64()).to_u64()
+    } else if span == 8u32 {
+        m.load_u64_le(base.to_u64())
+    } else {
+        let acc = 0u64
+        for i in 0u32..span {
+            acc = acc | (m[(base + i).to_u64()].to_u64() << (i * 8u32).to_u64())
+        }
+        acc
+    }
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let v = raw >> shift.to_u64()
+    if span > 8u32 {
+        v = v | (m[(base + 8u32).to_u64()].to_u64() << (64u32 - shift).to_u64())
+    }
+    v & mask
 }
 @inline(always) @overflow(wrap) pub fn m_bits_signed(p: u32, size: u32, bit: u32, width: u32, m: [u8]) -> i64 {
     let v = m_bits(p, size, bit, width, m)
@@ -3273,9 +3275,41 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 @inline(always) @overflow(wrap) pub fn m_set_bits(p: u32, size: u32, bit: u32, width: u32, v: u64, mut m: [u8], mut fault: bool) {
     let _ = size
     let base = p + (bit >> 3u32)
-    let span = ((bit & 7u32) + width + 7u32) >> 3u32
+    let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
     if std.os.target() is .Windows && (base.to_u64() + span.to_u64() > m.len()) { fault = true; return }
-    write_bits_in(mut m, p, bit, width, v)
+    let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
+    let at = base.to_u64()
+    if span == 1u32 {
+        let km = ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64).to_u8()
+        m[at] = (m[at] & km) | (((v & mask) << shift.to_u64()).to_u8())
+        return
+    }
+    if span == 2u32 {
+        let cur = m.load_u16_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u16_le_slice(mut m, at, u.to_u16())
+        return
+    }
+    if span == 4u32 {
+        let cur = m.load_u32_le(at).to_u64()
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u32_le_slice(mut m, at, u.to_u32())
+        return
+    }
+    if span == 8u32 {
+        let cur = m.load_u64_le(at)
+        let u = (cur & ((mask << shift.to_u64()) ^ 0xffffffffffffffffu64)) | ((v & mask) << shift.to_u64())
+        std.bytes.store_u64_le_slice(mut m, at, u)
+        return
+    }
+    for i in 0u32..width {
+        let pos = shift + i
+        let q = (base + (pos >> 3u32)).to_u64()
+        let bm = 1u8 << (pos & 7u32).to_u8()
+        let old = m[q]
+        m[q] = if ((v >> i.to_u64()) & 1u64) != 0u64 { old | bm } else { old & (bm ^ 0xffu8) }
+    }
 }
 @inline(always) @overflow(wrap) pub fn m_copy_to(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) {
     if n == 1u32 { let _ = m_copy1(to, from, mut m, mut fault); return }
@@ -3291,7 +3325,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
         std.bytes.store_u64_le_slice(mut m, (to + 16u32).to_u64(), d)
         return
     }
-    let _ = m_copy_dyn(to, from, n, mut m, mut fault)
+    let len = m.len()
+    let _ = m_copy_dyn(to, from, n, mut m[0u64..len], mut fault)
 }
 @inline(always) @overflow(wrap) pub fn m_zero(p: u32, n: u32, mut m: [u8], mut fault: bool) {
     if n == 1u32 { let _ = m_fill1(p, 0u8, mut m, mut fault); return }
@@ -3305,7 +3340,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
         return
     }
     if n == 32u32 { let _ = m_fill32(p, 0u8, mut m, mut fault); return }
-    let _ = m_fill_dyn(p, 0i32, n, mut m, mut fault)
+    let len = m.len()
+    let _ = m_fill_dyn(p, 0i32, n, mut m[0u64..len], mut fault)
 }
 
 // ---------------------------------------------------------------------------
@@ -3401,7 +3437,8 @@ priv struct Wide { neg: bool, hi: u64, lo: u64 }
 // ---------------------------------------------------------------------------
 
 /// Dispatch through the layer supplied by this package.
-pub fn Cx.call(mut c: Cx, f: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, f, a)? }
+@inline(always) pub fn Cx.call(mut c: Cx, f: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, f, a)? }
+@inline(always) pub fn Cx.call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Calls } fails { Thrown } { Calls.call6(mut c, f, a0, a1, a2, a3, a4, a5)? }
 
 // ---------------------------------------------------------------------------
 // Rotation

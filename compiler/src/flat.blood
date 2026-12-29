@@ -71,7 +71,7 @@ fn G.see(g: G, n: u32, mut seen: Vec<u64>) {
 fn G.cut(g: G, n: u32) -> bool {
     let x = g.t.at(n)
     if x.kind == .Switch && g.cases_inside(n) { return true }
-    if x.kind == .LabelStmt { return g.label_used(n) || g.cut(g.last_child(n)) }
+    if x.kind == .LabelStmt { return g.label_live(n) || g.cut(g.last_child(n)) }
     match x.kind {
         .Compound | .If | .While | .Do | .For | .Switch | .Case | .Default | .Attributed => { for k in g.children(n) { if g.cut(k) { return true } }; false }
         _ => false
@@ -112,6 +112,12 @@ fn G.go(mut g: G, k: u32) {
 pub fn G.flatten(mut g: G, body: u32) {
     // Leading declarations dominate every label. Keep their initializers
     // and any dynamic stack storage outside the dispatcher loop.
+    g.fn_body = body
+    g.in_dispatch = false
+    g.inline_label_idx = Map.new<u64, u64>()
+    g.inline_label_tails = []
+    g.elided_labels = Set.new<u64>()
+    g.inlining_labels = []
     let items = g.children(body)
     let first = g.declaration_prefix(items, 0u64)
     for i in first..items.len() { g.hoist_cut(items[i]) }
@@ -127,7 +133,7 @@ pub fn G.flatten(mut g: G, body: u32) {
     g.depth += 1u64
     g.line("0 => {")
     g.depth += 1u64
-    for i in first..items.len() { g.lower(items[i]) }
+    g.lower_seq(items, first)
     if !g.flat.ended { g.line("break") }
     g.depth -= 1u64
     g.line("}")
@@ -140,8 +146,8 @@ pub fn G.flatten(mut g: G, body: u32) {
 
 fn G.number_labels(mut g: G, n: u32, frame: u64) {
     let x = g.t.at(n)
-    if x.kind == .LabelStmt && g.label_used(n) {
-        let id = if g.labels.contains(x.to) { x.to } else { x.id }
+    if x.kind == .LabelStmt && g.label_live(n) {
+        let id = g.label_id(n)
         let p = g.piece()
         g.labels.insert(id, (frame, p))
     }
@@ -153,6 +159,33 @@ fn G.hoist_cut(mut g: G, n: u32) {
     if x.kind == .DeclStmt { g.hoist(n); return }
     if !g.cut(n) && !g.entered(n, true) { return }
     for k in g.children(n) { g.hoist_cut(k) }
+}
+
+fn G.lower_seq(mut g: G, items: Vec<u32>, from: u64) {
+    let i = from
+    while i < items.len() {
+        let s = items[i]
+        if !g.cut(s) && !g.entered(s, true) {
+            if g.flat.ended { i += 1u64; continue }
+            let start = i
+            while i < items.len() {
+                let k = items[i]
+                if g.cut(k) || g.entered(k, true) { break }
+                let kx = g.t.at(k)
+                if kx.kind == .If && g.leap_buffer(kx.child) != 0u32 {
+                    g.trouble(k, "setjmp in a function that jumps into the middle of a statement")
+                }
+                let ends = g.ends(k)
+                i += 1u64
+                if ends { break }
+            }
+            g.run(items, start, i)
+            if g.ends(items[i - 1u64]) { g.flat.ended = true }
+            continue
+        }
+        g.lower(s)
+        i += 1u64
+    }
 }
 
 fn G.lower(mut g: G, n: u32) {
@@ -168,11 +201,11 @@ fn G.lower(mut g: G, n: u32) {
     }
     let old = (g.brk, g.cont)
     match x.kind {
-        .Compound => { for k in g.children(n) { g.lower(k) } }
+        .Compound => { g.lower_seq(g.children(n), 0u64) }
         .Attributed => { g.lower(g.last_child(n)) }
         .LabelStmt => {
-            if g.label_used(n) {
-                let id = if g.labels.contains(x.to) { x.to } else { x.id }
+            if g.label_live(n) {
+                let id = g.label_id(n)
                 let (_, p) = g.labels.lookup(id) ?? (0u64, 0u32)
                 g.begin_piece(p)
             }
@@ -196,6 +229,12 @@ fn G.lower(mut g: G, n: u32) {
             g.begin_piece(e)
         }
         .While => {
+            if !g.flat.ended && !g.in_dispatch && g.try_fast_dispatch_loop(x.child, 0u32, g.last_child(n)) {
+                let (b, c) = old
+                g.brk = b
+                g.cont = c
+                return
+            }
             let h = g.piece()
             let a = g.piece()
             let e = g.piece()
@@ -225,14 +264,14 @@ fn G.lower(mut g: G, n: u32) {
             let kids = g.children(n)
             if kids.len() < 5u64 { g.trouble(n, "for"); return }
             if !g.flat.ended { if g.t.at(kids[0]).kind == .DeclStmt { g.stmt(kids[0]) } else if g.t.at(kids[0]).kind != .Null { let t = g.effect(kids[0]); g.line(t) } }
-            let no_cond = g.t.at(kids[2]).kind == .Null
-            let no_step = g.t.at(kids[3]).kind == .Null
-            if no_cond && no_step && g.try_fast_dispatch_loop(kids[4]) {
+            if !g.flat.ended && !g.in_dispatch && g.try_fast_dispatch_loop(kids[2], kids[3], kids[4]) {
                 let (b, c) = old
                 g.brk = b
                 g.cont = c
                 return
             }
+            let no_cond = g.t.at(kids[2]).kind == .Null || (if g.constant(kids[2]) is .Some(v) { v != 0i64 } else { false })
+            let no_step = g.t.at(kids[3]).kind == .Null
             let h = g.piece()
             let a = if no_cond { h } else { g.piece() }
             let s = if no_step { h } else { g.piece() }
@@ -321,111 +360,621 @@ pub fn G.to_piece(mut g: G, p: u32) {
     g.jump(k, true)
 }
 
-/// Lowers an infinite dispatch loop (`for (;;) { prefix...; switch (op) { ... } }`) whose
-/// switch is not Duff's device by keeping label-free, non-fallthrough arms directly inside
-/// an inner `while true { match op { ... } }` loop. Only arms that are entered by a `goto`
-/// or participate in fallthrough dispatch out to the enclosing flattened state machine.
-priv fn G.try_fast_dispatch_loop(mut g: G, body: u32) -> bool {
-    let stmts: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
-    if stmts.is_empty() { return false }
+// ---------------------------------------------------------------------------
+// Fast dispatch-loop lowering inside flattened functions
+// ---------------------------------------------------------------------------
+
+/// Whether a `case`/`default` of this switch lies inside control flow (true Duff's device)
+/// or beneath a label/attribute wrapper. Cases directly inside plain `{ ... }` compound blocks
+/// are not Duff's device: their block-scoped locals are already hoisted by `hoist_cut`.
+priv fn G.cases_in_control(g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    match x.kind {
+        .Switch => false
+        .Compound | .Case | .Default => {
+            for k in g.children(n) { if g.cases_in_control(k) { return true } }
+            false
+        }
+        .If | .While | .Do | .For | .LabelStmt | .Attributed => g.entered(n, true)
+        _ => false
+    }
+}
+
+/// Collects arms of a switch whose nested `case`/`default` labels only live in plain `{ ... }`
+/// compound blocks (flattening only compounds that actually contain outer `case`/`default`s).
+priv fn G.collect_flat_arms(mut g: G, body: u32, mut arms: Vec<Arm>) -> bool {
+    let kids: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
+    g.collect_flat_kids(kids, mut arms)
+}
+
+priv fn G.collect_flat_kids(mut g: G, kids: Vec<u32>, mut arms: Vec<Arm>) -> bool {
+    for k in kids {
+        let y = g.t.at(k)
+        if y.kind == .Compound && g.entered(k, true) {
+            if !g.collect_flat_kids(g.children(k), mut arms) { return false }
+            continue
+        }
+        if y.kind != .Case && y.kind != .Default {
+            if arms.is_empty() {
+                if y.kind == .DeclStmt { g.hoist(k); continue }
+                if y.kind == .Null || y.kind == .NullStmt { continue }
+                return false
+            }
+            let last = arms.len() - 1u64
+            arms[last].items.push(k)
+            continue
+        }
+        let arm = Arm { labels: Vec.new<(u32, u32)>(), other: false, items: Vec.new<u32>() }
+        let node = k
+        while true {
+            let z = g.t.at(node)
+            if z.kind == .Case {
+                let sub = g.last_child(node)
+                let hi = if z.has(F_RANGE) { g.t.at(z.child).next } else { 0u32 }
+                arm.labels.push((z.child, hi))
+                node = sub
+            } else if z.kind == .Default {
+                arm.other = true
+                node = z.child
+            } else { break }
+        }
+        arms.push(move arm)
+        if node != 0u32 {
+            if g.t.at(node).kind == .Compound && g.entered(node, true) {
+                if !g.collect_flat_kids(g.children(node), mut arms) { return false }
+            } else {
+                let last = arms.len() - 1u64
+                arms[last].items.push(node)
+            }
+        }
+    }
+    true
+}
+
+priv fn G.has_stmt_expr(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .StmtExpr { return true }
+    let c = x.child
+    while c != 0u32 {
+        if g.has_stmt_expr(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+priv fn G.has_decl(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .DeclStmt { return true }
+    let c = x.child
+    while c != 0u32 {
+        if g.has_decl(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+priv fn G.count_gotos(g: G, n: u32, mut counts: Map<u64, u32>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Goto {
+        let cur = counts.lookup(x.to) ?? 0u32
+        counts.insert(x.to, cur + 1u32)
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.count_gotos(c, mut counts)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.collect_goto_ids(g: G, n: u32, mut out: Vec<u64>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Goto && !out.contains(x.to) { out.push(x.to) }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_goto_ids(c, mut out)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.collect_def_labels(g: G, n: u32, mut out: Vec<u64>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .LabelStmt && g.label_used(n) {
+        let id = g.label_id(n)
+        if !out.contains(id) { out.push(id) }
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_def_labels(c, mut out)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.has_used_label(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .LabelStmt && g.label_used(n) { return true }
+    match x.kind {
+        .Compound | .If | .While | .Do | .For | .Switch | .Case | .Default | .LabelStmt | .Attributed => {
+            let c = x.child
+            while c != 0u32 { if g.has_used_label(c) { return true }; c = g.t.at(c).next }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Strict label-aware termination: returns true only if every path through `n` terminates
+/// AND no used label inside `n` can re-enter after a terminating statement.
+priv fn G.stmt_ends_strict(mut g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Return | .Break | .Continue | .Goto => true
+        .Compound => g.list_ends_strict(g.children(n))
+        .If => {
+            if g.has_used_label(n) { return false }
+            let q = g.constant(x.child)
+            let yes = g.t.at(x.child).next
+            if q is .Some(v) {
+                if v != 0i64 { return g.stmt_ends_strict(yes) }
+                return x.has(F_ELSE) && g.stmt_ends_strict(g.t.at(yes).next)
+            }
+            x.has(F_ELSE) && g.stmt_ends_strict(yes) && g.stmt_ends_strict(g.t.at(yes).next)
+        }
+        .Attributed | .LabelStmt => { let k = g.last_child(n); k != 0u32 && g.stmt_ends_strict(k) }
+        .Call => is_fatal_call(g.callee(n))
+        _ => false
+    }
+}
+
+priv fn G.list_ends_strict(mut g: G, items: Vec<u32>) -> bool {
+    let ended = false
+    for s in items {
+        if g.has_used_label(s) { ended = false }
+        if !ended && g.stmt_ends_strict(s) { ended = true }
+    }
+    ended
+}
+
+priv fn arm_has_range(a: Arm) -> bool {
+    for l in a.labels { let (_, hi) = l; if hi != 0u32 { return true } }
+    false
+}
+
+priv fn G.arm_match_cond(mut g: G, op_var: str, a: Arm, ty: u32) -> str {
+    let o = ""
+    for l in a.labels {
+        let (lo, _) = l
+        let v = g.constant(lo) ?? { g.trouble(lo, "unresolved switch label"); return "false" }
+        let s = g.constant_text(lo, v, ty).typed(g.y)
+        if !o.is_empty() { o.push(" || ") }
+        o.push("$op_var == $s")
+    }
+    o
+}
+
+/// Lowers a dispatch loop (`for (init; cond; step) { prefix...; switch (op) { ... } }` or
+/// `while (cond) { prefix...; switch (op) { ... } }`) inside a flattened function by keeping
+/// switch dispatch directly inside a tight inner `while` loop. Small acyclic switch-exit label
+/// tails are expanded inline at `goto` sites, arms with only arm-local labels use a nested
+/// arm-local state machine, and clean fallthrough chains are merged in-place.
+priv fn G.try_fast_dispatch_loop(mut g: G, cond: u32, step: u32, body: u32) -> bool {
+    if g.has_leap { return false }
+    let has_cond = cond != 0u32 && g.t.at(cond).kind != .Null
+    let always_true = !has_cond
+    if has_cond {
+        if g.cut(cond) || g.entered(cond, true) || g.has_stmt_expr(cond) { return false }
+        if g.constant(cond) is .Some(v) {
+            if v == 0i64 { return false }
+            always_true = true
+        }
+    }
+    let has_step = step != 0u32 && g.t.at(step).kind != .Null
+    if has_step {
+        if g.cut(step) || g.entered(step, true) || g.has_stmt_expr(step) { return false }
+    }
+
+    let raw: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
+    let end_idx = raw.len()
+    while end_idx > 0u64 {
+        let rk = g.t.at(raw[end_idx - 1u64]).kind
+        if rk == .Null || rk == .NullStmt { end_idx -= 1u64 } else { break }
+    }
+    if end_idx == 0u64 { return false }
+    let stmts: Vec<u32> = []
+    for i in 0u64..end_idx { stmts.push(raw[i]) }
     let sw = stmts[stmts.len() - 1u64]
-    if g.t.at(sw).kind != .Switch || g.cases_inside(sw) { return false }
+    if g.t.at(sw).kind != .Switch || g.cases_in_control(g.last_child(sw)) { return false }
+
     // Ensure prefix statements before the switch contain no labels or nested case entries.
     for i in 0u64..stmts.len() - 1u64 {
         let s = stmts[i]
         if g.cut(s) || g.entered(s, true) { return false }
         if g.t.at(s).kind == .If && g.leap_buffer(g.t.at(s).child) != 0u32 { return false }
     }
-    let sw_body = g.last_child(sw)
-    let arms = g.collect_arms(sw_body)
+
+    let arms: Vec<Arm> = []
+    if !g.collect_flat_arms(g.last_child(sw), mut arms) { return false }
     let count = arms.len()
     if count < 2u64 { return false }
 
-    let has_cut: Vec<bool> = []
+    // Count all gotos across the entire function vs inside each arm of this switch.
+    let total_gotos: Map<u64, u32> = Map.new<u64, u32>()
+    g.count_gotos(g.fn_body, mut total_gotos)
+    let switch_gotos: Map<u64, u32> = Map.new<u64, u32>()
+    let arm_gotos: Vec<Map<u64, u32>> = []
+    let arm_goto_list: Vec<Vec<u64>> = []
+    let arm_defs: Vec<Vec<u64>> = []
+    let label_def_arm: Map<u64, u64> = Map.new<u64, u64>()
     let ends_arm: Vec<bool> = []
     for i in 0u64..count {
-        let cut_i = false
-        let end_i = false
+        let ag: Map<u64, u32> = Map.new<u64, u32>()
+        let gl: Vec<u64> = []
+        let defs: Vec<u64> = []
         for s in arms[i].items {
-            if g.cut(s) || g.entered(s, true) { cut_i = true }
-            if g.ends(s) { end_i = true }
+            g.count_gotos(s, mut ag)
+            g.count_gotos(s, mut switch_gotos)
+            g.collect_goto_ids(s, mut gl)
+            g.collect_def_labels(s, mut defs)
         }
-        has_cut.push(cut_i)
-        ends_arm.push(end_i)
+        for id in defs { label_def_arm.insert(id, i) }
+        arm_gotos.push(move ag)
+        arm_goto_list.push(move gl)
+        arm_defs.push(move defs)
+        ends_arm.push(g.list_ends_strict(arms[i].items))
     }
 
-    let inline_ok: Vec<bool> = []
-    let inline_count = 0u64
+    // Collect candidate small, declaration-free, strictly-ending switch-tail labels.
+    let cand_idx: Map<u64, u64> = Map.new<u64, u64>()
+    let cand_ids: Vec<u64> = []
+    let cand_tails: Vec<Vec<u32>> = []
+    let cand_weights: Vec<u32> = []
+    let cand_gotos: Vec<Vec<u64>> = []
     for i in 0u64..count {
-        let prev_ends = i == 0u64 || ends_arm[i - 1u64]
-        let ok = !has_cut[i] && prev_ends && (ends_arm[i] || i + 1u64 == count)
-        inline_ok.push(ok)
-        if ok { inline_count += 1u64 }
+        let top: Vec<u32> = if arms[i].items.len() == 1u64 && g.t.at(arms[i].items[0]).kind == .Compound {
+            g.children(arms[i].items[0])
+        } else {
+            let copy: Vec<u32> = []
+            for s in arms[i].items { copy.push(s) }
+            move copy
+        }
+        for pos in 0u64..top.len() {
+            let cur = top[pos]
+            if g.t.at(cur).kind != .LabelStmt { continue }
+            let pos_ids: Vec<u64> = []
+            while cur != 0u32 && g.t.at(cur).kind == .LabelStmt {
+                if g.label_used(cur) { pos_ids.push(g.label_id(cur)) }
+                cur = g.last_child(cur)
+            }
+            if pos_ids.is_empty() { continue }
+            let tail: Vec<u32> = []
+            let w: u32 = 0u32
+            let ok = true
+            let tail_ends = false
+            for j in pos..top.len() {
+                let u = if j == pos { cur } else { top[j] }
+                while u != 0u32 && g.t.at(u).kind == .LabelStmt { u = g.last_child(u) }
+                if u == 0u32 { continue }
+                let uk = g.t.at(u).kind
+                if uk == .Null || uk == .NullStmt { continue }
+                if g.cut(u) || g.entered(u, true) || g.has_decl(u) { ok = false; break }
+                w += g.weight(u)
+                tail.push(u)
+                if g.stmt_ends_strict(u) { tail_ends = true; break }
+            }
+            if !ok || !tail_ends || tail.is_empty() { continue }
+            let tg: Vec<u64> = []
+            for s in tail { g.collect_goto_ids(s, mut tg) }
+            for id in pos_ids {
+                let uses = total_gotos.lookup(id) ?? 0u32
+                if w <= 80u32 || (uses <= 2u32 && w <= 200u32) {
+                    if !cand_idx.contains(id) {
+                        let ci = cand_ids.len()
+                        cand_idx.insert(id, ci)
+                        cand_ids.push(id)
+                        let tcopy: Vec<u32> = []
+                        for s in tail { tcopy.push(s) }
+                        cand_tails.push(move tcopy)
+                        cand_weights.push(w)
+                        let gcopy: Vec<u64> = []
+                        for tid in tg { gcopy.push(tid) }
+                        cand_gotos.push(move gcopy)
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom-up acyclic pruning with transitive weight cap (eliminates cycles and blowup).
+    let accepted: Vec<bool> = []
+    let exp_weight: Vec<u32> = []
+    for _ in 0u64..cand_ids.len() { accepted.push(false); exp_weight.push(0u32) }
+    let progress = true
+    while progress {
+        progress = false
+        for ci in 0u64..cand_ids.len() {
+            if accepted[ci] { continue }
+            let ready = true
+            let tw = cand_weights[ci]
+            for tid in cand_gotos[ci] {
+                if cand_idx.lookup(tid) is .Some(tci) {
+                    if !accepted[tci] { ready = false; break }
+                    tw += exp_weight[tci]
+                } else if label_def_arm.contains(tid) {
+                    // Never inline a tail that jumps to a non-inlined switch-internal label
+                    // (which may live inside an arm-local state machine).
+                    ready = false
+                    break
+                }
+            }
+            if ready && tw <= 260u32 {
+                accepted[ci] = true
+                exp_weight[ci] = tw
+                progress = true
+            }
+        }
+    }
+
+    let inl_idx: Map<u64, u64> = Map.new<u64, u64>()
+    let inl_tails: Vec<Vec<u32>> = []
+    for ci in 0u64..cand_ids.len() {
+        if !accepted[ci] { continue }
+        let idx = inl_tails.len()
+        inl_idx.insert(cand_ids[ci], idx)
+        let tcopy: Vec<u32> = []
+        for s in cand_tails[ci] { tcopy.push(s) }
+        inl_tails.push(move tcopy)
+    }
+
+    // Partition arms into minimal fallthrough chains [chain_start[i] ..= chain_end[i]].
+    let chain_start: Vec<u64> = []
+    let chain_end: Vec<u64> = []
+    for _ in 0u64..count { chain_start.push(0u64); chain_end.push(0u64) }
+    let ci: u64 = 0u64
+    while ci < count {
+        let ce = ci
+        while ce + 1u64 < count && !ends_arm[ce] { ce += 1u64 }
+        for m in ci..ce + 1u64 { chain_start[m] = ci; chain_end[m] = ce }
+        ci = ce + 1u64
+    }
+
+    // Determine which arms can live inside the fast inner loop.
+    let inline_arm: Vec<bool> = []
+    for i in 0u64..count {
+        let ok = for id in arm_defs[i] {
+            let tot = total_gotos.lookup(id) ?? 0u32
+            let loc = arm_gotos[i].lookup(id) ?? 0u32
+            if tot == loc { continue }
+            let swg = switch_gotos.lookup(id) ?? 0u32
+            if inl_idx.contains(id) && tot == swg { continue }
+            break false
+        } else { true }
+        inline_arm.push(ok)
+    }
+
+    // Multi-arm fallthrough chains cannot contain `default:`, case ranges, or remaining arm-local labels.
+    ci = 0u64
+    while ci < count {
+        let ce = chain_end[ci]
+        if ci < ce {
+            let chain_ok = true
+            for m in ci..ce + 1u64 {
+                if !inline_arm[m] || arms[m].other || arm_has_range(arms[m]) { chain_ok = false; break }
+                for id in arm_defs[m] {
+                    if !inl_idx.contains(id) { chain_ok = false; break }
+                }
+                if !chain_ok { break }
+            }
+            if !chain_ok {
+                for m in ci..ce + 1u64 { inline_arm[m] = false }
+            }
+        }
+        ci = ce + 1u64
+    }
+
+    // Fixed point: any non-inline arm that jumps to a label defined in an inline arm pulls
+    // that defining arm (and its fallthrough chain) out to the outer state machine.
+    let changed = true
+    while changed {
+        changed = false
+        ci = 0u64
+        while ci < count {
+            let ce = chain_end[ci]
+            let any_out = for m in ci..ce + 1u64 { if !inline_arm[m] { break true } } else { false }
+            if any_out {
+                for m in ci..ce + 1u64 {
+                    if inline_arm[m] { inline_arm[m] = false; changed = true }
+                }
+            }
+            ci = ce + 1u64
+        }
+        for j in 0u64..count {
+            if inline_arm[j] { continue }
+            for tid in arm_goto_list[j] {
+                if label_def_arm.lookup(tid) is .Some(d) {
+                    if inline_arm[d] { inline_arm[d] = false; changed = true }
+                }
+            }
+        }
+    }
+
+    let inline_count = 0u64
+    let non_inline_count = 0u64
+    let has_ft_chain = false
+    for i in 0u64..count {
+        if inline_arm[i] {
+            inline_count += 1u64
+            if chain_start[i] < chain_end[i] { has_ft_chain = true }
+        } else {
+            non_inline_count += 1u64
+        }
     }
     if inline_count < 2u64 { return false }
 
-    // Pre-allocate outer piece numbers only for arms that cannot be inlined.
-    let arm_pieces: Vec<u32> = []
-    for i in 0u64..count {
-        arm_pieces.push(if inline_ok[i] { 0u32 } else { g.piece() })
+    // Labels in `inl_idx` whose defining arm is inlined have 100% of their gotos expanded
+    // inside the inner loop, so their LabelStmt markers can be safely elided.
+    let elided = Set.new<u64>()
+    for id in cand_ids {
+        if !inl_idx.contains(id) { continue }
+        if label_def_arm.lookup(id) is .Some(d) {
+            if inline_arm[d] { elided.insert(id) }
+        }
     }
 
+    // Pre-allocate outer piece numbers only for non-inline arms.
+    let arm_pieces: Vec<u32> = []
+    for i in 0u64..count {
+        arm_pieces.push(if inline_arm[i] { 0u32 } else { g.piece() })
+    }
+
+    let cond_str = if always_true { "true" } else { g.cond(cond).s }
+    let step_str = if has_step { g.effect(step) } else { "" }
+
     let h = g.piece()
+    let s_piece = if non_inline_count > 0u64 && has_step { g.piece() } else { h }
     let e = g.piece()
     g.go(h)
     g.begin_piece(h)
 
     let inner = g.frames.len()
-    let before = g.open_loop("")
+    let before = g.open_loop(step_str.clone())
     g.brk = .Piece { p: e }
     g.cont = .Loop { k: inner }
     if stmts.len() > 1u64 {
         g.run(stmts, 0u64, stmts.len() - 1u64)
     }
+
+    g.in_dispatch = true
+    g.inline_label_idx = move inl_idx
+    g.inline_label_tails = move inl_tails
+    g.elided_labels = move elided
+    g.inlining_labels = []
+    g.dispatch_brk = .SwitchLoop { k: inner }
+    g.dispatch_cont = .Loop { k: inner }
+
     let probe = g.t.at(sw).child
     let v = g.value(probe)
     let ty = g.type_of(probe)
-    g.line("match ${head(v.typed(g.y))} {")
-    g.depth += 1u64
-    let default_idx: Option<u64> = .None
-    for i in 0u64..count {
-        if arms[i].other { default_idx = .Some(i); continue }
-        let pat = g.pattern(arms[i], ty)
-        if inline_ok[i] {
-            g.emit_dispatch_arm(pat, arms[i].items, inner)
-        } else {
-            g.line("$pat => { ${g.flat.at} = ${arm_pieces[i]}; break }")
-        }
+    let op_var = ""
+    if has_ft_chain {
+        op_var = g.fresh()
+        g.line("let $op_var = ${v.typed(g.y)}")
+        g.line("match $op_var {")
+    } else {
+        g.line("match ${head(v.typed(g.y))} {")
     }
+    g.depth += 1u64
+
+    let match_falls_out = false
+    let default_idx: Option<u64> = .None
+    ci = 0u64
+    while ci < count {
+        let ce = chain_end[ci]
+        if !inline_arm[ci] {
+            for m in ci..ce + 1u64 {
+                if arms[m].other { default_idx = .Some(m); continue }
+                let pat = g.pattern(arms[m], ty)
+                g.line("$pat => { ${g.flat.at} = ${arm_pieces[m]}; break }")
+            }
+        } else if ci == ce {
+            if arms[ci].other {
+                default_idx = .Some(ci)
+            } else {
+                let pat = g.pattern(arms[ci], ty)
+                if g.emit_inline_single_arm(pat, arms[ci].items, inner) { match_falls_out = true }
+            }
+        } else {
+            // Merged non-cut fallthrough chain [ci ..= ce].
+            if g.emit_inline_chain(op_var, arms, ci, ce, ty, inner) { match_falls_out = true }
+        }
+        ci = ce + 1u64
+    }
+
     if default_idx is .Some(di) {
-        if inline_ok[di] {
-            g.emit_dispatch_arm("_", arms[di].items, inner)
+        if inline_arm[di] {
+            if g.emit_inline_single_arm("_", arms[di].items, inner) { match_falls_out = true }
         } else {
             g.line("_ => { ${g.flat.at} = ${arm_pieces[di]}; break }")
         }
     } else {
         g.line("_ => {}")
+        match_falls_out = true
     }
+
     g.depth -= 1u64
     g.line("}")
-    g.close_loop(move before, "true")
-    g.line("continue")
+
+    g.inline_label_idx = Map.new<u64, u64>()
+    g.inline_label_tails = []
+    g.elided_labels = Set.new<u64>()
+    g.inlining_labels = []
+
+    if !step_str.is_empty() && match_falls_out { g.line(step_str.clone()) }
+    g.close_loop(move before, cond_str)
+
+    if !always_true {
+        if non_inline_count > 0u64 {
+            g.line("if ${g.flat.at} == $h { ${g.flat.at} = $e }")
+            g.line("continue")
+        } else {
+            g.line("${g.flat.at} = $e")
+            g.line("continue")
+        }
+    } else if non_inline_count > 0u64 {
+        g.line("continue")
+    } else if g.frames[g.flat.frame].used {
+        g.line("break")
+    }
     g.flat.ended = true
 
-    // Emit outer pieces only for non-inline arms (e.g. arms containing goto labels or fallthrough).
-    g.brk = .Piece { p: h }
-    g.cont = .Piece { p: h }
-    for i in 0u64..count {
-        if inline_ok[i] { continue }
-        g.begin_piece(arm_pieces[i])
-        for s in arms[i].items { g.lower(s) }
-        if ends_arm[i] || i + 1u64 == count { g.go(h) }
+    // Emit outer pieces only for non-inline arms.
+    if non_inline_count > 0u64 {
+        g.brk = .Piece { p: s_piece }
+        g.cont = .Piece { p: s_piece }
+        for i in 0u64..count {
+            if inline_arm[i] { continue }
+            g.begin_piece(arm_pieces[i])
+            g.lower_seq(arms[i].items, 0u64)
+            if ends_arm[i] || i + 1u64 == count { g.go(s_piece) }
+        }
+        if has_step {
+            g.begin_piece(s_piece)
+            g.line(step_str)
+            g.go(h)
+        }
     }
     g.begin_piece(e)
+    g.in_dispatch = false
     true
 }
 
-priv fn G.emit_dispatch_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) {
+priv fn G.items_need_flat(g: G, items: Vec<u32>) -> bool {
+    for s in items {
+        if g.cut(s) || g.entered(s, true) { return true }
+    }
+    false
+}
+
+/// Emits one standalone inlined arm. Returns true if control may fall out of the arm to `step`.
+priv fn G.emit_inline_single_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) -> bool {
+    if g.items_need_flat(items) {
+        g.emit_dispatch_flat_arm(pat, items, inner)
+        return true
+    }
+    g.emit_dispatch_arm(pat, items, inner)
+}
+
+priv fn G.items_break(g: G, items: Vec<u32>) -> bool {
+    for s in items { if g.breaks(s, false) { return true } }
+    false
+}
+
+priv fn G.emit_dispatch_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) -> bool {
     let tail = g.tail_ok(items, 0u64)
     g.brk = if tail { .Tail } else { .SwitchLoop { k: inner } }
     g.cont = .Loop { k: inner }
@@ -434,4 +983,99 @@ priv fn G.emit_dispatch_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) {
     g.list(items, 0u64)
     g.depth -= 1u64
     g.line("}")
+    (tail && g.items_break(items)) || !g.list_ends_strict(items)
+}
+
+/// Emits an arm with only arm-local live labels as a tiny local state machine right inside
+/// the inner dispatch `match` arm, avoiding any bounce through the outer function dispatcher.
+priv fn G.emit_dispatch_flat_arm(mut g: G, pat: str, items: Vec<u32>, inner: u64) {
+    let old_brk = g.brk
+    let old_cont = g.cont
+    let old_dbrk = g.dispatch_brk
+    g.line("$pat => {")
+    g.depth += 1u64
+    let local_k = g.frames.len()
+    let local_at = g.fresh()
+    let old_flat = std.mem.replace(mut g.flat, Flat { frame: local_k, at: local_at.clone(), count: 1u32, ended: false, open: 0u32 })
+    g.label_at.insert(local_k, local_at.clone())
+    for s in items { g.number_labels(s, local_k) }
+    g.line("let $local_at: u32 = 0")
+    let before = g.open_loop("")
+    g.brk = .Loop { k: local_k }
+    g.cont = .Loop { k: inner }
+    g.dispatch_brk = .Loop { k: local_k }
+    g.line("match $local_at {")
+    g.depth += 1u64
+    g.line("0 => {")
+    g.depth += 1u64
+    g.lower_seq(items, 0u64)
+    if !g.flat.ended { g.line("break") }
+    g.depth -= 1u64
+    g.line("}")
+    g.line("_ => { break }")
+    g.depth -= 1u64
+    g.line("}")
+    g.close_loop(move before, "true")
+    g.depth -= 1u64
+    g.line("}")
+    g.flat = move old_flat
+    g.brk = old_brk
+    g.cont = old_cont
+    g.dispatch_brk = old_dbrk
+}
+
+/// Emits a merged non-cut fallthrough chain `arms[ci ..= ce]` inside the inner `match`.
+priv fn G.emit_inline_chain(mut g: G, op_var: str, arms: Vec<Arm>, ci: u64, ce: u64, ty: u32, inner: u64) -> bool {
+    let pat = ""
+    for m in ci..ce + 1u64 {
+        let p = g.pattern(arms[m], ty)
+        if !pat.is_empty() { pat.push(" | ") }
+        pat.push(p)
+    }
+    g.line("$pat => {")
+    g.depth += 1u64
+    // Hoist any unhoisted top-level declarations shared across arms in the chain.
+    for m in ci..ce {
+        for s in arms[m].items {
+            if g.t.at(s).kind != .DeclStmt { continue }
+            for d in g.children(s) {
+                let id = g.t.at(d).id
+                let used = false
+                for m2 in m + 1u64..ce + 1u64 {
+                    for q in arms[m2].items { if !used && g.mentions(q, id) { used = true } }
+                }
+                if used { g.hoist(s); break }
+            }
+        }
+    }
+    g.cont = .Loop { k: inner }
+    if ce == ci + 1u64 {
+        let c0 = g.arm_match_cond(op_var, arms[ci], ty)
+        g.line("if $c0 {")
+        g.depth += 1u64
+        g.brk = .SwitchLoop { k: inner }
+        g.list(arms[ci].items, 0u64)
+        g.depth -= 1u64
+        g.line("}")
+    } else {
+        let ft = g.fresh()
+        g.line("let $ft = false")
+        for m in ci..ce {
+            let cm = g.arm_match_cond(op_var, arms[m], ty)
+            let cond = if m == ci { cm } else { "$ft || $cm" }
+            g.line("if $cond {")
+            g.depth += 1u64
+            g.line("$ft = true")
+            g.brk = .SwitchLoop { k: inner }
+            g.list(arms[m].items, 0u64)
+            g.depth -= 1u64
+            g.line("}")
+        }
+    }
+    let tail = g.tail_ok(arms[ce].items, 0u64)
+    g.brk = if tail { .Tail } else { .SwitchLoop { k: inner } }
+    g.list(arms[ce].items, 0u64)
+    g.depth -= 1u64
+    g.line("}")
+    (tail && g.items_break(arms[ce].items)) || !g.list_ends_strict(arms[ce].items)
 }

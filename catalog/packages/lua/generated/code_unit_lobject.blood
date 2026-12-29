@@ -12,30 +12,28 @@ const F: u32 = lua.code.at.unit_lobject_fn
 
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_utf8esc(mut c: lua.mem.Cx, buff: u32, x: u32) -> i32 needs { lua.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let x = x
     let n: i32 = 1
     // number of bytes put in buffer (backwards)
     if x < 128 {
         // ASCII?
-        c.set_i8(buff + 7, x.to_i8())
+        lua.mem.m_set_i8(buff + 7, x.to_i8(), mut _1, mut c.fault)
     } else {
         // need continuation bytes
         let mfb: u32 = 63
         // maximum that fits in first byte
-        {
-            let _1 = c.m.slice_mut(0u64, c.mem_len())
-            while true {
-                // add continuation bytes
-                lua.mem.m_set_i8(buff + (8 - { let _2 = n; n += 1; _2 }).to_u32(), (128 | (x & 63)).to_i8(), mut _1, mut c.fault)
-                x >>= 6
-                // remove added bits
-                mfb >>= 1
-                if !(x > mfb) { break }
-            }
+        while true {
+            // add continuation bytes
+            lua.mem.m_set_i8(buff + (8 - { let _2 = n; n += 1; _2 }).to_u32(), (128 | (x & 63)).to_i8(), mut _1, mut c.fault)
+            x >>= 6
+            // remove added bits
+            mfb >>= 1
+            if !(x > mfb) { break }
         }
         // now there is one less bit available in first byte
         // still needs continuation byte?
-        c.set_i8(buff + (8 - n).to_u32(), ((~mfb << 1) | x).to_i8())
+        lua.mem.m_set_i8(buff + (8 - n).to_u32(), ((~mfb << 1) | x).to_i8(), mut _1, mut c.fault)
     }
     // add first byte
     return n
@@ -45,6 +43,7 @@ pub fn lua.mem.Cx.luaO_utf8esc(mut c: lua.mem.Cx, buff: u32, x: u32) -> i32 need
 /// x <= (1 << n).
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_ceillog2(mut c: lua.mem.Cx, x: u32) -> u8 needs { lua.mem.World } {
+    let _1 = c.m[0u64..c.mem_len()]
     let x = x
     // log_2[i - 1] = ceil(log2(i))
     let l: i32 = 0
@@ -53,7 +52,7 @@ pub fn lua.mem.Cx.luaO_ceillog2(mut c: lua.mem.Cx, x: u32) -> u8 needs { lua.mem
         l += 8
         x >>= 8
     }
-    return (l + c.u8(S + x).to_i32()).to_u8()
+    return (l + lua.mem.m_u8(S + x, _1).to_i32()).to_u8()
 }
 
 /// Encodes 'p'% as a floating-point byte, represented as (eeeexxxx).
@@ -139,7 +138,9 @@ pub fn lua.mem.Cx.luaO_applyparam(mut c: lua.mem.Cx, p: u8, x: i32) -> i32 needs
 
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_rawarith(mut c: lua.mem.Cx, L: u32, op: i32, p1: u32, p2: u32, res: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(16)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     let i1 = fp
     let i2 = fp + 8
     match op {
@@ -211,21 +212,25 @@ pub fn lua.mem.Cx.luaO_arith(mut c: lua.mem.Cx, L: u32, op: i32, p1: u32, p2: u3
 
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_str2num(mut c: lua.mem.Cx, s: u32, o: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(16)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     let n = fp
     let i: i64 = 0
     let e: u32 = 0
     if ({ e = { c.set_i64((fp + 8), i); let _1 = l_str2int(mut c, s, (fp + 8))?; i = c.i64((fp + 8)); _1 }; e } != 0) {
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
         // try as an integer
         let io: u32 = o
-        c.set_i64(io, i)
-        c.set_u8(io + 8, 3)
+        lua.mem.m_set_i64(io, i, mut _2, mut c.fault)
+        lua.mem.m_set_u8(io + 8, 3, mut _2, mut c.fault)
     } else {
         if ({ e = l_str2d(mut c, s, n)?; e } != 0) {
+            let _3 = c.m.slice_mut(0u64, c.mem_len())
             // else try as a float
             let io_2: u32 = o
-            c.set_f64(io_2, c.f64(n))
-            c.set_u8(io_2 + 8, 19)
+            lua.mem.m_set_f64(io_2, lua.mem.m_f64(n, _3), mut _3, mut c.fault)
+            lua.mem.m_set_u8(io_2 + 8, 19, mut _3, mut c.fault)
         } else {
             c.sp = fp
             return 0
@@ -262,13 +267,16 @@ pub fn lua.mem.Cx.luaO_hexavalue(mut c: lua.mem.Cx, c_: i32) -> u8 needs { lua.m
 /// Convert a number object to a Lua string, replacing the value at 'obj'
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_tostring(mut c: lua.mem.Cx, L: u32, obj: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(64)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 64u32 { let _ = c.stack_full()? }
+    c.sp = fp + 64u32
     let buff = fp
     let len: u32 = c.luaO_tostringbuff(obj, buff)?
     let io: u32 = obj
     let x_: u32 = c.luaS_newlstr(L, buff, len)?
-    c.set_u32(io, { (); x_ })
-    c.set_u8(io + 8, (c.u8(x_ + 4).to_i32() | 64).to_u8())
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_u32(io, { (); x_ }, mut _1, mut c.fault)
+    lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _1).to_i32() | 64).to_u8(), mut _1, mut c.fault)
     c.sp = fp
 }
 
@@ -276,7 +284,9 @@ pub fn lua.mem.Cx.luaO_tostring(mut c: lua.mem.Cx, L: u32, obj: u32) needs { lua
 /// conventional formats, plus Lua-specific '%I' and '%U'
 @overflow(wrap)
 pub fn lua.mem.Cx.luaO_pushvfstring(mut c: lua.mem.Cx, L: u32, fmt: u32, argp: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(368)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 368u32 { let _ = c.stack_full()? }
+    c.sp = fp + 368u32
     let buff = fp
     let c_ = fp + 240
     let num = fp + 248
@@ -304,41 +314,45 @@ pub fn lua.mem.Cx.luaO_pushvfstring(mut c: lua.mem.Cx, L: u32, fmt: u32, argp: u
                 addstr2buff(mut c, buff, s, c.strlen(s))?
             }
             99i32 => {
+                let _2 = c.m.slice_mut(0u64, c.mem_len())
                 // an 'int' as a character
-                c.set_i8(c_, { let _2 = argp; argp = _2 + 8; c.i32(_2) }.to_i8())
+                lua.mem.m_set_i8(c_, { let _3 = argp; argp = _3 + 8; lua.mem.m_i32(_3, _2) }.to_i8(), mut _2, mut c.fault)
                 addstr2buff(mut c, buff, c_, 1)?
             }
             100i32 => {
                 // an 'int'
+                let _4 = c.m.slice_mut(0u64, c.mem_len())
                 let io: u32 = num
-                c.set_i64(io, { let _3 = argp; argp = _3 + 8; c.i32(_3) }.to_i64())
-                c.set_u8(io + 8, 3)
+                lua.mem.m_set_i64(io, { let _5 = argp; argp = _5 + 8; lua.mem.m_i32(_5, _4) }.to_i64(), mut _4, mut c.fault)
+                lua.mem.m_set_u8(io + 8, 3, mut _4, mut c.fault)
                 addnum2buff(mut c, buff, num)?
             }
             73i32 => {
                 // a 'lua_Integer'
+                let _6 = c.m.slice_mut(0u64, c.mem_len())
                 let io_2: u32 = num_2
-                c.set_i64(io_2, { let _4 = argp; argp = _4 + 8; c.i64(_4) })
-                c.set_u8(io_2 + 8, 3)
+                lua.mem.m_set_i64(io_2, { let _7 = argp; argp = _7 + 8; lua.mem.m_i64(_7, _6) }, mut _6, mut c.fault)
+                lua.mem.m_set_u8(io_2 + 8, 3, mut _6, mut c.fault)
                 addnum2buff(mut c, buff, num_2)?
             }
             102i32 => {
                 // a 'lua_Number'
+                let _8 = c.m.slice_mut(0u64, c.mem_len())
                 let io_3: u32 = num_3
-                c.set_f64(io_3, { let _5 = argp; argp = _5 + 8; c.f64(_5) })
-                c.set_u8(io_3 + 8, 19)
+                lua.mem.m_set_f64(io_3, { let _9 = argp; argp = _9 + 8; lua.mem.m_f64(_9, _8) }, mut _8, mut c.fault)
+                lua.mem.m_set_u8(io_3 + 8, 19, mut _8, mut c.fault)
                 addnum2buff(mut c, buff, num_3)?
             }
             112i32 => {
                 // a pointer
                 // enough space for '%p'
-                let p: u32 = { let _6 = argp; argp = _6 + 8; c.u32(_6) }
+                let p: u32 = { let _10 = argp; argp = _10 + 8; c.u32(_10) }
                 let len: i32 = c.snprintf(bf, 64, S + 268, c.va([p.to_u64()])?)  // "%p"
                 addstr2buff(mut c, buff, bf, len.to_u32())?
             }
             85i32 => {
                 // an 'unsigned long' as a UTF-8 sequence
-                let arg_: u32 = { let _7 = argp; argp = _7 + 8; c.u32(_7) }
+                let arg_: u32 = { let _11 = argp; argp = _11 + 8; c.u32(_11) }
                 let len_2: i32 = c.luaO_utf8esc(bf_2, arg_)
                 addstr2buff(mut c, buff, bf_2 + 8 - len_2.to_u32(), len_2.to_u32())?
             }
@@ -398,7 +412,7 @@ pub fn lua.mem.Cx.luaO_chunkid(mut c: lua.mem.Cx, out: u32, source: u32, srclen:
                 let _ = c.memcpy(out, source + 1, srclen * 1)
             } else {
                 // add '...' before rest of name
-                c.memcpy(out, S + 273, 3); out += 3  // "..."
+                c.c2_copy_const(out, S + 273, 3u32); out += 3  // "..."
                 bufflen -= 3
                 let _ = c.memcpy(out, source + srclen + 1 - bufflen, bufflen * 1)
             }
@@ -406,7 +420,7 @@ pub fn lua.mem.Cx.luaO_chunkid(mut c: lua.mem.Cx, out: u32, source: u32, srclen:
             // string; format as [string "source"]
             let nl: u32 = c.strchr(source, 10)
             // find first new line (if any)
-            c.memcpy(out, S + 277, 9); out += 9  // "[string \""
+            c.c2_copy_const(out, S + 277, 9u32); out += 9  // "[string \""
             // add prefix
             bufflen -= 15
             // save space for prefix+suffix+'\0'
@@ -423,14 +437,14 @@ pub fn lua.mem.Cx.luaO_chunkid(mut c: lua.mem.Cx, out: u32, source: u32, srclen:
                     srclen = bufflen
                 }
                 c.memcpy(out, source, srclen * 1); out += srclen
-                let _ = c.memcpy(out, S + 273, 3); out += 3  // "..."
+                let _ = c.c2_copy_const(out, S + 273, 3u32); out += 3  // "..."
             }
-            let _ = c.memcpy(out, S + 287, 3)  // "\"]"
+            let _ = c.c2_copy_const(out, S + 287, 3u32)  // "\"]"
         }
     }
 }
 
-@overflow(wrap)
+@inline @overflow(wrap)
 fn intarith(mut c: lua.mem.Cx, L: u32, op: i32, v1: i64, v2: i64) -> i64 needs { lua.mem.World } fails { lua.mem.Thrown } {
     match op {
         0i32 => {
@@ -476,7 +490,7 @@ fn intarith(mut c: lua.mem.Cx, L: u32, op: i32, v1: i64, v2: i64) -> i64 needs {
     0
 }
 
-@overflow(wrap)
+@inline @overflow(wrap)
 fn numarith(mut c: lua.mem.Cx, L: u32, op: i32, v1: f64, v2: f64) -> f64 needs { lua.mem.World } {
     match op {
         0i32 => {
@@ -512,12 +526,13 @@ fn numarith(mut c: lua.mem.Cx, L: u32, op: i32, v1: f64, v2: f64) -> f64 needs {
 
 @inline(always) @overflow(wrap)
 fn isneg(mut c: lua.mem.Cx, s: u32) -> i32 needs { lua.mem.World } {
-    if c.i8(c.u32(s)).to_i32() == 45 {
-        c.set_u32(s, c.u32(s) + 1)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    if lua.mem.m_i8(lua.mem.m_u32(s, _1), _1).to_i32() == 45 {
+        lua.mem.m_set_u32(s, lua.mem.m_u32(s, _1) + 1, mut _1, mut c.fault)
         return 1
     } else {
-        if c.i8(c.u32(s)).to_i32() == 43 {
-            c.set_u32(s, c.u32(s) + 1)
+        if lua.mem.m_i8(lua.mem.m_u32(s, _1), _1).to_i32() == 43 {
+            lua.mem.m_set_u32(s, lua.mem.m_u32(s, _1) + 1, mut _1, mut c.fault)
         }
     }
     return 0
@@ -526,25 +541,25 @@ fn isneg(mut c: lua.mem.Cx, s: u32) -> i32 needs { lua.mem.World } {
 /// Convert string 's' to a Lua number (put in 'result'). Return NULL on
 /// fail or the address of the ending '\0' on success. ('mode' == 'x')
 /// means a hexadecimal numeral.
-@overflow(wrap)
+@inline @overflow(wrap)
 fn l_str2dloc(mut c: lua.mem.Cx, s: u32, result: u32, mode: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(4)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     let endptr = fp
     c.set_f64(result, if mode == 120 { c.strtod(s, endptr) } else { c.strtod(s, endptr) })
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // try to convert
-    if c.u32(endptr) == s {
+    if lua.mem.m_u32(endptr, _1) == s {
         c.sp = fp
         return 0
     }
     // nothing recognized?
-    {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(lua.mem.m_u32(endptr, _1), _1).to_u8().to_i32() + 1).to_u32(), _1).to_i32() & 8 != 0 {
-            lua.mem.m_set_u32(endptr, lua.mem.m_u32(endptr, _1) + 1, mut _1, mut c.fault)
-        }
+    while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(lua.mem.m_u32(endptr, _1), _1).to_u8().to_i32() + 1).to_u32(), _1).to_i32() & 8 != 0 {
+        lua.mem.m_set_u32(endptr, lua.mem.m_u32(endptr, _1) + 1, mut _1, mut c.fault)
     }
     // skip trailing spaces
-    let _r: u32 = if c.i8(c.u32(endptr)).to_i32() == 0 { c.u32(endptr) } else { 0 }
+    let _r: u32 = if lua.mem.m_i8(lua.mem.m_u32(endptr, _1), _1).to_i32() == 0 { lua.mem.m_u32(endptr, _1) } else { 0 }
     c.sp = fp
     return _r
 }
@@ -560,9 +575,11 @@ fn l_str2dloc(mut c: lua.mem.Cx, s: u32, result: u32, mode: i32) -> u32 needs { 
 /// - 'n' means 'inf' or 'nan' (which should be rejected)
 /// - 'x' means a hexadecimal numeral
 /// - '.' just optimizes the search for the common case (no special chars)
-@overflow(wrap)
+@inline @overflow(wrap)
 fn l_str2d(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(201)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 208u32 { let _ = c.stack_full()? }
+    c.sp = fp + 208u32
     let buff = fp
     let endptr: u32 = 0
     let pmode: u32 = c.strpbrk(s, S + 290)  // ".xXnN"
@@ -600,13 +617,15 @@ fn l_str2d(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.World 
 
 @overflow(wrap)
 fn l_str2int(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(4)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     let s = s
     let a: u64 = 0
     let empty: i32 = 1
     let neg: i32 = 0
     {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        let _1 = c.m[0u64..c.mem_len()]
         while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(s, _1).to_u8().to_i32() + 1).to_u32(), _1).to_i32() & 8 != 0 {
             s += 1
         }
@@ -625,7 +644,7 @@ fn l_str2int(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.Worl
     } else {
         // decimal
         {
-            let _3 = c.m.slice_mut(0u64, c.mem_len())
+            let _3 = c.m[0u64..c.mem_len()]
             while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(s, _3).to_u8().to_i32() + 1).to_u32(), _3).to_i32() & 2 != 0 {
                 let d: i32 = lua.mem.m_i8(s, _3).to_i32() - 48
                 if a >= 922337203685477580 && (a > 922337203685477580 || d > 7 + neg) {
@@ -640,19 +659,17 @@ fn l_str2int(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.Worl
             }
         }
     }
-    {
-        let _4 = c.m.slice_mut(0u64, c.mem_len())
-        while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(s, _4).to_u8().to_i32() + 1).to_u32(), _4).to_i32() & 8 != 0 {
-            s += 1
-        }
+    let _4 = c.m.slice_mut(0u64, c.mem_len())
+    while lua.mem.m_u8(lua.code.g.luai_ctype_ + (lua.mem.m_i8(s, _4).to_u8().to_i32() + 1).to_u32(), _4).to_i32() & 8 != 0 {
+        s += 1
     }
     // skip trailing spaces
-    if empty != 0 || c.i8(s).to_i32() != 0 {
+    if empty != 0 || lua.mem.m_i8(s, _4).to_i32() != 0 {
         c.sp = fp
         return 0
     } else {
         // something wrong in the numeral
-        c.set_i64(result, (if neg != 0 { 0 - a } else { a }).to_i64())
+        lua.mem.m_set_i64(result, (if neg != 0 { 0 - a } else { a }).to_i64(), mut _4, mut c.fault)
         c.sp = fp
         return s
     }
@@ -667,7 +684,7 @@ fn l_str2int(mut c: lua.mem.Cx, s: u32, result: u32) -> u32 needs { lua.mem.Worl
 /// conversion again with extra precision. Moreover, if the numeral looks
 /// like an integer (without a decimal point or an exponent), add ".0" to
 /// its end.
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 fn tostringbuffFloat(mut c: lua.mem.Cx, n: f64, buff: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     // first conversion
     let len: i32 = c.snprintf(buff, 64, S + 296, c.va([std.f64.to_bits(n)])?)  // "%.15g"
@@ -689,11 +706,12 @@ fn tostringbuffFloat(mut c: lua.mem.Cx, n: f64, buff: u32) -> i32 needs { lua.me
 
 @inline(always) @overflow(wrap)
 fn initbuff(mut c: lua.mem.Cx, L: u32, buff: u32) needs { lua.mem.World } {
-    c.set_u32(buff, L)
-    c.set_u32(buff + 4, buff + 20)
-    c.set_u32(buff + 8, 219)
-    c.set_u32(buff + 12, 0)
-    c.set_i32(buff + 16, 0)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_u32(buff, L, mut _1, mut c.fault)
+    lua.mem.m_set_u32(buff + 4, buff + 20, mut _1, mut c.fault)
+    lua.mem.m_set_u32(buff + 8, 219, mut _1, mut c.fault)
+    lua.mem.m_set_u32(buff + 12, 0, mut _1, mut c.fault)
+    lua.mem.m_set_i32(buff + 16, 0, mut _1, mut c.fault)
 }
 
 /// Push final result from 'luaO_pushvfstring'. This function may raise
@@ -728,11 +746,12 @@ fn pushbuff(mut c: lua.mem.Cx, L: u32, ud: u32) needs { lua.mem.World } fails { 
                     // FALLTHROUGH
                     // no errors, but it can raise one creating the new string
                     let ts: u32 = c.luaS_newlstr(L, c.u32(buff + 4), c.u32(buff + 12))?
-                    let io: u32 = c.u32(L + 8)
+                    let _2 = c.m.slice_mut(0u64, c.mem_len())
+                    let io: u32 = lua.mem.m_u32(L + 8, _2)
                     let x_: u32 = ts
-                    c.set_u32(io, { (); x_ })
-                    c.set_u8(io + 8, (c.u8(x_ + 4).to_i32() | 64).to_u8())
-                    c.set_u32(L + 8, c.u32(L + 8) + 16)
+                    lua.mem.m_set_u32(io, { (); x_ }, mut _2, mut c.fault)
+                    lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _2).to_i32() | 64).to_u8(), mut _2, mut c.fault)
+                    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault)
                 }
                 break
             }
@@ -741,7 +760,7 @@ fn pushbuff(mut c: lua.mem.Cx, L: u32, ud: u32) needs { lua.mem.World } fails { 
     }
 }
 
-@overflow(wrap)
+@inline @overflow(wrap)
 fn clearbuff(mut c: lua.mem.Cx, buff: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let L: u32 = c.u32(buff)
     let res: u32 = 0
@@ -773,9 +792,10 @@ fn addstr2buff(mut c: lua.mem.Cx, buff: u32, str_: u32, slen: u32) needs { lua.m
         if slen > 2147483647 - c.u32(buff + 12) {
             // overflow?
             c.memcpy(c.u32(buff + 4) + c.u32(buff + 12), str_, left)
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
             // copy what it can
-            c.set_u32(buff + 12, c.u32(buff + 8))
-            c.set_i32(buff + 16, 2)
+            lua.mem.m_set_u32(buff + 12, lua.mem.m_u32(buff + 8, _1), mut _1, mut c.fault)
+            lua.mem.m_set_i32(buff + 16, 2, mut _1, mut c.fault)
             // doesn't add anything else
             return
         } else {
@@ -793,10 +813,11 @@ fn addstr2buff(mut c: lua.mem.Cx, buff: u32, str_: u32, slen: u32) needs { lua.m
                 // new buffer (not reallocated)?
                 let _ = c.memcpy(newb, c.u32(buff + 4), c.u32(buff + 12))
             }
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
             // copy previous content
-            c.set_u32(buff + 4, newb)
+            lua.mem.m_set_u32(buff + 4, newb, mut _2, mut c.fault)
             // set new (larger) buffer...
-            c.set_u32(buff + 8, newsize)
+            lua.mem.m_set_u32(buff + 8, newsize, mut _2, mut c.fault)
         }
     }
     // ...and its new size
@@ -806,20 +827,28 @@ fn addstr2buff(mut c: lua.mem.Cx, buff: u32, str_: u32, slen: u32) needs { lua.m
 }
 
 /// Add a numeral to the buffer.
-@overflow(wrap)
+@inline @overflow(wrap)
 fn addnum2buff(mut c: lua.mem.Cx, buff: u32, num: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.enter(64)?
+    let fp = c.sp
+    if fp > lua.mem.STACK_HI - 64u32 { let _ = c.stack_full()? }
+    c.sp = fp + 64u32
     let numbuff = fp
     let len: u32 = c.luaO_tostringbuff(num, numbuff)?
     addstr2buff(mut c, buff, numbuff, len)?
     c.sp = fp
 }
 
+/// Calls function `k` of this file through a pointer (register fast path).
+@overflow(wrap)
+pub fn dispatch6(mut c: lua.mem.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    match k {
+        0u32 => { pushbuff(mut c, a0.to_u32(), a1.to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}
+
 /// Calls function `k` of this file through a pointer.
 @overflow(wrap)
 pub fn dispatch(mut c: lua.mem.Cx, k: u32, a: [u64]) -> u64 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    match k {
-        0u32 => { pushbuff(mut c, lua.mem.arg(a, 0).to_u32(), lua.mem.arg(a, 1).to_u32())?; 0u64 }
-        _ => c.bad_call()?
-    }
+    dispatch6(mut c, k, lua.mem.arg(a, 0), lua.mem.arg(a, 1), lua.mem.arg(a, 2), lua.mem.arg(a, 3), lua.mem.arg(a, 4), lua.mem.arg(a, 5))?
 }

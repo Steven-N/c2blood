@@ -144,15 +144,15 @@ Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, 
 
 | Benchmark | Native (`clang -O3`) | Translated (`blood --opt 3`) | Notes |
 | --- | --- | --- | --- |
-| LZ4 `pattern64k` (enc / dec) | 17,742 / 18,930 MiB/s | 11,616 / 14,933 MiB/s | Guest buffers (public API: 9,134 / 13,332) |
-| LZ4 `records64k` (enc / dec) | 2,142 / 8,972 MiB/s | 1,128 / 2,444 MiB/s | Guest buffers (public API: 1,094 / 2,304) |
-| LZ4 `random64k` (enc / dec) | 36,813 / 68,867 MiB/s | 18,678 / 72,893 MiB/s | Guest buffers (public API: 11,664 / 16,376) |
-| LZ4 `mixed256k` (enc / dec) | 29,448 / 55,375 MiB/s | 14,714 / 26,156 MiB/s | Guest buffers (public API: 11,917 / 18,252) |
-| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`) | 35.3 ms | 80.0 ms (2.26×) | 3.19 MiB `caps: []` binary; `1.66×` across 113,008 `sqllogictest` queries |
-| 4-library `job` (320×192 RGBA) | — | 1.19 ms steady-state | 4.75 MiB peak RSS across 5 guests, 750 KiB binary |
+| LZ4 `pattern64k` (enc / dec) | 17,836 / 20,299 MiB/s | 15,184 / 31,139 MiB/s | Guest buffers (public API: 12,111 / 24,075) |
+| LZ4 `records64k` (enc / dec) | 2,273 / 8,749 MiB/s | 1,518 / 8,061 MiB/s | Guest buffers (public API: 1,502 / 7,335) |
+| LZ4 `random64k` (enc / dec) | 34,009 / 61,381 MiB/s | 18,364 / 94,395 MiB/s | Guest buffers (public API: 11,295 / 16,966) |
+| LZ4 `mixed256k` (enc / dec) | 27,561 / 53,665 MiB/s | 14,139 / 31,033 MiB/s | Guest buffers (public API: 11,655 / 20,645) |
+| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`) | 34.7 ms | 53.9 ms (1.55×) | 2.91 MiB `caps: []` binary; `1.39×` across 113,008 `sqllogictest` queries |
+| 4-library `job` (320×192 RGBA) | — | 0.78 ms steady-state | 6.4 MiB peak RSS across 5 guests, 884 KiB binary |
 | Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; pass `--no-cache` to bypass) |
 
-Throughput ratios depend heavily on compressibility and buffer-copy overhead (roughly 0.27×–1.06× of native on preallocated LZ4 guest buffers), so don't extrapolate one codec benchmark to general C code. Full tables, optimization notes, and the offline release rehearsal procedure are in [REPORT.md](REPORT.md).
+Throughput ratios depend heavily on compressibility and buffer-copy overhead (roughly 0.51×–1.54× of native on preallocated LZ4 guest buffers), so don't extrapolate one codec benchmark to general C code. Full tables, optimization notes, and the offline release rehearsal procedure are in [REPORT.md](REPORT.md).
 
 ```sh
 ./ci smoke                # compiler, ABI, catalog packages, and isolated example builds (.local/smoke.json)

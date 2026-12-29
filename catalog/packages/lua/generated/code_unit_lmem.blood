@@ -21,7 +21,7 @@ pub fn lua.mem.Cx.luaM_toobig(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World }
 pub fn lua.mem.Cx.luaM_realloc_(mut c: lua.mem.Cx, L: u32, block: u32, osize: u32, nsize: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let newblock: u32 = 0
     let g: u32 = c.u32(L + 12)
-    newblock = c.call(c.u32(g), [c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), nsize.to_u64()])?.to_u32()
+    newblock = c.call6(c.u32(g), c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), nsize.to_u64(), 0u64, 0u64)?.to_u32()
     if lua.mem.int(newblock == 0 && nsize > 0) != 0 {
         newblock = tryagain(mut c, L, block, osize, nsize)?
         if newblock == 0 {
@@ -48,7 +48,7 @@ pub fn lua.mem.Cx.luaM_saferealloc_(mut c: lua.mem.Cx, L: u32, block: u32, osize
 @overflow(wrap)
 pub fn lua.mem.Cx.luaM_free_(mut c: lua.mem.Cx, L: u32, block: u32, osize: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let g: u32 = c.u32(L + 12)
-    c.call(c.u32(g), [c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), 0u64])?.to_u32()
+    c.call6(c.u32(g), c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), 0u64, 0u64, 0u64)?.to_u32()
     c.set_i32(g + 12, c.i32(g + 12) + osize.to_i32())
 }
 
@@ -104,7 +104,7 @@ pub fn lua.mem.Cx.luaM_malloc_(mut c: lua.mem.Cx, L: u32, size: u32, tag: i32) -
     } else {
         // that's all
         let g: u32 = c.u32(L + 12)
-        let newblock: u32 = c.call(c.u32(g), [c.u32(g + 4).to_u64(), 0u64, tag.to_u32().to_u64(), size.to_u64()])?.to_u32()
+        let newblock: u32 = c.call6(c.u32(g), c.u32(g + 4).to_u64(), 0u64, tag.to_u32().to_u64(), size.to_u64(), 0u64, 0u64)?.to_u32()
         if lua.mem.int(newblock == 0) != 0 {
             newblock = tryagain(mut c, L, 0, tag.to_u32(), size)?
             if newblock == 0 {
@@ -125,7 +125,7 @@ fn tryagain(mut c: lua.mem.Cx, L: u32, block: u32, osize: u32, nsize: u32) -> u3
     if (c.u8(g + 56 + 8).to_i32() & 15) == 0 && c.u8(g + 85) == 0 {
         c.luaC_fullgc(L, 1)?
         // try to free some memory...
-        return c.call(c.u32(g), [c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), nsize.to_u64()])?.to_u32()
+        return c.call6(c.u32(g), c.u32(g + 4).to_u64(), block.to_u64(), osize.to_u64(), nsize.to_u64(), 0u64, 0u64)?.to_u32()
     } else {
         // try again
         return 0
@@ -133,10 +133,16 @@ fn tryagain(mut c: lua.mem.Cx, L: u32, block: u32, osize: u32, nsize: u32) -> u3
     0
 }
 
-/// Calls function `k` of this file through a pointer.
+/// Calls function `k` of this file through a pointer (register fast path).
 @overflow(wrap)
-pub fn dispatch(mut c: lua.mem.Cx, k: u32, a: [u64]) -> u64 needs { lua.mem.World } fails { lua.mem.Thrown } {
+pub fn dispatch6(mut c: lua.mem.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { lua.mem.World } fails { lua.mem.Thrown } {
     match k {
         _ => c.bad_call()?
     }
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: lua.mem.Cx, k: u32, a: [u64]) -> u64 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    dispatch6(mut c, k, lua.mem.arg(a, 0), lua.mem.arg(a, 1), lua.mem.arg(a, 2), lua.mem.arg(a, 3), lua.mem.arg(a, 4), lua.mem.arg(a, 5))?
 }

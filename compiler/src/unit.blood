@@ -899,12 +899,21 @@ priv fn G.scan_one(mut g: G, k: u32, void_ctx: bool) {
             return
         }
     }
+    if x.kind == .Implicit && g.t.raw(x.val) == b"LValueToRValue" {
+        if g.scalar_pun_target(x.child) != 0u64 { return }
+    }
     if x.kind == .Unary {
         let op = g.t.raw(x.val)
-        if op == b"&" { let r = g.base_ref(x.child); if r != 0u64 { g.mem_ids.insert(r) } }
-        if op == b"++" || op == b"--" { let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) } }
+        if op == b"&" {
+            let r = g.base_ref(x.child); if r != 0u64 { g.mem_ids.insert(r) }
+        }
+        if op == b"++" || op == b"--" {
+            let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) }
+        }
     }
-    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") { let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) } }
+    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") {
+        let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) }
+    }
     if x.kind == .VaArg { let r = g.base_ref(x.child); if r != 0u64 { g.params_set.insert(r) } }
     if x.kind == .Call {
         let name = g.callee(k)
@@ -1108,12 +1117,43 @@ pub fn G.param_non_capturing(g: G, func_idx: u32, param_idx: u64) -> bool {
     g.body_only_derefs(body, pid)
 }
 
+/// Whether `n` is a same-size scalar type-pun dereference `*(Dst *)&scalar_local` on a non-volatile local.
+pub fn G.scalar_pun_target(mut g: G, n: u32) -> u64 {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind != .Unary || g.t.raw(x.val) != b"*" { return 0u64 }
+    let dt = g.type_of(k)
+    let dq = g.y.at(dt)
+    if !g.y.is_scalar(dt) || dq.shape == .Bool { return 0u64 }
+    if dq.size != 1u32 && dq.size != 2u32 && dq.size != 4u32 && dq.size != 8u32 { return 0u64 }
+    if is_volatile_type(g.t.text(x.ty)) || is_volatile_type(g.t.text(x.dty)) { return 0u64 }
+    let p = g.bare(x.child)
+    while (g.t.at(p).kind == .Implicit || g.t.at(p).kind == .Cast) &&
+        (g.t.raw(g.t.at(p).val) == b"NoOp" || g.t.raw(g.t.at(p).val) == b"BitCast") {
+        p = g.bare(g.t.at(p).child)
+    }
+    let px = g.t.at(p)
+    if px.kind != .Unary || g.t.raw(px.val) != b"&" { return 0u64 }
+    let target = g.bare(px.child)
+    let tx = g.t.at(target)
+    if tx.kind != .Ref || (tx.to_kind != .Var && tx.to_kind != .Parm) { return 0u64 }
+    if g.global_of.contains(tx.to) { return 0u64 }
+    if is_volatile_type(g.t.text(tx.ty)) || is_volatile_type(g.t.text(tx.dty)) { return 0u64 }
+    let lt = g.type_of(target)
+    let lq = g.y.at(lt)
+    if !g.y.is_scalar(lt) || lq.shape == .Bool || lq.size != dq.size { return 0u64 }
+    tx.to
+}
+
 /// Whether `arg` is `&scalar_local` matching pointer parameter type `param_ty`.
 pub fn G.scalar_addr_target(mut g: G, arg: u32, param_ty: u32) -> u64 {
     let pq = g.y.at(param_ty)
     if pq.shape != .Ptr { return 0u64 }
     let p = g.bare(arg)
-    while g.t.at(p).kind == .Implicit && g.t.raw(g.t.at(p).val) == b"NoOp" { p = g.bare(g.t.at(p).child) }
+    while (g.t.at(p).kind == .Implicit || g.t.at(p).kind == .Cast) &&
+        (g.t.raw(g.t.at(p).val) == b"NoOp" || g.t.raw(g.t.at(p).val) == b"BitCast") {
+        p = g.bare(g.t.at(p).child)
+    }
     let px = g.t.at(p)
     if px.kind != .Unary || g.t.raw(px.val) != b"&" { return 0u64 }
     if g.t.text(g.t.at(arg).ty).contains("volatile") { return 0u64 }
@@ -1207,6 +1247,14 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.words = Set.new<u64>()
     g.hoisted = Set.new<u64>()
     g.settled = Set.new<u64>()
+    g.fn_body = 0u32
+    g.in_dispatch = false
+    g.dispatch_brk = .Nowhere
+    g.dispatch_cont = .Nowhere
+    g.inline_label_idx = Map.new<u64, u64>()
+    g.inline_label_tails = []
+    g.elided_labels = Set.new<u64>()
+    g.inlining_labels = []
     g.local_ids = []
     g.case_at = Map.new<u32, u32>()
     g.labels = Map.new<u64, (u64, u32)>()
@@ -1233,6 +1281,24 @@ pub fn G.function(mut g: G, k: u32) -> str {
     let params = ""
     if g.ret_struct { params.push(", ret: u32"); g.names.insert("ret") }
     if q.variadic { g.names.insert("va") }
+    let param_stores: u32 = 0u32
+    for c in g.children(n) {
+        let p = g.t.at(c)
+        if p.kind != .Parm { continue }
+        let pt = g.type_of(c)
+        let s = g.y.at(pt).shape
+        let rec = s == .Rec
+        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty))
+        if rec || g.mem_ids.contains(p.id) || is_vol { param_stores += 1u32 }
+    }
+    let fn_hoist = g.fn_hoist_mode(body, param_stores)
+    let fn_hoist_var = ""
+    if fn_hoist != 0u8 {
+        fn_hoist_var = g.fresh_hoist_var()
+        g.names.insert(fn_hoist_var.clone())
+        g.hoist_mem = true
+        g.hoist_var = fn_hoist_var.clone()
+    }
     let copies: Vec<str> = []
     let p_i: u32 = 0u32
     for c in g.children(n) {
@@ -1254,7 +1320,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
             g.names.insert(own.clone())
             g.locals.insert(p.id, Local { original: p.name, name: own.clone(), ty: pt, mem: true, off: 0u32 })
             g.settle(p.id, size)
-            if rec { copies.push("c.copy_to($own, $pn, $size)") } else { copies.push("c.set_${g.y.blood(pt)}($own, $pn)") }
+            if rec { copies.push(g.emit_copy_to(own, pn, size)) } else { copies.push(g.emit_store(g.y.blood(pt), own, pn)) }
         } else {
             if g.params_set.contains(p.id) { copies.push("let $pn = $pn") }
             g.locals.insert(p.id, Local { original: p.name, name: pn, ty: pt, mem: false, off: 0u32 })
@@ -1262,6 +1328,8 @@ pub fn G.function(mut g: G, k: u32) -> str {
     }
     if q.variadic { params.push(", va: u32") }
     if g.tangled(body) { g.flatten(body) } else { let kids = g.children(body); g.list(kids, 0u64) }
+    g.hoist_mem = false
+    g.hoist_var = ""
     if g.frame > 8388608 { g.trouble(n, "static frame exceeds the 8 MiB guest stack") }
     let text = std.mem.replace(mut g.out, std.bytes.Bytes.new())
     let o = std.bytes.Bytes.new()
@@ -1275,10 +1343,17 @@ pub fn G.function(mut g: G, k: u32) -> str {
     let inl = g.inline_attr(k, body, whole)
     o.push_str("${inl}@overflow(wrap)\n$head$arrow needs { rt.World }\x0e$fn_key\x04 {\n")
     if g.has_frame || q.variadic {
-        if q.variadic { o.push_str("    let fp = c.enter_va(va, ${g.frame})?\n") } else { o.push_str("    let fp = c.enter(${g.frame})?\n") }
+        if q.variadic {
+            o.push_str("    let fp = c.enter_va(va, ${g.frame})?\n")
+        } else {
+            let aligned = (g.frame + 15u32) & 0xfffffff0u32
+            o.push_str("    let fp = c.sp\n    if fp > rt.STACK_HI - ${aligned}u32 { let _ = c.stack_full()? }\n    c.sp = fp + ${aligned}u32\n")
+        }
         g.has_frame = true
     }
     for t in g.tops { o.push_str("    $t\n") }
+    if fn_hoist == 2u8 { o.push_str("    let $fn_hoist_var = c.m.slice_mut(0u64, c.mem_len())\n") }
+    else if fn_hoist == 1u8 { o.push_str("    let $fn_hoist_var = c.m[0u64..c.mem_len()]\n") }
     for t in copies { o.push_str("    $t\n") }
     // resolve the marks of `return`; the arguments of a variadic function go as well
     let base = if q.variadic { "va - 16" } else { "fp" }
@@ -1375,7 +1450,19 @@ priv fn G.inline_attr(g: G, k: u32, body: u32, emitted: str) -> str {
     if mode == .Hint {
         if !q.variadic && g.weight(body) <= 300u32 { return "@inline " }
     }
+    if g.is_ours(k) && !g.funcs[i].taken && !q.variadic && !self_rec && !g.has_leap && g.weight(body) <= 220u32 && emitted_code_len(emitted) <= 1200u64 {
+        return "@inline "
+    }
     ""
+}
+
+priv fn emitted_code_len(s: str) -> u64 {
+    let n = 0u64
+    for l in s.lines() {
+        let t = l.trim()
+        if !t.is_empty() && !t.starts_with("//") { n += t.len() }
+    }
+    n
 }
 
 priv fn G.calls_self(g: G, n: u32, name: str) -> bool {
@@ -1391,10 +1478,10 @@ priv fn G.calls_self(g: G, n: u32, name: str) -> bool {
 }
 
 priv fn G.tiny_helper_ok(g: G, body: u32, emitted: str) -> bool {
-    let tiny_emitted = emitted.len() <= 240u64
-    if g.weight(body) > 80u32 && !tiny_emitted { return false }
+    let tiny_emitted = emitted_code_len(emitted) <= 360u64
+    if g.weight(body) > 120u32 && !tiny_emitted { return false }
     let count: u32 = 0u32
-    g.tiny_stmt_ok(body, mut count) && count <= 8u32
+    g.tiny_stmt_ok(body, mut count) && count <= 10u32
 }
 
 priv fn G.tiny_stmt_ok(g: G, n: u32, mut count: u32) -> bool {
@@ -1453,14 +1540,14 @@ pub fn G.new(move t: Tree, unit: str, path: str, move natives: Map<str, Native>)
         calls: Set.new<str>(), outer: Set.new<str>(), taken: Set.new<str>(), taken_static: [],
         todo: [], troubles: [], fname: "", locals: Map.new<u64, Local>(), array_sizes: Map.new<u64, str>(), names: Set.new<str>(), params_set: Set.new<u64>(), mem_ids: Set.new<u64>(), spill_slots: Map.new<u64, str>(), has_leap: false, hoist_mem: false, hoist_var: "", words: Set.new<u64>(),
         frame: 0u32, has_frame: false, has_alloca: false, ret: 0u32, ret_struct: false, temps: 0u64, frames: [], brk: .Nowhere, cont: .Nowhere,
-        labels: Map.new<u64, (u64, u32)>(), label_at: Map.new<u64, str>(), hoisted: Set.new<u64>(), settled: Set.new<u64>(), flat: Flat { frame: 0u64, at: "", count: 0u32, ended: false, open: 0u32 }, case_at: Map.new<u32, u32>(), local_ids: [], folding: false, tops: [],
+        labels: Map.new<u64, (u64, u32)>(), label_at: Map.new<u64, str>(), hoisted: Set.new<u64>(), settled: Set.new<u64>(), flat: Flat { frame: 0u64, at: "", count: 0u32, ended: false, open: 0u32 }, fn_body: 0u32, in_dispatch: false, dispatch_brk: .Nowhere, dispatch_cont: .Nowhere, inline_label_idx: Map.new<u64, u64>(), inline_label_tails: [], elided_labels: Set.new<u64>(), inlining_labels: [], case_at: Map.new<u32, u32>(), local_ids: [], folding: false, tops: [],
         out: std.bytes.Bytes.new(), depth: 0u64, notes: [], note: 0u64, line_end: 0u32, decls: 0u32,
         wants: [], remarks: [], main_file: 0u16, note_from: 0u32,
     }
 }
 
 /// How many functions one `dispatch` can call.
-const PART: u64 = 256u64
+const PART: u64 = 512u64
 
 /// Everything a unit becomes.
 pub struct Done { code: str, link: str, ro: Vec<u8>, rw: Vec<u8>, troubles: Vec<str> }
@@ -1593,25 +1680,59 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     }
     // static functions that are called through pointers
     let count = g.taken_static.len()
-    let head = "mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n"
-    let parts = (count + PART - 1u64) / PART
-    o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch($head")
-    if parts > 1u64 {
-        // Blood's checks take very long for a `match` with thousands of arms
-        o.push_str("    match k / $PART {\n")
-        for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, k, a)?\n") }
-        o.push_str("        _ => c.bad_call()?\n    }\n}\n")
-    }
-    for p in 0u64..std.num.max(parts, 1u64) {
-        if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch_$p($head") }
-        o.push_str("    match k {\n")
-        for i in p * PART..std.num.min((p + 1u64) * PART, count) {
-            let name = g.taken_static[i].clone()
-            let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
-            let ty = g.funcs[k.to_u64()].ty
-            o.push_str("        ${i}u32 => ${thunk_marked(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
+    let max_arity: u64 = 0u64
+    for i in 0u64..count {
+        let name = g.taken_static[i].clone()
+        if g.func_named.lookup(name) is .Some(k) {
+            let sig = signature(g.y, g.funcs[k.to_u64()].ty)
+            let arity = sig.split(",").len() - 1u64
+            if arity > max_arity { max_arity = arity }
         }
-        o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    }
+    let parts = (count + PART - 1u64) / PART
+    if max_arity <= 6u64 {
+        let head6 = "mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n"
+        o.push_str("\n/// Calls function `k` of this file through a pointer (register fast path).\n@overflow(wrap)\npub fn dispatch6($head6")
+        if parts > 1u64 {
+            o.push_str("    match k / $PART {\n")
+            for p in 0u64..parts { o.push_str("        $p => dispatch6_$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
+            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        }
+        for p in 0u64..std.num.max(parts, 1u64) {
+            if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch6_$p($head6") }
+            o.push_str("    match k {\n")
+            for i in p * PART..std.num.min((p + 1u64) * PART, count) {
+                let name = g.taken_static[i].clone()
+                let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
+                let ty = g.funcs[k.to_u64()].ty
+                o.push_str("        ${i}u32 => ${thunk_marked_reg6(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
+            }
+            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        }
+        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
+        o.push_str("    dispatch6(mut c, k, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
+    } else {
+        let head = "mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n"
+        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch($head")
+        if parts > 1u64 {
+            // Blood's checks take very long for a `match` with thousands of arms
+            o.push_str("    match k / $PART {\n")
+            for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, k, a)?\n") }
+            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        }
+        for p in 0u64..std.num.max(parts, 1u64) {
+            if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch_$p($head") }
+            o.push_str("    match k {\n")
+            for i in p * PART..std.num.min((p + 1u64) * PART, count) {
+                let name = g.taken_static[i].clone()
+                let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
+                let ty = g.funcs[k.to_u64()].ty
+                o.push_str("        ${i}u32 => ${thunk_marked(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
+            }
+            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        }
+        o.push_str("\n@overflow(wrap)\npub fn dispatch6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
+        o.push_str("    dispatch(mut c, k, [a0, a1, a2, a3, a4, a5])?\n}\n")
     }
     // what the linker has to know
     let l = std.bytes.Bytes.new()
@@ -1705,14 +1826,19 @@ pub fn thunk(y: Types, ty: u32, start: str, comma: bool) -> str { thunk_of(signa
 
 /// Like `thunk`, emitting a `\x03KEY\x04` marker instead of `?` so delivery settles it.
 pub fn thunk_marked(y: Types, ty: u32, start: str, comma: bool, key: str) -> str {
-    thunk_with(signature(y, ty), start, comma, "\x03${key}\x04")
+    thunk_with(signature(y, ty), start, comma, "\x03${key}\x04", false)
+}
+
+/// Like `thunk_marked`, reading up to 6 arguments directly from registers `a0..a5`.
+pub fn thunk_marked_reg6(y: Types, ty: u32, start: str, comma: bool, key: str) -> str {
+    thunk_with(signature(y, ty), start, comma, "\x03${key}\x04", true)
 }
 
 priv fn thunk_of(sig: str, start: str, comma: bool, fails: bool) -> str {
-    thunk_with(sig, start, comma, if fails { "?" } else { "" })
+    thunk_with(sig, start, comma, if fails { "?" } else { "" }, false)
 }
 
-priv fn thunk_with(sig: str, start: str, comma: bool, suffix: str) -> str {
+priv fn thunk_with(sig: str, start: str, comma: bool, suffix: str, reg6: bool) -> str {
     let parts = sig.split(",")
     let o = start.clone()
     let i: u64 = 0u64
@@ -1720,7 +1846,8 @@ priv fn thunk_with(sig: str, start: str, comma: bool, suffix: str) -> str {
         if i > 0u64 {
             if i > 1u64 || comma { o.push(", ") }
             let k = i - 1u64
-            o.push(match p { "bool" => "rt.arg(a, $k) != 0", "f64" => "std.f64.from_bits(rt.arg(a, $k))", "f32" => "std.f64.from_bits(rt.arg(a, $k)).to_f32()", "u64" => "rt.arg(a, $k)", "*" => "rt.arg(a, $k).to_u32()", _ => "rt.arg(a, $k).to_$p()" })
+            let arg = if reg6 { "a$k" } else { "rt.arg(a, $k)" }
+            o.push(match p { "bool" => "$arg != 0", "f64" => "std.f64.from_bits($arg)", "f32" => "std.f64.from_bits($arg).to_f32()", "u64" => arg, "*" => "$arg.to_u32()", _ => "$arg.to_$p()" })
         }
         i += 1u64
     }
@@ -1748,7 +1875,7 @@ pub fn fn_throw_info(body: str) -> (bool, Vec<str>) {
         let code = l[0u64..cut].clone()
         if code.contains("?") || code.contains("fail ")
             || code.contains("c.enter(") || code.contains("c.enter_va(")
-            || code.contains("c.call(") || code.contains("c.unreachable(")
+            || code.contains("c.call(") || code.contains("c.call6(") || code.contains("c.unreachable(")
             || code.contains("c.bad_call(") || code.contains("c.endtry(")
             || code.contains("c.caught(") || code.contains("c.landed(")
             || code.contains("c.may_throw(") || code.contains("c.except_rethrow(")

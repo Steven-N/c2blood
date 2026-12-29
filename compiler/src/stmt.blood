@@ -213,7 +213,7 @@ fn G.is_label(g: G, n: u32) -> bool { g.t.at(n).kind == .LabelStmt }
 pub fn G.list(mut g: G, items: Vec<u32>, from: u64) {
     let i = from
     while i < items.len() {
-        if g.is_label(items[i]) && g.label_used(items[i]) {
+        if g.is_label(items[i]) && g.label_live(items[i]) {
             let first = g.declaration_prefix(items, from)
             g.machine(items, first)
             return
@@ -252,9 +252,52 @@ fn G.dynamic_scope(g: G, items: Vec<u32>) -> bool {
 
 fn G.label_used(g: G, n: u32) -> bool { g.labels.contains(g.t.at(n).to) || g.labels.contains(g.t.at(n).id) }
 
+fn G.label_id(g: G, n: u32) -> u64 {
+    let x = g.t.at(n)
+    if g.labels.contains(x.to) { x.to } else { x.id }
+}
+
+fn G.label_live(g: G, n: u32) -> bool {
+    g.label_used(n) && !g.elided_labels.contains(g.label_id(n))
+}
+
 fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
     let i = from
     while i < to {
+        if !g.hoist_mem {
+            let first = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+            if g.can_hoist_run_item(items[i], mut first) && (first.loads + first.stores > 0u32) {
+                let s = first
+                let end = i + 1u64
+                if !g.ends(items[i]) {
+                    while end < to {
+                        let prev = s
+                        if g.can_hoist_run_item(items[end], mut s) {
+                            let ended = g.ends(items[end])
+                            end += 1u64
+                            if ended { break }
+                        } else {
+                            s = prev
+                            break
+                        }
+                    }
+                }
+                let k0 = g.t.at(items[i]).kind
+                let single_branch = end == i + 1u64 && (k0 == .Switch || (k0 == .If && !g.if_both_store(items[i])))
+                if !single_branch && (s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop)) {
+                    let mv = g.fresh_hoist_var()
+                    g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+                    g.hoist_mem = true
+                    g.hoist_var = mv
+                    g.run(items, i, end)
+                    g.hoist_mem = false
+                    g.hoist_var = ""
+                    if g.ends(items[end - 1u64]) { return }
+                    i = end
+                    continue
+                }
+            }
+        }
         let n = items[i]
         let x = g.t.at(n)
         g.flush_notes(x)
@@ -402,10 +445,9 @@ fn G.machine(mut g: G, items: Vec<u32>, from: u64) {
         let n = items[i]
         // `a: b: stmt`
         while g.is_label(n) {
-            let x = g.t.at(n)
-            if g.label_used(n) {
+            if g.label_live(n) {
                 if starts[starts.len() - 1u64] != flat.len() || starts.len() == 1u64 { starts.push(flat.len()) }
-                let id = if g.labels.contains(x.to) { x.to } else { x.id }
+                let id = g.label_id(n)
                 g.labels.insert(id, (k, (starts.len() - 1u64).to_u32()))
             }
             n = g.last_child(n)
@@ -496,31 +538,175 @@ priv fn is_pure_hoist_builtin(name: str) -> bool {
         | "__builtin_nan" | "__builtin_nanf" | "__builtin_nanl"
         | "__builtin_isnan" | "__builtin_isfinite" | "__builtin_isinf" | "__builtin_isinf_sign"
         | "__builtin_signbit" | "__builtin_copysign" | "__builtin_copysignf" | "__builtin_copysignl"
-        | "__builtin_isunordered" | "__builtin_islessgreater" | "__builtin_prefetch" => true
+        | "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl"
+        | "__builtin_isunordered" | "__builtin_islessgreater"
+        | "__builtin_isgreater" | "__builtin_isgreaterequal" | "__builtin_isless" | "__builtin_islessequal"
+        | "__builtin_prefetch" | "__builtin_va_end" => true
         _ => false
     }
 }
 
-/// Checks whether subtree `n` can safely run with a hoisted mutable memory slice (`_m`)
-/// without passing `&mut Cx` to any callee, allocating VLAs, or jumping across scopes.
-priv fn G.hoist_scan(mut g: G, n: u32, mut has_mem: bool) -> bool {
+/// Allocates a fresh temporary identifier guaranteed not to collide with any local name.
+pub fn G.fresh_hoist_var(mut g: G) -> str {
+    let mv = g.fresh()
+    while g.names.contains(mv) { mv = g.fresh() }
+    mv
+}
+
+/// Summary of guest memory operations inside a call-free region.
+@derive(Copy)
+priv struct HoistScan {
+    loads: u32
+    stores: u32
+    after_store: u32
+    has_loop: bool
+}
+
+priv fn note_load(mut s: HoistScan) {
+    s.loads += 1u32
+    if s.stores > 0u32 { s.after_store += 1u32 }
+}
+
+priv fn note_store(mut s: HoistScan) {
+    if s.stores > 0u32 { s.after_store += 1u32 }
+    s.stores += 1u32
+}
+
+/// Whether lvalue expression `n` writes to guest memory rather than a register local.
+priv fn G.is_mem_lval(mut g: G, n: u32) -> bool {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    match x.kind {
+        .Ref => {
+            if x.to_kind == .Var || x.to_kind == .Parm {
+                if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { return true }
+                let sh = g.y.at(g.type_of(k)).shape
+                return sh == .Rec || sh == .Arr
+            }
+            true
+        }
+        .Member => x.has(F_ARROW) || g.is_mem_lval(x.child)
+        .Index | .Unary => true
+        .Implicit | .Cast => g.is_mem_lval(x.child)
+        _ => true
+    }
+}
+
+/// Whether a standalone two-armed `if`/`else` stores on both branches (merging two COW stubs into one).
+priv fn G.if_both_store(mut g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    if x.kind != .If || !x.has(F_ELSE) { return false }
+    let yes = g.t.at(x.child).next
+    let no = g.t.at(yes).next
+    let sy = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+    let sn = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+    g.hoist_scan(yes, false, mut sy) && sy.stores > 0u32 && g.hoist_scan(no, false, mut sn) && sn.stores > 0u32
+}
+
+/// Checks whether a statement item can join a call-free hoisted statement run in `G.run`.
+priv fn G.can_hoist_run_item(mut g: G, n: u32, mut s: HoistScan) -> bool {
+    let x = g.t.at(n)
+    if x.kind == .If && g.leap_buffer(x.child) != 0u32 { return false }
+    if x.kind == .Compound {
+        if g.dynamic_scope(g.children(n)) { return false }
+        if g.brk is .Tail && g.breaks(n, false) { return false }
+    }
+    if x.kind == .If && g.brk is .Tail && g.breaks(n, false) && g.constant(x.child) is .None { return false }
+    g.hoist_scan(n, false, mut s)
+}
+
+/// Checks whether subtree `n` can safely run with a hoisted memory slice without passing `&mut Cx`
+/// to any callee or allocating VLAs, tracking whether any memory access follows a store.
+/// `allow_labels` is true only for whole-function hoisting (where `let _m` dominates every label).
+priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> bool {
     if n == 0u32 { return true }
     let x = g.t.at(n)
     match x.kind {
-        .Goto | .LabelStmt | .VaArg | .Asm => return false
+        .Asm | .Record | .Enum | .Typedef => return false
+        .LabelStmt => { if !allow_labels && g.label_live(n) { return false } }
+        .Goto => {
+            if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
+                g.inlining_labels.push(x.to)
+                let tail = g.inline_label_tails[idx].clone()
+                let ok = for st in tail {
+                    if !g.hoist_scan(st, allow_labels, mut s) { break false }
+                } else { true }
+                let _ = g.inlining_labels.pop() catch { NotFound => 0u64 }
+                return ok
+            }
+            return true
+        }
+        .While | .Do | .For => { s.has_loop = true }
+        .If => {
+            if !g.hoist_scan(x.child, allow_labels, mut s) { return false }
+            let yes = g.t.at(x.child).next
+            let no = if x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            let s_yes = s
+            if !g.hoist_scan(yes, allow_labels, mut s_yes) { return false }
+            let s_no = s
+            if no != 0u32 && !g.hoist_scan(no, allow_labels, mut s_no) { return false }
+            let both_store = s_yes.stores > s.stores && no != 0u32 && s_no.stores > s.stores
+            s.loads = if s_yes.loads > s_no.loads { s_yes.loads } else { s_no.loads }
+            s.stores = if s_yes.stores > s_no.stores { s_yes.stores } else { s_no.stores }
+            s.after_store = if s_yes.after_store > s_no.after_store { s_yes.after_store } else { s_no.after_store }
+            if both_store { s.after_store += 1u32 }
+            s.has_loop = s_yes.has_loop || s_no.has_loop
+            return true
+        }
+        .Assign => {
+            let lhs = x.child
+            let rhs = g.t.at(lhs).next
+            if !g.hoist_scan(rhs, allow_labels, mut s) { return false }
+            if !g.hoist_scan(lhs, allow_labels, mut s) { return false }
+            if g.is_mem_lval(lhs) { note_load(mut s); note_store(mut s) }
+            return true
+        }
+        .Binary => {
+            if g.t.raw(x.val) == b"=" {
+                let lhs = x.child
+                let rhs = g.t.at(lhs).next
+                if !g.hoist_scan(rhs, allow_labels, mut s) { return false }
+                if !g.hoist_scan(lhs, allow_labels, mut s) { return false }
+                if g.is_mem_lval(lhs) { note_store(mut s) }
+                return true
+            }
+        }
+        .Return => {
+            if !g.hoist_scan(x.child, allow_labels, mut s) { return false }
+            if g.ret_struct { note_store(mut s) }
+            return true
+        }
         .Var => {
             if !x.has(F_STATIC) && !x.has(F_EXTERN) {
                 let ty = g.type_of(n)
                 let q = g.y.at(ty)
                 if q.shape == .Arr && g.y.size(g.t, ty) == 0u32 { return false }
+                let c = x.child
+                while c != 0u32 {
+                    if !g.hoist_scan(c, allow_labels, mut s) { return false }
+                    c = g.t.at(c).next
+                }
+                if x.has(F_INIT) && (q.shape == .Rec || q.shape == .Arr || g.mem_ids.contains(x.id)) {
+                    note_store(mut s)
+                }
+                return true
             }
         }
-        .Index | .Compound2 | .Atomic => { has_mem = true }
-        .Unary => { if g.t.raw(x.val) == b"*" { has_mem = true } }
-        .Member => { if x.has(F_ARROW) { has_mem = true } }
+        .Unary => {
+            let op = g.t.raw(x.val)
+            if op == b"*" { note_load(mut s) }
+            else if (op == b"++" || op == b"--") && g.is_mem_lval(x.child) { note_load(mut s); note_store(mut s) }
+        }
+        .Index => { note_load(mut s) }
+        .VaArg => { note_load(mut s); note_store(mut s) }
+        .Compound2 => { note_store(mut s) }
+        .Atomic => {
+            if g.t.text(x.name) == "__atomic_load_n" { note_load(mut s) } else { note_load(mut s); note_store(mut s) }
+        }
+        .Member => { if x.has(F_ARROW) { note_load(mut s) } }
         .Ref => {
             if x.to_kind == .Var || x.to_kind == .Parm {
-                if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { has_mem = true }
+                if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { note_load(mut s) }
             }
         }
         .Call => {
@@ -532,7 +718,29 @@ priv fn G.hoist_scan(mut g: G, n: u32, mut has_mem: bool) -> bool {
                 let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
                 let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
                 if a2 == 0u32 || g.t.at(a2).next != 0u32 { return false }
-                has_mem = true
+                // Only hoist constant small memops (`<=64B` copy, `<=128B` fill); keep dynamic/large
+                // ops on `c.memcpy`/`c.memset` so large buffers stay on hardware `_memmove`/`_memset`.
+                let nv = g.constant(a2) ?? -1i64
+                let limit = if base == "memset" { 128i64 } else { 64i64 }
+                if nv < 0i64 || nv > limit { return false }
+                if !g.hoist_scan(a0, allow_labels, mut s) { return false }
+                if !g.hoist_scan(a1, allow_labels, mut s) { return false }
+                if !g.hoist_scan(a2, allow_labels, mut s) { return false }
+                if nv > 0i64 { note_store(mut s) }
+                return true
+            } else if name == "__builtin_va_start" || name == "__builtin_va_copy" {
+                let c = x.child
+                while c != 0u32 {
+                    if !g.hoist_scan(c, allow_labels, mut s) { return false }
+                    c = g.t.at(c).next
+                }
+                note_store(mut s)
+                return true
+            } else if name == "__builtin_add_overflow" || name == "__builtin_sub_overflow" || name == "__builtin_mul_overflow" {
+                let a0 = g.t.at(x.child).next
+                let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
+                let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
+                if a2 == 0u32 || g.overflow_reg_target(name, a0, a1, a2) == 0u64 { return false }
             } else if !is_pure_hoist_builtin(name) {
                 return false
             }
@@ -541,24 +749,40 @@ priv fn G.hoist_scan(mut g: G, n: u32, mut has_mem: bool) -> bool {
     }
     let c = x.child
     while c != 0u32 {
-        if !g.hoist_scan(c, mut has_mem) { return false }
+        if !g.hoist_scan(c, allow_labels, mut s) { return false }
         c = g.t.at(c).next
     }
     true
 }
 
-priv fn G.can_hoist_mem(mut g: G, n: u32) -> bool {
-    if g.hoist_mem { return false }
-    let has_mem = false
-    g.hoist_scan(n, mut has_mem) && has_mem
+/// Whole-function hoisting mode for call-free functions: 0 = none, 1 = read-only slice, 2 = mutable slice.
+pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
+    if g.has_leap { return 0u8 }
+    let s = HoistScan { loads: 0u32, stores: param_stores, after_store: if param_stores > 1u32 { param_stores - 1u32 } else { 0u32 }, has_loop: false }
+    if !g.hoist_scan(body, true, mut s) { return 0u8 }
+    if s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop) { return 2u8 }
+    if s.stores == 0u32 && !g.ret_struct && s.has_loop && s.loads >= 1u32 { return 1u8 }
+    0u8
 }
 
-/// Emits a `while`/`do`/`for` loop, hoisting `let _m = c.m.slice_mut(...)` once when safe.
+priv fn G.can_hoist_mem(mut g: G, n: u32) -> bool {
+    if g.hoist_mem { return false }
+    let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+    g.hoist_scan(n, false, mut s) && (s.loads + s.stores > 0u32)
+}
+
+/// Emits a `while`/`do`/`for` loop, hoisting a mutable or read-only memory slice once when safe.
 priv fn G.emit_hoisted_loop(mut g: G, n: u32) {
-    let mv = g.fresh()
+    let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+    let _ = g.hoist_scan(n, false, mut s)
+    let mv = g.fresh_hoist_var()
     g.line("{")
     g.depth += 1u64
-    g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+    if s.stores > 0u32 || g.ret_struct {
+        g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+    } else {
+        g.line("let $mv = c.m[0u64..c.mem_len()]")
+    }
     g.hoist_mem = true
     g.hoist_var = mv
     g.stmt(n)
@@ -579,7 +803,7 @@ pub fn G.stmt(mut g: G, n: u32) {
         .Other => g.trouble(n, "statement of an unknown kind")
         .Compound => { let kids = g.children(n); let mark = g.y.hidden.len(); g.list(kids, 0u64); g.y.forget(mark) }
         .Attributed => { let k = g.last_child(n); if k != 0u32 { g.stmt(k) } }
-        .LabelStmt => { if g.label_used(n) { g.machine([n], 0u64) } else { g.stmt(g.last_child(n)) } }
+        .LabelStmt => { if g.label_live(n) { g.machine([n], 0u64) } else { g.stmt(g.last_child(n)) } }
         .DeclStmt => { for d in g.children(n) { g.declaration(d) } }
         .If => {
             let q = g.constant(x.child)
@@ -663,6 +887,20 @@ pub fn G.stmt(mut g: G, n: u32) {
             _ => g.trouble(n, "continue of nothing")
         }
         .Goto => {
+            if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
+                let tail: Vec<u32> = []
+                for s in g.inline_label_tails[idx] { tail.push(s) }
+                let old_brk = g.brk
+                let old_cont = g.cont
+                g.inlining_labels.push(x.to)
+                g.brk = g.dispatch_brk
+                g.cont = g.dispatch_cont
+                g.list(tail, 0u64)
+                let _ = g.inlining_labels.pop() ?? 0u64
+                g.brk = old_brk
+                g.cont = old_cont
+                return
+            }
             let l = g.labels.lookup(x.to)
             if l is .Some(where) {
                 let (k, seg) = where

@@ -72,7 +72,9 @@ pub fn lz4.mem.Cx.LZ4_compressBound(mut c: lz4.mem.Cx, isize: i32) -> i32 needs 
 
 @overflow(wrap)
 pub fn lz4.mem.Cx.LZ4_compress_fast(mut c: lz4.mem.Cx, src: u32, dest: u32, srcSize: i32, dstCapacity: i32, acceleration: i32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.enter(16416)?
+    let fp = c.sp
+    if fp > lz4.mem.STACK_HI - 16416u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16416u32
     let ctx = fp
     let result: i32 = 0
     // malloc-calloc always properly aligned
@@ -117,7 +119,9 @@ pub fn lz4.mem.Cx.LZ4_compress_fast_extState(mut c: lz4.mem.Cx, state: u32, sour
 
 @overflow(wrap)
 pub fn lz4.mem.Cx.LZ4_compress_destSize(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSizePtr: u32, targetDstSize: i32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.enter(16416)?
+    let fp = c.sp
+    if fp > lz4.mem.STACK_HI - 16416u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16416u32
     let ctxBody = fp
     // malloc-calloc always properly aligned
     let ctx: u32 = ctxBody
@@ -172,21 +176,22 @@ pub fn lz4.mem.Cx.LZ4_loadDictSlow(mut c: lz4.mem.Cx, LZ4_dict: u32, dictionary:
 
 @overflow(wrap)
 pub fn lz4.mem.Cx.LZ4_attach_dictionary(mut c: lz4.mem.Cx, workingStream: u32, dictionaryStream: u32) needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let dictCtx: u32 = if dictionaryStream == 0 { 0u32 } else { dictionaryStream }
     if dictCtx != 0 {
         // If the current offset is zero, we will never look in the
         // external dictionary context, since there is no value a table
         // entry can take that indicate a miss. In that case, we need
         // to bump the offset to something non-zero.
-        if c.u32(workingStream + 16392) == 0 {
-            c.set_u32(workingStream + 16392, 65536)
+        if lz4.mem.m_u32(workingStream + 16392, _1) == 0 {
+            lz4.mem.m_set_u32(workingStream + 16392, 65536, mut _1, mut c.fault)
         }
         // Don't actually attach an empty dictionary.
-        if c.u32(dictCtx + 16400) == 0 {
+        if lz4.mem.m_u32(dictCtx + 16400, _1) == 0 {
             dictCtx = 0
         }
     }
-    c.set_u32(workingStream + 16388, dictCtx)
+    lz4.mem.m_set_u32(workingStream + 16388, dictCtx, mut _1, mut c.fault)
 }
 
 @overflow(wrap)
@@ -203,28 +208,29 @@ pub fn lz4.mem.Cx.LZ4_compress_fast_continue(mut c: lz4.mem.Cx, LZ4_stream: u32,
     if acceleration > 65537 {
         acceleration = 65537
     }
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // invalidate tiny dictionaries
-    if c.u32(streamPtr + 16400) < 4 && dictEnd != source && inputSize > 0 && c.u32(streamPtr + 16388) == 0 {
+    if lz4.mem.m_u32(streamPtr + 16400, _1) < 4 && dictEnd != source && inputSize > 0 && lz4.mem.m_u32(streamPtr + 16388, _1) == 0 {
         // tiny dictionary : not enough for a hash
         // prefix mode
         // tolerance : don't lose history, in case next invocation would use prefix mode
         // usingDictCtx
         // remove dictionary existence from history, to employ faster prefix mode
-        c.set_u32(streamPtr + 16400, 0)
-        c.set_u32(streamPtr + 16384, source)
+        lz4.mem.m_set_u32(streamPtr + 16400, 0, mut _1, mut c.fault)
+        lz4.mem.m_set_u32(streamPtr + 16384, source, mut _1, mut c.fault)
         dictEnd = source
     }
     // Check overlapping input/dictionary space
     let sourceEnd: u32 = source + inputSize.to_u32()
-    if sourceEnd > c.u32(streamPtr + 16384) && sourceEnd < dictEnd {
-        c.set_u32(streamPtr + 16400, (dictEnd - sourceEnd).to_i32().to_u32())
-        if c.u32(streamPtr + 16400) > 65536 {
-            c.set_u32(streamPtr + 16400, 65536)
+    if sourceEnd > lz4.mem.m_u32(streamPtr + 16384, _1) && sourceEnd < dictEnd {
+        lz4.mem.m_set_u32(streamPtr + 16400, (dictEnd - sourceEnd).to_i32().to_u32(), mut _1, mut c.fault)
+        if lz4.mem.m_u32(streamPtr + 16400, _1) > 65536 {
+            lz4.mem.m_set_u32(streamPtr + 16400, 65536, mut _1, mut c.fault)
         }
-        if c.u32(streamPtr + 16400) < 4 {
-            c.set_u32(streamPtr + 16400, 0)
+        if lz4.mem.m_u32(streamPtr + 16400, _1) < 4 {
+            lz4.mem.m_set_u32(streamPtr + 16400, 0, mut _1, mut c.fault)
         }
-        c.set_u32(streamPtr + 16384, dictEnd - c.u32(streamPtr + 16400))
+        lz4.mem.m_set_u32(streamPtr + 16384, dictEnd - lz4.mem.m_u32(streamPtr + 16400, _1), mut _1, mut c.fault)
     }
     // prefix mode : source data follows dictionary
     if dictEnd == source {
@@ -259,8 +265,9 @@ pub fn lz4.mem.Cx.LZ4_compress_fast_continue(mut c: lz4.mem.Cx, LZ4_stream: u32,
             result = LZ4_compress_generic(mut c, streamPtr, source, dest, inputSize, 0, maxOutputSize, 1, tableType, 2, 0, acceleration)
         }
     }
-    c.set_u32(streamPtr + 16384, source)
-    c.set_u32(streamPtr + 16400, inputSize.to_u32())
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
+    lz4.mem.m_set_u32(streamPtr + 16384, source, mut _2, mut c.fault)
+    lz4.mem.m_set_u32(streamPtr + 16400, inputSize.to_u32(), mut _2, mut c.fault)
     return result
 }
 
@@ -286,8 +293,9 @@ pub fn lz4.mem.Cx.LZ4_saveDict(mut c: lz4.mem.Cx, LZ4_dict: u32, safeBuffer: u32
         let previousDictEnd: u32 = c.u32(dict + 16384) + c.u32(dict + 16400)
         let _ = c.memmove(safeBuffer, previousDictEnd - dictSize.to_u32(), dictSize.to_u32())
     }
-    c.set_u32(dict + 16384, safeBuffer)
-    c.set_u32(dict + 16400, dictSize.to_u32())
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lz4.mem.m_set_u32(dict + 16384, safeBuffer, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(dict + 16400, dictSize.to_u32(), mut _1, mut c.fault)
     return dictSize
 }
 
@@ -314,15 +322,16 @@ pub fn lz4.mem.Cx.LZ4_freeStreamDecode(mut c: lz4.mem.Cx, LZ4_stream: u32) -> i3
 /// @return : 1 if OK, 0 if error
 @overflow(wrap)
 pub fn lz4.mem.Cx.LZ4_setStreamDecode(mut c: lz4.mem.Cx, LZ4_streamDecode: u32, dictionary: u32, dictSize: i32) -> i32 needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let lz4sd: u32 = LZ4_streamDecode
-    c.set_u32(lz4sd + 12, dictSize.to_u32())
+    lz4.mem.m_set_u32(lz4sd + 12, dictSize.to_u32(), mut _1, mut c.fault)
     if dictSize != 0 {
-        c.set_u32(lz4sd + 4, dictionary + dictSize.to_u32())
+        lz4.mem.m_set_u32(lz4sd + 4, dictionary + dictSize.to_u32(), mut _1, mut c.fault)
     } else {
-        c.set_u32(lz4sd + 4, dictionary)
+        lz4.mem.m_set_u32(lz4sd + 4, dictionary, mut _1, mut c.fault)
     }
-    c.set_u32(lz4sd, 0)
-    c.set_u32(lz4sd + 8, 0)
+    lz4.mem.m_set_u32(lz4sd, 0, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(lz4sd + 8, 0, mut _1, mut c.fault)
     return 1
 }
 
@@ -366,8 +375,9 @@ pub fn lz4.mem.Cx.LZ4_decompress_safe_continue(mut c: lz4.mem.Cx, LZ4_streamDeco
         if result <= 0 {
             return result
         }
-        c.set_u32(lz4sd + 12, result.to_u32())
-        c.set_u32(lz4sd + 4, dest + result.to_u32())
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        lz4.mem.m_set_u32(lz4sd + 12, result.to_u32(), mut _1, mut c.fault)
+        lz4.mem.m_set_u32(lz4sd + 4, dest + result.to_u32(), mut _1, mut c.fault)
     } else {
         if c.u32(lz4sd + 4) == dest {
             // They're rolling the current segment.
@@ -383,18 +393,21 @@ pub fn lz4.mem.Cx.LZ4_decompress_safe_continue(mut c: lz4.mem.Cx, LZ4_streamDeco
             if result <= 0 {
                 return result
             }
-            c.set_u32(lz4sd + 12, c.u32(lz4sd + 12) + result.to_u32())
-            c.set_u32(lz4sd + 4, c.u32(lz4sd + 4) + result.to_u32())
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(lz4sd + 12, lz4.mem.m_u32(lz4sd + 12, _2) + result.to_u32(), mut _2, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd + 4, lz4.mem.m_u32(lz4sd + 4, _2) + result.to_u32(), mut _2, mut c.fault)
         } else {
+            let _3 = c.m.slice_mut(0u64, c.mem_len())
             // The buffer wraps around, or they're switching to another buffer.
-            c.set_u32(lz4sd + 8, c.u32(lz4sd + 12))
-            c.set_u32(lz4sd, c.u32(lz4sd + 4) - c.u32(lz4sd + 8))
+            lz4.mem.m_set_u32(lz4sd + 8, lz4.mem.m_u32(lz4sd + 12, _3), mut _3, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd, lz4.mem.m_u32(lz4sd + 4, _3) - lz4.mem.m_u32(lz4sd + 8, _3), mut _3, mut c.fault)
             result = c.LZ4_decompress_safe_forceExtDict(source, dest, compressedSize, maxOutputSize, c.u32(lz4sd), c.u32(lz4sd + 8))?
             if result <= 0 {
                 return result
             }
-            c.set_u32(lz4sd + 12, result.to_u32())
-            c.set_u32(lz4sd + 4, dest + result.to_u32())
+            let _4 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(lz4sd + 12, result.to_u32(), mut _4, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd + 4, dest + result.to_u32(), mut _4, mut c.fault)
         }
     }
     return result
@@ -598,25 +611,29 @@ pub fn lz4.mem.Cx.LZ4_decompress_fast_continue(mut c: lz4.mem.Cx, LZ4_streamDeco
         if result <= 0 {
             return result
         }
-        c.set_u32(lz4sd + 12, originalSize.to_u32())
-        c.set_u32(lz4sd + 4, dest + originalSize.to_u32())
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        lz4.mem.m_set_u32(lz4sd + 12, originalSize.to_u32(), mut _1, mut c.fault)
+        lz4.mem.m_set_u32(lz4sd + 4, dest + originalSize.to_u32(), mut _1, mut c.fault)
     } else {
         if c.u32(lz4sd + 4) == dest {
             result = LZ4_decompress_unsafe_generic(mut c, source, dest, originalSize, c.u32(lz4sd + 12), c.u32(lz4sd), c.u32(lz4sd + 8))?
             if result <= 0 {
                 return result
             }
-            c.set_u32(lz4sd + 12, c.u32(lz4sd + 12) + originalSize.to_u32())
-            c.set_u32(lz4sd + 4, c.u32(lz4sd + 4) + originalSize.to_u32())
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(lz4sd + 12, lz4.mem.m_u32(lz4sd + 12, _2) + originalSize.to_u32(), mut _2, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd + 4, lz4.mem.m_u32(lz4sd + 4, _2) + originalSize.to_u32(), mut _2, mut c.fault)
         } else {
-            c.set_u32(lz4sd + 8, c.u32(lz4sd + 12))
-            c.set_u32(lz4sd, c.u32(lz4sd + 4) - c.u32(lz4sd + 8))
+            let _3 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(lz4sd + 8, lz4.mem.m_u32(lz4sd + 12, _3), mut _3, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd, lz4.mem.m_u32(lz4sd + 4, _3) - lz4.mem.m_u32(lz4sd + 8, _3), mut _3, mut c.fault)
             result = LZ4_decompress_fast_extDict(mut c, source, dest, originalSize, c.u32(lz4sd), c.u32(lz4sd + 8))?
             if result <= 0 {
                 return result
             }
-            c.set_u32(lz4sd + 12, originalSize.to_u32())
-            c.set_u32(lz4sd + 4, dest + originalSize.to_u32())
+            let _4 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(lz4sd + 12, originalSize.to_u32(), mut _4, mut c.fault)
+            lz4.mem.m_set_u32(lz4sd + 4, dest + originalSize.to_u32(), mut _4, mut c.fault)
         }
     }
     return result
@@ -691,26 +708,25 @@ fn LZ4_writeLE16(mut c: lz4.mem.Cx, memPtr: u32, value: u16) needs { lz4.mem.Wor
     if LZ4_isLittleEndian(mut c) != 0 {
         LZ4_write16(mut c, memPtr, value)
     } else {
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
         let p: u32 = memPtr
-        c.set_u8(p, value.to_u8())
-        c.set_u8(p + 1, (value.to_i32() >> 8).to_u8())
+        lz4.mem.m_set_u8(p, value.to_u8(), mut _1, mut c.fault)
+        lz4.mem.m_set_u8(p + 1, (value.to_i32() >> 8).to_u8(), mut _1, mut c.fault)
     }
 }
 
 /// customized variant of memcpy, which can overwrite up to 8 bytes beyond dstEnd
 @inline(always) @overflow(wrap)
 fn LZ4_wildCopy8(mut c: lz4.mem.Cx, dstPtr: u32, srcPtr: u32, dstEnd: u32) needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let d: u32 = dstPtr
     let s: u32 = srcPtr
     let e: u32 = dstEnd
-    {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        while true {
-            lz4.mem.m_copy8(d, s, mut _1, mut c.fault)
-            d += 8
-            s += 8
-            if !(d < e) { break }
-        }
+    while true {
+        lz4.mem.m_copy8(d, s, mut _1, mut c.fault)
+        d += 8
+        s += 8
+        if !(d < e) { break }
     }
 }
 
@@ -789,8 +805,9 @@ pub fn lz4.mem.Cx.LZ4_compress_forceExtDict(mut c: lz4.mem.Cx, LZ4_dict: u32, so
     } else {
         result = LZ4_compress_generic(mut c, streamPtr, source, dest, srcSize, 0, 0, 0, 2, 2, 0, 1)
     }
-    c.set_u32(streamPtr + 16384, source)
-    c.set_u32(streamPtr + 16400, srcSize.to_u32())
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lz4.mem.m_set_u32(streamPtr + 16384, source, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(streamPtr + 16400, srcSize.to_u32(), mut _1, mut c.fault)
     return result
 }
 
@@ -825,22 +842,23 @@ fn LZ4_hashPosition(mut c: lz4.mem.Cx, p: u32, tableType: u32) -> u32 needs { lz
 
 @inline(always) @overflow(wrap)
 fn LZ4_clearHash(mut c: lz4.mem.Cx, h: u32, tableBase: u32, tableType: u32) needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     match tableType {
         1u32 => {
             // fallthrough
             // illegal!
             let hashTable: u32 = tableBase
-            c.set_u32(hashTable + h * 4, 0)
+            lz4.mem.m_set_u32(hashTable + h * 4, 0, mut _1, mut c.fault)
             return
         }
         2u32 => {
             let hashTable_2: u32 = tableBase
-            c.set_u32(hashTable_2 + h * 4, 0)
+            lz4.mem.m_set_u32(hashTable_2 + h * 4, 0, mut _1, mut c.fault)
             return
         }
         3u32 => {
             let hashTable_3: u32 = tableBase
-            c.set_u16(hashTable_3 + h * 2, 0)
+            lz4.mem.m_set_u16(hashTable_3 + h * 2, 0, mut _1, mut c.fault)
             return
         }
         _ => {
@@ -851,18 +869,19 @@ fn LZ4_clearHash(mut c: lz4.mem.Cx, h: u32, tableBase: u32, tableType: u32) need
 
 @inline(always) @overflow(wrap)
 fn LZ4_putIndexOnHash(mut c: lz4.mem.Cx, idx: u32, h: u32, tableBase: u32, tableType: u32) needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     match tableType {
         2u32 => {
             // fallthrough
             // fallthrough
             // illegal!
             let hashTable: u32 = tableBase
-            c.set_u32(hashTable + h * 4, idx)
+            lz4.mem.m_set_u32(hashTable + h * 4, idx, mut _1, mut c.fault)
             return
         }
         3u32 => {
             let hashTable_2: u32 = tableBase
-            c.set_u16(hashTable_2 + h * 2, idx.to_u16())
+            lz4.mem.m_set_u16(hashTable_2 + h * 2, idx.to_u16(), mut _1, mut c.fault)
             return
         }
         _ => {
@@ -922,21 +941,23 @@ fn LZ4_prepareTable(mut c: lz4.mem.Cx, cctx: u32, inputSize: i32, tableType: u32
     if c.u32(cctx + 16396) != 0 {
         if c.u32(cctx + 16396) != tableType || (tableType == 3 && c.u32(cctx + 16392) + inputSize.to_u32() >= 65535) || (tableType == 2 && c.u32(cctx + 16392) > 1073741824) || tableType == 1 || inputSize >= 4096 {
             c.memset(cctx, 0, 16384)
-            c.set_u32(cctx + 16392, 0)
-            c.set_u32(cctx + 16396, 0)
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            lz4.mem.m_set_u32(cctx + 16392, 0, mut _1, mut c.fault)
+            lz4.mem.m_set_u32(cctx + 16396, 0, mut _1, mut c.fault)
         }
     }
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     // Adding a gap, so all previous entries are > LZ4_DISTANCE_MAX back,
     // is faster than compressing without a gap.
     // However, compressing with currentOffset == 0 is faster still,
     // so we preserve that case.
-    if c.u32(cctx + 16392) != 0 && tableType == 2 {
-        c.set_u32(cctx + 16392, c.u32(cctx + 16392) + 65536)
+    if lz4.mem.m_u32(cctx + 16392, _2) != 0 && tableType == 2 {
+        lz4.mem.m_set_u32(cctx + 16392, lz4.mem.m_u32(cctx + 16392, _2) + 65536, mut _2, mut c.fault)
     }
     // Finally, clear history
-    c.set_u32(cctx + 16388, 0)
-    c.set_u32(cctx + 16384, 0)
-    c.set_u32(cctx + 16400, 0)
+    lz4.mem.m_set_u32(cctx + 16388, 0, mut _2, mut c.fault)
+    lz4.mem.m_set_u32(cctx + 16384, 0, mut _2, mut c.fault)
+    lz4.mem.m_set_u32(cctx + 16400, 0, mut _2, mut c.fault)
 }
 
 /// LZ4_compress_generic_validated() :
@@ -975,7 +996,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
     let token: u32 = 0
     let filledIp: u32 = 0
     let _1: u32 = 0
-    let _4: u32 = 0
+    let _5: u32 = 0
     while true {
         if _1 <= 0 {
             let _ = tableType == 3
@@ -989,17 +1010,18 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
             }
             // Impossible to store anything
             lowLimit = source - (if dictDirective == 1 { dictSize } else { 0 })
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
             // Update context state
             if dictDirective == 3 {
                 // Subsequent linked blocks can't use the dictionary.
                 // Instead, they use the block we just compressed.
-                c.set_u32(cctx + 16388, 0)
-                c.set_u32(cctx + 16400, inputSize.to_u32())
+                lz4.mem.m_set_u32(cctx + 16388, 0, mut _2, mut c.fault)
+                lz4.mem.m_set_u32(cctx + 16400, inputSize.to_u32(), mut _2, mut c.fault)
             } else {
-                c.set_u32(cctx + 16400, c.u32(cctx + 16400) + inputSize.to_u32())
+                lz4.mem.m_set_u32(cctx + 16400, lz4.mem.m_u32(cctx + 16400, _2) + inputSize.to_u32(), mut _2, mut c.fault)
             }
-            c.set_u32(cctx + 16392, c.u32(cctx + 16392) + inputSize.to_u32())
-            c.set_u32(cctx + 16396, tableType)
+            lz4.mem.m_set_u32(cctx + 16392, lz4.mem.m_u32(cctx + 16392, _2) + inputSize.to_u32(), mut _2, mut c.fault)
+            lz4.mem.m_set_u32(cctx + 16396, tableType, mut _2, mut c.fault)
             if inputSize < 13 {
                 _1 = 1
                 continue
@@ -1015,11 +1037,11 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
             ip += 1
             forwardH = LZ4_hashPosition(mut c, ip, tableType)
             // Main Loop
-            let _12: u32 = 0
+            let _13: u32 = 0
             while true {
-                let _2: u32 = 0
+                let _3: u32 = 0
                 while true {
-                    if _2 <= 0 {
+                    if _3 <= 0 {
                         // Find a match
                         if tableType == 1 {
                             let forwardIp: u32 = ip
@@ -1029,10 +1051,10 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                                 let h_2: u32 = forwardH
                                 ip = forwardIp
                                 forwardIp += step.to_u32()
-                                step = { let _3 = searchMatchNb; searchMatchNb += 1; _3 } >> 6
+                                step = { let _4 = searchMatchNb; searchMatchNb += 1; _4 } >> 6
                                 if lz4.mem.int(forwardIp > mflimitPlusOne) != 0 {
                                     _1 = 1
-                                    _4 = 2
+                                    _5 = 2
                                     break
                                 }
                                 match_ = LZ4_getPositionOnHash(mut c, h_2, cctx, tableType)
@@ -1040,7 +1062,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                                 LZ4_putPositionOnHash(mut c, ip, h_2, cctx, tableType)
                                 if !(match_ + 65535 < ip || LZ4_read32(mut c, match_) != LZ4_read32(mut c, ip)) { break }
                             }
-                            if _4 != 0 { break }
+                            if _5 != 0 { break }
                         } else {
                             // byU32, byU16
                             let forwardIp_2: u32 = ip
@@ -1052,10 +1074,10 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                                 let matchIndex: u32 = LZ4_getIndexOnHash(mut c, h_3, cctx, tableType)
                                 ip = forwardIp_2
                                 forwardIp_2 += step_2.to_u32()
-                                step_2 = { let _5 = searchMatchNb_2; searchMatchNb_2 += 1; _5 } >> 6
+                                step_2 = { let _6 = searchMatchNb_2; searchMatchNb_2 += 1; _6 } >> 6
                                 if lz4.mem.int(forwardIp_2 > mflimitPlusOne) != 0 {
                                     _1 = 1
-                                    _4 = 2
+                                    _5 = 2
                                     break
                                 }
                                 if dictDirective == 3 {
@@ -1102,7 +1124,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                                     break
                                 }
                             }
-                            if _4 != 0 { break }
+                            if _5 != 0 { break }
                         }
                         // match found
                         // Catch up
@@ -1110,17 +1132,17 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                         // this is always true as ip has been advanced before entering the main loop
                         if match_ > lowLimit && lz4.mem.int(c.u8(ip - 1).to_i32() == c.u8(match_ - 1).to_i32()) != 0 {
                             {
-                                let _6 = c.m.slice_mut(0u64, c.mem_len())
+                                let _7 = c.m[0u64..c.mem_len()]
                                 while true {
                                     ip -= 1
                                     match_ -= 1
-                                    if !(lz4.mem.int(ip > anchor) & lz4.mem.int(match_ > lowLimit) != 0 && lz4.mem.int(lz4.mem.m_u8(ip - 1, _6).to_i32() == lz4.mem.m_u8(match_ - 1, _6).to_i32()) != 0) { break }
+                                    if !(lz4.mem.int(ip > anchor) & lz4.mem.int(match_ > lowLimit) != 0 && lz4.mem.int(lz4.mem.m_u8(ip - 1, _7).to_i32() == lz4.mem.m_u8(match_ - 1, _7).to_i32()) != 0) { break }
                                 }
                             }
                         }
                         // Encode Literals
                         let litLength: u32 = (ip - anchor).to_i32().to_u32()
-                        token = { let _7 = op; op += 1; _7 }
+                        token = { let _8 = op; op += 1; _8 }
                         if outputDirective == 1 && lz4.mem.int(op + litLength + litLength / 255 + 8 > olimit) != 0 {
                             // Check output buffer overflow
                             return 0
@@ -1134,22 +1156,20 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                             // min last literals so last match is <= end - MFLIMIT
                             op -= 1
                             _1 = 1
-                            _4 = 2
+                            _5 = 2
                             break
                         }
+                        let _9 = c.m.slice_mut(0u64, c.mem_len())
                         if litLength >= 15 {
                             let len: u32 = litLength - 15
-                            c.set_u8(token, 240)
-                            {
-                                let _8 = c.m.slice_mut(0u64, c.mem_len())
-                                while len >= 255 {
-                                    lz4.mem.m_set_u8({ let _9 = op; op += 1; _9 }, 255, mut _8, mut c.fault)
-                                    len -= 255
-                                }
+                            lz4.mem.m_set_u8(token, 240, mut _9, mut c.fault)
+                            while len >= 255 {
+                                lz4.mem.m_set_u8({ let _10 = op; op += 1; _10 }, 255, mut _9, mut c.fault)
+                                len -= 255
                             }
-                            c.set_u8({ let _10 = op; op += 1; _10 }, len.to_u8())
+                            lz4.mem.m_set_u8({ let _11 = op; op += 1; _11 }, len.to_u8(), mut _9, mut c.fault)
                         } else {
-                            c.set_u8(token, (litLength << 4).to_u8())
+                            lz4.mem.m_set_u8(token, (litLength << 4).to_u8(), mut _9, mut c.fault)
                         }
                         // Copy Literals
                         LZ4_wildCopy8(mut c, op, anchor, op + litLength)
@@ -1168,7 +1188,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                         // the match was too close to the end, rewind and go to last literals
                         op = token
                         _1 = 1
-                        _4 = 2
+                        _5 = 2
                         break
                     }
                     // Encode Offset
@@ -1235,7 +1255,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                             matchCode -= 1020
                         }
                         op += matchCode / 255
-                        c.set_u8({ let _11 = op; op += 1; _11 }, (matchCode % 255).to_u8())
+                        c.set_u8({ let _12 = op; op += 1; _12 }, (matchCode % 255).to_u8())
                     } else {
                         c.set_u8(token, c.u8(token) + matchCode.to_u8().to_i32().to_u8())
                     }
@@ -1243,7 +1263,7 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                     anchor = ip
                     // Test end of chunk
                     if ip >= mflimitPlusOne {
-                        _12 = 1
+                        _13 = 1
                         break
                     }
                     // Fill table
@@ -1259,9 +1279,9 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                         match_ = LZ4_getPosition(mut c, ip, cctx, tableType)
                         LZ4_putPosition(mut c, ip, cctx, tableType)
                         if match_ + 65535 >= ip && LZ4_read32(mut c, match_) == LZ4_read32(mut c, ip) {
-                            token = { let _13 = op; op += 1; _13 }
+                            token = { let _14 = op; op += 1; _14 }
                             c.set_u8(token, 0)
-                            _2 = 1
+                            _3 = 1
                             continue
                         }
                     } else {
@@ -1300,12 +1320,12 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                         }
                         LZ4_putIndexOnHash(mut c, current_2, h_6, cctx, tableType)
                         if ((if dictIssue == 1 { lz4.mem.int(matchIndex_2 >= prefixIdxLimit) } else { 1 }) != 0 && (if tableType == 3 && true { 1i32 } else { lz4.mem.int(matchIndex_2 + 65535 >= current_2) }) != 0 && LZ4_read32(mut c, match_) == LZ4_read32(mut c, ip)) {
-                            token = { let _14 = op; op += 1; _14 }
+                            token = { let _15 = op; op += 1; _15 }
                             c.set_u8(token, 0)
                             if maybe_extMem != 0 {
                                 offset = current_2 - matchIndex_2
                             }
-                            _2 = 1
+                            _3 = 1
                             continue
                         }
                     }
@@ -1313,12 +1333,12 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
                     forwardH = LZ4_hashPosition(mut c, { ip += 1; ip }, tableType)
                     break
                 }
-                if _4 != 0 { break }
-                if _12 == 1 { break }
-                if _12 == 2 { _12 = 0; continue }
+                if _5 != 0 { break }
+                if _13 == 1 { break }
+                if _13 == 2 { _13 = 0; continue }
             }
-            if _4 == 1 { break }
-            if _4 == 2 { _4 = 0; continue }
+            if _5 == 1 { break }
+            if _5 == 2 { _5 = 0; continue }
         }
         // Encode Last Literals
         let lastRun: u32 = (iend - anchor).to_i32().to_u32()
@@ -1335,19 +1355,17 @@ fn LZ4_compress_generic_validated(mut c: lz4.mem.Cx, cctx: u32, source: u32, des
             }
         }
         // cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine
+        let _16 = c.m.slice_mut(0u64, c.mem_len())
         if lastRun >= 15 {
             let accumulator: u32 = lastRun - 15
-            c.set_u8({ let _15 = op; op += 1; _15 }, 240)
-            {
-                let _16 = c.m.slice_mut(0u64, c.mem_len())
-                while accumulator >= 255 {
-                    lz4.mem.m_set_u8({ let _17 = op; op += 1; _17 }, 255, mut _16, mut c.fault)
-                    accumulator -= 255
-                }
+            lz4.mem.m_set_u8({ let _17 = op; op += 1; _17 }, 240, mut _16, mut c.fault)
+            while accumulator >= 255 {
+                lz4.mem.m_set_u8({ let _18 = op; op += 1; _18 }, 255, mut _16, mut c.fault)
+                accumulator -= 255
             }
-            c.set_u8({ let _18 = op; op += 1; _18 }, accumulator.to_u8())
+            lz4.mem.m_set_u8({ let _19 = op; op += 1; _19 }, accumulator.to_u8(), mut _16, mut c.fault)
         } else {
-            c.set_u8({ let _19 = op; op += 1; _19 }, (lastRun << 4).to_u8())
+            lz4.mem.m_set_u8({ let _20 = op; op += 1; _20 }, (lastRun << 4).to_u8(), mut _16, mut c.fault)
         }
         c.memcpy(op, anchor, lastRun)
         ip = anchor + lastRun
@@ -1370,6 +1388,7 @@ fn LZ4_compress_generic(mut c: lz4.mem.Cx, cctx: u32, src: u32, dst: u32, srcSiz
     if srcSize.to_u32() > 2113929216 {
         return 0
     }
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // Unsupported srcSize, too large (or negative)
     if srcSize == 0 {
         // src == NULL supported if srcSize == 0
@@ -1377,9 +1396,9 @@ fn LZ4_compress_generic(mut c: lz4.mem.Cx, cctx: u32, src: u32, dst: u32, srcSiz
             return 0
         }
         // no output, can't write anything
-        c.set_i8(dst, 0)
+        lz4.mem.m_set_i8(dst, 0, mut _1, mut c.fault)
         if outputDirective == 2 {
-            c.set_i32(inputConsumed, 0)
+            lz4.mem.m_set_i32(inputConsumed, 0, mut _1, mut c.fault)
         }
         return 1
     }
@@ -1389,7 +1408,7 @@ fn LZ4_compress_generic(mut c: lz4.mem.Cx, cctx: u32, src: u32, dst: u32, srcSiz
 /// Note!: This function leaves the stream in an unclean/broken state!
 /// It is not safe to subsequently use the same state with a _fastReset() or
 /// _continue() call without resetting it.
-@overflow(wrap)
+@inline @overflow(wrap)
 fn LZ4_compress_destSize_extState_internal(mut c: lz4.mem.Cx, state: u32, src: u32, dst: u32, srcSizePtr: u32, targetDstSize: i32, acceleration: i32) -> i32 needs { lz4.mem.World } {
     let s: u32 = c.LZ4_initStream(state, 16416)
     if targetDstSize >= c.LZ4_compressBound(c.i32(srcSizePtr)) {
@@ -1423,23 +1442,24 @@ pub fn lz4.mem.Cx.LZ4_loadDict_internal(mut c: lz4.mem.Cx, LZ4_dict: u32, dictio
     // to avoid any risk of generating overflowing matchIndex
     // when compressing using this dictionary
     c.LZ4_resetStream(LZ4_dict)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // We always increment the offset by 64 KB, since, if the dict is longer,
     // we truncate it to the last 64k, and if it's shorter, we still want to
     // advance by a whole window length so we can provide the guarantee that
     // there are only valid offsets in the window, which allows an optimization
     // in LZ4_compress_fast_continue() where it uses noDictIssue even when the
     // dictionary isn't a full 64k.
-    c.set_u32(dict + 16392, c.u32(dict + 16392) + 65536)
+    lz4.mem.m_set_u32(dict + 16392, lz4.mem.m_u32(dict + 16392, _1) + 65536, mut _1, mut c.fault)
     if dictSize < 4 {
         return 0
     }
     if (dictEnd - p).to_i32() > 65536 {
         p = dictEnd - 65536
     }
-    c.set_u32(dict + 16384, p)
-    c.set_u32(dict + 16400, (dictEnd - p).to_i32().to_u32())
-    c.set_u32(dict + 16396, tableType)
-    idx32 = c.u32(dict + 16392) - c.u32(dict + 16400)
+    lz4.mem.m_set_u32(dict + 16384, p, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(dict + 16400, (dictEnd - p).to_i32().to_u32(), mut _1, mut c.fault)
+    lz4.mem.m_set_u32(dict + 16396, tableType, mut _1, mut c.fault)
+    idx32 = lz4.mem.m_u32(dict + 16392, _1) - lz4.mem.m_u32(dict + 16400, _1)
     while p <= dictEnd - 4 {
         let h: u32 = LZ4_hashPosition(mut c, p, tableType)
         // Note: overwriting => favors positions end of dictionary
@@ -1465,31 +1485,28 @@ pub fn lz4.mem.Cx.LZ4_loadDict_internal(mut c: lz4.mem.Cx, LZ4_dict: u32, dictio
     return c.u32(dict + 16400).to_i32()
 }
 
-@overflow(wrap)
+@inline @overflow(wrap)
 fn LZ4_renormDictT(mut c: lz4.mem.Cx, LZ4_dict: u32, nextSize: i32) needs { lz4.mem.World } {
-    if c.u32(LZ4_dict + 16392) + nextSize.to_u32() > 2147483648 {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    if lz4.mem.m_u32(LZ4_dict + 16392, _1) + nextSize.to_u32() > 2147483648 {
         // potential ptrdiff_t overflow (32-bits mode)
         // rescale hash table
-        let delta: u32 = c.u32(LZ4_dict + 16392) - 65536
-        let dictEnd: u32 = c.u32(LZ4_dict + 16384) + c.u32(LZ4_dict + 16400)
+        let delta: u32 = lz4.mem.m_u32(LZ4_dict + 16392, _1) - 65536
+        let dictEnd: u32 = lz4.mem.m_u32(LZ4_dict + 16384, _1) + lz4.mem.m_u32(LZ4_dict + 16400, _1)
         let i: i32 = 0
-        {
-            let _1 = c.m.slice_mut(0u64, c.mem_len())
-            i = 0
-            while i < 4096 {
-                if lz4.mem.m_u32(LZ4_dict + i.to_u32() * 4, _1) < delta {
-                    lz4.mem.m_set_u32(LZ4_dict + i.to_u32() * 4, 0, mut _1, mut c.fault)
-                } else {
-                    lz4.mem.m_set_u32(LZ4_dict + i.to_u32() * 4, lz4.mem.m_u32(LZ4_dict + i.to_u32() * 4, _1) - delta, mut _1, mut c.fault)
-                }
-                i += 1
+        while i < 4096 {
+            if lz4.mem.m_u32(LZ4_dict + i.to_u32() * 4, _1) < delta {
+                lz4.mem.m_set_u32(LZ4_dict + i.to_u32() * 4, 0, mut _1, mut c.fault)
+            } else {
+                lz4.mem.m_set_u32(LZ4_dict + i.to_u32() * 4, lz4.mem.m_u32(LZ4_dict + i.to_u32() * 4, _1) - delta, mut _1, mut c.fault)
             }
+            i += 1
         }
-        c.set_u32(LZ4_dict + 16392, 65536)
-        if c.u32(LZ4_dict + 16400) > 65536 {
-            c.set_u32(LZ4_dict + 16400, 65536)
+        lz4.mem.m_set_u32(LZ4_dict + 16392, 65536, mut _1, mut c.fault)
+        if lz4.mem.m_u32(LZ4_dict + 16400, _1) > 65536 {
+            lz4.mem.m_set_u32(LZ4_dict + 16400, 65536, mut _1, mut c.fault)
         }
-        c.set_u32(LZ4_dict + 16384, dictEnd - c.u32(LZ4_dict + 16400))
+        lz4.mem.m_set_u32(LZ4_dict + 16384, dictEnd - lz4.mem.m_u32(LZ4_dict + 16400, _1), mut _1, mut c.fault)
     }
 }
 
@@ -1497,18 +1514,16 @@ fn LZ4_renormDictT(mut c: lz4.mem.Cx, LZ4_dict: u32, nextSize: i32) needs { lz4.
 /// does not know end of input
 /// presumes input is well formed
 /// note : will consume at least one byte
-@overflow(wrap)
+@inline @overflow(wrap)
 fn read_long_length_no_check(mut c: lz4.mem.Cx, pp: u32) -> u32 needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let b: u32 = 0
     let l: u32 = 0
-    {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        while true {
-            b = lz4.mem.m_u8(lz4.mem.m_u32(pp, _1), _1).to_u32()
-            lz4.mem.m_set_u32(pp, lz4.mem.m_u32(pp, _1) + 1, mut _1, mut c.fault)
-            l += b
-            if !(b == 255) { break }
-        }
+    while true {
+        b = lz4.mem.m_u8(lz4.mem.m_u32(pp, _1), _1).to_u32()
+        lz4.mem.m_set_u32(pp, lz4.mem.m_u32(pp, _1) + 1, mut _1, mut c.fault)
+        l += b
+        if !(b == 255) { break }
     }
     return l
 }
@@ -1523,7 +1538,9 @@ fn read_long_length_no_check(mut c: lz4.mem.Cx, pp: u32) -> u32 needs { lz4.mem.
 /// the goal is to remove support of decompress_fast*() variants by v2.0
 @overflow(wrap)
 fn LZ4_decompress_unsafe_generic(mut c: lz4.mem.Cx, istart: u32, ostart: u32, decompressedSize: i32, prefixSize: u32, dictStart: u32, dictSize: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.enter(4)?
+    let fp = c.sp
+    if fp > lz4.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     let ip: u32 = istart
     let op: u32 = ostart
     let oend: u32 = ostart + decompressedSize.to_u32()
@@ -1596,15 +1613,12 @@ fn LZ4_decompress_unsafe_generic(mut c: lz4.mem.Cx, istart: u32, ostart: u32, de
             }
             match_ = prefixStart
         }
+        let _4 = c.m.slice_mut(0u64, c.mem_len())
         // match copy - slow variant, supporting overlap copy
         let u: u32 = 0
-        {
-            let _4 = c.m.slice_mut(0u64, c.mem_len())
-            u = 0
-            while u < ml {
-                lz4.mem.m_set_u8(op + u, lz4.mem.m_u8(match_ + u, _4), mut _4, mut c.fault)
-                u += 1
-            }
+        while u < ml {
+            lz4.mem.m_set_u8(op + u, lz4.mem.m_u8(match_ + u, _4), mut _4, mut c.fault)
+            u += 1
         }
         op += ml
         if (oend - op).to_i32().to_u32() < 5 {
@@ -1629,16 +1643,17 @@ fn LZ4_decompress_unsafe_generic(mut c: lz4.mem.Cx, istart: u32, ostart: u32, de
 /// @error (output) - error code.  Must be set to 0 before call.
 @inline(always) @overflow(wrap)
 fn read_variable_length(mut c: lz4.mem.Cx, ip: u32, ilimit: u32, initial_check: i32) -> u32 needs { lz4.mem.World } {
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let s: u32 = 0
     let length: u32 = 0
-    if initial_check != 0 && lz4.mem.int(c.u32(ip) >= ilimit) != 0 {
+    if initial_check != 0 && lz4.mem.int(lz4.mem.m_u32(ip, _1) >= ilimit) != 0 {
         // read limit reached
         return 4294967295
     }
-    s = c.u8(c.u32(ip)).to_u32()
-    c.set_u32(ip, c.u32(ip) + 1)
+    s = lz4.mem.m_u8(lz4.mem.m_u32(ip, _1), _1).to_u32()
+    lz4.mem.m_set_u32(ip, lz4.mem.m_u32(ip, _1) + 1, mut _1, mut c.fault)
     length += s
-    if lz4.mem.int(c.u32(ip) > ilimit) != 0 {
+    if lz4.mem.int(lz4.mem.m_u32(ip, _1) > ilimit) != 0 {
         // read limit reached
         return 4294967295
     }
@@ -1649,22 +1664,19 @@ fn read_variable_length(mut c: lz4.mem.Cx, ip: u32, ilimit: u32, initial_check: 
     if lz4.mem.int(s != 255) != 0 {
         return length
     }
-    {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        while true {
-            s = lz4.mem.m_u8(lz4.mem.m_u32(ip, _1), _1).to_u32()
-            lz4.mem.m_set_u32(ip, lz4.mem.m_u32(ip, _1) + 1, mut _1, mut c.fault)
-            length += s
-            if lz4.mem.int(lz4.mem.m_u32(ip, _1) > ilimit) != 0 {
-                // read limit reached
-                return 4294967295
-            }
-            // accumulator overflow detection (32-bit mode only)
-            if true && lz4.mem.int(length > 2147483647) != 0 {
-                return 4294967295
-            }
-            if !(s == 255) { break }
+    while true {
+        s = lz4.mem.m_u8(lz4.mem.m_u32(ip, _1), _1).to_u32()
+        lz4.mem.m_set_u32(ip, lz4.mem.m_u32(ip, _1) + 1, mut _1, mut c.fault)
+        length += s
+        if lz4.mem.int(lz4.mem.m_u32(ip, _1) > ilimit) != 0 {
+            // read limit reached
+            return 4294967295
         }
+        // accumulator overflow detection (32-bit mode only)
+        if true && lz4.mem.int(length > 2147483647) != 0 {
+            return 4294967295
+        }
+        if !(s == 255) { break }
     }
     return length
 }
@@ -1676,7 +1688,9 @@ fn read_variable_length(mut c: lz4.mem.Cx, ip: u32, ilimit: u32, initial_check: 
 /// in order to remove useless branches during compilation optimization.
 @overflow(wrap)
 fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, outputSize: i32, partialDecoding: u32, dict: u32, lowPrefix: u32, dictStart: u32, dictSize: u32) -> i32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.enter(4)?
+    let fp = c.sp
+    if fp > lz4.mem.STACK_HI - 16u32 { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
     if src == 0 || outputSize < 0 {
         c.sp = fp
         return -1
@@ -1700,7 +1714,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
     let token: u32 = 0
     let length: u32 = 0
     let _1: u32 = 0
-    let _6: u32 = 0
+    let _7: u32 = 0
     while true {
         if _1 <= 0 {
             // Special cases
@@ -1744,7 +1758,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
             // copy match within block
             // wildcopy correction
             // Main Loop : decode remaining sequences where output < FASTLOOP_SAFE_DISTANCE
-            let _4: u32 = 0
+            let _5: u32 = 0
             while true {
                 let _2: u32 = 0
                 while true {
@@ -1773,16 +1787,17 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                             offset = LZ4_readLE16(mut c, ip).to_u32()
                             ip += 2
                             match_ = op - offset
+                            let _4 = c.m.slice_mut(0u64, c.mem_len())
                             // check overflow
                             // Do not deal with overlapping matches.
                             if length != 15 && offset >= 8 && (dict == 1 || match_ >= lowPrefix) {
                                 // Copy the match.
-                                c.c2_copy8(op, match_)
-                                c.c2_copy8(op + 8, match_ + 8)
-                                c.c2_copy2(op + 16, match_ + 16)
+                                lz4.mem.m_copy8(op, match_, mut _4, mut c.fault)
+                                lz4.mem.m_copy8(op + 8, match_ + 8, mut _4, mut c.fault)
+                                lz4.mem.m_copy2(op + 16, match_ + 16, mut _4, mut c.fault)
                                 op += length + 4
                                 // Both stages worked, load the next token.
-                                _4 = 2
+                                _5 = 2
                                 break
                             }
                             // The second stage didn't work out, but the info is ready.
@@ -1792,22 +1807,22 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                         }
                         // decode literal length
                         if length == 15 {
-                            let addl: u32 = { c.set_u32(fp, ip); let _5 = read_variable_length(mut c, fp, iend - 15, 1); ip = c.u32(fp); _5 }
+                            let addl: u32 = { c.set_u32(fp, ip); let _6 = read_variable_length(mut c, fp, iend - 15, 1); ip = c.u32(fp); _6 }
                             if addl == 4294967295 {
                                 _1 = 1
-                                _6 = 2
+                                _7 = 2
                                 break
                             }
                             length += addl
                             if lz4.mem.int(op + length < op) != 0 {
                                 _1 = 1
-                                _6 = 2
+                                _7 = 2
                                 break
                             }
                             // overflow detection
                             if lz4.mem.int(ip + length < ip) != 0 {
                                 _1 = 1
-                                _6 = 2
+                                _7 = 2
                                 break
                             }
                         }
@@ -1839,7 +1854,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                                 // so check that we exactly consume the input and don't overrun the output buffer.
                                 if ip + length != iend || cpy > oend {
                                     _1 = 1
-                                    _6 = 2
+                                    _7 = 2
                                     break
                                 }
                             }
@@ -1852,7 +1867,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                             // filled the output buffer or
                             // can't proceed with reading an offset for following match.
                             if partialDecoding == 0 || cpy == oend || ip >= iend - 2 {
-                                _4 = 1
+                                _5 = 1
                                 break
                             }
                         } else {
@@ -1869,16 +1884,16 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                         length = token & 15
                     }
                     if length == 15 {
-                        let addl_2: u32 = { c.set_u32(fp, ip); let _7 = read_variable_length(mut c, fp, iend - 5 + 1, 0); ip = c.u32(fp); _7 }
+                        let addl_2: u32 = { c.set_u32(fp, ip); let _8 = read_variable_length(mut c, fp, iend - 5 + 1, 0); ip = c.u32(fp); _8 }
                         if addl_2 == 4294967295 {
                             _1 = 1
-                            _6 = 2
+                            _7 = 2
                             break
                         }
                         length += addl_2
                         if lz4.mem.int(op + length < op) != 0 {
                             _1 = 1
-                            _6 = 2
+                            _7 = 2
                             break
                         }
                     }
@@ -1886,7 +1901,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                     length += 4
                     if checkOffset != 0 && lz4.mem.int(match_ + dictSize < lowPrefix) != 0 {
                         _1 = 1
-                        _6 = 2
+                        _7 = 2
                         break
                     }
                     // Error : offset outside buffers
@@ -1897,7 +1912,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                                 length = if length < (oend - op).to_i32().to_u32() { length } else { (oend - op).to_i32().to_u32() }
                             } else {
                                 _1 = 1
-                                _6 = 2
+                                _7 = 2
                                 break
                             }
                         }
@@ -1913,21 +1928,19 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                             c.memcpy(op, dictEnd - copySize, copySize)
                             op += copySize
                             if restSize > (op - lowPrefix).to_i32().to_u32() {
+                                let _9 = c.m.slice_mut(0u64, c.mem_len())
                                 // overlap copy
                                 let endOfMatch: u32 = op + restSize
                                 let copyFrom: u32 = lowPrefix
-                                {
-                                    let _8 = c.m.slice_mut(0u64, c.mem_len())
-                                    while op < endOfMatch {
-                                        lz4.mem.m_set_u8({ let _9 = op; op += 1; _9 }, lz4.mem.m_u8({ let _10 = copyFrom; copyFrom += 1; _10 }, _8), mut _8, mut c.fault)
-                                    }
+                                while op < endOfMatch {
+                                    lz4.mem.m_set_u8({ let _10 = op; op += 1; _10 }, lz4.mem.m_u8({ let _11 = copyFrom; copyFrom += 1; _11 }, _9), mut _9, mut c.fault)
                                 }
                             } else {
                                 c.memcpy(op, lowPrefix, restSize)
                                 op += restSize
                             }
                         }
-                        _4 = 2
+                        _5 = 2
                         break
                     }
                     // copy match within block
@@ -1938,34 +1951,33 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                         let matchEnd: u32 = match_ + mlen
                         let copyEnd: u32 = op + mlen
                         if matchEnd > op {
+                            let _12 = c.m.slice_mut(0u64, c.mem_len())
                             // overlap copy
-                            {
-                                let _11 = c.m.slice_mut(0u64, c.mem_len())
-                                while op < copyEnd {
-                                    lz4.mem.m_set_u8({ let _12 = op; op += 1; _12 }, lz4.mem.m_u8({ let _13 = match_; match_ += 1; _13 }, _11), mut _11, mut c.fault)
-                                }
+                            while op < copyEnd {
+                                lz4.mem.m_set_u8({ let _13 = op; op += 1; _13 }, lz4.mem.m_u8({ let _14 = match_; match_ += 1; _14 }, _12), mut _12, mut c.fault)
                             }
                         } else {
                             let _ = c.memcpy(op, match_, mlen)
                         }
                         op = copyEnd
                         if op == oend {
-                            _4 = 1
+                            _5 = 1
                             break
                         }
-                        _4 = 2
+                        _5 = 2
                         break
                     }
                     if lz4.mem.int(offset < 8) != 0 {
                         LZ4_write32(mut c, op, 0)
+                        let _15 = c.m.slice_mut(0u64, c.mem_len())
                         // silence msan warning when offset==0
-                        c.set_u8(op, c.u8(match_))
-                        c.set_u8(op + 1, c.u8(match_ + 1))
-                        c.set_u8(op + 2, c.u8(match_ + 2))
-                        c.set_u8(op + 3, c.u8(match_ + 3))
-                        match_ += c.u32(S + offset * 4 + 16)
-                        c.c2_copy4(op + 4, match_)
-                        match_ -= c.i32(S + offset * 4 + 48).to_u32()
+                        lz4.mem.m_set_u8(op, lz4.mem.m_u8(match_, _15), mut _15, mut c.fault)
+                        lz4.mem.m_set_u8(op + 1, lz4.mem.m_u8(match_ + 1, _15), mut _15, mut c.fault)
+                        lz4.mem.m_set_u8(op + 2, lz4.mem.m_u8(match_ + 2, _15), mut _15, mut c.fault)
+                        lz4.mem.m_set_u8(op + 3, lz4.mem.m_u8(match_ + 3, _15), mut _15, mut c.fault)
+                        match_ += lz4.mem.m_u32(S + offset * 4 + 16, _15)
+                        lz4.mem.m_copy4(op + 4, match_, mut _15, mut c.fault)
+                        match_ -= lz4.mem.m_i32(S + offset * 4 + 48, _15).to_u32()
                     } else {
                         c.c2_copy8(op, match_)
                         match_ += 8
@@ -1975,7 +1987,7 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                         let oCopyLimit: u32 = oend - 7
                         if cpy > oend - 5 {
                             _1 = 1
-                            _6 = 2
+                            _7 = 2
                             break
                         }
                         // Error : last LASTLITERALS bytes must be literals (uncompressed)
@@ -1984,11 +1996,9 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                             match_ += (oCopyLimit - op).to_i32().to_u32()
                             op = oCopyLimit
                         }
-                        {
-                            let _14 = c.m.slice_mut(0u64, c.mem_len())
-                            while op < cpy {
-                                lz4.mem.m_set_u8({ let _15 = op; op += 1; _15 }, lz4.mem.m_u8({ let _16 = match_; match_ += 1; _16 }, _14), mut _14, mut c.fault)
-                            }
+                        let _16 = c.m.slice_mut(0u64, c.mem_len())
+                        while op < cpy {
+                            lz4.mem.m_set_u8({ let _17 = op; op += 1; _17 }, lz4.mem.m_u8({ let _18 = match_; match_ += 1; _18 }, _16), mut _16, mut c.fault)
                         }
                     } else {
                         c.c2_copy8(op, match_)
@@ -1999,12 +2009,12 @@ fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, o
                     op = cpy
                     break
                 }
-                if _4 == 1 { break }
-                if _4 == 2 { _4 = 0; continue }
-                if _6 != 0 { break }
+                if _5 == 1 { break }
+                if _5 == 2 { _5 = 0; continue }
+                if _7 != 0 { break }
             }
-            if _6 == 1 { break }
-            if _6 == 2 { _6 = 0; continue }
+            if _7 == 1 { break }
+            if _7 == 2 { _7 = 0; continue }
             // wildcopy correction
             // end of decoding
             let _r: i32 = (op - dst).to_i32()
@@ -2053,10 +2063,16 @@ fn LZ4_decompress_safe_doubleDict(mut c: lz4.mem.Cx, source: u32, dest: u32, com
     return LZ4_decompress_generic(mut c, source, dest, compressedSize, maxOutputSize, 0, 2, dest - prefixSize, dictStart, dictSize)?
 }
 
-/// Calls function `k` of this file through a pointer.
+/// Calls function `k` of this file through a pointer (register fast path).
 @overflow(wrap)
-pub fn dispatch(mut c: lz4.mem.Cx, k: u32, a: [u64]) -> u64 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+pub fn dispatch6(mut c: lz4.mem.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     match k {
         _ => c.bad_call()?
     }
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: lz4.mem.Cx, k: u32, a: [u64]) -> u64 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+    dispatch6(mut c, k, lz4.mem.arg(a, 0), lz4.mem.arg(a, 1), lz4.mem.arg(a, 2), lz4.mem.arg(a, 3), lz4.mem.arg(a, 4), lz4.mem.arg(a, 5))?
 }

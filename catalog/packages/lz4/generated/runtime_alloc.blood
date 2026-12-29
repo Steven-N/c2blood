@@ -373,7 +373,12 @@ pub fn Cx.free(mut c: Cx, p: u32) {
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
             let cur_used = m.load_u32_le((slab + S_USED).to_u64())
             let start = slab + SLAB_HEAD
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || (slot_sz > 16u32 && (p - start) % slot_sz != 0u32) {
+            let misaligned = slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
+                ((p - start) & (slot_sz - 1u32)) != 0u32
+            } else {
+                (p - start) % slot_sz != 0u32
+            })
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || cur_used == 0u32 || misaligned {
                 bad = true
             } else {
                 let key = m.load_u32_le((slab + S_KEY).to_u64())
@@ -433,7 +438,7 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
                 std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 if k == 0u32 { return p }
-                if k <= 128u32 { fill_in(mut m, p, 0u8, k); return p }
+                if k <= 128u32 { c2_fill_in(mut m, p, 0u8, k); return p }
                 got = p
             }
         }

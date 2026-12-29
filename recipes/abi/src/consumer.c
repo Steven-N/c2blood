@@ -104,6 +104,56 @@ static long long check_const_div_guard(long long x, int f) {
 
 static volatile int vol_cell = 7;
 
+static int opt_fn0(void) { return 7; }
+static int opt_fn1(int a) { return a * 3; }
+static int opt_fn6(int a, int b, int c, int d, int e, int f) { return a + b*2 + c*3 + d*4 + e*5 + f*6; }
+static int opt_fn7(int a, int b, int c, int d, int e, int f, int g) { return a + b*2 + c*3 + d*4 + e*5 + f*6 + g*7; }
+static void opt_write_u32(unsigned int *out, unsigned int v) { *out = v; }
+
+static int check_opt_regressions(void) {
+    /* Scalar type-pun rvalue reads (register-promoted) & lvalue writes (memory-backed) */
+    uint64_t u64v = 0x8000000000000005ULL;
+    int64_t s64v = *(int64_t *)&u64v;
+    if (s64v != (int64_t)0x8000000000000005ULL) return 29;
+    uint32_t fbits = 0x3fc00000u;
+    float fv = *(float *)&fbits;
+    if (fv != 1.5f) return 30;
+    float lw = 0.0f;
+    *(uint32_t *)&lw = 0x40200000u;
+    if (lw != 2.5f) return 31;
+    /* Big-endian + and | byte-order reconstruction */
+    unsigned char be[8] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    uint64_t be64 = ((uint64_t)be[0] << 56) + ((uint64_t)be[1] << 48) + ((uint64_t)be[2] << 40) +
+                    ((uint64_t)be[3] << 32) + ((uint64_t)be[4] << 24) + ((uint64_t)be[5] << 16) +
+                    ((uint64_t)be[6] << 8) + be[7];
+    uint32_t be32 = ((uint32_t)be[0] << 24) + ((uint32_t)be[1] << 16) + ((uint32_t)be[2] << 8) + be[3];
+    uint16_t be16 = (uint16_t)(((unsigned)be[0] << 8) + be[1]);
+    if (be64 != 0x0123456789abcdefULL || be32 != 0x01234567u || be16 != 0x0123u) return 32;
+    /* Non-capturing cast scalar pointer argument (same-type register-promoted and cross-type fallback) */
+    uint32_t uv = 0;
+    opt_write_u32((unsigned int *)&uv, 0x12345678U);
+    int32_t sv = 0;
+    opt_write_u32((unsigned int *)&sv, 0xfffffffeU);
+    if (uv != 0x12345678U || sv != -2) return 33;
+    /* Indirect call fast path (0, 1, 6 args) and wide fallback (7 args) */
+    int (*volatile p0)(void) = opt_fn0;
+    int (*volatile p1)(int) = opt_fn1;
+    int (*volatile p6)(int, int, int, int, int, int) = opt_fn6;
+    int (*volatile p7)(int, int, int, int, int, int, int) = opt_fn7;
+    if (p0() != 7 || p1(5) != 15 || p6(1, 2, 3, 4, 5, 6) != 91 || p7(1, 2, 3, 4, 5, 6, 7) != 140) return 34;
+    /* Constant-size memcpy / memset across 1..128 bytes */
+    unsigned char src[128], dst[128];
+    for (int i = 0; i < 128; i++) src[i] = (unsigned char)(i * 7 + 3);
+    memset(dst, 0xaa, 128);
+    if (dst[0] != 0xaa || dst[127] != 0xaa) return 35;
+    memset(dst, 0x55, 24);
+    if (dst[0] != 0x55 || dst[23] != 0x55 || dst[24] != 0xaa) return 36;
+    memcpy(dst, src, 48);
+    for (int i = 0; i < 48; i++) if (dst[i] != src[i]) return 37;
+    if (dst[48] != 0xaa) return 38;
+    return 0;
+}
+
 int check_regressions(void) {
     /* B01: array & fn-ptr typedefs of unnamed structs */
     typedef struct { int x; } Arr3[3];
@@ -188,7 +238,7 @@ int check_regressions(void) {
     memset(tail_buf, 0x33, sizeof(tail_buf));
     memset(ptr_buf[1], 0x44, sizeof(*ptr_buf));
     if ((unsigned char)tail_buf[7] != 0x33 || (unsigned char)mat_buf[1][7] != 0x44) return 28;
-    return 0;
+    return check_opt_regressions();
 }
 
 static void do_longjmp(jmp_buf env, int v) { longjmp(env, v); }

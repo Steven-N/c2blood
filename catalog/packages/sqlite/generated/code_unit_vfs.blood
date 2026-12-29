@@ -20,7 +20,8 @@ pub fn sqlite.mem.Cx.sqlite3_os_end(mut c: sqlite.mem.Cx) -> i32 needs { sqlite.
 
 @overflow(wrap)
 pub fn sqlite.mem.Cx.localtime(mut c: sqlite.mem.Cx, t: u32) -> u32 needs { sqlite.mem.World } {
-    let s: i64 = if t != 0 { c.i64(t) } else { 0 }
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let s: i64 = if t != 0 { sqlite.mem.m_i64(t, _1) } else { 0 }
     let z: i64 = if s >= 0 { s / 86400 } else { (s - 86399) / 86400 }
     let rem: i64 = s - z * 86400
     let wday: i32 = ((z + 4) % 7).to_i32()
@@ -38,15 +39,15 @@ pub fn sqlite.mem.Cx.localtime(mut c: sqlite.mem.Cx, t: u32) -> u32 needs { sqli
     let m: u32 = if mp < 10 { mp + 3 } else { mp - 9 }
     y += sqlite.mem.int(m <= 2).to_i64()
     let leap: i32 = if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 1i32 } else { 0 }
-    c.set_i32(D + 88, (rem % 60).to_i32())
-    c.set_i32(D + 92, (rem / 60 % 60).to_i32())
-    c.set_i32(D + 96, (rem / 3600).to_i32())
-    c.set_i32(D + 100, d.to_i32())
-    c.set_i32(D + 104, (m - 1).to_i32())
-    c.set_i32(D + 108, (y - 1900).to_i32())
-    c.set_i32(D + 112, wday)
-    c.set_i32(D + 116, c.i32(S + (m - 1) * 4 + 8) + (d - 1).to_i32() + (if m > 2 { leap } else { 0 }))
-    c.set_i32(D + 120, 0)
+    sqlite.mem.m_set_i32(D + 88, (rem % 60).to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 92, (rem / 60 % 60).to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 96, (rem / 3600).to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 100, d.to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 104, (m - 1).to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 108, (y - 1900).to_i32(), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 112, wday, mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 116, sqlite.mem.m_i32(S + (m - 1) * 4 + 8, _1) + (d - 1).to_i32() + (if m > 2 { leap } else { 0 }), mut _1, mut c.fault)
+    sqlite.mem.m_set_i32(D + 120, 0, mut _1, mut c.fault)
     return D + 88
 }
 
@@ -117,9 +118,10 @@ fn mem_dev_chars(mut c: sqlite.mem.Cx, f: u32) -> i32 needs { sqlite.mem.World }
 
 @overflow(wrap)
 fn vfs_open(mut c: sqlite.mem.Cx, v: u32, name: u32, f: u32, flags: i32, out_flags: u32) -> i32 needs { sqlite.mem.World } {
-    c.set_u32(f, S + 56)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    sqlite.mem.m_set_u32(f, S + 56, mut _1, mut c.fault)
     if out_flags != 0 {
-        c.set_i32(out_flags, flags)
+        sqlite.mem.m_set_i32(out_flags, flags, mut _1, mut c.fault)
     }
     return 0
 }
@@ -151,14 +153,12 @@ fn vfs_fullpathname(mut c: sqlite.mem.Cx, v: u32, in_: u32, n: i32, out: u32) ->
 
 @overflow(wrap)
 fn vfs_randomness(mut c: sqlite.mem.Cx, v: u32, n: i32, out: u32) -> i32 needs { sqlite.mem.World } {
-    {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        let i: i32 = 0
-        while i < n {
-            sqlite.mem.m_set_u32(D + 132, sqlite.mem.m_u32(D + 132, _1) * 1664525 + 1013904223, mut _1, mut c.fault)
-            sqlite.mem.m_set_i8(out + i.to_u32(), (sqlite.mem.m_u32(D + 132, _1) >> 24).to_i8(), mut _1, mut c.fault)
-            i += 1
-        }
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let i: i32 = 0
+    while i < n {
+        sqlite.mem.m_set_u32(D + 132, sqlite.mem.m_u32(D + 132, _1) * 1664525 + 1013904223, mut _1, mut c.fault)
+        sqlite.mem.m_set_i8(out + i.to_u32(), (sqlite.mem.m_u32(D + 132, _1) >> 24).to_i8(), mut _1, mut c.fault)
+        i += 1
     }
     return n
 }
@@ -188,31 +188,37 @@ fn vfs_current_time_i64(mut c: sqlite.mem.Cx, v: u32, out: u32) -> i32 needs { s
     return 0
 }
 
+/// Calls function `k` of this file through a pointer (register fast path).
+@overflow(wrap)
+pub fn dispatch6(mut c: sqlite.mem.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { sqlite.mem.World } fails { sqlite.mem.Thrown } {
+    match k {
+        0u32 => vfs_open(mut c, a0.to_u32(), a1.to_u32(), a2.to_u32(), a3.to_i32(), a4.to_u32()).to_u64()
+        1u32 => vfs_delete(mut c, a0.to_u32(), a1.to_u32(), a2.to_i32()).to_u64()
+        2u32 => vfs_access(mut c, a0.to_u32(), a1.to_u32(), a2.to_i32(), a3.to_u32()).to_u64()
+        3u32 => vfs_fullpathname(mut c, a0.to_u32(), a1.to_u32(), a2.to_i32(), a3.to_u32()).to_u64()
+        4u32 => vfs_randomness(mut c, a0.to_u32(), a1.to_i32(), a2.to_u32()).to_u64()
+        5u32 => vfs_sleep(mut c, a0.to_u32(), a1.to_i32()).to_u64()
+        6u32 => vfs_current_time(mut c, a0.to_u32(), a1.to_u32()).to_u64()
+        7u32 => vfs_get_last_error(mut c, a0.to_u32(), a1.to_i32(), a2.to_u32()).to_u64()
+        8u32 => vfs_current_time_i64(mut c, a0.to_u32(), a1.to_u32()).to_u64()
+        9u32 => mem_close(mut c, a0.to_u32()).to_u64()
+        10u32 => mem_read(mut c, a0.to_u32(), a1.to_u32(), a2.to_i32(), a3.to_i64()).to_u64()
+        11u32 => mem_write(mut c, a0.to_u32(), a1.to_u32(), a2.to_i32(), a3.to_i64()).to_u64()
+        12u32 => mem_truncate(mut c, a0.to_u32(), a1.to_i64()).to_u64()
+        13u32 => mem_sync(mut c, a0.to_u32(), a1.to_i32()).to_u64()
+        14u32 => mem_file_size(mut c, a0.to_u32(), a1.to_u32()).to_u64()
+        15u32 => mem_lock(mut c, a0.to_u32(), a1.to_i32()).to_u64()
+        16u32 => mem_unlock(mut c, a0.to_u32(), a1.to_i32()).to_u64()
+        17u32 => mem_check_lock(mut c, a0.to_u32(), a1.to_u32()).to_u64()
+        18u32 => mem_file_ctrl(mut c, a0.to_u32(), a1.to_i32(), a2.to_u32()).to_u64()
+        19u32 => mem_sector_size(mut c, a0.to_u32()).to_u64()
+        20u32 => mem_dev_chars(mut c, a0.to_u32()).to_u64()
+        _ => c.bad_call()?
+    }
+}
+
 /// Calls function `k` of this file through a pointer.
 @overflow(wrap)
 pub fn dispatch(mut c: sqlite.mem.Cx, k: u32, a: [u64]) -> u64 needs { sqlite.mem.World } fails { sqlite.mem.Thrown } {
-    match k {
-        0u32 => vfs_open(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_u32(), sqlite.mem.arg(a, 3).to_i32(), sqlite.mem.arg(a, 4).to_u32()).to_u64()
-        1u32 => vfs_delete(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_i32()).to_u64()
-        2u32 => vfs_access(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_i32(), sqlite.mem.arg(a, 3).to_u32()).to_u64()
-        3u32 => vfs_fullpathname(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_i32(), sqlite.mem.arg(a, 3).to_u32()).to_u64()
-        4u32 => vfs_randomness(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32(), sqlite.mem.arg(a, 2).to_u32()).to_u64()
-        5u32 => vfs_sleep(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32()).to_u64()
-        6u32 => vfs_current_time(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32()).to_u64()
-        7u32 => vfs_get_last_error(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32(), sqlite.mem.arg(a, 2).to_u32()).to_u64()
-        8u32 => vfs_current_time_i64(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32()).to_u64()
-        9u32 => mem_close(mut c, sqlite.mem.arg(a, 0).to_u32()).to_u64()
-        10u32 => mem_read(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_i32(), sqlite.mem.arg(a, 3).to_i64()).to_u64()
-        11u32 => mem_write(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32(), sqlite.mem.arg(a, 2).to_i32(), sqlite.mem.arg(a, 3).to_i64()).to_u64()
-        12u32 => mem_truncate(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i64()).to_u64()
-        13u32 => mem_sync(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32()).to_u64()
-        14u32 => mem_file_size(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32()).to_u64()
-        15u32 => mem_lock(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32()).to_u64()
-        16u32 => mem_unlock(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32()).to_u64()
-        17u32 => mem_check_lock(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_u32()).to_u64()
-        18u32 => mem_file_ctrl(mut c, sqlite.mem.arg(a, 0).to_u32(), sqlite.mem.arg(a, 1).to_i32(), sqlite.mem.arg(a, 2).to_u32()).to_u64()
-        19u32 => mem_sector_size(mut c, sqlite.mem.arg(a, 0).to_u32()).to_u64()
-        20u32 => mem_dev_chars(mut c, sqlite.mem.arg(a, 0).to_u32()).to_u64()
-        _ => c.bad_call()?
-    }
+    dispatch6(mut c, k, sqlite.mem.arg(a, 0), sqlite.mem.arg(a, 1), sqlite.mem.arg(a, 2), sqlite.mem.arg(a, 3), sqlite.mem.arg(a, 4), sqlite.mem.arg(a, 5))?
 }
