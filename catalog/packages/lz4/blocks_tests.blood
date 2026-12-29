@@ -1,0 +1,27 @@
+namespace lz4
+
+test "empty round trip, malformed, undersized and oversized" {
+    let c = Codec.new()
+    let empty = c.compress(b"")?
+    assert empty.view_of() == b"\x00"
+    assert c.decompress(empty, 0)?.is_empty()
+    assert (try c.decompress(b"", 0)) is .Err(.InvalidBlock)
+    assert (try c.decompress(b"\x10a", 0)) is .Err(.InvalidBlock)
+    assert (try c.decompress(b"\x10a", 2)) is .Err(.WrongSize)
+    assert (try c.decompress(b"\x10a", LIMIT + 1)) is .Err(.TooLarge)
+    assert c.decompress_bounded(b"\x10a", 2)?.view_of() == b"a"
+}
+
+test "owned data and reuse after failures" {
+    let c = Codec.new()
+    let input = b"\x00\x01\xffhellohellohellohellohellohellohello"
+    let block = c.compress(input)?
+    let first = c.decompress(block, input.len())?
+    for i in 0u32..100u32 {
+        let _ = i
+        assert (try c.decompress(b"\xff", 32)) is .Err(.InvalidBlock)
+        assert c.decompress(block, input.len())?.view_of() == input
+    }
+    assert first.view_of() == input
+    assert c.vm.sp == lz4.mem.STACK_LO && !c.vm.fault
+}

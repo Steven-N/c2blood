@@ -1,0 +1,71 @@
+namespace lz4
+
+/// Max raw bytes per call. Compressed blocks can be slightly larger.
+pub const LIMIT: u64 = 16777216u64
+
+@derive(Copy, Eq, Show)
+pub enum Error { TooLarge, NoMemory, InvalidBlock, WrongSize, Runtime }
+
+/// Reuse one instance to amortize the guest address space and allocator.
+pub struct Codec { priv vm: lz4.mem.Cx }
+
+pub fn Codec.new() -> Codec { Codec { vm: machine() } }
+
+/// Produce an owned raw block. Keep the original length for decompress.
+pub fn Codec.compress(mut codec: Codec, data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() > LIMIT { fail .TooLarge }
+    provide { lz4.code.call.All } {
+        let cap = codec.vm.LZ4_compressBound(data.len().to_i32())
+        if cap <= 0 { fail .TooLarge }
+        transform(mut codec.vm, data, cap.to_u32(), true)?
+    }
+}
+
+/// Reject a block whose decoded length differs from expected.
+pub fn Codec.decompress(mut codec: Codec, block: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let bytes = codec.decompress_bounded(block, expected)?
+    if bytes.len() != expected { fail .WrongSize }
+    bytes
+}
+
+/// Accept any decoded length up to capacity. Raw blocks carry no length field.
+pub fn Codec.decompress_bounded(mut codec: Codec, block: [u8], capacity: u64) -> Vec<u8> fails { Error } {
+    if capacity > LIMIT || block.len() > LIMIT + LIMIT / 255u64 + 16u64 { fail .TooLarge }
+    if block.is_empty() { fail .InvalidBlock }
+    provide { lz4.code.call.All } {
+        transform(mut codec.vm, block, capacity.to_u32(), false)?
+    }
+}
+
+priv fn transform(mut c: lz4.mem.Cx, data: [u8], cap: u32, encode: bool) -> Vec<u8>
+    needs { lz4.mem.World } fails { Error } {
+    let sp = c.sp
+    defer c.leave(sp)
+    let src = c.malloc(data.len().to_u32())
+    if src == 0 { fail .NoMemory }
+    defer c.free(src)
+    let dst = c.malloc(cap)
+    if dst == 0 { fail .NoMemory }
+    defer c.free(dst)
+    c.m.copy_from_slice(src.to_u64(), data, 0u64, data.len())
+    let n = try {
+        if encode {
+            c.LZ4_compress_default(src, dst, data.len().to_i32(), cap.to_i32())?
+        } else {
+            c.LZ4_decompress_safe(src, dst, data.len().to_i32(), cap.to_i32())?
+        }
+    } catch { lz4.mem.Thrown { .. } => { fail .Runtime } }
+    if c.fault || n > cap.to_i32() || (encode && n == 0) { fail .Runtime }
+    if n < 0 { fail .InvalidBlock }
+    c.m[dst.to_u64()..dst.to_u64() + n.to_u64()].to_vec()
+}
+
+pub fn compress(data: [u8]) -> Vec<u8> fails { Error } {
+    let codec = Codec.new()
+    codec.compress(data)?
+}
+
+pub fn decompress(block: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let codec = Codec.new()
+    codec.decompress(block, expected)?
+}
