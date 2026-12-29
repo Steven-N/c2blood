@@ -1,0 +1,240 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Pure-Blood glob matcher and .tar.gz archive extractor
+// ============================================================================
+
+/// Matches `text` against a glob pattern (`*`, `?`, `[abc]`, `[!abc]`),
+/// matching Python `fnmatch.fnmatchcase` where `*` crosses `/`.
+pub fn glob_match(text: str, pattern: str) -> bool {
+    glob_at(text, 0u64, pattern, 0u64)
+}
+
+priv fn glob_at(text: str, ti: u64, pat: str, pi: u64) -> bool {
+    let tn = text.len()
+    let pn = pat.len()
+    let i = ti
+    let j = pi
+    while j < pn {
+        let pc = pat.byte(j)
+        if pc == '*' {
+            while j < pn && pat.byte(j) == '*' { j += 1u64 }
+            if j == pn { return true }
+            let k = i
+            while k <= tn {
+                if glob_at(text, k, pat, j) { return true }
+                k += 1u64
+            }
+            return false
+        }
+        if i >= tn { return false }
+        let tc = text.byte(i)
+        if pc == '?' {
+            i += 1u64
+            j += 1u64
+        } else if pc == '[' {
+            let close = j + 1u64
+            if close < pn && (pat.byte(close) == '!' || pat.byte(close) == '^') { close += 1u64 }
+            if close < pn && pat.byte(close) == ']' { close += 1u64 }
+            while close < pn && pat.byte(close) != ']' { close += 1u64 }
+            if close >= pn {
+                if tc != '[' { return false }
+                i += 1u64
+                j += 1u64
+            } else {
+                let neg = pat.byte(j + 1u64) == '!' || pat.byte(j + 1u64) == '^'
+                let k = j + (if neg { 2u64 } else { 1u64 })
+                let hit = false
+                while k < close {
+                    if k + 2u64 < close && pat.byte(k + 1u64) == '-' {
+                        if tc >= pat.byte(k) && tc <= pat.byte(k + 2u64) { hit = true }
+                        k += 3u64
+                    } else {
+                        if tc == pat.byte(k) { hit = true }
+                        k += 1u64
+                    }
+                }
+                if neg { hit = !hit }
+                if !hit { return false }
+                i += 1u64
+                j = close + 1u64
+            }
+        } else {
+            if tc != pc { return false }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    i == tn
+}
+
+priv fn tar_cstr(data: [u8], off: u64, max_len: u64) -> str fails { CliError } {
+    let end = std.bytes.find_byte(data, off, off + max_len, 0u8)
+    std.text.from_utf8_slice(data[off..end]) catch {
+        std.Malformed { .. } => { fail CliError { msg: "non-UTF-8 tar header field" } }
+    }
+}
+
+priv fn tar_parse_size(data: [u8], off: u64) -> u64 fails { CliError } {
+    let first = data[off]
+    if (first & 0x80u8) != 0u8 {
+        // GNU base-256 big-endian integer
+        let acc = (first & 0x7fu8).to_u64()
+        for i in 1u64..12u64 {
+            if acc > (std.u64.MAX >> 8u64) { fail CliError { msg: "oversized tar entry" } }
+            acc = (acc << 8u64) | data[off + i].to_u64()
+        }
+        return acc
+    }
+    let start = off
+    let end = off + 12u64
+    while start < end && (data[start] == ' ' || data[start] == 0u8) { start += 1u64 }
+    while end > start && (data[end - 1u64] == ' ' || data[end - 1u64] == 0u8) { end -= 1u64 }
+    if start == end { return 0u64 }
+    require(data[start] != '+', "invalid tar octal size")?
+    let s = std.text.from_utf8_slice(data[start..end]) catch {
+        std.Malformed { .. } => { fail CliError { msg: "invalid tar octal size" } }
+    }
+    std.num.parse_u64_radix(s, 8u8) catch {
+        _ => { fail CliError { msg: "invalid tar octal size" } }
+    }
+}
+
+priv fn tar_is_zero_block(data: [u8], off: u64) -> bool {
+    std.bytes.count_byte(data[off..off + 512u64], 0u8) == 512u64
+}
+
+priv fn parse_pax_path(payload: [u8]) -> Option<str> {
+    let pos = 0u64
+    let n = payload.len()
+    while pos < n {
+        let sp = std.bytes.find_byte(payload, pos, n, ' ')
+        if sp >= n { break }
+        let len_str = std.text.from_utf8_slice(payload[pos..sp]) catch { std.Malformed { .. } => { break } }
+        let rec_len = std.num.parse_u64(len_str) catch { std.Malformed { .. } | std.Overflow { .. } => { break } }
+        if rec_len == 0u64 || pos + rec_len > n { break }
+        let body_start = sp + 1u64
+        let body_end = pos + rec_len
+        if body_end > body_start && payload[body_end - 1u64] == '\n' { body_end -= 1u64 }
+        let rec = std.text.from_utf8_slice(payload[body_start..body_end]) catch {
+            std.Malformed { .. } => { pos += rec_len; continue }
+        }
+        if rec.starts_with("path=") {
+            return .Some(rec[5u64..rec.len()].clone())
+        }
+        pos += rec_len
+    }
+    .None
+}
+
+priv fn normalize_tar_member(raw: str, expected_root: str) -> str fails { CliError } {
+    require(!raw.is_empty() && !raw.starts_with("/") && !raw.contains("\\") && !raw.contains("\0"),
+            "unsafe archive path $raw")?
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." { continue }
+        require(part != "..", "unsafe archive path $raw")?
+        parts.push(part.clone())
+    }
+    require(!parts.is_empty() && parts[0] == expected_root, "unsafe archive path $raw")?
+    if parts.len() == 1u64 { return "" }
+    let tail: Vec<str> = []
+    for i in 1u64..parts.len() { tail.push(parts[i].clone()) }
+    std.text.join(tail, "/")
+}
+
+/// Decompresses a `.tar.gz` archive and extracts only regular files matching `pats`
+/// under `expected_root` into `dest`. Returns the set of patterns that matched.
+pub fn extract_tar_gz(
+    archive: str,
+    expected_root: str,
+    pats: Vec<str>,
+    dest: str
+) -> Set<str> needs { std.sys.Fs } fails { CliError } {
+    let gz = std.sys.Fs.read(archive) catch { e => { fail io_err(e, "cannot read archive") } }
+    let tar = std.compress.gzip.decompress(gz, 256u64 * 1024u64 * 1024u64) catch {
+        _ => { fail CliError { msg: "corrupt gzip archive $archive" } }
+    }
+    let seen = Set.new<str>()
+    let total = 0u64
+    let pos = 0u64
+    let n = tar.len()
+    let next_long_name: Option<str> = .None
+    let next_pax_path: Option<str> = .None
+    let data = tar.view_of()
+
+    while pos + 512u64 <= n {
+        if tar_is_zero_block(data, pos) { break }
+        let name_field = tar_cstr(data, pos, 100u64)?
+        let size = tar_parse_size(data, pos + 124u64)?
+        let kind = data[pos + 156u64]
+        let magic = tar_cstr(data, pos + 257u64, 6u64)?
+        let prefix = if magic.starts_with("ustar") { tar_cstr(data, pos + 345u64, 155u64)? } else { "" }
+        let body_start = pos + 512u64
+        let padded = ((size + 511u64) / 512u64) * 512u64
+        require(body_start + size <= n, "truncated tar archive $archive")?
+        let next_pos = if body_start + padded <= n { body_start + padded } else { n }
+
+        if kind == 'L' {
+            let raw = tar_cstr(data, body_start, size)?
+            next_long_name = .Some(move raw)
+            pos = next_pos
+            continue
+        }
+        if kind == 'K' {
+            pos = next_pos
+            continue
+        }
+        if kind == 'x' {
+            next_pax_path = parse_pax_path(data[body_start..body_start + size])
+            pos = next_pos
+            continue
+        }
+        if kind == 'g' {
+            pos = next_pos
+            continue
+        }
+
+        let member_raw = match next_pax_path {
+            .Some(p) => p
+            .None => match next_long_name {
+                .Some(p) => p
+                .None => if prefix.is_empty() { name_field } else { "$prefix/$name_field" }
+            }
+        }
+        next_pax_path = .None
+        next_long_name = .None
+
+        let rel = normalize_tar_member(member_raw, expected_root)?
+        if kind == '5' || rel.is_empty() {
+            pos = next_pos
+            continue
+        }
+        let matched = false
+        for p in pats {
+            if glob_match(rel, p) {
+                seen.insert(p.clone())
+                matched = true
+            }
+        }
+        if !matched {
+            pos = next_pos
+            continue
+        }
+        total += size
+        let is_reg = kind == '0' || kind == 0u8
+        require(is_reg && total <= 64u64 * 1024u64 * 1024u64, "unsafe archive member $rel")?
+        let safe_rel = relative_path(rel, false)?
+        let out_path = checked_in(dest, safe_rel)?
+        require(!path_exists_nofollow(out_path), "duplicate archive member $rel")?
+        std.sys.Fs.make_dir_all(path_parent(out_path)) catch { e => { fail io_err(e, "cannot create staged dir") } }
+        std.sys.Fs.write(out_path, data[body_start..body_start + size].to_vec()) catch {
+            e => { fail io_err(e, "cannot write staged file") }
+        }
+        pos = next_pos
+    }
+    seen
+}

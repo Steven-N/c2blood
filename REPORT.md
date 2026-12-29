@@ -13,7 +13,7 @@ All measurements and verifications were executed on a single host configuration;
 | Operating system | macOS 15.4.1 (build 24E263), Apple Silicon (`arm64`) |
 | Blood toolchain | `blood 0.0.24 (store vintage #e480e909)` |
 | C frontend / native oracle compiler | `Apple clang version 17.0.0 (clang-1700.0.13.5)` |
-| Driver runtime | `Python 3.9.6` (standard library only) |
+| Driver runtime | Native Blood CLI (`compiler/src/cli.blood`, bootstrapped by `./c2blood`); `Python 3.9.6` (stdlib only) for differential tests & benchmarks in `tools/` |
 | Platform inspection tools | `/usr/bin/otool`, `/usr/bin/time` |
 
 ## Milestone ledger
@@ -21,7 +21,7 @@ All measurements and verifications were executed on a single host configuration;
 | Milestone | Status | Key evidence |
 | --- | --- | --- |
 | **M1 — LZ4 block proof** | **Passed** | Unmodified LZ4 1.10.0 block codec behind owned Blood API; isolated consumer `blocks` links only `/usr/lib/libSystem.B.dylib`; 2,400 valid + 7,203 rejection differential cases, 0 mismatches. |
-| **M2 — Reusable tool** | **Passed** | Blood translator + in-memory `caps: []` runtime + Python driver (`c2blood`); deterministic builds verified across fresh directories; `c2blood init`, external recipes (with optional sibling `sources.lock.json`), and `--dest PATH` external workspace builds; declarative `"layouts"` target ABI emission (`<ns>.code.layout`); 91 strict CLI negative checks + external-init/post-failure/patch/wildcard checks; simultaneous multi-package use proven. |
+| **M2 — Reusable tool** | **Passed** | Blood translator + in-memory `caps: []` runtime + native Blood CLI (`c2blood`); deterministic builds verified across fresh directories; `c2blood init`, external recipes (with optional sibling `sources.lock.json`), and `--dest PATH` external workspace builds; declarative `"layouts"` target ABI emission (`<ns>.code.layout`); 91 strict CLI negative checks + external-init/post-failure/patch/wildcard checks; simultaneous multi-package use proven. |
 | **M3 — New library (QOI)** | **Passed** | Pinned QOI (`ffb2d2c`) with `QOI_IMPLEMENTATION=1`, `QOI_NO_STDIO=1`, `-std=c99`, zero patches; ~1 min from recipe to round-trip; 2,200 valid + 1,650 malformed + 550 truncated cases, 0 mismatches; combined `image` consumer (QOI + LZ4). |
 | **M4 — Evidence & repeatability** | **Passed** | 20 standalone C fixtures (1 excluded); LZ4 1.10.0→1.9.4 and cJSON 1.7.19→1.7.18 update trials with unchanged wrappers; paired native/Blood benchmarks; clean-room offline README rehearsal in an unrelated directory with spaces. |
 | **M5 — Breadth & composition** | **Passed** | Five independent upstream libraries (`lz4` blocks+frames, `qoi`, `cjson`, `lua`, `atlas`); four composed simultaneously in `job` (wrong callback layer rejected at compile time); fifth port (`stb_rect_pack` 1.02) completed from frozen `four-ports` (`b056412`) in 2m07s with zero patches and zero tool changes. |

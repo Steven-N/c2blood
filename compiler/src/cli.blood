@@ -1,0 +1,636 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Native Blood CLI: subcommands, isolated consumer check, update trials, bench
+// ============================================================================
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) catch {
+        e => { fail io_err(e, "cannot write stdout") }
+    }
+}
+
+@derive(Copy, Eq, cli.Value)
+priv enum BenchTarget {
+    Blocks,
+    Job,
+    Build,
+}
+
+/// C-to-Blood package builder
+@derive(cli.Command)
+@cli.Command(name: "c2blood", about: "C-to-Blood package builder")
+priv struct Cli {
+    /// Skip acquiring the workspace build lock (internal)
+    @cli.Command(hidden: true)
+    no_lock: bool = false
+    cmd: Subcmd
+}
+
+@derive(cli.Command)
+priv enum Subcmd {
+    /// Scaffold an external recipe and package directory
+    Init {
+        /// Package name (lowercase identifier)
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Recipe output directory (default: ports/NAME)
+        @cli.Command(value_name: "DIR")
+        recipe: Option<str>
+        /// Package destination directory (default: packages/NAME)
+        @cli.Command(value_name: "DIR")
+        dest: Option<str>
+    },
+    /// Download and verify pinned upstream source archives
+    Fetch {
+        /// Fetch every source pin in sources.lock.json
+        @cli.Command(conflicts: "source")
+        all: bool = false
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// Recipe names or paths to fetch
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
+    /// Translate and link a recipe without writing a package
+    Analyze {
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// Recipe names or paths to analyze
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
+    /// Build and install generated Blood packages from C recipes
+    Build {
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// Write into .local/exports/NAME instead of catalog/packages
+        @cli.Command(value_name: "NAME")
+        out: Option<str>
+        /// Write into an external package directory
+        @cli.Command(value_name: "DIR")
+        dest: Option<str>
+        /// Emit phase timings and toolchain versions as JSON (internal)
+        @cli.Command(hidden: true)
+        phases: bool = false
+        /// Recipe names or paths to build
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
+    /// Rebuild into a temporary tree and confirm generated output matches
+    Verify {
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// External package directory to verify against
+        @cli.Command(value_name: "DIR")
+        dest: Option<str>
+        /// Recipe names or paths to verify
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
+    /// Verify generated code, run Blood tests, and run native differential checks
+    Test {
+        /// Run the full differential corpus instead of the smoke subset
+        full: bool = false
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// External package directory to test
+        @cli.Command(value_name: "DIR")
+        dest: Option<str>
+        /// Recipe names or paths to test
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
+    /// Build and run a catalog example in an isolated temporary workspace
+    Consumer {
+        /// Example name under catalog/examples
+        @cli.Command(positional: true, value_name: "EXAMPLE")
+        example: str
+        /// Packages to copy into the isolated workspace
+        @cli.Command(positional: true, value_name: "PACKAGE")
+        packages: Vec<str>
+    },
+    /// Trial a different pinned upstream version without modifying installed packages
+    Update {
+        /// Run the full differential corpus in the update trial
+        full: bool = false
+        /// Recipe key to trial
+        @cli.Command(positional: true, value_name: "KEY")
+        key: str
+        /// Alternate source pin from sources.lock.json
+        @cli.Command(positional: true, value_name: "PIN")
+        pin: str
+    },
+    /// Run native vs Blood throughput, job, or regeneration benchmarks
+    Bench {
+        /// Benchmark target
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: BenchTarget = .Blocks
+    },
+    /// Build and run the four-package composed job example
+    Job,
+    /// Build and run the single-package LZ4 blocks demo
+    Demo,
+}
+
+pub fn run_consumer(
+    ws: Workspace,
+    example: str,
+    packages: Vec<(str, str)>
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let key = check_ident_str(example, "name")?
+    let workspace = make_temp_dir(ws.build, "offline workspace ")?
+    let db = "$workspace-db"
+    defer {
+        let _ = try std.sys.Fs.remove_tree(workspace)
+        let _ = try std.sys.Fs.remove_tree(db)
+    }
+
+    let _ = std.sys.Fs.copy_file(path_join(ws.root, "catalog/workspace.blood"), path_join(workspace, "workspace.blood")) catch {
+        e => { fail io_err(e, "cannot copy workspace.blood") }
+    }
+    let sample = checked(ws.root, ws.root, "catalog/examples/$key")?
+    reject_links(sample)?
+    copy_tree(sample, path_join(workspace, "examples/$key"))?
+    for (name, src) in packages {
+        reject_links(src)?
+        copy_tree(src, path_join(workspace, "packages/$name"))?
+    }
+
+    let inputs = hashes(workspace)?
+    for (rel, _) in inputs {
+        let ext = path_ext(rel)
+        require(ext == ".blood" || ext == ".txt" || ext == ".json", "undeclared consumer dependency $rel")?
+        if ext == ".blood" {
+            let s = std.sys.Fs.read_text(path_join(workspace, rel)) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "cannot read $rel" } }
+                std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $rel" } }
+            }
+            require(!s.contains(ws.root) && !s.contains("allow_ffi") && !s.contains("extern service"),
+                    "unexpected host reference in $rel")?
+        }
+    }
+
+    let _ = run_cmd(ws, ["blood", "--db", db.clone(), "check"], workspace, [], 180u64, .None)?
+    let verdict = run_cmd(ws, ["blood", "--db", db.clone(), "test"], workspace, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?.trim().clone()
+    let binary = path_join(workspace, "app")
+    let _ = run_cmd(ws, ["blood", "--db", db.clone(), "build", "$key.main", "--opt", "3", "-o", binary.clone()], workspace, [], 180u64, .None)?
+    let libs = linked_libraries(ws, binary)?
+    let output = run_cmd(ws, [binary.clone()], ws.build, [], 180u64, .None)?.trim().clone()
+    let bin_stat = std.sys.Fs.lstat(binary) catch { e => { fail io_err(e, "cannot stat consumer binary") } }
+
+    let fields: Vec<(str, std.json.Value)> = [
+        ("output", std.json.Value.Str { value: output }),
+        ("libraries", json_str_list(libs)),
+        ("binary_bytes", std.json.Value.from_i64(bin_stat.len.to_i64())),
+        ("input_count", std.json.Value.from_i64(inputs.len().to_i64())),
+        ("tests", std.json.Value.Str { value: verdict })
+    ]
+    if key == "job" {
+        let _ = std.sys.Fs.copy_file(
+            path_join(ws.root, "tests/fixtures/wrong_layer.blood"),
+            path_join(workspace, "examples/job/wrong_layer.blood")
+        ) catch { e => { fail io_err(e, "cannot copy wrong_layer.blood") } }
+        let rejected = try {
+            let _ = run_cmd(ws, ["blood", "--db", db.clone(), "check"], workspace, [], 180u64, .None)?
+            false
+        } catch {
+            CliError { msg } => {
+                require(msg.contains("service_wiring") && msg.contains("cjson.mem.Calls"),
+                        "unexpected wrong-layer diagnostic: $msg")?
+                true
+            }
+        }
+        require(rejected, "cross-package callback layer unexpectedly accepted")?
+        fields.push(("wrong_layer_rejected", std.json.Value.Bool { value: true }))
+    }
+    json_obj(fields)
+}
+
+pub fn check_package(
+    ws: Workspace,
+    recipe: Recipe,
+    pkg_override: Option<str>,
+    full: bool
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let pkg = match pkg_override {
+        .Some(p) => p.clone()
+        .None => path_join(ws.packages, recipe.package)
+    }
+    let _ = run_cmd(ws, ["blood", "check"], pkg, [], 180u64, .None)?
+    let tests = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?.trim().clone()
+    let fields: Vec<(str, std.json.Value)> = [
+        ("package", std.json.Value.Str { value: recipe.package.clone() }),
+        ("blood_tests", std.json.Value.Str { value: tests })
+    ]
+    if recipe.external {
+        fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
+        return json_obj(fields)
+    }
+    let oracle_script = checked(ws.root, ws.root, "tools/check_${recipe.package}.py")?
+    if !is_file_nofollow(oracle_script) {
+        fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
+        return json_obj(fields)
+    }
+    // Built-in catalog packages use Python ctypes to dlopen native C reference dylibs.
+    let argv: Vec<str> = ["python3", "-B", path_join(ws.root, "tools/checks.py"), "--oracle", recipe.package.clone(), pkg.clone()]
+    if recipe.source_name is .Some(pin) {
+        argv.push("--source")
+        argv.push(pin.clone())
+    }
+    if full { argv.push("--full") }
+    let raw = run_cmd(ws, argv, ws.root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
+    let parsed = parse_json_strict(raw, "oracle")?
+    let .Object { keys: ek, values: ev } = parsed else { fail CliError { msg: "invalid oracle output" } }
+    let en = std.num.min<u64>(ek.len(), ev.len())
+    for i in 0u64..en { fields.push((ek.get(i).clone(), ev.get(i).clone())) }
+    json_obj(fields)
+}
+
+priv fn wrapper_hashes(pkg: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let out: Vec<(str, str)> = []
+    for (k, v) in hashes(pkg)? {
+        if !k.starts_with("generated/") { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+pub fn run_update(ws: Workspace, key: str, pin: str, full: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let r = load_recipe_at(ws, key, .Some(pin.clone()), .None)?
+    let original = load_recipe_at(ws, key, .None, .None)?
+    require(r.source_name != original.source_name, "select a different source pin")?
+    let current = output_for(ws, r, .None)?
+    let before = hashes(current)?
+    let w_cur = wrapper_hashes(current)?
+    let w_fp = fingerprint(w_cur)
+    let trial_name = "trial-$key-$pin-${w_fp[0u64..12u64]}"
+    let trial = output_for(ws, r, .Some(trial_name.clone()))?
+    if path_exists_nofollow(trial) {
+        require(hashes_equal(w_cur.clone(), wrapper_hashes(trial)?),
+                "previous trial wrappers differ from current package")?
+    }
+    let built = translate_recipe(ws, r, .Some(trial_name), .None, .Build)?
+    require(hashes_equal(w_cur, wrapper_hashes(trial)?), "trial changed wrappers")?
+    let results = check_package(ws, r, .Some(trial.clone()), full)?
+    let .Object { keys: rk, values: rv } = results else { fail CliError { msg: "unexpected test result" } }
+    let res_fields: Vec<(str, std.json.Value)> = []
+    let rn = std.num.min<u64>(rk.len(), rv.len())
+    for i in 0u64..rn { res_fields.push((rk.get(i).clone(), rv.get(i).clone())) }
+    if key == "lz4" {
+        let ex = run_consumer(ws, "blocks", [("lz4", trial.clone())])?
+        res_fields.push(("example", ex))
+    }
+    if key == "cjson" {
+        let ex = run_consumer(ws, "tree", [("cjson", trial.clone())])?
+        res_fields.push(("example", ex))
+    }
+    require(hashes_equal(hashes(current)?, before), "trial modified the installed package")?
+    let prev_json = match original.source_name {
+        .Some(s) => std.json.Value.Str { value: s }
+        .None => std.json.Value.Null
+    }
+    json_obj([
+        ("previous", prev_json),
+        ("candidate", std.json.Value.Str { value: pin.clone() }),
+        ("wrappers_unchanged", std.json.Value.Bool { value: true }),
+        ("patches", json_str_list(r.patches)),
+        ("generation", built.summary),
+        ("tests", json_obj(res_fields))
+    ])
+}
+
+priv fn round_ms(ns: u64) -> f64 {
+    let us = (ns + 500u64) / 1000u64
+    us.to_f64() / 1000.0
+}
+
+priv fn median_f64(xs_in: Vec<f64>) -> f64 {
+    let xs = xs_in.clone()
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = xs.len()
+    if n == 0u64 { return 0.0 }
+    if (n & 1u64) == 1u64 { xs[n / 2u64] } else { (xs[n / 2u64 - 1u64] + xs[n / 2u64]) / 2.0 }
+}
+
+priv fn phases_json(p: BuildPhases, wall_ns: u64) -> std.json.Value {
+    json_obj([
+        ("clang", std.json.Value.from_f64(round_ms(p.clang_ns))),
+        ("unit", std.json.Value.from_f64(round_ms(p.unit_ns))),
+        ("units_wall", std.json.Value.from_f64(round_ms(p.units_wall_ns))),
+        ("link", std.json.Value.from_f64(round_ms(p.link_ns))),
+        ("emit", std.json.Value.from_f64(round_ms(p.emit_ns))),
+        ("check", std.json.Value.from_f64(round_ms(p.check_ns))),
+        ("total", std.json.Value.from_f64(round_ms(p.total_ns))),
+        ("wall", std.json.Value.from_f64(round_ms(wall_ns)))
+    ])
+}
+
+priv fn median_phases(
+    cl: Vec<f64>, un: Vec<f64>, uw: Vec<f64>, lk: Vec<f64>,
+    em: Vec<f64>, ch: Vec<f64>, to: Vec<f64>, wa: Vec<f64>
+) -> std.json.Value {
+    json_obj([
+        ("clang", std.json.Value.from_f64(median_f64(cl))),
+        ("unit", std.json.Value.from_f64(median_f64(un))),
+        ("units_wall", std.json.Value.from_f64(median_f64(uw))),
+        ("link", std.json.Value.from_f64(median_f64(lk))),
+        ("emit", std.json.Value.from_f64(median_f64(em))),
+        ("check", std.json.Value.from_f64(median_f64(ch))),
+        ("total", std.json.Value.from_f64(median_f64(to))),
+        ("wall", std.json.Value.from_f64(median_f64(wa)))
+    ])
+}
+
+pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    require(trials >= 1u64 && trials <= 20u64, "expected 1 to 20 trials")?
+    let exp_root = checked(ws.root, ws.state, "exports")?
+    std.sys.Fs.make_dir_all(exp_root) catch { e => { fail io_err(e, "cannot create exports dir") } }
+    let folder = make_temp_dir(exp_root, "measure ")?
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+
+    let out_name = "${path_name(folder)}/output"
+    let installed = path_join(folder, "output/generated")
+    let lua_copy = path_join(folder, "lua")
+    copy_tree(path_join(ws.root, "recipes/lua"), lua_copy)?
+    let recipe = load_recipe_at(ws, "lua", .None, .Some(lua_copy.clone()))?
+    let embed_path = path_join(lua_copy, "src/embed.c")
+    let original = std.sys.Fs.read(embed_path) catch { e => { fail io_err(e, "cannot read embed.c") } }
+    let unit_file = path_join(installed, "code_unit_embed.blood")
+
+    let w0 = std.perf.now_ns()
+    let warm = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build)?
+    let warm_wall = std.perf.now_ns() - w0
+    let prev_unit_sha = sha256_file(unit_file)?
+    let base_defs = match json_get(warm.summary, "definitions") {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+
+    let pristine_rows: Vec<std.json.Value> = []
+    let single_rows: Vec<std.json.Value> = []
+    let p_walls: Vec<f64> = []
+    let s_walls: Vec<f64> = []
+    let p_clangs: Vec<f64> = []
+    let s_clangs: Vec<f64> = []
+    let p_units: Vec<f64> = []
+    let s_units: Vec<f64> = []
+    let p_uwalls: Vec<f64> = []
+    let s_uwalls: Vec<f64> = []
+    let p_links: Vec<f64> = []
+    let s_links: Vec<f64> = []
+    let p_emits: Vec<f64> = []
+    let s_emits: Vec<f64> = []
+    let p_checks: Vec<f64> = []
+    let s_checks: Vec<f64> = []
+    let p_totals: Vec<f64> = []
+    let s_totals: Vec<f64> = []
+
+    let p_sig = ""
+    let s_sig = ""
+    let p_fp_json = std.json.Value.Null
+    let s_fp_json = std.json.Value.Null
+
+    for _ in 0u64..trials {
+        for mode in 0u64..2u64 {
+            let is_single = mode == 1u64
+            let variant = original.clone()
+            if is_single {
+                for b in std.bytes.of_str("\nint regeneration_marker(void) { return 41; }\n") {
+                    variant.push(b)
+                }
+            }
+            std.sys.Fs.write(embed_path, variant) catch { e => { fail io_err(e, "cannot write embed.c") } }
+            let t0 = std.perf.now_ns()
+            let res = translate_recipe(ws, recipe, .Some(out_name.clone()), .None, .Build)?
+            let wall = std.perf.now_ns() - t0
+
+            let tree_entries: Vec<(str, str)> = []
+            for (k, v) in hashes(installed)? {
+                if k != "provenance.json" { tree_entries.push((k.clone(), v.clone())) }
+            }
+            let u_sha = sha256_file(unit_file)?
+            let defs = match json_get(res.summary, "definitions") {
+                .Some(v) => v.as_i64() ?? 0i64
+                .None => 0i64
+            }
+            let img_sha = match json_get(res.summary, "image_sha256") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            let fp_obj = json_obj([
+                ("tree", std.json.Value.Str { value: fingerprint(tree_entries) }),
+                ("image", std.json.Value.Str { value: img_sha }),
+                ("unit", std.json.Value.Str { value: u_sha.clone() }),
+                ("definitions", std.json.Value.from_i64(defs))
+            ])
+            let sig = json_encode_compact(fp_obj)
+            require((u_sha == prev_unit_sha) == !is_single, "unit edit not reflected in output")?
+            require(defs == base_defs + (if is_single { 1i64 } else { 0i64 }), "definition count changed unexpectedly")?
+            let row = phases_json(res.phases, wall)
+            if is_single {
+                if s_sig.is_empty() { s_sig = sig; s_fp_json = fp_obj } else { require(s_sig == sig, "nondeterministic profile build")? }
+                single_rows.push(row)
+                s_walls.push(round_ms(wall))
+                s_clangs.push(round_ms(res.phases.clang_ns))
+                s_units.push(round_ms(res.phases.unit_ns))
+                s_uwalls.push(round_ms(res.phases.units_wall_ns))
+                s_links.push(round_ms(res.phases.link_ns))
+                s_emits.push(round_ms(res.phases.emit_ns))
+                s_checks.push(round_ms(res.phases.check_ns))
+                s_totals.push(round_ms(res.phases.total_ns))
+            } else {
+                if p_sig.is_empty() { p_sig = sig; p_fp_json = fp_obj } else { require(p_sig == sig, "nondeterministic profile build")? }
+                pristine_rows.push(row)
+                p_walls.push(round_ms(wall))
+                p_clangs.push(round_ms(res.phases.clang_ns))
+                p_units.push(round_ms(res.phases.unit_ns))
+                p_uwalls.push(round_ms(res.phases.units_wall_ns))
+                p_links.push(round_ms(res.phases.link_ns))
+                p_emits.push(round_ms(res.phases.emit_ns))
+                p_checks.push(round_ms(res.phases.check_ns))
+                p_totals.push(round_ms(res.phases.total_ns))
+            }
+        }
+    }
+
+    let src_json = match recipe.source_name {
+        .Some(s) => std.json.Value.Str { value: s }
+        .None => std.json.Value.Null
+    }
+    json_obj([
+        ("package", std.json.Value.Str { value: "lua" }),
+        ("input", src_json),
+        ("units", std.json.Value.from_i64(recipe.units.len().to_i64())),
+        ("blood", std.json.Value.Str { value: warm.blood_version }),
+        ("clang", std.json.Value.Str { value: warm.clang_version }),
+        ("trials", std.json.Value.from_i64(trials.to_i64())),
+        ("warmup_ms", phases_json(warm.phases, warm_wall)),
+        ("samples_ms", json_obj([("pristine", json_arr(pristine_rows)), ("single_unit", json_arr(single_rows))])),
+        ("median_ms", json_obj([
+            ("pristine", median_phases(p_clangs, p_units, p_uwalls, p_links, p_emits, p_checks, p_totals, p_walls)),
+            ("single_unit", median_phases(s_clangs, s_units, s_uwalls, s_links, s_emits, s_checks, s_totals, s_walls))
+        ])),
+        ("fingerprints", json_obj([("pristine", p_fp_json), ("single_unit", s_fp_json)])),
+        ("change", std.json.Value.Str { value: "add one exported function to a temporary copy of embed.c" }),
+        ("timing", std.json.Value.Str { value: "wall includes staging, linking, checking and publication. clang and unit sum child durations." })
+    ])
+}
+
+priv fn parse_cli(raw_args: Vec<str>) -> Cli fails { cli.Usage } {
+    cli.parse_versioned<Cli>("c2blood", C2BLOOD_VERSION, raw_args)?
+}
+
+pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let parsed = parse_cli(raw_args) catch {
+        u => { return cli.report(move u) }
+    }
+    let ws = Workspace.init()?
+    if parsed.no_lock {
+        return run_cli_locked(ws, parsed.cmd)?
+    }
+    let lock_path = ws.lock_path()?
+    std.sys.Fs.with_lock(lock_path, .Exclusive, || run_cli_locked(ws, parsed.cmd)?) catch {
+        CliError { msg } => { fail CliError { msg } }
+        e => { fail io_err(e, "cannot acquire build lock") }
+    }
+}
+
+priv fn run_translate_batch(
+    ws: Workspace,
+    label: str,
+    recipes: Vec<str>,
+    source: Option<str>,
+    out: Option<str>,
+    dest: Option<str>,
+    mode: TranslateMode,
+    phases: bool
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    require(!recipes.is_empty(), "$label requires at least one RECIPE")?
+    if (dest.is_some() || out.is_some()) && recipes.len() != 1u64 {
+        fail CliError { msg: "--dest and --out require a single recipe" }
+    }
+    if source.is_some() && recipes.len() != 1u64 {
+        fail CliError { msg: "--source needs a single recipe" }
+    }
+    for key in recipes {
+        let r = load_recipe(ws, key, source)?
+        let built = translate_recipe(ws, r, out, dest, mode)?
+        if phases {
+            let wrapped = json_obj([
+                ("result", built.summary),
+                ("phases", phases_json(built.phases, built.phases.total_ns)),
+                ("blood", std.json.Value.Str { value: built.blood_version }),
+                ("clang", std.json.Value.Str { value: built.clang_version })
+            ])
+            write_stdout("${json_encode_compact(wrapped)}\n")?
+        } else {
+            write_stdout("${json_encode_compact(built.summary)}\n")?
+        }
+    }
+}
+
+priv fn run_example_entry(ws: Workspace, entry: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let binary = path_join(ws.build, entry)
+    let _ = run_cmd(ws, ["blood", "build", "$entry.main", "--opt", "3", "-o", binary.clone()],
+                    path_join(ws.root, "catalog"), [], 180u64, .None)?
+    let out = run_cmd(ws, [binary], ws.build, [], 180u64, .None)?
+    write_stdout(out)?
+}
+
+priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    match cmd {
+        .Init { name, recipe, dest } => {
+            let res = init_project(ws, name, recipe, dest)?
+            write_stdout("${json_encode_compact(res)}\n")?
+        }
+        .Demo => { run_example_entry(ws, "blocks")? }
+        .Job => { run_example_entry(ws, "job")? }
+        .Consumer { example, packages } => {
+            require(!packages.is_empty(), "consumer requires EXAMPLE and at least one PACKAGE")?
+            let pkgs: Vec<(str, str)> = []
+            for p in packages {
+                let pname = check_ident_str(p, "name")?
+                let pdir = checked(ws.root, ws.packages, pname)?
+                pkgs.push((pname, pdir))
+            }
+            let res = run_consumer(ws, example, pkgs)?
+            write_stdout("${json_encode_compact(res)}\n")?
+        }
+        .Update { full, key, pin } => {
+            let res = run_update(ws, key, pin, full)?
+            write_stdout("${json_encode_compact(res)}\n")?
+        }
+        .Bench { target } => {
+            match target {
+                .Build => {
+                    let res = bench_build(ws, 5u64)?
+                    write_stdout(json_encode_pretty(res))?
+                }
+                .Blocks | .Job => {
+                    let argv: Vec<str> = ["python3", "-B", path_join(ws.root, "tools/benchmark.py")]
+                    if target == .Job { argv.push("--job") }
+                    let out = run_cmd(ws, argv, ws.root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
+                    write_stdout(out)?
+                }
+            }
+        }
+        .Fetch { all, source, recipes } => {
+            if all {
+                require(recipes.is_empty() && source.is_none(), "use --all by itself")?
+                for (k, _) in load_pins(ws, .None)? {
+                    let pin = SourcePin.load(ws, k, .None)?
+                    pin.fetch(ws)?
+                    write_stdout("$k verified\n")?
+                }
+                return 0u8
+            }
+            require(!recipes.is_empty(), "fetch needs a recipe or --all")?
+            if source.is_some() && recipes.len() != 1u64 {
+                fail CliError { msg: "--source needs a single recipe" }
+            }
+            for key in recipes {
+                let r = load_recipe(ws, key, source)?
+                r.fetch(ws)?
+                let src_label = r.source_name ?? "local"
+                write_stdout("$key $src_label verified\n")?
+            }
+        }
+        .Analyze { source, recipes } => {
+            run_translate_batch(ws, "analyze", recipes, source, .None, .None, .Analyze, false)?
+        }
+        .Build { source, out, dest, phases, recipes } => {
+            run_translate_batch(ws, "build", recipes, source, out, dest, .Build, phases)?
+        }
+        .Verify { source, dest, recipes } => {
+            run_translate_batch(ws, "verify", recipes, source, .None, dest, .Verify, false)?
+        }
+        .Test { full, source, dest, recipes } => {
+            require(!recipes.is_empty(), "test requires at least one RECIPE")?
+            if dest.is_some() && recipes.len() != 1u64 {
+                fail CliError { msg: "--dest and --out require a single recipe" }
+            }
+            if source.is_some() && recipes.len() != 1u64 {
+                fail CliError { msg: "--source needs a single recipe" }
+            }
+            for key in recipes {
+                let r = load_recipe(ws, key, source)?
+                let _ = translate_recipe(ws, r, .None, dest, .Verify)?
+                let pkg_dir: Option<str> = match dest {
+                    .Some(d) => .Some(external_dest(ws, d, true)?)
+                    .None => .None
+                }
+                let res = check_package(ws, r, pkg_dir, full)?
+                write_stdout("${json_encode_compact(res)}\n")?
+            }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,803 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Package builder: Clang VFS frontend, parallel unit lowering, emission, install
+// ============================================================================
+
+pub const C2BLOOD_VERSION: str = "0.1.0-rc.2"
+priv const NOTICE_MIT: str = "MIT.txt"
+priv const NOTICE_BSD: str = "BSD-3-Clause-UCB.txt"
+
+pub fn base_clang_flags() -> Vec<str> {
+    [
+        "-target", "wasm32-unknown-unknown", "-x", "c", "-std=gnu11",
+        "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
+        "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
+        "-Werror=date-time", "-Werror=implicit-function-declaration",
+        "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
+        "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"
+    ]
+}
+
+@derive(Copy, Eq)
+pub enum TranslateMode {
+    Analyze,
+    Build,
+    Verify,
+}
+
+@derive(Copy)
+pub struct BuildPhases {
+    pub clang_ns: u64
+    pub unit_ns: u64
+    pub units_wall_ns: u64
+    pub link_ns: u64
+    pub emit_ns: u64
+    pub check_ns: u64
+    pub total_ns: u64
+}
+
+pub struct BuildResult {
+    pub summary: std.json.Value
+    pub phases: BuildPhases
+    pub blood_version: str
+    pub clang_version: str
+}
+
+pub fn output_for(ws: Workspace, recipe: Recipe, out: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    match out {
+        .None => checked(ws.root, ws.root, "catalog/packages/${recipe.package}")?
+        .Some(name) => {
+            let exp_root = checked(ws.root, ws.root, ".local/exports")?
+            let rel = relative_path(name, false)?
+            let dest = checked(ws.root, exp_root, rel)?
+            for seg in rel.split("/") {
+                require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
+            }
+            let cur = path_parent(dest)
+            while cur != exp_root && cur != "/" {
+                require(!path_exists_nofollow(path_join(cur, "package.blood")),
+                        "output inside a package: $dest")?
+                let next = path_parent(cur)
+                if next == cur { break }
+                cur = next
+            }
+            if is_dir_nofollow(dest) && dir_has_entries(dest)? {
+                let mf = checked(ws.root, dest, "package.blood")?
+                require(is_file_nofollow(mf), "refusing non-package export directory $dest")?
+            }
+            dest
+        }
+    }
+}
+
+pub fn external_dest(ws: Workspace, raw: str, allow_existing_package: bool) -> str needs { std.sys.Fs } fails { CliError } {
+    let dest = external_path(raw)?
+    for seg in raw.split("/") {
+        require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
+    }
+    if relative_under(ws.root, dest) is .Some(parts) {
+        let ok = parts.len() >= 3u64 && parts[0] == ".local" && (parts[1] == "exports" || parts[1] == "tmp")
+        require(ok, "refusing to target c2blood repository path $dest")?
+    }
+    let cur = path_parent(dest)
+    while cur != ws.root && cur != ws.state && cur != "/" {
+        require(!path_exists_nofollow(path_join(cur, "package.blood")),
+                "output inside a package: $dest")?
+        let next = path_parent(cur)
+        if next == cur { break }
+        cur = next
+    }
+    if path_exists_nofollow(dest) {
+        require(is_dir_nofollow(dest), "invalid output $dest")?
+        reject_links(dest)?
+        if dir_has_entries(dest)? {
+            require(allow_existing_package && is_file_nofollow(checked_in(dest, "package.blood")?),
+                    "refusing non-package destination $dest")?
+        }
+    }
+    dest
+}
+
+pub fn init_project(
+    ws: Workspace,
+    name: str,
+    recipe_dir: Option<str>,
+    dest_dir: Option<str>
+) -> std.json.Value needs { std.sys.Fs } fails { CliError } {
+    let pkg = check_ident_str(name, "name")?
+    let rdir = external_dest(ws, recipe_dir ?? "ports/$pkg", false)?
+    let ddir = external_dest(ws, dest_dir ?? "packages/$pkg", false)?
+    require(rdir != ddir && relative_under(rdir, ddir).is_none() && relative_under(ddir, rdir).is_none(),
+            "recipe and package destination must be disjoint directories")?
+    require(!(path_exists_nofollow(rdir) && dir_has_entries(rdir)?), "recipe directory already non-empty: $rdir")?
+    require(!(path_exists_nofollow(ddir) && dir_has_entries(ddir)?), "package directory already non-empty: $ddir")?
+
+    let src = path_join(rdir, "src")
+    std.sys.Fs.make_dir_all(src) catch { e => { fail io_err(e, "cannot create recipe directory") } }
+    std.sys.Fs.make_dir_all(ddir) catch { e => { fail io_err(e, "cannot create package directory") } }
+
+    let header = "#pragma once\n#include <stdint.h>\n\ntypedef struct {\n    int32_t value;\n    uint32_t count;\n} ${pkg}_pair;\n\nint32_t ${pkg}_sum(const ${pkg}_pair *pair);\n"
+    std.sys.write_text(path_join(src, "$pkg.h"), header) catch { e => { fail io_err(e, "cannot write header") } }
+
+    let csrc = "#include \"$pkg.h\"\n\nint32_t ${pkg}_sum(const ${pkg}_pair *pair) {\n    return pair->value * (int32_t)pair->count;\n}\n"
+    std.sys.write_text(path_join(src, "$pkg.c"), csrc) catch { e => { fail io_err(e, "cannot write C source") } }
+
+    let recipe_json = json_obj([
+        ("package", std.json.Value.Str { value: pkg.clone() }),
+        ("namespace", std.json.Value.Str { value: pkg.clone() }),
+        ("files", json_str_list(["$pkg.h", "$pkg.c"])),
+        ("layouts", json_str_list(["$pkg.h"])),
+        ("units", json_arr([json_obj([("path", std.json.Value.Str { value: "$pkg.c" })])])),
+        ("exports", json_str_list(["${pkg}_sum"])),
+        ("runtime", json_str_list(["core"]))
+    ])
+    save_json(path_join(rdir, "recipe.json"), recipe_json)?
+
+    let pkg_blood = "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+    std.sys.write_text(path_join(ddir, "package.blood"), pkg_blood) catch { e => { fail io_err(e, "cannot write package.blood") } }
+
+    let api_blood = "namespace $pkg\n\n@derive(Copy, Eq, Show)\npub enum Error { NoMemory, Runtime }\n\npub fn multiply(value: i32, count: u32) -> i32 fails { Error } {\n    provide { $pkg.code.call.All } {\n        let vm = machine()\n        let p = vm.malloc($pkg.code.layout.size_${pkg}_pair)\n        if p == 0 { fail .NoMemory }\n        defer vm.free(p)\n        vm.set_i32(p + $pkg.code.layout.${pkg}_pair_value, value)\n        vm.set_u32(p + $pkg.code.layout.${pkg}_pair_count, count)\n        let out = vm.${pkg}_sum(p)\n        if vm.fault { fail .Runtime }\n        out\n    }\n}\n\ntest \"calls translated C function using generated layout offsets\" {\n    assert multiply(6, 7)? == 42\n}\n"
+    std.sys.write_text(path_join(ddir, "api.blood"), api_blood) catch { e => { fail io_err(e, "cannot write api.blood") } }
+
+    json_obj([
+        ("package", std.json.Value.Str { value: pkg }),
+        ("recipe", std.json.Value.Str { value: rdir }),
+        ("dest", std.json.Value.Str { value: ddir })
+    ])
+}
+
+pub fn verify_owner(gen_dir: str, expected_pkg: Option<str>) needs { std.sys.Fs } fails { CliError } {
+    if !path_exists_nofollow(gen_dir) { return }
+    let ledger = checked_in(gen_dir, "provenance.json")?
+    require(is_file_nofollow(ledger), "refusing to replace unowned output $gen_dir")?
+    let record = read_json_file(ledger)?
+    let gen_name = match json_get(record, "generator") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    require(gen_name == "c2blood", "unknown generator for $gen_dir")?
+    if expected_pkg is .Some(pkg) {
+        let owner_pkg = match json_get(record, "package") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        require(owner_pkg == pkg, "output belongs to a different package at $gen_dir")?
+    }
+    reject_links(gen_dir)?
+    let entries = std.sys.Fs.list(gen_dir) catch { e => { fail io_err(e, "cannot list generated directory") } }
+    for e in entries {
+        require(!is_dir_nofollow(path_join(gen_dir, e.name)),
+                "unrelated directory under $gen_dir. Move it outside generated/ first")?
+    }
+    let contents = hashes(gen_dir)?
+    let actual: Vec<(str, str)> = []
+    for (k, v) in contents {
+        if k != "provenance.json" { actual.push((k.clone(), v.clone())) }
+    }
+    let .Some(.Object { keys: wk, values: wv }) = json_get(record, "generated") else {
+        fail CliError { msg: "modified or unrelated files under $gen_dir. Move them outside generated/ first" }
+    }
+    let want: Vec<(str, str)> = []
+    let wn = std.num.min<u64>(wk.len(), wv.len())
+    for i in 0u64..wn {
+        let .Str { value: s } = wv.get(i) else {
+            fail CliError { msg: "modified or unrelated files under $gen_dir. Move them outside generated/ first" }
+        }
+        want.push((wk.get(i).clone(), s.clone()))
+    }
+    want.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    require(hashes_equal(actual, want),
+            "modified or unrelated files under $gen_dir. Move them outside generated/ first")?
+}
+
+priv fn install_package(candidate: str, dest: str) needs { std.sys.Fs } fails { CliError } {
+    let parent = path_parent(dest)
+    std.sys.Fs.make_dir_all(parent) catch { e => { fail io_err(e, "cannot create destination parent") } }
+    let st_cand = std.sys.Fs.lstat(candidate) catch { e => { fail io_err(e, "cannot stat candidate") } }
+    let st_par = std.sys.Fs.lstat(parent) catch { e => { fail io_err(e, "cannot stat destination parent") } }
+    if st_cand.dev != st_par.dev {
+        let stage = make_temp_dir(parent, ".c2blood-stage-")?
+        defer { let _ = try std.sys.Fs.remove_tree(stage) }
+        let staged = path_join(stage, "candidate")
+        copy_tree(candidate, staged)?
+        install_package(staged, dest)?
+        return
+    }
+    if !path_exists_nofollow(dest) {
+        std.sys.Fs.rename(candidate, dest) catch { e => { fail io_err(e, "cannot install package") } }
+        return
+    }
+    let current = checked_in(dest, "generated")?
+    verify_owner(current, .None)?
+    if !path_exists_nofollow(path_join(dest, "package.blood")) {
+        require(!path_exists_nofollow(current), "refusing incomplete package $dest")?
+        std.sys.Fs.rename(path_join(candidate, "package.blood"), path_join(dest, "package.blood")) catch {
+            e => { fail io_err(e, "cannot install package.blood") }
+        }
+    }
+    if path_exists_nofollow(current) {
+        std.sys.Fs.exchange(path_join(candidate, "generated"), current) catch {
+            e => { fail io_err(e, "atomic directory exchange failed") }
+        }
+    } else {
+        std.sys.Fs.rename(path_join(candidate, "generated"), current) catch {
+            e => { fail io_err(e, "cannot install generated directory") }
+        }
+    }
+}
+
+priv fn is_word_or_dot(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.'
+}
+
+/// Rewrites reserved runtime (`rt`) and generated (`c2gen`) namespaces without
+/// modifying `//` comments, string literals, or similarly named fields/methods.
+pub fn specialize(text: str, ns: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256u64)
+    let i = 0u64
+    let n = text.len()
+    let line_start = true
+    while i < n {
+        let b = text.byte(i)
+        if line_start && b == 'n' && i + 12u64 <= n &&
+            text.byte(i + 1u64) == 'a' && text.byte(i + 2u64) == 'm' &&
+            text.byte(i + 3u64) == 'e' && text.byte(i + 4u64) == 's' &&
+            text.byte(i + 5u64) == 'p' && text.byte(i + 6u64) == 'a' &&
+            text.byte(i + 7u64) == 'c' && text.byte(i + 8u64) == 'e' &&
+            text.byte(i + 9u64) == ' ' && text.byte(i + 10u64) == 'r' &&
+            text.byte(i + 11u64) == 't' &&
+            (i + 12u64 == n || text.byte(i + 12u64) == '\n') {
+            out.push_str("namespace $ns.mem")
+            i += 12u64
+            line_start = false
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '/' {
+            let start = i
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            out.push_str_range(text, start, i - start)
+            line_start = false
+            continue
+        }
+        if b == '"' {
+            let start = i
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n {
+                    i += 1u64
+                } else if c == '"' {
+                    break
+                }
+            }
+            out.push_str_range(text, start, i - start)
+            line_start = false
+            continue
+        }
+        if b == 'r' && i + 3u64 <= n && text.byte(i + 1u64) == 't' && text.byte(i + 2u64) == '.' &&
+            (i == 0u64 || !is_word_or_dot(text.byte(i - 1u64))) {
+            out.push_str("$ns.mem")
+            i += 2u64
+            line_start = false
+            continue
+        }
+        if b == 'c' && i + 6u64 <= n &&
+            text.byte(i + 1u64) == '2' && text.byte(i + 2u64) == 'g' &&
+            text.byte(i + 3u64) == 'e' && text.byte(i + 4u64) == 'n' &&
+            text.byte(i + 5u64) == '.' &&
+            (i == 0u64 || !is_word_or_dot(text.byte(i - 1u64))) {
+            out.push_str("$ns.code")
+            i += 5u64
+            line_start = false
+            continue
+        }
+        out.push_byte(b)
+        line_start = b == '\n'
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn embed_image(image: [u8], ns: str, constructors: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(image.len() * 2u64 + 512u64)
+    out.push_str("// Generated by c2blood. Includes relocated upstream static data.\n")
+    out.push_str("namespace $ns\n\n")
+    if constructors {
+        out.push_str("priv fn machine() -> $ns.mem.Cx fails { $ns.mem.Thrown } {\n")
+    } else {
+        out.push_str("priv fn machine() -> $ns.mem.Cx {\n")
+    }
+    out.push_str("    let data = Vec.zeroed_u8(${image.len()}u64)\n")
+    let hex = "0123456789abcdef"
+    let i = 0u64
+    let n = image.len()
+    while i < n {
+        let end = if i + 256u64 < n { i + 256u64 } else { n }
+        while end > i && image[end - 1u64] == 0u8 { end -= 1u64 }
+        if end > i {
+            let chunk_len = end - i
+            out.push_str("    data.copy_from_slice(${i}u64, b\"")
+            for k in i..end {
+                let v = image[k]
+                out.push_str("\\x")
+                out.push_byte(hex.byte((v >> 4u8).to_u64()))
+                out.push_byte(hex.byte((v & 0xfu8).to_u64()))
+            }
+            out.push_str("\", 0u64, ${chunk_len}u64)\n")
+        }
+        i += 256u64
+    }
+    if constructors {
+        out.push_str("    let c = $ns.mem.Cx.new_machine(data)\n")
+        out.push_str("    provide { $ns.code.call.All } { c.run_constructors()? }\n")
+        out.push_str("    c\n")
+    } else {
+        out.push_str("    $ns.mem.Cx.new_machine(data)\n")
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn make_candidate_package(
+    ws: Workspace,
+    recipe: Recipe,
+    dest: str,
+    package: str,
+    external: bool
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let src = if external || is_dir_nofollow(dest) { dest } else { output_for(ws, recipe, .None)? }
+    std.sys.Fs.make_dir_all(package) catch { e => { fail io_err(e, "cannot create candidate package") } }
+    if path_exists_nofollow(src) {
+        reject_links(src)?
+        let entries = std.sys.Fs.list(src) catch { e => { fail io_err(e, "cannot list wrapper dir") } }
+        for e in entries {
+            if e.name == "generated" { continue }
+            let sp = path_join(src, e.name)
+            let dp = path_join(package, e.name)
+            if is_dir_nofollow(sp) {
+                copy_tree(sp, dp)?
+            } else {
+                let _ = std.sys.Fs.copy_file(sp, dp) catch { err => { fail io_err(err, "cannot copy wrapper") } }
+            }
+        }
+    }
+    let meta = path_join(package, "package.blood")
+    if !path_exists_nofollow(meta) {
+        let text = "Package {\n    name: \"${recipe.package}\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+        std.sys.write_text(meta, text) catch { e => { fail io_err(e, "cannot write package.blood") } }
+    }
+    let gen = path_join(package, "generated")
+    std.sys.Fs.make_dir_all(gen) catch { e => { fail io_err(e, "cannot create generated dir") } }
+    gen
+}
+
+priv fn stage_runtime(ws: Workspace, recipe: Recipe, base: str) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.make_dir_all(base) catch { e => { fail io_err(e, "cannot create runtime staging dir") } }
+    for mod_name in recipe.modules {
+        let .Some(stems) = runtime_module_files(mod_name) else {
+            fail CliError { msg: "unknown runtime '$mod_name'" }
+        }
+        for stem in stems {
+            let src = path_join(ws.root, "runtime/$stem.blood")
+            let dst = path_join(base, "$stem.blood")
+            let _ = std.sys.Fs.copy_file(src, dst) catch { e => { fail io_err(e, "cannot copy runtime file") } }
+        }
+    }
+    for extra in recipe.support {
+        let src = checked_in(recipe.path, extra)?
+        let dst = path_join(base, path_name(src))
+        require(path_ext(src) == ".blood" && !path_exists_nofollow(dst), "invalid support source $extra")?
+        let _ = std.sys.Fs.copy_file(src, dst) catch { e => { fail io_err(e, "cannot copy support file") } }
+    }
+    let host_dst = path_join(base, "host.blood")
+    if !path_exists_nofollow(host_dst) {
+        let _ = std.sys.Fs.copy_file(path_join(ws.root, "runtime/host.blood"), host_dst) catch {
+            e => { fail io_err(e, "cannot copy host.blood") }
+        }
+    }
+    base.clone()
+}
+
+priv fn ensure_unit_inputs(src: str, unit: UnitSpec) needs { std.sys.Fs } fails { CliError } {
+    let f = checked_in(src, unit.path)?
+    require(is_file_nofollow(f), "missing translation unit ${unit.path}")?
+    for flag in unit.flags {
+        if flag.starts_with("-I") {
+            let dir = flag[2u64..flag.len()].clone()
+            let d = checked_in(src, dir)?
+            require(is_dir_nofollow(d), "missing include directory $dir")?
+        }
+    }
+}
+
+priv fn emit_generated(
+    ws: Workspace,
+    recipe: Recipe,
+    src: str,
+    rt_dir: str,
+    linked_dir: str,
+    image: [u8],
+    gen: str,
+    constructors: bool
+) needs { std.sys.Fs } fails { CliError } {
+    let pairs: Vec<(str, str)> = [(rt_dir.clone(), "runtime"), (linked_dir.clone(), "code")]
+    for (dir, prefix) in pairs {
+        let entries = std.sys.Fs.list(dir) catch { e => { fail io_err(e, "cannot list generated source dir") } }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.name.ends_with(".blood") { names.push(e.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            let text = std.sys.Fs.read_text(path_join(dir, name)) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "cannot read $dir/$name" } }
+                std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $dir/$name" } }
+            }
+            let out_text = specialize(text, recipe.ns)
+            std.sys.write_text(path_join(gen, "${prefix}_$name"), out_text) catch {
+                e => { fail io_err(e, "cannot write emitted Blood file") }
+            }
+        }
+    }
+    std.sys.write_text(path_join(gen, "image.blood"), embed_image(image, recipe.ns, constructors)) catch {
+        e => { fail io_err(e, "cannot write image.blood") }
+    }
+    let _ = std.sys.Fs.copy_file(path_join(ws.root, "notices/$NOTICE_MIT"), path_join(gen, NOTICE_MIT)) catch {
+        e => { fail io_err(e, "cannot copy MIT notice") }
+    }
+    if recipe.modules.contains("sort") || recipe.modules.contains("scan") {
+        let _ = std.sys.Fs.copy_file(path_join(ws.root, "notices/$NOTICE_BSD"), path_join(gen, NOTICE_BSD)) catch {
+            e => { fail io_err(e, "cannot copy BSD notice") }
+        }
+    }
+    for i in 0u64..recipe.notices.len() {
+        let p = checked_in(src, recipe.notices[i])?
+        let dst = path_join(gen, "upstream-$i-${path_name(p)}.txt")
+        let _ = std.sys.Fs.copy_file(p, dst) catch { e => { fail io_err(e, "cannot copy upstream notice") } }
+    }
+}
+
+priv fn driver_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
+    let stems = ["cli.blood", "driver.blood", "env.blood", "json.blood", "main.blood", "recipe.blood", "tar.blood"]
+    let entries: Vec<(str, str)> = []
+    for s in stems {
+        let p = path_join(ws.root, "compiler/src/$s")
+        entries.push((s.clone(), sha256_file(p)?))
+    }
+    fingerprint(entries)
+}
+
+pub fn translate_recipe(
+    ws: Workspace,
+    recipe: Recipe,
+    out: Option<str>,
+    dest: Option<str>,
+    mode: TranslateMode
+) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    require(!(out.is_some() && dest.is_some()), "cannot combine --out and --dest")?
+    let external = dest.is_some()
+    let target: Option<str> = match dest {
+        .Some(d) => .Some(external_dest(ws, d, true)?)
+        .None => match out {
+            .Some(o) => .Some(output_for(ws, recipe, .Some(o.clone()))?)
+            .None => if recipe.external {
+                if mode == .Analyze { .None } else {
+                    fail CliError { msg: "external recipe ${recipe.file} requires --dest PATH (or --out NAME)" }
+                }
+            } else {
+                .Some(output_for(ws, recipe, .None)?)
+            }
+        }
+    }
+    if target is .Some(t) {
+        require(!is_symlink(t), "unsafe output $t")?
+        if path_exists_nofollow(t) {
+            require(is_dir_nofollow(t), "invalid output $t")?
+            reject_links(t)?
+            verify_owner(path_join(t, "generated"), .Some(recipe.package.clone()))?
+        }
+    }
+    recipe.verify()?
+    let blood_ver = run_cmd(ws, ["blood", "--version"], ws.root, [], 30u64, .None)?.trim().clone()
+    let clang_out = run_cmd(ws, ["clang", "--version"], ws.root, [], 30u64, .None)?
+    let clang_lines = clang_out.lines()
+    let clang_ver = if clang_lines.is_empty() { "" } else { clang_lines[0].clone() }
+
+    let work = make_temp_dir(ws.build, "translate-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+    let total_start = std.perf.now_ns()
+    let src = recipe.stage(path_join(work, "src"), true)?
+    let sources = hashes(src)?
+    let rt = stage_runtime(ws, recipe, path_join(work, "runtime"))?
+    let rt_env: Vec<str> = ["C2BLOOD_RUNTIME=$rt"]
+    copy_tree(path_join(ws.root, "include"), path_join(src, "__c2include"))?
+
+    let layout_unit: Option<str> = if !recipe.layouts.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        for hdr in recipe.layouts {
+            let hp = checked_in(src, hdr)?
+            require(is_file_nofollow(hp), "missing layout header $hdr")?
+            buf.push_str("#include \"$hdr\"\n")
+        }
+        let lu = path_join(src, "__c2layout.c")
+        std.sys.write_text(lu, buf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write layout unit") } }
+        .Some(lu)
+    } else { .None }
+
+    // Redirect-only Clang VFS overlay prevents includes from escaping staged files.
+    let staged_files = list_files_sorted(src)?
+    let vfs_roots: Vec<std.json.Value> = []
+    for rel in staged_files {
+        let full = path_join(src, rel)
+        vfs_roots.push(json_obj([
+            ("type", std.json.Value.Str { value: "file" }),
+            ("name", std.json.Value.Str { value: full.clone() }),
+            ("external-contents", std.json.Value.Str { value: full })
+        ]))
+    }
+    let overlay = path_join(work, "headers.json")
+    save_json(overlay, json_obj([
+        ("version", std.json.Value.from_i64(0i64)),
+        ("use-external-names", std.json.Value.Bool { value: false }),
+        ("redirecting-with", std.json.Value.Str { value: "redirect-only" }),
+        ("roots", json_arr(vfs_roots))
+    ]))?
+
+    let objects = path_join(work, "obj")
+    std.sys.Fs.make_dir_all(objects) catch { e => { fail io_err(e, "cannot create obj dir") } }
+    let linked = path_join(work, "linked")
+    let base_flags = base_clang_flags()
+
+    for u in recipe.units { ensure_unit_inputs(src, u)? }
+
+    // Schedule largest C files first, then check results in manifest order.
+    let order: Vec<u64> = []
+    for i in 0u64..recipe.units.len() { order.push(i) }
+    if order.len() > 1u64 {
+        let sizes: Vec<u64> = []
+        for u in recipe.units {
+            let sz = try { std.sys.Fs.lstat(path_join(src, u.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+            sizes.push(sz)
+        }
+        order.sort_by { a, b =>
+            if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { .Equal }
+        }
+    }
+
+    let units_start = std.perf.now_ns()
+    let clang_ns = 0u64
+    let unit_ns = 0u64
+
+    if recipe.units.len() == 1u64 {
+        let u = recipe.units[0]
+        let tree = path_join(objects, "${u.name}.json")
+        let clang_argv: Vec<str> = ["clang"]
+        for f in base_flags { clang_argv.push(f.clone()) }
+        for f in u.flags { clang_argv.push(f.clone()) }
+        clang_argv.push("-ivfsoverlay")
+        clang_argv.push(overlay.clone())
+        clang_argv.push("-Xclang")
+        clang_argv.push("-ast-dump=json")
+        clang_argv.push(u.path.clone())
+        let t0 = std.perf.now_ns()
+        let _ = run_cmd(ws, clang_argv, src, [], 180u64, .Some(tree.clone()))?
+        let t1 = std.perf.now_ns()
+        clang_ns = t1 - t0
+        let unit_argv: Vec<str> = [ws.self_bin.clone(), "unit", tree.clone(), u.name.clone(), u.path.clone(), path_join(objects, u.name)]
+        if u.isolate { unit_argv.push("alone") }
+        let _ = run_cmd(ws, unit_argv, src, rt_env, 180u64, .None)?
+        unit_ns = std.perf.now_ns() - t1
+        std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
+    } else {
+        // Phase A: parallel Clang AST dumps (up to 4 workers, largest first).
+        let clang_cmds: Vec<std.sys.Command> = []
+        let clang_progs: Vec<str> = []
+        let clang_arg_lists: Vec<Vec<str>> = []
+        for idx in order {
+            let u = recipe.units[idx]
+            let tree = path_join(objects, "${u.name}.json")
+            let argv: Vec<str> = ["clang"]
+            for f in base_flags { argv.push(f.clone()) }
+            for f in u.flags { argv.push(f.clone()) }
+            argv.push("-ivfsoverlay")
+            argv.push(overlay.clone())
+            argv.push("-Xclang")
+            argv.push("-ast-dump=json")
+            argv.push(u.path.clone())
+            let cmd = build_command(ws, argv, src, [], 180u64, .Some(tree))?
+            clang_progs.push(cmd.program.clone())
+            clang_arg_lists.push(cmd.args.clone())
+            clang_cmds.push(move cmd)
+        }
+        let width = if recipe.units.len() < 4u64 { recipe.units.len() } else { 4u64 }
+        let clang_outs = std.sys.run_batch(clang_cmds, width) catch {
+            e => { fail io_err(e, "missing tool or failed to launch clang") }
+        }
+        // Map back to manifest order for deterministic diagnostics.
+        let pos_of = Vec.filled<u64>(recipe.units.len(), 0u64)
+        for k in 0u64..order.len() { pos_of[order[k]] = k }
+        for i in 0u64..recipe.units.len() {
+            let k = pos_of[i]
+            let out_k = clang_outs[k]
+            clang_ns += out_k.elapsed_ms * 1_000_000u64
+            if out_k.timed_out { fail CliError { msg: "clang exceeded 180s" } }
+            if !(out_k.status is .Code { code: 0u8 }) {
+                fail format_cmd_failure(clang_progs[k], clang_arg_lists[k], out_k)
+            }
+        }
+
+        // Phase B: parallel Blood unit lowering (up to 4 workers, largest first).
+        let unit_cmds: Vec<std.sys.Command> = []
+        let unit_progs: Vec<str> = []
+        let unit_arg_lists: Vec<Vec<str>> = []
+        for idx in order {
+            let u = recipe.units[idx]
+            let tree = path_join(objects, "${u.name}.json")
+            let argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), path_join(objects, u.name)]
+            if u.isolate { argv.push("alone") }
+            let cmd = build_command(ws, argv, src, rt_env, 180u64, .None)?
+            unit_progs.push(cmd.program.clone())
+            unit_arg_lists.push(cmd.args.clone())
+            unit_cmds.push(move cmd)
+        }
+        let unit_outs = std.sys.run_batch(unit_cmds, width) catch {
+            e => { fail io_err(e, "failed to launch translator worker") }
+        }
+        for i in 0u64..recipe.units.len() {
+            let k = pos_of[i]
+            let out_k = unit_outs[k]
+            unit_ns += out_k.elapsed_ms * 1_000_000u64
+            if out_k.timed_out { fail CliError { msg: "translator exceeded 180s" } }
+            if !(out_k.status is .Code { code: 0u8 }) {
+                fail format_cmd_failure(unit_progs[k], unit_arg_lists[k], out_k)
+            }
+            let tree = path_join(objects, "${recipe.units[i].name}.json")
+            std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
+        }
+    }
+    let units_wall_ns = std.perf.now_ns() - units_start
+
+    let names: Vec<str> = []
+    let files: Vec<str> = []
+    let constructors = false
+    let exports_found = Set.new<str>()
+    for u in recipe.units {
+        names.push(u.name.clone())
+        files.push(u.path.clone())
+        let link_text = std.sys.Fs.read_text(path_join(objects, "${u.name}.link")) catch {
+            std.sys.IoError { .. } => { fail CliError { msg: "missing link file for ${u.name}" } }
+            std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in link file for ${u.name}" } }
+        }
+        for line in link_text.lines() {
+            if line.starts_with("start ") { constructors = true }
+            if line.starts_with("fn ") || line.starts_with("var ") {
+                let parts = line.split(" ")
+                if parts.len() >= 2u64 { exports_found.insert(parts[1].clone()) }
+            }
+        }
+    }
+
+    let units_file = path_join(objects, "units")
+    let ubuf = std.bytes.Bytes.new()
+    for n in names { ubuf.push_str("$n\n") }
+    std.sys.write_text(units_file, ubuf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write units list") } }
+
+    let link_start = std.perf.now_ns()
+    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", objects.clone(), units_file, linked.clone()], src, rt_env, 180u64, .None) catch {
+        e => { fail CliError { msg: "linking ${std.text.join(files, ", ")}: ${e.msg}" } }
+    }
+    let link_ns = std.perf.now_ns() - link_start
+
+    if layout_unit is .Some(lu) {
+        let ltree = path_join(objects, "__c2layout.json")
+        let largv: Vec<str> = ["clang"]
+        for f in base_flags { largv.push(f.clone()) }
+        for f in parse_options(recipe.data)? { largv.push(f.clone()) }
+        largv.push("-ivfsoverlay")
+        largv.push(overlay.clone())
+        largv.push("-Xclang")
+        largv.push("-ast-dump=json")
+        largv.push(path_name(lu))
+        let _ = run_cmd(ws, largv, src, [], 180u64, .Some(ltree.clone()))?
+        let _ = run_cmd(ws, [ws.self_bin.clone(), "layout", ltree.clone(), path_join(linked, "layout.blood")], src, rt_env, 180u64, .None)?
+        std.sys.Fs.remove(ltree) catch { e => { fail io_err(e, "cannot remove temporary layout AST") } }
+        std.sys.Fs.remove(lu) catch { e => { fail io_err(e, "cannot remove temporary layout unit") } }
+    }
+
+    let absent: Vec<str> = []
+    for sym in recipe.exports {
+        if !exports_found.contains(sym) { absent.push(sym.clone()) }
+    }
+    if !absent.is_empty() {
+        absent.sort()
+        fail CliError { msg: "${std.text.join(files, ", ")}: missing declared exports ${std.text.join(absent, ", ")}" }
+    }
+
+    let image = std.sys.Fs.read(path_join(objects, "linked/image.bin")) catch {
+        e => { fail io_err(e, "cannot read linked image") }
+    }
+    let image_sha = sha256_bytes(image.view_of())
+    let source_json = match recipe.source_name {
+        .Some(s) => std.json.Value.Str { value: s.clone() }
+        .None => std.json.Value.Null
+    }
+    let summary_fields: Vec<(str, std.json.Value)> = [
+        ("package", std.json.Value.Str { value: recipe.package.clone() }),
+        ("source", source_json.clone()),
+        ("units", json_str_list(files)),
+        ("exports", json_str_list(recipe.exports)),
+        ("definitions", std.json.Value.from_i64(exports_found.len().to_i64())),
+        ("static_bytes", std.json.Value.from_i64(image.len().to_i64())),
+        ("image_sha256", std.json.Value.Str { value: image_sha.clone() })
+    ]
+    if mode == .Analyze {
+        let total_ns = std.perf.now_ns() - total_start
+        return BuildResult {
+            summary: json_obj(summary_fields),
+            phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns: 0u64, check_ns: 0u64, total_ns },
+            blood_version: blood_ver,
+            clang_version: clang_ver
+        }
+    }
+
+    let .Some(dest_dir) = target else { fail CliError { msg: "missing destination" } }
+    let emit_start = std.perf.now_ns()
+    let package = path_join(work, "package")
+    let gen = make_candidate_package(ws, recipe, dest_dir, package, external)?
+    emit_generated(ws, recipe, src, rt, linked, image.view_of(), gen, constructors)?
+
+    let patch_hashes: Vec<(str, str)> = []
+    for p in recipe.patches {
+        patch_hashes.push((p.clone(), sha256_file(checked_in(recipe.path, p)?)?))
+    }
+    let pin_json = match recipe.pin {
+        .Some(pin) => pin.raw.clone()
+        .None => std.json.Value.Null
+    }
+    let record_fields = summary_fields.clone()
+    record_fields.push(("generator", std.json.Value.Str { value: "c2blood" }))
+    record_fields.push(("version", std.json.Value.Str { value: C2BLOOD_VERSION }))
+    record_fields.push(("clang", std.json.Value.Str { value: clang_ver.clone() }))
+    record_fields.push(("blood", std.json.Value.Str { value: blood_ver.clone() }))
+    record_fields.push(("manifest", std.json.Value.Str { value: sha256_file(recipe.file)? }))
+    record_fields.push(("inputs", json_str_map(sources)))
+    record_fields.push(("source_pin", pin_json))
+    record_fields.push(("runtime", json_str_map(hashes(rt)?)))
+    record_fields.push(("flags", json_str_list(base_flags)))
+    record_fields.push(("compiler", std.json.Value.Str { value: fingerprint(hashes(path_join(ws.root, "compiler"))?) }))
+    record_fields.push(("headers", std.json.Value.Str { value: fingerprint(hashes(path_join(ws.root, "include"))?) }))
+    record_fields.push(("driver", std.json.Value.Str { value: driver_fingerprint(ws)? }))
+    record_fields.push(("patches", json_str_map(patch_hashes)))
+    record_fields.push(("generated", json_str_map(hashes(gen)?)))
+    save_json(path_join(gen, "provenance.json"), json_obj(record_fields))?
+    let emit_ns = std.perf.now_ns() - emit_start
+
+    let check_start = std.perf.now_ns()
+    let _ = run_cmd(ws, ["blood", "--db", path_join(work, "check-db"), "check", "--all-errors"], package, [], 180u64, .None)?
+    let check_ns = std.perf.now_ns() - check_start
+
+    if mode == .Verify {
+        let cur_gen = path_join(dest_dir, "generated")
+        require(is_dir_nofollow(dest_dir) && is_dir_nofollow(cur_gen) &&
+                hashes_equal(hashes(gen)?, hashes(cur_gen)?),
+                "${recipe.package}: generated files are out of date")?
+    } else {
+        install_package(package, dest_dir)?
+    }
+
+    let total_ns = std.perf.now_ns() - total_start
+    let tree_sha = fingerprint(hashes(path_join(dest_dir, "generated"))?)
+    summary_fields.push(("tree_sha256", std.json.Value.Str { value: tree_sha }))
+    BuildResult {
+        summary: json_obj(summary_fields),
+        phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns, check_ns, total_ns },
+        blood_version: blood_ver,
+        clang_version: clang_ver
+    }
+}

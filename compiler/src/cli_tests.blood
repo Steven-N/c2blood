@@ -1,0 +1,206 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+test "strict json parser rejects duplicates and matches python formatting" {
+    let parsed = parse_json_strict("{\"b\": 1, \"a\": [true, null, \"hi\\n\"]}", "test")?
+    assert json_encode_compact(parsed) == "{\"a\": [true, null, \"hi\\n\"], \"b\": 1}"
+
+    let dup = try {
+        let _ = parse_json_strict("{\"k\": 1, \"k\": 2}", "dup")?
+        false
+    } catch {
+        CliError { msg } => msg.contains("duplicate key")
+    }
+    assert dup
+
+    let nested_dup = try {
+        let _ = parse_json_strict("{\"outer\": [{\"x\": 1, \"x\": 2}]}", "nested")?
+        false
+    } catch {
+        CliError { msg } => msg.contains("duplicate key")
+    }
+    assert nested_dup
+
+    let empty_obj = json_obj([])
+    assert json_encode_compact(empty_obj) == "{}"
+    assert json_encode_pretty(empty_obj) == "{}\n"
+}
+
+test "json escaping matches python ensure_ascii for bmp and supplementary utf-8" {
+    // U+00E9 (é) -> \u00e9, U+1F600 (😀) -> \ud83d\ude00
+    let v = json_obj([
+        ("bmp", std.json.Value.Str { value: "caf\u{00e9}" }),
+        ("emoji", std.json.Value.Str { value: "\u{1f600}" })
+    ])
+    assert json_encode_compact(v) == "{\"bmp\": \"caf\\u00e9\", \"emoji\": \"\\ud83d\\ude00\"}"
+}
+
+test "std.path and std.crypto helpers match expected semantics" {
+    assert path_join(".", "a/b") == "a/b"
+    assert path_join("a", "b") == "a/b"
+    assert path_parent("/a/b/c") == "/a/b"
+    assert path_name("/a/b/foo.tar.gz") == "foo.tar.gz"
+    assert path_stem("/a/b/foo.c") == "foo"
+    assert path_stem(".bashrc") == ".bashrc"
+    assert path_ext("foo.c") == ".c"
+    assert path_ext("Makefile") == ""
+    assert path_ext(".bashrc") == ""
+    assert sha256_bytes(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_bytes(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "validate_https_url enforces https without credentials or control chars" {
+    validate_https_url("https://example.com/archive.tar.gz")?
+    let bad_urls = [
+        "http://example.com/a.tar.gz",
+        "https://user:pass@example.com/a.tar.gz",
+        "https://example.com/a b.tar.gz",
+        "https://",
+        " https://example.com/a.tar.gz"
+    ]
+    for u in bad_urls {
+        let rejected = try {
+            validate_https_url(u)?
+            false
+        } catch {
+            CliError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "apply_patch_bytes requires exactly one match including overlaps" {
+    let .Some(patched) = apply_patch_bytes(std.bytes.of_str("hello world"), std.bytes.of_str("world"), std.bytes.of_str("blood")) else {
+        assert false
+        return
+    }
+    assert std.text.from_utf8_slice(patched.view_of())? == "hello blood"
+    assert apply_patch_bytes(std.bytes.of_str("hello"), std.bytes.of_str("missing"), std.bytes.of_str("x")).is_none()
+    assert apply_patch_bytes(std.bytes.of_str("a b a"), std.bytes.of_str("a"), std.bytes.of_str("c")).is_none()
+    assert apply_patch_bytes(std.bytes.of_str("aaa"), std.bytes.of_str("aa"), std.bytes.of_str("bb")).is_none()
+}
+
+test "tar header helpers parse octal, base-256, pax, and zero blocks" {
+    let zeros = Vec.zeroed_u8(512u64)
+    assert tar_is_zero_block(zeros.view_of(), 0u64)
+    let non_zero = Vec.zeroed_u8(512u64)
+    non_zero[511u64] = 1u8
+    assert !tar_is_zero_block(non_zero.view_of(), 0u64)
+
+    let oct = std.bytes.of_str("00000000755\0")
+    assert tar_parse_size(oct, 0u64)? == 493u64
+    let plus_oct = std.bytes.of_str("+0000000010\0")
+    let bad_sign = try {
+        let _ = tar_parse_size(plus_oct, 0u64)?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_sign
+
+    let pax = std.bytes.of_str("19 path=dir/file.c\n")
+    assert parse_pax_path(pax) == .Some("dir/file.c")
+}
+
+test "glob matcher crosses directory separators like fnmatchcase" {
+    assert glob_match("src/lapi.c", "src/*.c")
+    assert glob_match("include/nested.h", "*")
+    assert !glob_match("src/lapi.h", "src/*.c")
+    assert glob_match("a/b/c.h", "a/*/c.h")
+    assert glob_match("x5", "x[0-9]")
+    assert !glob_match("xa", "x[0-9]")
+}
+
+test "specialize rewrites rt and c2gen outside comments and strings" {
+    let input = "namespace rt\n// rt.foo c2gen.bar\nlet s = \"rt.baz c2gen.qux\"\nlet x = rt.Cx.f(c2gen.layout.a)\nlet y = myrt.x\n"
+    let got = specialize(input, "qoi")
+    let want = "namespace qoi.mem\n// rt.foo c2gen.bar\nlet s = \"rt.baz c2gen.qux\"\nlet x = qoi.mem.Cx.f(qoi.code.layout.a)\nlet y = myrt.x\n"
+    assert got == want
+}
+
+test "fingerprint matches python sha256 of sorted compact json" {
+    // hashlib.sha256(json.dumps({"a": "1", "b": "2"}, sort_keys=True).encode()).hexdigest()
+    let got = fingerprint([("b", "2"), ("a", "1")])
+    assert got == "0e09eeab5bdeab40e2af08a4432d53de29fc2ba94dfa38fae0871d749681cf68"
+}
+
+test "std.cli parser handles subcommands, flags, help, version, and empty option values" {
+    let b = parse_cli(["--no-lock", "build", "answer", "--out", "", "--phases"])?
+    assert b.no_lock
+    match b.cmd {
+        .Build { out, phases, recipes, .. } => {
+            assert out == .Some("")
+            assert phases
+            assert recipes.len() == 1u64 && recipes[0] == "answer"
+        }
+        _ => { assert false }
+    }
+
+    let t = parse_cli(["test", "--full", "--dest", "./pkg", "./ports/greet"])?
+    assert !t.no_lock
+    match t.cmd {
+        .Test { full, dest, recipes, .. } => {
+            assert full
+            assert dest == .Some("./pkg")
+            assert recipes.len() == 1u64 && recipes[0] == "./ports/greet"
+        }
+        _ => { assert false }
+    }
+
+    let u = parse_cli(["update", "lz4", "lz4-1.9.4", "--full"])?
+    match u.cmd {
+        .Update { full, key, pin } => {
+            assert full && key == "lz4" && pin == "lz4-1.9.4"
+        }
+        _ => { assert false }
+    }
+
+    let bd = parse_cli(["bench"])?
+    match bd.cmd {
+        .Bench { target } => { assert target == .Blocks }
+        _ => { assert false }
+    }
+    let bj = parse_cli(["bench", "build"])?
+    match bj.cmd {
+        .Bench { target } => { assert target == .Build }
+        _ => { assert false }
+    }
+
+    let ver_ok = try {
+        let _ = parse_cli(["--version"])?
+        false
+    } catch {
+        cli.Usage { code, kind: .Version, message, .. } => code == 0u8 && message.contains(C2BLOOD_VERSION)
+        cli.Usage { .. } => false
+    }
+    assert ver_ok
+
+    let help_ok = try {
+        let _ = parse_cli(["--help"])?
+        false
+    } catch {
+        cli.Usage { code, kind: .Help { .. }, message, .. } => code == 0u8 && message.contains("c2blood") && message.contains("build")
+        cli.Usage { .. } => false
+    }
+    assert help_ok
+
+    let empty_err = try {
+        let _ = parse_cli([])?
+        false
+    } catch {
+        cli.Usage { code, kind: .Error { .. }, .. } => code == 2u8
+        cli.Usage { .. } => false
+    }
+    assert empty_err
+
+    let bad_bench = try {
+        let _ = parse_cli(["bench", "bogus"])?
+        false
+    } catch {
+        cli.Usage { code, kind: .Error { .. }, .. } => code == 2u8
+        cli.Usage { .. } => false
+    }
+    assert bad_bench
+}

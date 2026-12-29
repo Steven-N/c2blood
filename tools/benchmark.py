@@ -97,7 +97,11 @@ def benchmark(pkg=None, loops=256):
 
 
 if __name__ == "__main__":
-    print(json.dumps(benchmark(), indent=2))
+    import sys as _sys
+    if "--job" in _sys.argv[1:]:
+        print(json.dumps(benchmark_job(), indent=2))
+    else:
+        print(json.dumps(benchmark(), indent=2))
 
 
 PHASES = ["setup", "parse_and_eval", "paint", "qoi_encode", "frame_encode",

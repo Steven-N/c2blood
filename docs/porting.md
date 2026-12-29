@@ -113,7 +113,7 @@ Paths are relative to the staged source root unless indicated. Absolute paths, t
 | source | Optional archive lock key. Omit for local src files. |
 | files | Nonempty list of relative paths or patterns. The * wildcard matches any characters, including directory separators. Each pattern must match a regular file. |
 | units | Objects with path and optional name (defaults to file stem), flags, includes, defines and isolate. The latter prefixes the definitions of a standalone test program. Use a unique name for each unit. |
-| defines, includes, flags | Macro object, list of include directories and list of flags. Common options precede unit options. Use the allowlist below. The implementation is in [inputs.py](../tools/inputs.py). |
+| defines, includes, flags | Macro object, list of include directories and list of flags. Common options precede unit options. Use the allowlist below. The implementation is in [recipe.blood](../compiler/src/recipe.blood). |
 | exports | Nonempty list of C definitions required at link time. This field asserts the expected API. External definitions and reachable static functions are translated. |
 | runtime | Always include core. Add text for string and numeric conversions, C locale and printf formatting, scan for sscanf with text, math for the implemented math subset, sort for qsort, control for structured longjmp and assertions, or capture with text for test-only in-memory output. |
 | notices | Paths to upstream license and notice texts copied into the package. |

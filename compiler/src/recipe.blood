@@ -1,0 +1,558 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace port
+
+// ============================================================================
+// Declarative recipe & lock validation, fetching, and isolated source staging
+// ============================================================================
+
+pub fn is_valid_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte(0u64)
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+pub fn is_valid_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    if !std.text.is_ascii_lower(s.byte(0u64)) { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+pub fn is_valid_source(s: str) -> bool {
+    if s.is_empty() { return false }
+    if !std.text.is_ascii_alnum(s.byte(0u64)) { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn check_ident(v: Option<std.json.Value>, kind: str) -> str fails { CliError } {
+    let .Some(.Str { value: s }) = v else { fail CliError { msg: "invalid identifier" } }
+    let ok = if kind == "name" { is_valid_name(s) }
+        else if kind == "source" { is_valid_source(s) }
+        else { is_valid_ident(s) }
+    require(ok, "invalid identifier '$s'")?
+    s.clone()
+}
+
+pub fn check_ident_str(s: str, kind: str) -> str fails { CliError } {
+    let ok = if kind == "name" { is_valid_name(s) }
+        else if kind == "source" { is_valid_source(s) }
+        else { is_valid_ident(s) }
+    require(ok, "invalid identifier '$s'")?
+    s.clone()
+}
+
+pub fn relative_path(s: str, allow_glob: bool) -> str fails { CliError } {
+    require(!s.is_empty(), "unsafe path '$s'")?
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) ||
+            b == '_' || b == '.' || b == '/' || b == '+' || b == ' ' || b == '-' ||
+            (allow_glob && b == '*')
+        require(ok, "unsafe path '$s'")?
+    }
+    for piece in s.split("/") {
+        require(!piece.is_empty() && piece != "." && piece != ".." && !piece.starts_with("-"),
+                "unsafe path '$s'")?
+    }
+    s.clone()
+}
+
+pub fn check_fields(v: std.json.Value, allowed: Vec<str>, label: str) fails { CliError } {
+    let .Object { keys, .. } = v else { fail CliError { msg: "expected object for $label" } }
+    let bad: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys.get(i)
+        if !allowed.contains(k) { bad.push(k.clone()) }
+    }
+    if !bad.is_empty() {
+        bad.sort()
+        fail CliError { msg: "$label: unknown keys ${std.text.join(bad, ", ")}" }
+    }
+}
+
+pub fn get_array(node: std.json.Value, key: str, mandatory: bool) -> Vec<std.json.Value> fails { CliError } {
+    match json_get(node, key) {
+        .None => {
+            if mandatory { fail CliError { msg: "$key must be a list with at least one item" } }
+            []
+        }
+        .Some(.List { items }) => {
+            if mandatory && items.len() == 0u64 {
+                fail CliError { msg: "$key must be a list with at least one item" }
+            }
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(items.get(i).clone()) }
+            out
+        }
+        .Some(_) => {
+            if mandatory { fail CliError { msg: "$key must be a list with at least one item" } }
+            fail CliError { msg: "$key must be a list" }
+        }
+    }
+}
+
+pub fn is_allowed_flag(flag: str) -> bool {
+    match flag {
+        "-std=c99" | "-std=c11" | "-std=c17" | "-std=gnu99" | "-std=gnu11" | "-std=gnu17" |
+        "-fwrapv" | "-fno-strict-aliasing" | "-fno-math-errno" |
+        "-Wno-deprecated-declarations" | "-Wno-unknown-pragmas" => true
+        _ => false
+    }
+}
+
+pub fn runtime_module_files(name: str) -> Option<Vec<str>> {
+    match name {
+        "core" => .Some(["alloc", "bytes", "calls", "cx", "errno", "ops"])
+        "text" => .Some(["strings", "ctype", "format", "number", "real_text"])
+        "scan" => .Some(["scan"])
+        "math" => .Some(["math"])
+        "sort" => .Some(["sort"])
+        "control" => .Some(["control"])
+        "capture" => .Some(["capture"])
+        _ => .None
+    }
+}
+
+priv fn is_valid_define_val(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) ||
+            b == '_' || b == '(' || b == ')' || b == '+' || b == ' ' || b == '.' ||
+            b == '*' || b == '/' || b == '"' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn parse_options(group: std.json.Value) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    for item in get_array(group, "flags", false)? {
+        let .Str { value: flag } = item else { fail CliError { msg: "unsupported compiler flag" } }
+        require(is_allowed_flag(flag), "unsupported compiler flag '$flag'")?
+        out.push(flag.clone())
+    }
+    for item in get_array(group, "includes", false)? {
+        let .Str { value: inc } = item else { fail CliError { msg: "unsafe path" } }
+        out.push("-I${relative_path(inc, false)?}")
+    }
+    if json_get(group, "defines") is .Some(defs_v) {
+        let .Object { keys, values } = defs_v else { fail CliError { msg: "defines must be an object" } }
+        let pairs: Vec<(str, str)> = []
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let _ = check_ident_str(k, "ident")?
+            let val_str = match v {
+                .Str { value: s } => s.clone()
+                .Number { .. } => match v.as_i64() {
+                    .Some(num) => std.text.show(num)
+                    .None => { fail CliError { msg: "invalid value for define $k" } }
+                }
+                _ => { fail CliError { msg: "invalid value for define $k" } }
+            }
+            require(is_valid_define_val(val_str), "invalid value for define $k")?
+            pairs.push((k.clone(), val_str))
+        }
+        pairs.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        for (k, v) in pairs { out.push("-D$k=$v") }
+    }
+    out
+}
+
+priv fn is_valid_sha256(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+priv fn validate_https_url(url: str) fails { CliError } {
+    require(!url.is_empty(), "invalid source URL")?
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        require(b > 0x20u8 && b < 0x7fu8, "invalid source URL")?
+    }
+    let parsed = std.url.parse(url) catch {
+        std.Malformed { .. } => { fail CliError { msg: "invalid source URL" } }
+    }
+    require(parsed.scheme == "https" && !parsed.host.is_empty() && parsed.userinfo.is_empty(),
+            "require HTTPS URL without credentials")?
+}
+
+pub fn load_pins(ws: Workspace, lock_file: Option<str>) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { CliError } {
+    let target = match lock_file {
+        .Some(p) => p
+        .None => checked(ws.root, ws.root, "sources.lock.json")?
+    }
+    let parsed = read_json_file(target)?
+    let .Object { keys, values } = parsed else {
+        fail CliError { msg: "${path_name(target)} must be a nonempty object" }
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    require(n > 0u64, "${path_name(target)} must be a nonempty object")?
+    let entries: Vec<(str, std.json.Value)> = []
+    for i in 0u64..n { entries.push((keys.get(i).clone(), values.get(i).clone())) }
+    entries
+}
+
+pub struct SourcePin {
+    pub key: str
+    pub url: str
+    pub root: str
+    pub sha256: str
+    pub verification: str
+    pub archive: str
+    pub raw: std.json.Value
+}
+
+pub fn SourcePin.load(ws: Workspace, key: str, lock_file: Option<str>) -> SourcePin needs { std.sys.Fs } fails { CliError } {
+    let _ = check_ident_str(key, "source")?
+    let entries = load_pins(ws, lock_file)?
+    let found: Option<std.json.Value> = .None
+    for (k, v) in entries {
+        if k == key { found = .Some(v.clone()); break }
+    }
+    let .Some(lock) = found else { fail CliError { msg: "unknown source pin $key" } }
+    check_fields(lock, ["url", "root", "sha256", "verification"], key)?
+    let root = check_ident(json_get(lock, "root"), "source")?
+    let verification = match json_get(lock, "verification") {
+        .Some(.Str { value: s }) if !s.is_empty() => s
+        _ => { fail CliError { msg: "missing verification note for $key" } }
+    }
+    let digest = match json_get(lock, "sha256") {
+        .Some(.Str { value: s }) if is_valid_sha256(s) => s
+        _ => { fail CliError { msg: "invalid SHA-256" } }
+    }
+    let url = match json_get(lock, "url") {
+        .Some(.Str { value: s }) => s
+        _ => { fail CliError { msg: "invalid source URL" } }
+    }
+    validate_https_url(url)?
+    let archive = checked(ws.root, ws.inputs, "$key.tar.gz")?
+    SourcePin { key: key.clone(), url, root, sha256: digest, verification, archive, raw: lock }
+}
+
+pub fn SourcePin.verify(pin: SourcePin) needs { std.sys.Fs } fails { CliError } {
+    let fname = path_name(pin.archive)
+    require(is_file_follow(pin.archive), "input missing: $fname. Run ./c2blood fetch --all")?
+    require(sha256_file(pin.archive)? == pin.sha256, "SHA-256 mismatch for $fname")?
+}
+
+pub fn SourcePin.fetch(pin: SourcePin, ws: Workspace) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if !path_exists_nofollow(pin.archive) {
+        let tmp = make_temp_dir(ws.inputs, "fetch-")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let part = path_join(tmp, "archive")
+        let _ = run_cmd(ws, [
+            "curl", "--disable", "--fail", "--silent", "--show-error",
+            "--location", "--proto", "=https", "--proto-redir", "=https",
+            "--retry", "2", "--max-time", "90", "--max-filesize", "67108864",
+            "-o", part.clone(), pin.url.clone()
+        ], ws.root, [], 300u64, .None)?
+        require(sha256_file(part)? == pin.sha256, "SHA-256 mismatch for ${pin.key}")?
+        std.sys.Fs.rename(part, pin.archive) catch { e => { fail io_err(e, "cannot install fetched archive") } }
+    }
+    pin.verify()?
+}
+
+pub struct UnitSpec {
+    pub name: str
+    pub path: str
+    pub flags: Vec<str>
+    pub isolate: bool
+}
+
+pub struct Recipe {
+    pub external: bool
+    pub path: str
+    pub file: str
+    pub data: std.json.Value
+    pub package: str
+    pub ns: str
+    pub source_name: Option<str>
+    pub pin: Option<SourcePin>
+    pub files: Vec<str>
+    pub units: Vec<UnitSpec>
+    pub exports: Vec<str>
+    pub modules: Vec<str>
+    pub notices: Vec<str>
+    pub extra: Vec<str>
+    pub support: Vec<str>
+    pub patches: Vec<str>
+    pub layouts: Vec<str>
+}
+
+priv fn str_list_relative(node: std.json.Value, key: str, mandatory: bool, allow_glob: bool) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    for item in get_array(node, key, mandatory)? {
+        let .Str { value: s } = item else { fail CliError { msg: "unsafe path" } }
+        out.push(relative_path(s, allow_glob)?)
+    }
+    out
+}
+
+pub fn load_recipe_at(
+    ws: Workspace,
+    key: str,
+    alt_source: Option<str>,
+    ext_path: Option<str>
+) -> Recipe needs { std.sys.Fs } fails { CliError } {
+    let external = ext_path.is_some()
+    let rpath = ""
+    let rfile = ""
+    let lock_file: Option<str> = .None
+    let label = ""
+    match ext_path {
+        .Some(target) => {
+            if is_dir_nofollow(target) {
+                rpath = target.clone()
+                rfile = checked_in(rpath, "recipe.json")?
+            } else {
+                require(path_ext(target) == ".json", "expected recipe directory or .json file: $target")?
+                rpath = path_parent(target)
+                rfile = checked_in(rpath, path_name(target))?
+            }
+            require(is_file_nofollow(rfile), "missing recipe manifest $rfile")?
+            let local_lock = path_join(rpath, "sources.lock.json")
+            if path_exists_nofollow(local_lock) {
+                lock_file = .Some(checked_in(rpath, "sources.lock.json")?)
+            }
+            label = rfile.clone()
+        }
+        .None => {
+            let safe_key = check_ident_str(key, "name")?
+            let recipes_dir = checked(ws.root, ws.root, "recipes")?
+            rpath = checked(ws.root, recipes_dir, safe_key)?
+            rfile = checked(ws.root, rpath, "recipe.json")?
+            require(is_file_nofollow(rfile), "unknown recipe $key (expected recipes/$key/recipe.json)")?
+            label = key.clone()
+        }
+    }
+    let m = read_json_file(rfile)?
+    check_fields(m, [
+        "package", "namespace", "source", "files", "units", "includes", "defines",
+        "flags", "exports", "runtime", "patches", "notices", "extra", "support", "layouts"
+    ], label)?
+    let package = check_ident(json_get(m, "package"), "name")?
+    let ns = match json_get(m, "namespace") {
+        .Some(v) => check_ident(.Some(v), "name")?
+        .None => package.clone()
+    }
+    let manifest_source: Option<str> = match json_get(m, "source") {
+        .Some(v) => .Some(check_ident(.Some(v), "source")?)
+        .None => .None
+    }
+    let effective_source: Option<str> = match alt_source {
+        .Some(s) => Option.Some(s.clone())
+        .None => manifest_source
+    }
+    let pin: Option<SourcePin> = match effective_source {
+        .Some(s) => .Some(SourcePin.load(ws, s, lock_file)?)
+        .None => .None
+    }
+    let files = str_list_relative(m, "files", true, true)?
+    let notices = str_list_relative(m, "notices", false, false)?
+    let extra = str_list_relative(m, "extra", false, false)?
+    let support = str_list_relative(m, "support", false, false)?
+    let patches = str_list_relative(m, "patches", false, false)?
+    let layouts = str_list_relative(m, "layouts", false, false)?
+
+    let common_opts = parse_options(m)?
+    let units: Vec<UnitSpec> = []
+    let seen_units = Set.new<str>()
+    for uv in get_array(m, "units", true)? {
+        check_fields(uv, ["name", "path", "flags", "includes", "defines", "isolate"], "unit")?
+        let upath = match json_get(uv, "path") {
+            .Some(.Str { value: s }) => relative_path(s, false)?
+            _ => { fail CliError { msg: "unsafe path" } }
+        }
+        let uname = match json_get(uv, "name") {
+            .Some(v) => check_ident(.Some(v), "ident")?
+            .None => check_ident_str(path_stem(upath), "ident")?
+        }
+        let isolate = match json_get(uv, "isolate") {
+            .None => false
+            .Some(.Bool { value: b }) => b
+            .Some(_) => { fail CliError { msg: "isolate must be boolean" } }
+        }
+        let lower_name = std.text.ascii_lower_str(uname)
+        require(!seen_units.contains(lower_name), "duplicate unit $uname")?
+        seen_units.insert(move lower_name)
+        let uflags = common_opts.clone()
+        for f in parse_options(uv)? { uflags.push(f.clone()) }
+        units.push(UnitSpec { name: "unit_$uname", path: upath, flags: move uflags, isolate })
+    }
+
+    let exports: Vec<str> = []
+    for ev in get_array(m, "exports", true)? {
+        exports.push(check_ident(.Some(ev.clone()), "ident")?)
+    }
+
+    let modules: Vec<str> = []
+    let has_core = false
+    for mv in get_array(m, "runtime", true)? {
+        let .Str { value: mod_name } = mv else { fail CliError { msg: "unknown runtime" } }
+        require(runtime_module_files(mod_name).is_some(), "unknown runtime '$mod_name'")?
+        if mod_name == "core" { has_core = true }
+        modules.push(mod_name.clone())
+    }
+    require(has_core, "runtime must include core")?
+
+    Recipe {
+        external, path: rpath, file: rfile, data: m, package, ns,
+        source_name: effective_source, pin, files, units, exports, modules,
+        notices, extra, support, patches, layouts
+    }
+}
+
+pub fn load_recipe(ws: Workspace, spec: str, alt_source: Option<str>) -> Recipe needs { std.sys.Fs } fails { CliError } {
+    if spec.contains("/") || spec.ends_with(".json") || spec == "." || spec == ".." {
+        let resolved = external_path(spec)?
+        load_recipe_at(ws, spec, alt_source, .Some(resolved))?
+    } else {
+        load_recipe_at(ws, spec, alt_source, .None)?
+    }
+}
+
+priv fn copy_staged_file(src_root: str, name: str, dest: str) needs { std.sys.Fs } fails { CliError } {
+    let f = checked_in(src_root, relative_path(name, false)?)?
+    let out = checked_in(dest, name)?
+    require(is_file_nofollow(f) && !path_exists_nofollow(out), "missing or conflicting input $name")?
+    std.sys.Fs.make_dir_all(path_parent(out)) catch { e => { fail io_err(e, "cannot create staged parent") } }
+    let _ = std.sys.Fs.copy_file(f, out) catch { e => { fail io_err(e, "cannot copy staged file") } }
+}
+
+priv fn walk_local_src(
+    src_root: str,
+    rel: str,
+    pats: Vec<str>,
+    dest: str,
+    mut seen: Set<str>
+) needs { std.sys.Fs } fails { CliError } {
+    let dir = if rel.is_empty() { src_root } else { path_join(src_root, rel) }
+    let entries = std.sys.Fs.list(dir) catch { e => { fail io_err(e, "cannot list source directory") } }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = path_join(dir, name)
+        require(!is_symlink(full), "unsafe symlink at $full")?
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if is_dir_nofollow(full) {
+            walk_local_src(src_root, child_rel, pats, dest, mut seen)?
+        } else {
+            let matched = false
+            for pat in pats {
+                if glob_match(child_rel, pat) {
+                    seen.insert(pat.clone())
+                    matched = true
+                }
+            }
+            if matched { copy_staged_file(src_root, child_rel, dest)? }
+        }
+    }
+}
+
+priv fn apply_patch_bytes(raw: [u8], before: [u8], after: [u8]) -> Option<Vec<u8>> {
+    if before.len() == 0u64 || before.len() > raw.len() { return .None }
+    let first = std.bytes.find(raw, 0u64, raw.len(), before)
+    if first == raw.len() { return .None }
+    let .Some(last) = std.bytes.rfind(raw, before) else { return .None }
+    if first != last { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - before.len() + after.len())
+    out.push_bytes(raw[0u64..first])
+    out.push_bytes(after)
+    out.push_bytes(raw[first + before.len()..raw.len()])
+    .Some(out.into_vec())
+}
+
+pub fn Recipe.verify(r: Recipe) needs { std.sys.Fs } fails { CliError } {
+    if r.pin is .Some(pin) { pin.verify()? }
+}
+
+pub fn Recipe.fetch(r: Recipe, ws: Workspace) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if r.pin is .Some(pin) { pin.fetch(ws)? }
+}
+
+pub fn Recipe.stage(r: Recipe, dest: str, translated: bool) -> str needs { std.sys.Fs } fails { CliError } {
+    r.verify()?
+    std.sys.Fs.make_dir_all(dest) catch { e => { fail io_err(e, "cannot create staging directory") } }
+    let seen = Set.new<str>()
+    match r.pin {
+        .Some(pin) => {
+            seen = extract_tar_gz(pin.archive, pin.root, r.files, dest)?
+        }
+        .None => {
+            let src = checked_in(r.path, "src")?
+            require(is_dir_nofollow(src), "missing source directory $src")?
+            walk_local_src(src, "", r.files, dest, mut seen)?
+        }
+    }
+    let missing: Vec<str> = []
+    for p in r.files {
+        if !seen.contains(p) { missing.push(p.clone()) }
+    }
+    if !missing.is_empty() {
+        missing.sort()
+        fail CliError { msg: "missing source files ${std.text.join(missing, ", ")}" }
+    }
+    if translated {
+        if !r.extra.is_empty() {
+            let src = checked_in(r.path, "src")?
+            for name in r.extra { copy_staged_file(src, name, dest)? }
+        }
+        for patch in r.patches {
+            let pfile = checked_in(r.path, patch)?
+            let parsed = read_json_file(pfile)?
+            let .List { items: edits } = parsed else { fail CliError { msg: "empty patch $patch" } }
+            require(edits.len() > 0u64, "empty patch $patch")?
+            for idx in 0u64..edits.len() {
+                let edit = edits.get(idx)
+                check_fields(edit, ["file", "before", "after", "reason"], "patch")?
+                let .Some(.Str { value: file }) = json_get(edit, "file") else {
+                    fail CliError { msg: "$patch: file, before, after and reason must be strings" }
+                }
+                let .Some(.Str { value: before_s }) = json_get(edit, "before") else {
+                    fail CliError { msg: "$patch: file, before, after and reason must be strings" }
+                }
+                let .Some(.Str { value: after_s }) = json_get(edit, "after") else {
+                    fail CliError { msg: "$patch: file, before, after and reason must be strings" }
+                }
+                let .Some(.Str { value: reason }) = json_get(edit, "reason") else {
+                    fail CliError { msg: "$patch: file, before, after and reason must be strings" }
+                }
+                let target = checked_in(dest, relative_path(file, false)?)?
+                let raw = std.sys.Fs.read(target) catch { e => { fail io_err(e, "cannot read patch target") } }
+                let before_b = std.bytes.of_str(before_s)
+                let after_b = std.bytes.of_str(after_s)
+                require(!reason.trim().is_empty() && !before_b.is_empty() && before_s != after_s,
+                        "$patch: expected a reason and one exact match in ${path_name(target)}")?
+                let .Some(updated) = apply_patch_bytes(raw.view_of(), before_b.view_of(), after_b.view_of()) else {
+                    fail CliError { msg: "$patch: expected a reason and one exact match in ${path_name(target)}" }
+                }
+                std.sys.Fs.write(target, updated) catch { e => { fail io_err(e, "cannot write patched file") } }
+            }
+        }
+    }
+    dest.clone()
+}
