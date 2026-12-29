@@ -19,7 +19,7 @@ FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
 MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"],
            "text": ["strings", "ctype", "format", "number", "real_text"],
-           "sort": ["sort"], "control": ["control"], "capture": ["capture"]}
+           "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"], "capture": ["capture"]}
 
 
 def require(ok, message):

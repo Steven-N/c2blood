@@ -1,0 +1,37 @@
+namespace cjson
+
+test "owned trees retain duplicate names, arrays and Unicode" {
+    let parser = Parser.new()
+    let root = parser.parse("{\"k\":1,\"k\":[null,true,false,-2.75e1,\"\\uD83C\\uDF0D\\n\\t\\\"\\\\\"]}")?
+    let first = root.get("k") ?? .Null
+    assert (first.number() ?? 0.0) == 1.0
+    assert root.get("K") is .None
+    assert (parser.parse("42")?.number() ?? 0.0) == 42.0
+    assert parser.stringify(root)? == "{\"k\":1,\"k\":[null,true,false,-27.5,\"🌍\\n\\t\\\"\\\\\"]}"
+}
+
+test "invalid text, lost NULs and excessive depth are rejected" {
+    let parser = Parser.new()
+    for text in ["", "[0,", "true false", "\"\\u0000\"", "\"\\ud800\"", "\"\\u12xx\"", "null\x00x"] {
+        assert (try parser.parse(text)) is .Err(.Invalid)
+    }
+    let depth = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    let v = parser.parse(depth)?
+    assert parser.stringify(v)? == depth
+    assert (try parser.parse("[$depth]")) is .Err(.Invalid)
+    assert (try parser.stringify(.Array([v]))) is .Err(.TooLarge)
+    assert parser.parse("\"\\\\u0000\"")? is .String("\\u0000")
+}
+
+test "partial tree cleanup and repeated failure recover without heap growth" {
+    let parser = Parser.new()
+    let brk = 0u64
+    for i in 0..1000 {
+        assert (try parser.parse("{\"a\":[2,3,4],\"b\":{")) is .Err(.Invalid)
+        assert (try parser.stringify(.Object([("first", .Null), ("x", .String("x\x00y"))]))) is .Err(.Invalid)
+        let value = parser.parse("{\"x\":-12.75,\"y\":[1,2,3]}")?
+        assert parser.stringify(value)? == "{\"x\":-12.75,\"y\":[1,2,3]}"
+        if i == 20 { brk = parser.vm.brk }
+    }
+    assert brk == parser.vm.brk
+}

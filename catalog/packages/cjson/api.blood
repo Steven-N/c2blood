@@ -1,0 +1,214 @@
+namespace cjson
+
+/// Owned, ordered tree. Objects retain duplicate names in input order.
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Vec<(str, Value)>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, TooLarge, NoMemory, Runtime }
+
+pub struct Parser { priv vm: cjson.mem.Cx }
+pub const MAX_BYTES: u64 = 1048576
+pub const MAX_NODES: u32 = 65536
+pub const MAX_DEPTH: u32 = 64
+
+pub fn Parser.new() -> Parser { Parser { vm: machine() } }
+
+/// First exact match. The result can outlive this tree.
+pub fn Value.get(v: Value, name: str) -> Option<Value> {
+    if v is .Object(entries) {
+        for (key, item) in entries {
+            if key == name { return .Some(item.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Value.number(v: Value) -> Option<f64> {
+    if v is .Number(n) { return .Some(n) }
+    .None
+}
+
+pub fn Parser.parse(mut parser: Parser, text: str) -> Value fails { Error } {
+    if text.len() > MAX_BYTES { fail .TooLarge }
+    check_escapes(text)?
+    provide { cjson.code.call.All } {
+        try { parse_tree(mut parser.vm, text)? } catch {
+            cjson.mem.Thrown { .. } => { fail .Runtime }
+            _ => ?
+        }
+    }
+}
+
+pub fn Parser.stringify(mut parser: Parser, value: Value) -> str fails { Error } {
+    provide { cjson.code.call.All } {
+        try { serialize(mut parser.vm, value)? } catch {
+            cjson.mem.Thrown { .. } => { fail .Runtime }
+            _ => ?
+        }
+    }
+}
+
+pub fn parse(text: str) -> Value fails { Error } {
+    let parser = Parser.new()
+    parser.parse(text)?
+}
+
+pub fn stringify(value: Value) -> str fails { Error } {
+    let parser = Parser.new()
+    parser.stringify(value)?
+}
+
+// cJSON uses NUL-terminated strings. It also maps non-hex Unicode escapes to U+0000.
+// Reject both before information can be lost. Skip escaped backslashes in pairs.
+priv fn check_escapes(bytes: [u8]) fails { Error } {
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            if i+1 < bytes.len() && bytes[i+1] == 'u' {
+                if i+6 > bytes.len() || bytes[i+2..i+6] == b"0000" { fail .Invalid }
+                for ch in bytes[i+2..i+6] {
+                    if !(ch >= '0' && ch <= '9' || ch >= 'A' && ch <= 'F' || ch >= 'a' && ch <= 'f') {
+                        fail .Invalid
+                    }
+                }
+                i = i+6
+            } else { i = i+2 }
+        } else { i = i+1 }
+    }
+}
+
+priv fn put(mut c: cjson.mem.Cx, bytes: [u8]) -> u32 fails { Error } {
+    if bytes.len() > MAX_BYTES { fail .TooLarge }
+    if bytes.find_byte(0, bytes.len(), 0) != bytes.len() { fail .Invalid }
+    let p = c.malloc(bytes.len().to_u32()+1)
+    if p == 0 { fail .NoMemory }
+    c.m.copy_from_slice(p.to_u64(), bytes, 0, bytes.len())
+    c.set_u8(p+bytes.len().to_u32(), 0)
+    p
+}
+
+priv fn copy_text(mut c: cjson.mem.Cx, p: u32) -> str fails { Error } {
+    if p == 0 || p.to_u64() >= c.brk { fail .Runtime }
+    let n = c.strlen(p).to_u64()
+    if p.to_u64()+n >= c.brk { fail .Runtime }
+    std.text.from_utf8_slice(c.m[p.to_u64()..p.to_u64()+n]) catch { _ => { fail .Invalid } }
+}
+
+priv fn destroy(mut c: cjson.mem.Cx, p: u32) needs { cjson.mem.World } {
+    c.cJSON_Delete(p) catch { _ => { c.fault = true } }
+}
+
+priv fn parse_tree(mut c: cjson.mem.Cx, text: str) -> Value
+    needs { cjson.mem.World } fails { Error, cjson.mem.Thrown } {
+    let sp = c.sp
+    defer c.leave(sp)
+    let input = put(mut c, text)?
+    defer c.free(input)
+    let root = c.cJSON_ParseWithLengthOpts(input, text.len().to_u32()+1, 0, 1)?
+    if root == 0 { fail .Invalid }
+    defer destroy(mut c, root)
+    let left = MAX_NODES
+    read_node(mut c, root, mut left, 0)?
+}
+
+// wasm32 offsets from cJSON.h. next 0, child 8, type 12, valuestring 16,
+// valuedouble 24, object key 32. Only copies cross the package boundary.
+priv fn read_node(mut c: cjson.mem.Cx, p: u32, mut left: u32, depth: u32) -> Value fails { Error } {
+    if depth > MAX_DEPTH || left == 0 { fail .TooLarge }
+    left = left-1
+    if c.fault || p == 0 || p.to_u64()+40 > c.brk { fail .Runtime }
+    match c.u32(p+12) & 255 {
+        1 => .Bool(false)
+        2 => .Bool(true)
+        4 => .Null
+        8 => .Number(c.f64(p+24))
+        16 => .String(copy_text(mut c, c.u32(p+16))?)
+        32 => {
+            let items = Vec.new<Value>()
+            let child = c.u32(p+8)
+            while child != 0 {
+                items.push(read_node(mut c, child, mut left, depth+1)?)
+                child = c.u32(child)
+            }
+            .Array(items)
+        }
+        64 => {
+            let entries = Vec.new<(str, Value)>()
+            let child = c.u32(p+8)
+            while child != 0 {
+                let key = copy_text(mut c, c.u32(child+32))?
+                entries.push((key, read_node(mut c, child, mut left, depth+1)?))
+                child = c.u32(child)
+            }
+            .Object(entries)
+        }
+        _ => { fail .Runtime }
+    }
+}
+
+priv struct Budget { nodes: u32 = MAX_NODES, bytes: u64 = MAX_BYTES }
+
+priv fn checked_text(mut c: cjson.mem.Cx, text: str, mut budget: Budget) -> u32 fails { Error } {
+    if text.len() > budget.bytes { fail .TooLarge }
+    budget.bytes = budget.bytes-text.len()
+    put(mut c, text)?
+}
+
+priv fn write_node(mut c: cjson.mem.Cx, v: Value, mut budget: Budget, depth: u32) -> u32
+    needs { cjson.mem.World } fails { Error, cjson.mem.Thrown } {
+    if budget.nodes == 0 { fail .TooLarge }
+    budget.nodes = budget.nodes-1
+    let p = match v {
+        .Null => c.cJSON_CreateNull()?
+        .Bool(b) => c.cJSON_CreateBool(if b { 1 } else { 0 })?
+        .Number(n) => c.cJSON_CreateNumber(n)?
+        .String(s) => {
+            let value = checked_text(mut c, s, mut budget)?
+            defer c.free(value)
+            c.cJSON_CreateString(value)?
+        }
+        .Array(_) => c.cJSON_CreateArray()?
+        .Object(_) => c.cJSON_CreateObject()?
+    }
+    if p == 0 { fail .NoMemory }
+    errdefer destroy(mut c, p)
+    if v is .Array(items) {
+        if depth >= MAX_DEPTH { fail .TooLarge }
+        for item in items {
+            let child = write_node(mut c, item, mut budget, depth+1)?
+            if c.cJSON_AddItemToArray(p, child) == 0 { destroy(mut c, child); fail .NoMemory }
+        }
+    }
+    if v is .Object(entries) {
+        if depth >= MAX_DEPTH { fail .TooLarge }
+        for (name, item) in entries {
+            let key = checked_text(mut c, name, mut budget)?
+            defer c.free(key)
+            let child = write_node(mut c, item, mut budget, depth+1)?
+            errdefer destroy(mut c, child)
+            if c.cJSON_AddItemToObject(p, key, child)? == 0 { fail .NoMemory }
+        }
+    }
+    p
+}
+
+priv fn serialize(mut c: cjson.mem.Cx, v: Value) -> str
+    needs { cjson.mem.World } fails { Error, cjson.mem.Thrown } {
+    let sp = c.sp
+    defer c.leave(sp)
+    let budget = Budget {}
+    let p = write_node(mut c, v, mut budget, 0)?
+    defer destroy(mut c, p)
+    let out = c.cJSON_PrintUnformatted(p)?
+    if out == 0 { fail .NoMemory }
+    defer c.free(out)
+    if c.fault { fail .Runtime }
+    copy_text(mut c, out)?
+}

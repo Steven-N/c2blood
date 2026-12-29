@@ -61,6 +61,8 @@ def update(key, pin, full=False):
     results = check(r, trial, full)
     if key == "lz4":
         results["example"] = consumer("blocks", {"lz4": trial})
+    if key == "cjson":
+        results["example"] = consumer("tree", {"cjson": trial})
     require(hashes(current) == before, "trial modified the installed package")
     return dict(previous=original.source, candidate=pin, wrappers_unchanged=True,
                 patches=r.data.get("patches", []), generation=generated, tests=results)

@@ -1,0 +1,2630 @@
+// Translated by c2blood from cJSON.c. Do not edit.
+//   Copyright (c) 2009-2017 Dave Gamble and cJSON contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a copy
+//   of this software and associated documentation files (the "Software"), to deal
+//   in the Software without restriction, including without limitation the rights
+//   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//   copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions:
+//
+//   The above copyright notice and this permission notice shall be included in
+//   all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+//   THE SOFTWARE.
+
+namespace cjson.code.unit_cJSON
+
+const S: u32 = cjson.code.at.unit_cJSON_ro
+const D: u32 = cjson.code.at.unit_cJSON_rw
+const F: u32 = cjson.code.at.unit_cJSON_fn
+
+const CJSON_VERSION_MAJOR: i32 = 1
+const CJSON_VERSION_MINOR: i32 = 7
+const CJSON_VERSION_PATCH: i32 = 19
+const K_cJSON_IsReference: i32 = 256
+const K_cJSON_StringIsConst: i32 = 512
+const K_cJSON_Invalid: i32 = 0
+const K_cJSON_False: i32 = 1
+const K_cJSON_True: i32 = 2
+const K_cJSON_NULL: i32 = 4
+const K_cJSON_Number: i32 = 8
+const K_cJSON_String: i32 = 16
+const K_cJSON_Array: i32 = 32
+const K_cJSON_Object: i32 = 64
+const K_cJSON_Raw: i32 = 128
+const INT_MAX: i32 = 2147483647
+const INT_MIN: i32 = -2147483648
+const CJSON_CIRCULAR_LIMIT: u32 = 10000
+const CJSON_NESTING_LIMIT: u32 = 64
+const INT_MAX_u32: u32 = 2147483647
+const global_error: u32 = D + 28
+const global_hooks: u32 = D + 16
+const cJSON_Version_version: u32 = D + 0
+const print_default_buffer_size: u32 = S + 32
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Version(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } {
+    c.sprintf(cJSON_Version_version, S, c.va([CJSON_VERSION_MAJOR.to_u64(), CJSON_VERSION_MINOR.to_u64(), CJSON_VERSION_PATCH.to_u64()]))  // "%i.%i.%i"
+    return cJSON_Version_version
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_InitHooks(mut c: cjson.mem.Cx, hooks: u32) needs { cjson.mem.World } {
+    if hooks == 0 {
+        // Reset hooks
+        c.set_u32(global_hooks, cjson.code.f.malloc)
+        c.set_u32(global_hooks + 4, cjson.code.f.free)
+        c.set_u32(global_hooks + 8, cjson.code.f.realloc)
+        return
+    }
+    c.set_u32(global_hooks, cjson.code.f.malloc)
+    if c.u32(hooks) != 0 {
+        c.set_u32(global_hooks, c.u32(hooks))
+    }
+    c.set_u32(global_hooks + 4, cjson.code.f.free)
+    if c.u32(hooks + 4) != 0 {
+        c.set_u32(global_hooks + 4, c.u32(hooks + 4))
+    }
+    // use realloc only if both free and malloc are used
+    c.set_u32(global_hooks + 8, 0)
+    if c.u32(global_hooks) == cjson.code.f.malloc && c.u32(global_hooks + 4) == cjson.code.f.free {
+        c.set_u32(global_hooks + 8, cjson.code.f.realloc)
+    }
+}
+
+/// Default options for cJSON_Parse
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Parse(mut c: cjson.mem.Cx, value: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return c.cJSON_ParseWithOpts(value, 0, 0)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ParseWithLength(mut c: cjson.mem.Cx, value: u32, buffer_length: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return c.cJSON_ParseWithLengthOpts(value, buffer_length, 0, 0)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ParseWithOpts(mut c: cjson.mem.Cx, value: u32, return_parse_end: u32, require_null_terminated: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let buffer_length: u32 = 0
+    if 0 == value {
+        return 0
+    }
+    // Adding null character size due to require_null_terminated.
+    buffer_length = c.strlen(value) + 1
+    return c.cJSON_ParseWithLengthOpts(value, buffer_length, return_parse_end, require_null_terminated)?
+}
+
+/// Parse an object - create a new root, and populate.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ParseWithLengthOpts(mut c: cjson.mem.Cx, value: u32, buffer_length: u32, return_parse_end: u32, require_null_terminated: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(36)?
+    let buffer = fp
+    let local_error = fp + 28
+    let item: u32 = 0
+    let _1: u32 = 0
+    while true {
+        if _1 <= 0 {
+            c.zero(buffer, 28)
+            item = 0
+            // reset error position
+            c.set_u32(global_error, 0)
+            c.set_u32(global_error + 4, 0)
+            if value == 0 || 0 == buffer_length {
+                _1 = 1
+                continue
+            }
+            c.set_u32(buffer, value)
+            c.set_u32(buffer + 4, buffer_length)
+            c.set_u32(buffer + 8, 0)
+            c.copy_to(buffer + 16, global_hooks, 12)
+            item = cJSON_New_Item(mut c, global_hooks)?
+            if item == 0 {
+                // memory fail
+                _1 = 1
+                continue
+            }
+            if parse_value(mut c, item, buffer_skip_whitespace(mut c, skip_utf8_bom(mut c, buffer)))? == 0 {
+                // parse failure. ep is set.
+                _1 = 1
+                continue
+            }
+            // if we require null-terminated JSON without appended garbage, skip and then check for a null terminator
+            if require_null_terminated != 0 {
+                buffer_skip_whitespace(mut c, buffer)
+                if c.u32(buffer + 8) >= c.u32(buffer + 4) || c.u8(c.u32(buffer) + c.u32(buffer + 8)).to_i32() != 0 {
+                    _1 = 1
+                    continue
+                }
+            }
+            if return_parse_end != 0 {
+                c.set_u32(return_parse_end, c.u32(buffer) + c.u32(buffer + 8))
+            }
+            c.leave(fp)
+            return item
+        }
+        if item != 0 {
+            c.cJSON_Delete(item)?
+        }
+        if value != 0 {
+            c.set_u32(local_error, value)
+            c.set_u32(local_error + 4, 0)
+            if c.u32(buffer + 8) < c.u32(buffer + 4) {
+                c.set_u32(local_error + 4, c.u32(buffer + 8))
+            } else {
+                if c.u32(buffer + 4) > 0 {
+                    c.set_u32(local_error + 4, c.u32(buffer + 4) - 1)
+                }
+            }
+            if return_parse_end != 0 {
+                c.set_u32(return_parse_end, c.u32(local_error) + c.u32(local_error + 4))
+            }
+            c.copy_to(global_error, local_error, 8)
+        }
+        c.leave(fp)
+        return 0
+    }
+    c.leave(fp)
+    0
+}
+
+/// Render a cJSON item/entity/structure to text.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Print(mut c: cjson.mem.Cx, item: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return print(mut c, item, 1, global_hooks)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_PrintUnformatted(mut c: cjson.mem.Cx, item: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return print(mut c, item, 0, global_hooks)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_PrintBuffered(mut c: cjson.mem.Cx, item: u32, prebuffer: i32, fmt: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(36)?
+    let p = fp
+    c.zero(p, 36)
+    if prebuffer < 0 {
+        c.leave(fp)
+        return 0
+    }
+    c.set_u32(p, c.call(c.u32(global_hooks), [prebuffer.to_u32().to_u64()])?.to_u32())
+    if c.u32(p) == 0 {
+        c.leave(fp)
+        return 0
+    }
+    c.set_u32(p + 4, prebuffer.to_u32())
+    c.set_u32(p + 8, 0)
+    c.set_i32(p + 16, 0)
+    c.set_i32(p + 20, fmt)
+    c.copy_to(p + 24, global_hooks, 12)
+    if print_value(mut c, item, p)? == 0 {
+        c.call(c.u32(global_hooks + 4), [c.u32(p).to_u64()])?
+        c.set_u32(p, 0)
+        c.leave(fp)
+        return 0
+    }
+    let _r: u32 = c.u32(p)
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_PrintPreallocated(mut c: cjson.mem.Cx, item: u32, buffer: u32, length: i32, format: i32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(36)?
+    let p = fp
+    c.zero(p, 36)
+    if length < 0 || buffer == 0 {
+        c.leave(fp)
+        return 0
+    }
+    c.set_u32(p, buffer)
+    c.set_u32(p + 4, length.to_u32())
+    c.set_u32(p + 8, 0)
+    c.set_i32(p + 16, 1)
+    c.set_i32(p + 20, format)
+    c.copy_to(p + 24, global_hooks, 12)
+    let _r: i32 = print_value(mut c, item, p)?
+    c.leave(fp)
+    return _r
+}
+
+/// Delete a cJSON structure.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Delete(mut c: cjson.mem.Cx, item: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item = item
+    let next: u32 = 0
+    while item != 0 {
+        next = c.u32(item)
+        if c.i32(item + 12) & K_cJSON_IsReference == 0 && c.u32(item + 8) != 0 {
+            c.cJSON_Delete(c.u32(item + 8))?
+        }
+        if c.i32(item + 12) & K_cJSON_IsReference == 0 && c.u32(item + 16) != 0 {
+            c.call(c.u32(global_hooks + 4), [c.u32(item + 16).to_u64()])?
+            c.set_u32(item + 16, 0)
+        }
+        if c.i32(item + 12) & K_cJSON_StringIsConst == 0 && c.u32(item + 32) != 0 {
+            c.call(c.u32(global_hooks + 4), [c.u32(item + 32).to_u64()])?
+            c.set_u32(item + 32, 0)
+        }
+        c.call(c.u32(global_hooks + 4), [item.to_u64()])?
+        item = next
+    }
+}
+
+/// Get Array size/item / object item.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetArraySize(mut c: cjson.mem.Cx, array: u32) -> i32 needs { cjson.mem.World } {
+    let child: u32 = 0
+    let size: u32 = 0
+    if array == 0 {
+        return 0
+    }
+    child = c.u32(array + 8)
+    while child != 0 {
+        size += 1
+        child = c.u32(child)
+    }
+    // FIXME: Can overflow here. Cannot be fixed without breaking the API
+    return size.to_i32()
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetArrayItem(mut c: cjson.mem.Cx, array: u32, index: i32) -> u32 needs { cjson.mem.World } {
+    if index < 0 {
+        return 0
+    }
+    return get_array_item(mut c, array, index.to_u32())
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetObjectItem(mut c: cjson.mem.Cx, object: u32, string: u32) -> u32 needs { cjson.mem.World } {
+    return get_object_item(mut c, object, string, 0)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetObjectItemCaseSensitive(mut c: cjson.mem.Cx, object: u32, string: u32) -> u32 needs { cjson.mem.World } {
+    return get_object_item(mut c, object, string, 1)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_HasObjectItem(mut c: cjson.mem.Cx, object: u32, string: u32) -> i32 needs { cjson.mem.World } {
+    return if c.cJSON_GetObjectItem(object, string) != 0 { 1i32 } else { 0 }
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetErrorPtr(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } {
+    return c.u32(global_error) + c.u32(global_error + 4)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetStringValue(mut c: cjson.mem.Cx, item: u32) -> u32 needs { cjson.mem.World } {
+    if c.cJSON_IsString(item) == 0 {
+        return 0
+    }
+    return c.u32(item + 16)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_GetNumberValue(mut c: cjson.mem.Cx, item: u32) -> f64 needs { cjson.mem.World } {
+    if c.cJSON_IsNumber(item) == 0 {
+        return cjson.mem.NAN.to_f32().to_f64()
+    }
+    return c.f64(item + 24)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsInvalid(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_Invalid)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsFalse(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_False)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsTrue(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_True)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsBool(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 3) != 0)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsNull(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_NULL)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsNumber(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_Number)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsString(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_String)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsArray(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_Array)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsObject(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_Object)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_IsRaw(mut c: cjson.mem.Cx, item: u32) -> i32 needs { cjson.mem.World } {
+    if item == 0 {
+        return 0
+    }
+    return cjson.mem.int((c.i32(item + 12) & 255) == K_cJSON_Raw)
+}
+
+/// Create basic types:
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateNull(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_NULL)
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateTrue(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_True)
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateFalse(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_False)
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateBool(mut c: cjson.mem.Cx, boolean: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, if boolean != 0 { K_cJSON_True } else { K_cJSON_False })
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateNumber(mut c: cjson.mem.Cx, num: f64) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_Number)
+        c.set_f64(item + 24, num)
+        // use saturation in case of overflow
+        if num >= INT_MAX.to_f64() {
+            c.set_i32(item + 20, INT_MAX)
+        } else {
+            if num <= INT_MIN.to_f64() {
+                c.set_i32(item + 20, INT_MIN)
+            } else {
+                c.set_i32(item + 20, num.to_i32())
+            }
+        }
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateString(mut c: cjson.mem.Cx, string: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_String)
+        c.set_u32(item + 16, cJSON_strdup(mut c, string, global_hooks)?)
+        if c.u32(item + 16) == 0 {
+            c.cJSON_Delete(item)?
+            return 0
+        }
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateRaw(mut c: cjson.mem.Cx, raw: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_Raw)
+        c.set_u32(item + 16, cJSON_strdup(mut c, raw, global_hooks)?)
+        if c.u32(item + 16) == 0 {
+            c.cJSON_Delete(item)?
+            return 0
+        }
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateArray(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_Array)
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateObject(mut c: cjson.mem.Cx) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, K_cJSON_Object)
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateStringReference(mut c: cjson.mem.Cx, string: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, 272)
+        c.set_u32(item + 16, cast_away_const(mut c, string))
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateObjectReference(mut c: cjson.mem.Cx, child: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, 320)
+        c.set_u32(item + 8, cast_away_const(mut c, child))
+    }
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateArrayReference(mut c: cjson.mem.Cx, child: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let item: u32 = cJSON_New_Item(mut c, global_hooks)?
+    if item != 0 {
+        c.set_i32(item + 12, 288)
+        c.set_u32(item + 8, cast_away_const(mut c, child))
+    }
+    return item
+}
+
+/// Create Arrays:
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateIntArray(mut c: cjson.mem.Cx, numbers: u32, count: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let i: u32 = 0
+    let n: u32 = 0
+    let p: u32 = 0
+    let a: u32 = 0
+    if count < 0 || numbers == 0 {
+        return 0
+    }
+    a = c.cJSON_CreateArray()?
+    i = 0
+    while a != 0 && i < count.to_u32() {
+        n = c.cJSON_CreateNumber(c.i32(numbers + i * 4).to_f64())?
+        if n == 0 {
+            c.cJSON_Delete(a)?
+            return 0
+        }
+        if i == 0 {
+            c.set_u32(a + 8, n)
+        } else {
+            suffix_object(mut c, p, n)
+        }
+        p = n
+        i += 1
+    }
+    if a != 0 && c.u32(a + 8) != 0 {
+        c.set_u32(c.u32(a + 8) + 4, n)
+    }
+    return a
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateFloatArray(mut c: cjson.mem.Cx, numbers: u32, count: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let i: u32 = 0
+    let n: u32 = 0
+    let p: u32 = 0
+    let a: u32 = 0
+    if count < 0 || numbers == 0 {
+        return 0
+    }
+    a = c.cJSON_CreateArray()?
+    i = 0
+    while a != 0 && i < count.to_u32() {
+        n = c.cJSON_CreateNumber(c.f32(numbers + i * 4).to_f64())?
+        if n == 0 {
+            c.cJSON_Delete(a)?
+            return 0
+        }
+        if i == 0 {
+            c.set_u32(a + 8, n)
+        } else {
+            suffix_object(mut c, p, n)
+        }
+        p = n
+        i += 1
+    }
+    if a != 0 && c.u32(a + 8) != 0 {
+        c.set_u32(c.u32(a + 8) + 4, n)
+    }
+    return a
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateDoubleArray(mut c: cjson.mem.Cx, numbers: u32, count: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let i: u32 = 0
+    let n: u32 = 0
+    let p: u32 = 0
+    let a: u32 = 0
+    if count < 0 || numbers == 0 {
+        return 0
+    }
+    a = c.cJSON_CreateArray()?
+    i = 0
+    while a != 0 && i < count.to_u32() {
+        n = c.cJSON_CreateNumber(c.f64(numbers + i * 8))?
+        if n == 0 {
+            c.cJSON_Delete(a)?
+            return 0
+        }
+        if i == 0 {
+            c.set_u32(a + 8, n)
+        } else {
+            suffix_object(mut c, p, n)
+        }
+        p = n
+        i += 1
+    }
+    if a != 0 && c.u32(a + 8) != 0 {
+        c.set_u32(c.u32(a + 8) + 4, n)
+    }
+    return a
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_CreateStringArray(mut c: cjson.mem.Cx, strings: u32, count: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let i: u32 = 0
+    let n: u32 = 0
+    let p: u32 = 0
+    let a: u32 = 0
+    if count < 0 || strings == 0 {
+        return 0
+    }
+    a = c.cJSON_CreateArray()?
+    i = 0
+    while a != 0 && i < count.to_u32() {
+        n = c.cJSON_CreateString(c.u32(strings + i * 4))?
+        if n == 0 {
+            c.cJSON_Delete(a)?
+            return 0
+        }
+        if i == 0 {
+            c.set_u32(a + 8, n)
+        } else {
+            suffix_object(mut c, p, n)
+        }
+        p = n
+        i += 1
+    }
+    if a != 0 && c.u32(a + 8) != 0 {
+        c.set_u32(c.u32(a + 8) + 4, n)
+    }
+    return a
+}
+
+/// Add item to array/object.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddItemToArray(mut c: cjson.mem.Cx, array: u32, item: u32) -> i32 needs { cjson.mem.World } {
+    return add_item_to_array(mut c, array, item)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddItemToObject(mut c: cjson.mem.Cx, object: u32, string: u32, item: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return add_item_to_object(mut c, object, string, item, global_hooks, 0)?
+}
+
+/// Add an item to an object with constant string as key
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddItemToObjectCS(mut c: cjson.mem.Cx, object: u32, string: u32, item: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return add_item_to_object(mut c, object, string, item, global_hooks, 1)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddItemReferenceToArray(mut c: cjson.mem.Cx, array: u32, item: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if array == 0 {
+        return 0
+    }
+    return add_item_to_array(mut c, array, create_reference(mut c, item, global_hooks)?)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddItemReferenceToObject(mut c: cjson.mem.Cx, object: u32, string: u32, item: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if object == 0 || string == 0 {
+        return 0
+    }
+    return add_item_to_object(mut c, object, string, create_reference(mut c, item, global_hooks)?, global_hooks, 0)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DetachItemViaPointer(mut c: cjson.mem.Cx, parent: u32, item: u32) -> u32 needs { cjson.mem.World } {
+    if parent == 0 || item == 0 || (item != c.u32(parent + 8) && c.u32(item + 4) == 0) {
+        return 0
+    }
+    if item != c.u32(parent + 8) {
+        // not the first element
+        c.set_u32(c.u32(item + 4), c.u32(item))
+    }
+    if c.u32(item) != 0 {
+        // not the last element
+        c.set_u32(c.u32(item) + 4, c.u32(item + 4))
+    }
+    if item == c.u32(parent + 8) {
+        // first element
+        c.set_u32(parent + 8, c.u32(item))
+    } else {
+        if c.u32(item) == 0 {
+            // last element
+            c.set_u32(c.u32(parent + 8) + 4, c.u32(item + 4))
+        }
+    }
+    // make sure the detached item doesn't point anywhere anymore
+    c.set_u32(item + 4, 0)
+    c.set_u32(item, 0)
+    return item
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DetachItemFromArray(mut c: cjson.mem.Cx, array: u32, which: i32) -> u32 needs { cjson.mem.World } {
+    if which < 0 {
+        return 0
+    }
+    return c.cJSON_DetachItemViaPointer(array, get_array_item(mut c, array, which.to_u32()))
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DeleteItemFromArray(mut c: cjson.mem.Cx, array: u32, which: i32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    c.cJSON_Delete(c.cJSON_DetachItemFromArray(array, which))?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DetachItemFromObject(mut c: cjson.mem.Cx, object: u32, string: u32) -> u32 needs { cjson.mem.World } {
+    let to_detach: u32 = c.cJSON_GetObjectItem(object, string)
+    return c.cJSON_DetachItemViaPointer(object, to_detach)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DetachItemFromObjectCaseSensitive(mut c: cjson.mem.Cx, object: u32, string: u32) -> u32 needs { cjson.mem.World } {
+    let to_detach: u32 = c.cJSON_GetObjectItemCaseSensitive(object, string)
+    return c.cJSON_DetachItemViaPointer(object, to_detach)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DeleteItemFromObject(mut c: cjson.mem.Cx, object: u32, string: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    c.cJSON_Delete(c.cJSON_DetachItemFromObject(object, string))?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_DeleteItemFromObjectCaseSensitive(mut c: cjson.mem.Cx, object: u32, string: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    c.cJSON_Delete(c.cJSON_DetachItemFromObjectCaseSensitive(object, string))?
+}
+
+/// Replace array/object items with new ones.
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_InsertItemInArray(mut c: cjson.mem.Cx, array: u32, which: i32, newitem: u32) -> i32 needs { cjson.mem.World } {
+    let after_inserted: u32 = 0
+    if which < 0 || newitem == 0 {
+        return 0
+    }
+    after_inserted = get_array_item(mut c, array, which.to_u32())
+    if after_inserted == 0 {
+        return add_item_to_array(mut c, array, newitem)
+    }
+    if after_inserted != c.u32(array + 8) && c.u32(after_inserted + 4) == 0 {
+        // return false if after_inserted is a corrupted array item
+        return 0
+    }
+    c.set_u32(newitem, after_inserted)
+    c.set_u32(newitem + 4, c.u32(after_inserted + 4))
+    c.set_u32(after_inserted + 4, newitem)
+    if after_inserted == c.u32(array + 8) {
+        c.set_u32(array + 8, newitem)
+    } else {
+        c.set_u32(c.u32(newitem + 4), newitem)
+    }
+    return 1
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ReplaceItemViaPointer(mut c: cjson.mem.Cx, parent: u32, item: u32, replacement: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if parent == 0 || c.u32(parent + 8) == 0 || replacement == 0 || item == 0 {
+        return 0
+    }
+    if replacement == item {
+        return 1
+    }
+    c.set_u32(replacement, c.u32(item))
+    c.set_u32(replacement + 4, c.u32(item + 4))
+    if c.u32(replacement) != 0 {
+        c.set_u32(c.u32(replacement) + 4, replacement)
+    }
+    if c.u32(parent + 8) == item {
+        if c.u32(c.u32(parent + 8) + 4) == c.u32(parent + 8) {
+            c.set_u32(replacement + 4, replacement)
+        }
+        c.set_u32(parent + 8, replacement)
+    } else {
+        // To find the last item in array quickly, we use prev in array.
+        // We can't modify the last item's next pointer where this item was the parent's child
+        if c.u32(replacement + 4) != 0 {
+            c.set_u32(c.u32(replacement + 4), replacement)
+        }
+        if c.u32(replacement) == 0 {
+            c.set_u32(c.u32(parent + 8) + 4, replacement)
+        }
+    }
+    c.set_u32(item, 0)
+    c.set_u32(item + 4, 0)
+    c.cJSON_Delete(item)?
+    return 1
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ReplaceItemInArray(mut c: cjson.mem.Cx, array: u32, which: i32, newitem: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if which < 0 {
+        return 0
+    }
+    return c.cJSON_ReplaceItemViaPointer(array, get_array_item(mut c, array, which.to_u32()), newitem)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ReplaceItemInObject(mut c: cjson.mem.Cx, object: u32, string: u32, newitem: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return replace_item_in_object(mut c, object, string, newitem, 0)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_ReplaceItemInObjectCaseSensitive(mut c: cjson.mem.Cx, object: u32, string: u32, newitem: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return replace_item_in_object(mut c, object, string, newitem, 1)?
+}
+
+/// Duplication
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Duplicate(mut c: cjson.mem.Cx, item: u32, recurse: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return c.cJSON_Duplicate_rec(item, 0, recurse)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Compare(mut c: cjson.mem.Cx, a: u32, b: u32, case_sensitive: i32) -> i32 needs { cjson.mem.World } {
+    if a == 0 || b == 0 || (c.i32(a + 12) & 255) != (c.i32(b + 12) & 255) {
+        return 0
+    }
+    // check if type is valid
+    match c.i32(a + 12) & 255 {
+        K_cJSON_False | K_cJSON_True | K_cJSON_NULL | K_cJSON_Number | K_cJSON_String | K_cJSON_Raw | K_cJSON_Array | K_cJSON_Object => {}
+        _ => {
+            return 0
+        }
+    }
+    // identical objects are equal
+    if a == b {
+        return 1
+    }
+    match c.i32(a + 12) & 255 {
+        K_cJSON_False | K_cJSON_True | K_cJSON_NULL => {
+            // in these cases and equal type is enough
+            return 1
+        }
+        K_cJSON_Number => {
+            if compare_double(mut c, c.f64(a + 24), c.f64(b + 24)) != 0 {
+                return 1
+            }
+            return 0
+        }
+        K_cJSON_String | K_cJSON_Raw => {
+            if c.u32(a + 16) == 0 || c.u32(b + 16) == 0 {
+                return 0
+            }
+            if c.strcmp(c.u32(a + 16), c.u32(b + 16)) == 0 {
+                return 1
+            }
+            return 0
+        }
+        K_cJSON_Array => {
+            let a_element: u32 = c.u32(a + 8)
+            let b_element: u32 = c.u32(b + 8)
+            while a_element != 0 && b_element != 0 {
+                if c.cJSON_Compare(a_element, b_element, case_sensitive) == 0 {
+                    return 0
+                }
+                a_element = c.u32(a_element)
+                b_element = c.u32(b_element)
+            }
+            // one of the arrays is longer than the other
+            if a_element != b_element {
+                return 0
+            }
+            return 1
+        }
+        K_cJSON_Object => {
+            let a_element_2: u32 = 0
+            let b_element_2: u32 = 0
+            a_element_2 = if a != 0 { c.u32(a + 8) } else { 0 }
+            while a_element_2 != 0 {
+                // TODO This has O(n^2) runtime, which is horrible!
+                b_element_2 = get_object_item(mut c, b, c.u32(a_element_2 + 32), case_sensitive)
+                if b_element_2 == 0 {
+                    return 0
+                }
+                if c.cJSON_Compare(a_element_2, b_element_2, case_sensitive) == 0 {
+                    return 0
+                }
+                a_element_2 = c.u32(a_element_2)
+            }
+            // doing this twice, once on a and b to prevent true comparison if a subset of b
+            // TODO: Do this the proper way, this is just a fix for now
+            b_element_2 = if b != 0 { c.u32(b + 8) } else { 0 }
+            while b_element_2 != 0 {
+                a_element_2 = get_object_item(mut c, a, c.u32(b_element_2 + 32), case_sensitive)
+                if a_element_2 == 0 {
+                    return 0
+                }
+                if c.cJSON_Compare(b_element_2, a_element_2, case_sensitive) == 0 {
+                    return 0
+                }
+                b_element_2 = c.u32(b_element_2)
+            }
+            return 1
+        }
+        _ => {
+            return 0
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Minify(mut c: cjson.mem.Cx, json: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(8)?
+    let json_at = fp
+    let into = fp + 4
+    c.set_u32(json_at, json)
+    c.set_u32(into, c.u32(json_at))
+    if c.u32(json_at) == 0 {
+        c.leave(fp)
+        return
+    }
+    while c.i8(c.u32(json_at)).to_i32() != 0 {
+        match c.i8(c.u32(json_at)).to_i32() {
+            32i32 | 9i32 | 13i32 | 10i32 => {
+                c.set_u32(json_at, c.u32(json_at) + 1)
+            }
+            47i32 => {
+                if c.i8(c.u32(json_at) + 1).to_i32() == 47 {
+                    skip_oneline_comment(mut c, json_at)
+                } else {
+                    if c.i8(c.u32(json_at) + 1).to_i32() == 42 {
+                        skip_multiline_comment(mut c, json_at)
+                    } else {
+                        c.set_u32(json_at, c.u32(json_at) + 1)
+                    }
+                }
+            }
+            34i32 => {
+                minify_string(mut c, json_at, into)
+            }
+            _ => {
+                c.set_i8(c.u32(into), c.i8(c.u32(json_at)))
+                c.set_u32(json_at, c.u32(json_at) + 1)
+                c.set_u32(into, c.u32(into) + 1)
+            }
+        }
+    }
+    // and null-terminate.
+    c.set_i8(c.u32(into), 0)
+    c.leave(fp)
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddNullToObject(mut c: cjson.mem.Cx, object: u32, name: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let null: u32 = c.cJSON_CreateNull()?
+    if add_item_to_object(mut c, object, name, null, global_hooks, 0)? != 0 {
+        return null
+    }
+    c.cJSON_Delete(null)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddTrueToObject(mut c: cjson.mem.Cx, object: u32, name: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let true_item: u32 = c.cJSON_CreateTrue()?
+    if add_item_to_object(mut c, object, name, true_item, global_hooks, 0)? != 0 {
+        return true_item
+    }
+    c.cJSON_Delete(true_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddFalseToObject(mut c: cjson.mem.Cx, object: u32, name: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let false_item: u32 = c.cJSON_CreateFalse()?
+    if add_item_to_object(mut c, object, name, false_item, global_hooks, 0)? != 0 {
+        return false_item
+    }
+    c.cJSON_Delete(false_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddBoolToObject(mut c: cjson.mem.Cx, object: u32, name: u32, boolean: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let bool_item: u32 = c.cJSON_CreateBool(boolean)?
+    if add_item_to_object(mut c, object, name, bool_item, global_hooks, 0)? != 0 {
+        return bool_item
+    }
+    c.cJSON_Delete(bool_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddNumberToObject(mut c: cjson.mem.Cx, object: u32, name: u32, number: f64) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let number_item: u32 = c.cJSON_CreateNumber(number)?
+    if add_item_to_object(mut c, object, name, number_item, global_hooks, 0)? != 0 {
+        return number_item
+    }
+    c.cJSON_Delete(number_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddStringToObject(mut c: cjson.mem.Cx, object: u32, name: u32, string: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let string_item: u32 = c.cJSON_CreateString(string)?
+    if add_item_to_object(mut c, object, name, string_item, global_hooks, 0)? != 0 {
+        return string_item
+    }
+    c.cJSON_Delete(string_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddRawToObject(mut c: cjson.mem.Cx, object: u32, name: u32, raw: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let raw_item: u32 = c.cJSON_CreateRaw(raw)?
+    if add_item_to_object(mut c, object, name, raw_item, global_hooks, 0)? != 0 {
+        return raw_item
+    }
+    c.cJSON_Delete(raw_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddObjectToObject(mut c: cjson.mem.Cx, object: u32, name: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let object_item: u32 = c.cJSON_CreateObject()?
+    if add_item_to_object(mut c, object, name, object_item, global_hooks, 0)? != 0 {
+        return object_item
+    }
+    c.cJSON_Delete(object_item)?
+    return 0
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_AddArrayToObject(mut c: cjson.mem.Cx, object: u32, name: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let array: u32 = c.cJSON_CreateArray()?
+    if add_item_to_object(mut c, object, name, array, global_hooks, 0)? != 0 {
+        return array
+    }
+    c.cJSON_Delete(array)?
+    return 0
+}
+
+/// don't ask me, but the original cJSON_SetNumberValue returns an integer or double
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_SetNumberHelper(mut c: cjson.mem.Cx, object: u32, number: f64) -> f64 needs { cjson.mem.World } {
+    if number >= INT_MAX.to_f64() {
+        c.set_i32(object + 20, INT_MAX)
+    } else {
+        if number <= INT_MIN.to_f64() {
+            c.set_i32(object + 20, INT_MIN)
+        } else {
+            c.set_i32(object + 20, number.to_i32())
+        }
+    }
+    return { c.set_f64(object + 24, number); number }
+}
+
+/// Note: when passing a NULL valuestring, cJSON_SetValuestring treats this as an error and return NULL
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_SetValuestring(mut c: cjson.mem.Cx, object: u32, valuestring: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let copy: u32 = 0
+    let v1_len: u32 = 0
+    let v2_len: u32 = 0
+    // if object's type is not cJSON_String or is cJSON_IsReference, it should not set valuestring
+    if object == 0 || c.i32(object + 12) & K_cJSON_String == 0 || c.i32(object + 12) & K_cJSON_IsReference != 0 {
+        return 0
+    }
+    // return NULL if the object is corrupted or valuestring is NULL
+    if c.u32(object + 16) == 0 || valuestring == 0 {
+        return 0
+    }
+    v1_len = c.strlen(valuestring)
+    v2_len = c.strlen(c.u32(object + 16))
+    if v1_len <= v2_len {
+        // strcpy does not handle overlapping string: [X1, X2] [Y1, Y2] => X2 < Y1 or Y2 < X1
+        if !(valuestring + v1_len < c.u32(object + 16) || c.u32(object + 16) + v2_len < valuestring) {
+            return 0
+        }
+        c.strcpy(c.u32(object + 16), valuestring)
+        return c.u32(object + 16)
+    }
+    copy = cJSON_strdup(mut c, valuestring, global_hooks)?
+    if copy == 0 {
+        return 0
+    }
+    if c.u32(object + 16) != 0 {
+        c.cJSON_free(c.u32(object + 16))?
+    }
+    c.set_u32(object + 16, copy)
+    return copy
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_malloc(mut c: cjson.mem.Cx, size: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return c.call(c.u32(global_hooks), [size.to_u64()])?.to_u32()
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_free(mut c: cjson.mem.Cx, object: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let object = object
+    c.call(c.u32(global_hooks + 4), [object.to_u64()])?
+    object = 0
+}
+
+/// Case insensitive string comparison, doesn't consider two NULL pointers equal though
+@overflow(wrap)
+fn case_insensitive_strcmp(mut c: cjson.mem.Cx, string1: u32, string2: u32) -> i32 needs { cjson.mem.World } {
+    let string1 = string1
+    let string2 = string2
+    if string1 == 0 || string2 == 0 {
+        return 1
+    }
+    if string1 == string2 {
+        return 0
+    }
+    while c.tolower(c.u8(string1).to_i32()) == c.tolower(c.u8(string2).to_i32()) {
+        if c.u8(string1).to_i32() == 0 {
+            return 0
+        }
+        string1 += 1; string2 += 1
+    }
+    return c.tolower(c.u8(string1).to_i32()) - c.tolower(c.u8(string2).to_i32())
+}
+
+@overflow(wrap)
+fn cJSON_strdup(mut c: cjson.mem.Cx, string: u32, hooks: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let length: u32 = 0
+    let copy: u32 = 0
+    if string == 0 {
+        return 0
+    }
+    length = c.strlen(string) + 1
+    copy = c.call(c.u32(hooks), [length.to_u64()])?.to_u32()
+    if copy == 0 {
+        return 0
+    }
+    c.memcpy(copy, string, length)
+    return copy
+}
+
+/// Internal constructor.
+@inline(always) @overflow(wrap)
+fn cJSON_New_Item(mut c: cjson.mem.Cx, hooks: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let node: u32 = c.call(c.u32(hooks), [40u64])?.to_u32()
+    if node != 0 {
+        let _ = c.memset(node, 0, 40)
+    }
+    return node
+}
+
+/// get the decimal point character of the current locale
+@inline(always) @overflow(wrap)
+fn get_decimal_point(mut c: cjson.mem.Cx) -> u8 needs { cjson.mem.World } {
+    return 46
+}
+
+/// Parse the input text to generate a number, and populate the result into item.
+@overflow(wrap)
+fn parse_number(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(4)?
+    let after_end = fp
+    let number: f64 = 0.0
+    let number_c_string: u32 = 0
+    let decimal_point: u8 = 0
+    let i: u32 = 0
+    let number_string_length: u32 = 0
+    let has_decimal_point: i32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            number = 0.0
+            c.set_u32(after_end, 0)
+            decimal_point = get_decimal_point(mut c)
+            i = 0
+            number_string_length = 0
+            has_decimal_point = 0
+            if input_buffer == 0 || c.u32(input_buffer) == 0 {
+                c.leave(fp)
+                return 0
+            }
+            // copy the number into a temporary buffer and replace '.' with the decimal point
+            // of the current locale (for strtod)
+            // This also takes care of '\0' not necessarily being available for marking the end of the input
+            i = 0
+            while input_buffer != 0 && c.u32(input_buffer + 8) + i < c.u32(input_buffer + 4) {
+                match c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8) + i).to_i32() {
+                    48i32 | 49i32 | 50i32 | 51i32 | 52i32 | 53i32 | 54i32 | 55i32 | 56i32 | 57i32 | 43i32 | 45i32 | 101i32 | 69i32 => {
+                        number_string_length += 1
+                    }
+                    46i32 => {
+                        number_string_length += 1
+                        has_decimal_point = 1
+                    }
+                    _ => {
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                }
+                i += 1
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+        }
+        // malloc for temporary buffer, add 1 for '\0'
+        number_c_string = c.call(c.u32(input_buffer + 16), [(number_string_length + 1).to_u64()])?.to_u32()
+        if number_c_string == 0 {
+            c.leave(fp)
+            return 0
+        }
+        // allocation failure
+        c.memcpy(number_c_string, c.u32(input_buffer) + c.u32(input_buffer + 8), number_string_length)
+        c.set_u8(number_c_string + number_string_length, 0)
+        if has_decimal_point != 0 {
+            i = 0
+            while i < number_string_length {
+                if c.u8(number_c_string + i).to_i32() == 46 {
+                    // replace '.' with the decimal point of the current locale (for strtod)
+                    c.set_u8(number_c_string + i, decimal_point)
+                }
+                i += 1
+            }
+        }
+        number = c.strtod(number_c_string, after_end)
+        if number_c_string == c.u32(after_end) {
+            // free the temporary buffer
+            c.call(c.u32(input_buffer + 20), [number_c_string.to_u64()])?
+            c.leave(fp)
+            return 0
+        }
+        // parse_error
+        c.set_f64(item + 24, number)
+        // use saturation in case of overflow
+        if number >= INT_MAX.to_f64() {
+            c.set_i32(item + 20, INT_MAX)
+        } else {
+            if number <= INT_MIN.to_f64() {
+                c.set_i32(item + 20, INT_MIN)
+            } else {
+                c.set_i32(item + 20, number.to_i32())
+            }
+        }
+        c.set_i32(item + 12, K_cJSON_Number)
+        c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + (c.u32(after_end) - number_c_string).to_i32().to_u32())
+        // free the temporary buffer
+        c.call(c.u32(input_buffer + 20), [number_c_string.to_u64()])?
+        c.leave(fp)
+        return 1
+    }
+    c.leave(fp)
+    0
+}
+
+/// realloc printbuffer if necessary to have at least "needed" bytes more
+@overflow(wrap)
+fn ensure(mut c: cjson.mem.Cx, p: u32, needed: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let needed = needed
+    let newbuffer: u32 = 0
+    let newsize: u32 = 0
+    if p == 0 || c.u32(p) == 0 {
+        return 0
+    }
+    if c.u32(p + 4) > 0 && c.u32(p + 8) >= c.u32(p + 4) {
+        // make sure that offset is valid
+        return 0
+    }
+    if needed > INT_MAX_u32 {
+        // sizes bigger than INT_MAX are currently not supported
+        return 0
+    }
+    needed += c.u32(p + 8) + 1
+    if needed <= c.u32(p + 4) {
+        return c.u32(p) + c.u32(p + 8)
+    }
+    if c.i32(p + 16) != 0 {
+        return 0
+    }
+    // calculate new buffer size
+    if needed > 1073741823 {
+        // overflow of int, use INT_MAX if possible
+        if needed <= INT_MAX_u32 {
+            newsize = INT_MAX_u32
+        } else {
+            return 0
+        }
+    } else {
+        newsize = needed * 2
+    }
+    if c.u32(p + 32) != 0 {
+        // reallocate with realloc if available
+        newbuffer = c.call(c.u32(p + 32), [c.u32(p).to_u64(), newsize.to_u64()])?.to_u32()
+        if newbuffer == 0 {
+            c.call(c.u32(p + 28), [c.u32(p).to_u64()])?
+            c.set_u32(p + 4, 0)
+            c.set_u32(p, 0)
+            return 0
+        }
+    } else {
+        // otherwise reallocate manually
+        newbuffer = c.call(c.u32(p + 24), [newsize.to_u64()])?.to_u32()
+        if newbuffer == 0 {
+            c.call(c.u32(p + 28), [c.u32(p).to_u64()])?
+            c.set_u32(p + 4, 0)
+            c.set_u32(p, 0)
+            return 0
+        }
+        c.memcpy(newbuffer, c.u32(p), c.u32(p + 8) + 1)
+        let _ = c.call(c.u32(p + 28), [c.u32(p).to_u64()])?
+    }
+    c.set_u32(p + 4, newsize)
+    c.set_u32(p, newbuffer)
+    return newbuffer + c.u32(p + 8)
+}
+
+/// calculate the new length of the string in a printbuffer and update the offset
+@inline(always) @overflow(wrap)
+fn update_offset(mut c: cjson.mem.Cx, buffer: u32) needs { cjson.mem.World } {
+    let buffer_pointer: u32 = 0
+    if buffer == 0 || c.u32(buffer) == 0 {
+        return
+    }
+    buffer_pointer = c.u32(buffer) + c.u32(buffer + 8)
+    c.set_u32(buffer + 8, c.u32(buffer + 8) + c.strlen(buffer_pointer))
+}
+
+/// securely comparison of floating-point variables
+@inline(always) @overflow(wrap)
+fn compare_double(mut c: cjson.mem.Cx, a: f64, b: f64) -> i32 needs { cjson.mem.World } {
+    let maxVal: f64 = if c.fabs(a) > c.fabs(b) { c.fabs(a) } else { c.fabs(b) }
+    return cjson.mem.int(c.fabs(a - b) <= maxVal * 2.2204460492503131e-16)
+}
+
+/// Render the number nicely from the given item into a string.
+@overflow(wrap)
+fn print_number(mut c: cjson.mem.Cx, item: u32, output_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(40)?
+    let number_buffer = fp
+    let test_ = fp + 32
+    let output_pointer: u32 = 0
+    let d: f64 = c.f64(item + 24)
+    let length: i32 = 0
+    let i: u32 = 0
+    c.zero(number_buffer, 26)
+    // temporary buffer to print the number into
+    let decimal_point: u8 = get_decimal_point(mut c)
+    c.set_f64(test_, 0.0)
+    if output_buffer == 0 {
+        c.leave(fp)
+        return 0
+    }
+    // This checks for NaN and Infinity
+    if c.__isnand(d) != 0 || c.__isinfd(d) != 0 {
+        length = c.sprintf(number_buffer, S + 13, c.va(cjson.mem.NO_ARGS))  // "null"
+    } else {
+        if d == c.i32(item + 20).to_f64() {
+            length = c.sprintf(number_buffer, S + 36, c.va([c.i32(item + 20).to_u64()]))  // "%d"
+        } else {
+            // Try 15 decimal places of precision to avoid nonsignificant nonzero digits
+            length = c.sprintf(number_buffer, S + 39, c.va([std.f64.to_bits(d)]))  // "%1.15g"
+            // Check whether the original double can be recovered
+            if c.sscanf(number_buffer, S + 46, c.va([test_.to_u64()])) != 1 || compare_double(mut c, c.f64(test_), d) == 0 {
+                // If not, print with 17 decimal places of precision  // "%lg"
+                length = c.sprintf(number_buffer, S + 50, c.va([std.f64.to_bits(d)]))  // "%1.17g"
+            }
+        }
+    }
+    // sprintf failed or buffer overrun occurred
+    if length < 0 || length > 25 {
+        c.leave(fp)
+        return 0
+    }
+    // reserve appropriate space in the output
+    output_pointer = ensure(mut c, output_buffer, length.to_u32() + 1)?
+    if output_pointer == 0 {
+        c.leave(fp)
+        return 0
+    }
+    // copy the printed number to the output and replace locale
+    // dependent decimal point with '.'
+    i = 0
+    while i < length.to_u32() {
+        if c.u8(number_buffer + i).to_i32() == decimal_point.to_i32() {
+            c.set_u8(output_pointer + i, 46)
+            i += 1
+            continue
+        }
+        c.set_u8(output_pointer + i, c.u8(number_buffer + i))
+        i += 1
+    }
+    c.set_u8(output_pointer + i, 0)
+    c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + length.to_u32())
+    c.leave(fp)
+    return 1
+}
+
+/// parse 4 digit hexadecimal number
+@overflow(wrap)
+fn parse_hex4(mut c: cjson.mem.Cx, input: u32) -> u32 needs { cjson.mem.World } {
+    let h: u32 = 0
+    let i: u32 = 0
+    while i < 4 {
+        // parse digit
+        if c.u8(input + i).to_i32() >= 48 && c.u8(input + i).to_i32() <= 57 {
+            h += c.u8(input + i).to_u32() - 48
+        } else {
+            if c.u8(input + i).to_i32() >= 65 && c.u8(input + i).to_i32() <= 70 {
+                h += 10 + c.u8(input + i).to_u32() - 65
+            } else {
+                if c.u8(input + i).to_i32() >= 97 && c.u8(input + i).to_i32() <= 102 {
+                    h += 10 + c.u8(input + i).to_u32() - 97
+                } else {
+                    // invalid
+                    return 0
+                }
+            }
+        }
+        if i < 3 {
+            // shift left to make place for the next nibble
+            h = h << 4
+        }
+        i += 1
+    }
+    return h
+}
+
+/// converts a UTF-16 literal to UTF-8
+/// A literal can be one or two sequences of the form \uXXXX
+@overflow(wrap)
+fn utf16_literal_to_utf8(mut c: cjson.mem.Cx, input_pointer: u32, input_end: u32, output_pointer: u32) -> u8 needs { cjson.mem.World } {
+    let codepoint: u32 = 0
+    let first_code: u32 = 0
+    let first_sequence: u32 = 0
+    let utf8_length: u8 = 0
+    let utf8_position: u8 = 0
+    let sequence_length: u8 = 0
+    let first_byte_mark: u8 = 0
+    let _1: u32 = 0
+    while true {
+        if _1 <= 0 {
+            codepoint = 0
+            first_code = 0
+            first_sequence = input_pointer
+            utf8_length = 0
+            utf8_position = 0
+            sequence_length = 0
+            first_byte_mark = 0
+            if (input_end - first_sequence).to_i32() < 6 {
+                // input ends unexpectedly
+                _1 = 1
+                continue
+            }
+            // get the first utf16 sequence
+            first_code = parse_hex4(mut c, first_sequence + 2)
+            // check that the code is valid
+            if first_code >= 56320 && first_code <= 57343 {
+                _1 = 1
+                continue
+            }
+            // UTF16 surrogate pair
+            if first_code >= 55296 && first_code <= 56319 {
+                let second_sequence: u32 = first_sequence + 6
+                let second_code: u32 = 0
+                sequence_length = 12
+                // \uXXXX\uXXXX
+                if (input_end - second_sequence).to_i32() < 6 {
+                    // input ends unexpectedly
+                    _1 = 1
+                    continue
+                }
+                if c.u8(second_sequence).to_i32() != 92 || c.u8(second_sequence + 1).to_i32() != 117 {
+                    // missing second half of the surrogate pair
+                    _1 = 1
+                    continue
+                }
+                // get the second utf16 sequence
+                second_code = parse_hex4(mut c, second_sequence + 2)
+                // check that the code is valid
+                if second_code < 56320 || second_code > 57343 {
+                    // invalid second half of the surrogate pair
+                    _1 = 1
+                    continue
+                }
+                // calculate the unicode codepoint from the surrogate pair
+                codepoint = 65536 + (((first_code & 1023) << 10) | (second_code & 1023))
+            } else {
+                sequence_length = 6
+                // \uXXXX
+                codepoint = first_code
+            }
+            // encode as UTF-8
+            // takes at maximum 4 bytes to encode:
+            // 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
+            if codepoint < 128 {
+                // normal ascii, encoding 0xxxxxxx
+                utf8_length = 1
+            } else {
+                if codepoint < 2048 {
+                    // two bytes, encoding 110xxxxx 10xxxxxx
+                    utf8_length = 2
+                    first_byte_mark = 192
+                } else {
+                    // 11000000
+                    if codepoint < 65536 {
+                        // three bytes, encoding 1110xxxx 10xxxxxx 10xxxxxx
+                        utf8_length = 3
+                        first_byte_mark = 224
+                    } else {
+                        // 11100000
+                        if codepoint <= 1114111 {
+                            // four bytes, encoding 1110xxxx 10xxxxxx 10xxxxxx 10xxxxxx
+                            utf8_length = 4
+                            first_byte_mark = 240
+                        } else {
+                            // 11110000
+                            // invalid unicode codepoint
+                            _1 = 1
+                            continue
+                        }
+                    }
+                }
+            }
+            // encode as utf8
+            utf8_position = (utf8_length.to_i32() - 1).to_u8()
+            while utf8_position.to_i32() > 0 {
+                // 10xxxxxx
+                c.set_u8(c.u32(output_pointer) + utf8_position.to_u32(), ((codepoint | 128) & 191).to_u8())
+                codepoint >>= 6
+                utf8_position -= 1
+            }
+            // encode first byte
+            if utf8_length.to_i32() > 1 {
+                c.set_u8(c.u32(output_pointer), ((codepoint | first_byte_mark.to_u32()) & 255).to_u8())
+            } else {
+                c.set_u8(c.u32(output_pointer), (codepoint & 127).to_u8())
+            }
+            c.set_u32(output_pointer, c.u32(output_pointer) + utf8_length.to_i32().to_u32())
+            return sequence_length
+        }
+        return 0
+    }
+    0
+}
+
+/// Parse the input text into an unescaped cinput, and populate item.
+@overflow(wrap)
+fn parse_string(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(4)?
+    let output_pointer = fp
+    let input_pointer: u32 = 0
+    let input_end: u32 = 0
+    let output: u32 = 0
+    let allocation_length: u32 = 0
+    let skipped_bytes: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            input_pointer = c.u32(input_buffer) + c.u32(input_buffer + 8) + 1
+            input_end = c.u32(input_buffer) + c.u32(input_buffer + 8) + 1
+            c.set_u32(output_pointer, 0)
+            output = 0
+            // not a string
+            if c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 34 {
+                _1 = 1
+                continue
+            }
+            // calculate approximate size of the output (overestimate)
+            allocation_length = 0
+            skipped_bytes = 0
+            while (input_end - c.u32(input_buffer)).to_i32().to_u32() < c.u32(input_buffer + 4) && c.u8(input_end).to_i32() != 34 {
+                // is escape sequence
+                if c.u8(input_end).to_i32() == 92 {
+                    if (input_end + 1 - c.u32(input_buffer)).to_i32().to_u32() >= c.u32(input_buffer + 4) {
+                        // prevent buffer overflow when last input character is a backslash
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    skipped_bytes += 1
+                    input_end += 1
+                }
+                input_end += 1
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            if (input_end - c.u32(input_buffer)).to_i32().to_u32() >= c.u32(input_buffer + 4) || c.u8(input_end).to_i32() != 34 {
+                _1 = 1
+                continue
+            }
+            // string ended unexpectedly
+            // This is at most how much we need for the output
+            allocation_length = (input_end - (c.u32(input_buffer) + c.u32(input_buffer + 8))).to_i32().to_u32() - skipped_bytes
+            output = c.call(c.u32(input_buffer + 16), [(allocation_length + 1).to_u64()])?.to_u32()
+            if output == 0 {
+                _1 = 1
+                continue
+            }
+            // allocation failure
+            c.set_u32(output_pointer, output)
+            // loop through the string literal
+            while input_pointer < input_end {
+                if c.u8(input_pointer).to_i32() != 92 {
+                    c.set_u8({ let _3 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _3 }, c.u8({ let _4 = input_pointer; input_pointer += 1; _4 }))
+                } else {
+                    // escape sequence
+                    let sequence_length: u8 = 2
+                    if (input_end - input_pointer).to_i32() < 1 {
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    match c.u8(input_pointer + 1).to_i32() {
+                        98i32 => {
+                            c.set_u8({ let _5 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _5 }, 8)
+                        }
+                        102i32 => {
+                            c.set_u8({ let _6 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _6 }, 12)
+                        }
+                        110i32 => {
+                            c.set_u8({ let _7 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _7 }, 10)
+                        }
+                        114i32 => {
+                            c.set_u8({ let _8 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _8 }, 13)
+                        }
+                        116i32 => {
+                            c.set_u8({ let _9 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _9 }, 9)
+                        }
+                        34i32 | 92i32 | 47i32 => {
+                            c.set_u8({ let _10 = c.u32(output_pointer); c.set_u32(output_pointer, c.u32(output_pointer) + 1); _10 }, c.u8(input_pointer + 1))
+                        }
+                        117i32 => {
+                            // UTF-16 literal
+                            sequence_length = utf16_literal_to_utf8(mut c, input_pointer, input_end, output_pointer)
+                            if sequence_length.to_i32() == 0 {
+                                // failed to convert UTF16-literal to UTF-8
+                                _1 = 1
+                                _2 = 2
+                                break
+                            }
+                        }
+                        _ => {
+                            _1 = 1
+                            _2 = 2
+                            break
+                        }
+                    }
+                    input_pointer += sequence_length.to_i32().to_u32()
+                }
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            // zero terminate the output
+            c.set_u8(c.u32(output_pointer), 0)
+            c.set_i32(item + 12, K_cJSON_String)
+            c.set_u32(item + 16, output)
+            c.set_u32(input_buffer + 8, (input_end - c.u32(input_buffer)).to_i32().to_u32())
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+            c.leave(fp)
+            return 1
+        }
+        if output != 0 {
+            c.call(c.u32(input_buffer + 20), [output.to_u64()])?
+            output = 0
+        }
+        if input_pointer != 0 {
+            c.set_u32(input_buffer + 8, (input_pointer - c.u32(input_buffer)).to_i32().to_u32())
+        }
+        c.leave(fp)
+        return 0
+    }
+    c.leave(fp)
+    0
+}
+
+/// Render the cstring provided to an escaped version that can be printed.
+@overflow(wrap)
+fn print_string_ptr(mut c: cjson.mem.Cx, input: u32, output_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let input_pointer: u32 = 0
+    let output: u32 = 0
+    let output_pointer: u32 = 0
+    let output_length: u32 = 0
+    // numbers of additional characters needed for escaping
+    let escape_characters: u32 = 0
+    if output_buffer == 0 {
+        return 0
+    }
+    // empty string
+    if input == 0 {
+        output = ensure(mut c, output_buffer, 3)?
+        if output == 0 {
+            return 0
+        }
+        c.strcpy(output, S + 57)  // "\"\""
+        return 1
+    }
+    // set "flag" to 1 if something needs to be escaped
+    input_pointer = input
+    while c.u8(input_pointer) != 0 {
+        match c.u8(input_pointer).to_i32() {
+            34i32 | 92i32 | 8i32 | 12i32 | 10i32 | 13i32 | 9i32 => {
+                // one character escape sequence
+                escape_characters += 1
+            }
+            _ => {
+                if c.u8(input_pointer).to_i32() < 32 {
+                    // UTF-16 escape sequence uXXXX
+                    escape_characters += 5
+                }
+            }
+        }
+        input_pointer += 1
+    }
+    output_length = (input_pointer - input).to_i32().to_u32() + escape_characters
+    output = ensure(mut c, output_buffer, output_length + 3)?
+    if output == 0 {
+        return 0
+    }
+    // no characters have to be escaped
+    if escape_characters == 0 {
+        c.set_u8(output, 34)
+        c.memcpy(output + 1, input, output_length)
+        c.set_u8(output + (output_length + 1), 34)
+        c.set_u8(output + (output_length + 2), 0)
+        return 1
+    }
+    c.set_u8(output, 34)
+    output_pointer = output + 1
+    // copy the string
+    input_pointer = input
+    while c.u8(input_pointer).to_i32() != 0 {
+        if c.u8(input_pointer).to_i32() > 31 && c.u8(input_pointer).to_i32() != 34 && c.u8(input_pointer).to_i32() != 92 {
+            // normal character, copy
+            c.set_u8(output_pointer, c.u8(input_pointer))
+        } else {
+            // character needs to be escaped
+            c.set_u8({ let _1 = output_pointer; output_pointer += 1; _1 }, 92)
+            match c.u8(input_pointer).to_i32() {
+                92i32 => {
+                    c.set_u8(output_pointer, 92)
+                }
+                34i32 => {
+                    c.set_u8(output_pointer, 34)
+                }
+                8i32 => {
+                    c.set_u8(output_pointer, 98)
+                }
+                12i32 => {
+                    c.set_u8(output_pointer, 102)
+                }
+                10i32 => {
+                    c.set_u8(output_pointer, 110)
+                }
+                13i32 => {
+                    c.set_u8(output_pointer, 114)
+                }
+                9i32 => {
+                    c.set_u8(output_pointer, 116)
+                }
+                _ => {
+                    // escape and print as unicode codepoint
+                    c.sprintf(output_pointer, S + 60, c.va([c.u8(input_pointer).to_i32().to_u64()]))  // "u%04x"
+                    output_pointer += 4
+                }
+            }
+        }
+        input_pointer += 1; output_pointer += 1
+    }
+    c.set_u8(output + (output_length + 1), 34)
+    c.set_u8(output + (output_length + 2), 0)
+    return 1
+}
+
+/// Invoke print_string_ptr (which is useful) on an item.
+@inline(always) @overflow(wrap)
+fn print_string(mut c: cjson.mem.Cx, item: u32, p: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    return print_string_ptr(mut c, c.u32(item + 16), p)?
+}
+
+/// Parser core - when encountering text, process appropriately.
+@overflow(wrap)
+fn parse_value(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if input_buffer == 0 || c.u32(input_buffer) == 0 {
+        return 0
+    }
+    // no input
+    // parse the different types of values
+    // null
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 4 <= c.u32(input_buffer + 4) && c.strncmp(c.u32(input_buffer) + c.u32(input_buffer + 8), S + 13, 4) == 0 {
+        c.set_i32(item + 12, K_cJSON_NULL)  // "null"
+        c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 4)
+        return 1
+    }
+    // false
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 5 <= c.u32(input_buffer + 4) && c.strncmp(c.u32(input_buffer) + c.u32(input_buffer + 8), S + 18, 5) == 0 {
+        c.set_i32(item + 12, K_cJSON_False)  // "false"
+        c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 5)
+        return 1
+    }
+    // true
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 4 <= c.u32(input_buffer + 4) && c.strncmp(c.u32(input_buffer) + c.u32(input_buffer + 8), S + 24, 4) == 0 {
+        c.set_i32(item + 12, K_cJSON_True)  // "true"
+        c.set_i32(item + 20, 1)
+        c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 4)
+        return 1
+    }
+    // string
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 34 {
+        return parse_string(mut c, item, input_buffer)?
+    }
+    // number
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && (c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 45 || (c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() >= 48 && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() <= 57)) {
+        return parse_number(mut c, item, input_buffer)?
+    }
+    // array
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 91 {
+        return parse_array(mut c, item, input_buffer)?
+    }
+    // object
+    if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 123 {
+        return parse_object(mut c, item, input_buffer)?
+    }
+    return 0
+}
+
+/// Render a value to text.
+@overflow(wrap)
+fn print_value(mut c: cjson.mem.Cx, item: u32, output_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let output: u32 = 0
+    if item == 0 || output_buffer == 0 {
+        return 0
+    }
+    match c.i32(item + 12) & 255 {
+        K_cJSON_NULL => {
+            output = ensure(mut c, output_buffer, 5)?
+            if output == 0 {
+                return 0
+            }
+            c.strcpy(output, S + 13)  // "null"
+            return 1
+        }
+        K_cJSON_False => {
+            output = ensure(mut c, output_buffer, 6)?
+            if output == 0 {
+                return 0
+            }
+            c.strcpy(output, S + 18)  // "false"
+            return 1
+        }
+        K_cJSON_True => {
+            output = ensure(mut c, output_buffer, 5)?
+            if output == 0 {
+                return 0
+            }
+            c.strcpy(output, S + 24)  // "true"
+            return 1
+        }
+        K_cJSON_Number => {
+            return print_number(mut c, item, output_buffer)?
+        }
+        K_cJSON_Raw => {
+            let raw_length: u32 = 0
+            if c.u32(item + 16) == 0 {
+                return 0
+            }
+            raw_length = c.strlen(c.u32(item + 16)) + 1
+            output = ensure(mut c, output_buffer, raw_length)?
+            if output == 0 {
+                return 0
+            }
+            c.memcpy(output, c.u32(item + 16), raw_length)
+            return 1
+        }
+        K_cJSON_String => {
+            return print_string(mut c, item, output_buffer)?
+        }
+        K_cJSON_Array => {
+            return print_array(mut c, item, output_buffer)?
+        }
+        K_cJSON_Object => {
+            return print_object(mut c, item, output_buffer)?
+        }
+        _ => {
+            return 0
+        }
+    }
+    0
+}
+
+/// Build an array from input text.
+@overflow(wrap)
+fn parse_array(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let head: u32 = 0
+    let current_item: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            head = 0
+            // head of the linked list
+            current_item = 0
+            if c.u32(input_buffer + 12) >= CJSON_NESTING_LIMIT {
+                return 0
+            }
+            // to deeply nested
+            c.set_u32(input_buffer + 12, c.u32(input_buffer + 12) + 1)
+            if c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 91 {
+                // not an array
+                _1 = 2
+                continue
+            }
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+            buffer_skip_whitespace(mut c, input_buffer)
+            if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 93 {
+                // empty array
+                _1 = 1
+                continue
+            }
+            // check if we skipped to the end of the buffer
+            if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) {
+                c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) - 1)
+                _1 = 2
+                continue
+            }
+            // step back to character in front of the first element
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) - 1)
+            // loop through the comma separated array elements
+            while true {
+                // allocate next item
+                let new_item: u32 = cJSON_New_Item(mut c, input_buffer + 16)?
+                if new_item == 0 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // allocation failure
+                // attach next item to list
+                if head == 0 {
+                    // start the linked list
+                    current_item = { head = new_item; head }
+                } else {
+                    // add to the end and advance
+                    c.set_u32(current_item, new_item)
+                    c.set_u32(new_item + 4, current_item)
+                    current_item = new_item
+                }
+                // parse next value
+                c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+                buffer_skip_whitespace(mut c, input_buffer)
+                if parse_value(mut c, current_item, input_buffer)? == 0 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // failed to parse value
+                buffer_skip_whitespace(mut c, input_buffer)
+                if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 44) { break }
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) || c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 93 {
+                _1 = 2
+                continue
+            }
+        }
+        if _1 <= 1 {
+            // expected end of array
+            c.set_u32(input_buffer + 12, c.u32(input_buffer + 12) - 1)
+            if head != 0 {
+                c.set_u32(head + 4, current_item)
+            }
+            c.set_i32(item + 12, K_cJSON_Array)
+            c.set_u32(item + 8, head)
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+            return 1
+        }
+        if head != 0 {
+            c.cJSON_Delete(head)?
+        }
+        return 0
+    }
+    0
+}
+
+/// Render an array to text
+@overflow(wrap)
+fn print_array(mut c: cjson.mem.Cx, item: u32, output_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let output_pointer: u32 = 0
+    let length: u32 = 0
+    let current_element: u32 = c.u32(item + 8)
+    if output_buffer == 0 {
+        return 0
+    }
+    // Compose the output array.
+    // opening square bracket
+    output_pointer = ensure(mut c, output_buffer, 1)?
+    if output_pointer == 0 {
+        return 0
+    }
+    c.set_u8(output_pointer, 91)
+    c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + 1)
+    c.set_u32(output_buffer + 12, c.u32(output_buffer + 12) + 1)
+    while current_element != 0 {
+        if print_value(mut c, current_element, output_buffer)? == 0 {
+            return 0
+        }
+        update_offset(mut c, output_buffer)
+        if c.u32(current_element) != 0 {
+            length = (if c.i32(output_buffer + 20) != 0 { 2i32 } else { 1 }).to_u32()
+            output_pointer = ensure(mut c, output_buffer, length + 1)?
+            if output_pointer == 0 {
+                return 0
+            }
+            c.set_u8({ let _1 = output_pointer; output_pointer += 1; _1 }, 44)
+            if c.i32(output_buffer + 20) != 0 {
+                c.set_u8({ let _2 = output_pointer; output_pointer += 1; _2 }, 32)
+            }
+            c.set_u8(output_pointer, 0)
+            c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + length)
+        }
+        current_element = c.u32(current_element)
+    }
+    output_pointer = ensure(mut c, output_buffer, 2)?
+    if output_pointer == 0 {
+        return 0
+    }
+    c.set_u8({ let _3 = output_pointer; output_pointer += 1; _3 }, 93)
+    c.set_u8(output_pointer, 0)
+    c.set_u32(output_buffer + 12, c.u32(output_buffer + 12) - 1)
+    return 1
+}
+
+/// Build an object from the text.
+@overflow(wrap)
+fn parse_object(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let head: u32 = 0
+    let current_item: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            head = 0
+            // linked list head
+            current_item = 0
+            if c.u32(input_buffer + 12) >= CJSON_NESTING_LIMIT {
+                return 0
+            }
+            // to deeply nested
+            c.set_u32(input_buffer + 12, c.u32(input_buffer + 12) + 1)
+            if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) || c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 123 {
+                _1 = 2
+                continue
+            }
+            // not an object
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+            buffer_skip_whitespace(mut c, input_buffer)
+            if input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 125 {
+                _1 = 1
+                continue
+            }
+            // empty object
+            // check if we skipped to the end of the buffer
+            if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) {
+                c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) - 1)
+                _1 = 2
+                continue
+            }
+            // step back to character in front of the first element
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) - 1)
+            // loop through the comma separated array elements
+            while true {
+                // allocate next item
+                let new_item: u32 = cJSON_New_Item(mut c, input_buffer + 16)?
+                if new_item == 0 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // allocation failure
+                // attach next item to list
+                if head == 0 {
+                    // start the linked list
+                    current_item = { head = new_item; head }
+                } else {
+                    // add to the end and advance
+                    c.set_u32(current_item, new_item)
+                    c.set_u32(new_item + 4, current_item)
+                    current_item = new_item
+                }
+                if !(input_buffer != 0 && c.u32(input_buffer + 8) + 1 < c.u32(input_buffer + 4)) {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // nothing comes after the comma
+                // parse the name of the child
+                c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+                buffer_skip_whitespace(mut c, input_buffer)
+                if parse_string(mut c, current_item, input_buffer)? == 0 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // failed to parse name
+                buffer_skip_whitespace(mut c, input_buffer)
+                // swap valuestring and string, because we parsed the name
+                c.set_u32(current_item + 32, c.u32(current_item + 16))
+                c.set_u32(current_item + 16, 0)
+                if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) || c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 58 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // invalid object
+                // parse the value
+                c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+                buffer_skip_whitespace(mut c, input_buffer)
+                if parse_value(mut c, current_item, input_buffer)? == 0 {
+                    _1 = 2
+                    _2 = 2
+                    break
+                }
+                // failed to parse value
+                buffer_skip_whitespace(mut c, input_buffer)
+                if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4) && c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() == 44) { break }
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            if !(input_buffer != 0 && c.u32(input_buffer + 8) + 0 < c.u32(input_buffer + 4)) || c.u8(c.u32(input_buffer) + c.u32(input_buffer + 8)).to_i32() != 125 {
+                _1 = 2
+                continue
+            }
+        }
+        if _1 <= 1 {
+            // expected end of object
+            c.set_u32(input_buffer + 12, c.u32(input_buffer + 12) - 1)
+            if head != 0 {
+                c.set_u32(head + 4, current_item)
+            }
+            c.set_i32(item + 12, K_cJSON_Object)
+            c.set_u32(item + 8, head)
+            c.set_u32(input_buffer + 8, c.u32(input_buffer + 8) + 1)
+            return 1
+        }
+        if head != 0 {
+            c.cJSON_Delete(head)?
+        }
+        return 0
+    }
+    0
+}
+
+/// Render an object to text.
+@overflow(wrap)
+fn print_object(mut c: cjson.mem.Cx, item: u32, output_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let output_pointer: u32 = 0
+    let length: u32 = 0
+    let current_item: u32 = c.u32(item + 8)
+    if output_buffer == 0 {
+        return 0
+    }
+    // Compose the output:
+    length = (if c.i32(output_buffer + 20) != 0 { 2i32 } else { 1 }).to_u32()
+    // fmt: {\n
+    output_pointer = ensure(mut c, output_buffer, length + 1)?
+    if output_pointer == 0 {
+        return 0
+    }
+    c.set_u8({ let _1 = output_pointer; output_pointer += 1; _1 }, 123)
+    c.set_u32(output_buffer + 12, c.u32(output_buffer + 12) + 1)
+    if c.i32(output_buffer + 20) != 0 {
+        c.set_u8({ let _2 = output_pointer; output_pointer += 1; _2 }, 10)
+    }
+    c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + length)
+    while current_item != 0 {
+        if c.i32(output_buffer + 20) != 0 {
+            let i: u32 = 0
+            output_pointer = ensure(mut c, output_buffer, c.u32(output_buffer + 12))?
+            if output_pointer == 0 {
+                return 0
+            }
+            i = 0
+            while i < c.u32(output_buffer + 12) {
+                c.set_u8({ let _3 = output_pointer; output_pointer += 1; _3 }, 9)
+                i += 1
+            }
+            c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + c.u32(output_buffer + 12))
+        }
+        // print key
+        if print_string_ptr(mut c, c.u32(current_item + 32), output_buffer)? == 0 {
+            return 0
+        }
+        update_offset(mut c, output_buffer)
+        length = (if c.i32(output_buffer + 20) != 0 { 2i32 } else { 1 }).to_u32()
+        output_pointer = ensure(mut c, output_buffer, length)?
+        if output_pointer == 0 {
+            return 0
+        }
+        c.set_u8({ let _4 = output_pointer; output_pointer += 1; _4 }, 58)
+        if c.i32(output_buffer + 20) != 0 {
+            c.set_u8({ let _5 = output_pointer; output_pointer += 1; _5 }, 9)
+        }
+        c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + length)
+        // print value
+        if print_value(mut c, current_item, output_buffer)? == 0 {
+            return 0
+        }
+        update_offset(mut c, output_buffer)
+        // print comma if not last
+        length = (if c.i32(output_buffer + 20) != 0 { 1i32 } else { 0 }).to_u32() + (if c.u32(current_item) != 0 { 1i32 } else { 0 }).to_u32()
+        output_pointer = ensure(mut c, output_buffer, length + 1)?
+        if output_pointer == 0 {
+            return 0
+        }
+        if c.u32(current_item) != 0 {
+            c.set_u8({ let _6 = output_pointer; output_pointer += 1; _6 }, 44)
+        }
+        if c.i32(output_buffer + 20) != 0 {
+            c.set_u8({ let _7 = output_pointer; output_pointer += 1; _7 }, 10)
+        }
+        c.set_u8(output_pointer, 0)
+        c.set_u32(output_buffer + 8, c.u32(output_buffer + 8) + length)
+        current_item = c.u32(current_item)
+    }
+    output_pointer = ensure(mut c, output_buffer, if c.i32(output_buffer + 20) != 0 { c.u32(output_buffer + 12) + 1 } else { 2 })?
+    if output_pointer == 0 {
+        return 0
+    }
+    if c.i32(output_buffer + 20) != 0 {
+        let i_2: u32 = 0
+        while i_2 < c.u32(output_buffer + 12) - 1 {
+            c.set_u8({ let _8 = output_pointer; output_pointer += 1; _8 }, 9)
+            i_2 += 1
+        }
+    }
+    c.set_u8({ let _9 = output_pointer; output_pointer += 1; _9 }, 125)
+    c.set_u8(output_pointer, 0)
+    c.set_u32(output_buffer + 12, c.u32(output_buffer + 12) - 1)
+    return 1
+}
+
+/// Utility to jump whitespace and cr/lf
+@overflow(wrap)
+fn buffer_skip_whitespace(mut c: cjson.mem.Cx, buffer: u32) -> u32 needs { cjson.mem.World } {
+    if buffer == 0 || c.u32(buffer) == 0 {
+        return 0
+    }
+    if !(buffer != 0 && c.u32(buffer + 8) + 0 < c.u32(buffer + 4)) {
+        return buffer
+    }
+    while buffer != 0 && c.u32(buffer + 8) + 0 < c.u32(buffer + 4) && c.u8(c.u32(buffer) + c.u32(buffer + 8)).to_i32() <= 32 {
+        c.set_u32(buffer + 8, c.u32(buffer + 8) + 1)
+    }
+    if c.u32(buffer + 8) == c.u32(buffer + 4) {
+        c.set_u32(buffer + 8, c.u32(buffer + 8) - 1)
+    }
+    return buffer
+}
+
+/// skip the UTF-8 BOM (byte order mark) if it is at the beginning of a buffer
+@overflow(wrap)
+fn skip_utf8_bom(mut c: cjson.mem.Cx, buffer: u32) -> u32 needs { cjson.mem.World } {
+    if buffer == 0 || c.u32(buffer) == 0 || c.u32(buffer + 8) != 0 {
+        return 0
+    }
+    if buffer != 0 && c.u32(buffer + 8) + 4 < c.u32(buffer + 4) && c.strncmp(c.u32(buffer) + c.u32(buffer + 8), S + 9, 3) == 0 {
+        c.set_u32(buffer + 8, c.u32(buffer + 8) + 3)  // "\357\273\277"
+    }
+    return buffer
+}
+
+@overflow(wrap)
+fn print(mut c: cjson.mem.Cx, item: u32, format: i32, hooks: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let fp = c.enter(36)?
+    let buffer = fp
+    let printed: u32 = 0
+    let _1: u32 = 0
+    while true {
+        if _1 <= 0 {
+            printed = 0
+            c.memset(buffer, 0, 36)
+            // create buffer
+            c.set_u32(buffer, c.call(c.u32(hooks), [c.u32(print_default_buffer_size).to_u64()])?.to_u32())
+            c.set_u32(buffer + 4, c.u32(print_default_buffer_size))
+            c.set_i32(buffer + 20, format)
+            c.copy_to(buffer + 24, hooks, 12)
+            if c.u32(buffer) == 0 {
+                _1 = 1
+                continue
+            }
+            // print the value
+            if print_value(mut c, item, buffer)? == 0 {
+                _1 = 1
+                continue
+            }
+            update_offset(mut c, buffer)
+            // check if reallocate is available
+            if c.u32(hooks + 8) != 0 {
+                printed = c.call(c.u32(hooks + 8), [c.u32(buffer).to_u64(), (c.u32(buffer + 8) + 1).to_u64()])?.to_u32()
+                if printed == 0 {
+                    _1 = 1
+                    continue
+                }
+                c.set_u32(buffer, 0)
+            } else {
+                // otherwise copy the JSON over to a new buffer
+                printed = c.call(c.u32(hooks), [(c.u32(buffer + 8) + 1).to_u64()])?.to_u32()
+                if printed == 0 {
+                    _1 = 1
+                    continue
+                }
+                c.memcpy(printed, c.u32(buffer), if c.u32(buffer + 4) < c.u32(buffer + 8) + 1 { c.u32(buffer + 4) } else { c.u32(buffer + 8) + 1 })
+                c.set_u8(printed + c.u32(buffer + 8), 0)
+                // just to be sure
+                // free the buffer
+                c.call(c.u32(hooks + 4), [c.u32(buffer).to_u64()])?
+                c.set_u32(buffer, 0)
+            }
+            c.leave(fp)
+            return printed
+        }
+        if c.u32(buffer) != 0 {
+            c.call(c.u32(hooks + 4), [c.u32(buffer).to_u64()])?
+            c.set_u32(buffer, 0)
+        }
+        if printed != 0 {
+            c.call(c.u32(hooks + 4), [printed.to_u64()])?
+            printed = 0
+        }
+        c.leave(fp)
+        return 0
+    }
+    c.leave(fp)
+    0
+}
+
+@overflow(wrap)
+fn get_array_item(mut c: cjson.mem.Cx, array: u32, index: u32) -> u32 needs { cjson.mem.World } {
+    let index = index
+    let current_child: u32 = 0
+    if array == 0 {
+        return 0
+    }
+    current_child = c.u32(array + 8)
+    while current_child != 0 && index > 0 {
+        index -= 1
+        current_child = c.u32(current_child)
+    }
+    return current_child
+}
+
+@overflow(wrap)
+fn get_object_item(mut c: cjson.mem.Cx, object: u32, name: u32, case_sensitive: i32) -> u32 needs { cjson.mem.World } {
+    let current_element: u32 = 0
+    if object == 0 || name == 0 {
+        return 0
+    }
+    current_element = c.u32(object + 8)
+    if case_sensitive != 0 {
+        while current_element != 0 && c.u32(current_element + 32) != 0 && c.strcmp(name, c.u32(current_element + 32)) != 0 {
+            current_element = c.u32(current_element)
+        }
+    } else {
+        while current_element != 0 && case_insensitive_strcmp(mut c, name, c.u32(current_element + 32)) != 0 {
+            current_element = c.u32(current_element)
+        }
+    }
+    if current_element == 0 || c.u32(current_element + 32) == 0 {
+        return 0
+    }
+    return current_element
+}
+
+/// Utility for array list handling.
+@inline(always) @overflow(wrap)
+fn suffix_object(mut c: cjson.mem.Cx, prev: u32, item: u32) needs { cjson.mem.World } {
+    c.set_u32(prev, item)
+    c.set_u32(item + 4, prev)
+}
+
+/// Utility for handling references.
+@overflow(wrap)
+fn create_reference(mut c: cjson.mem.Cx, item: u32, hooks: u32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let reference: u32 = 0
+    if item == 0 {
+        return 0
+    }
+    reference = cJSON_New_Item(mut c, hooks)?
+    if reference == 0 {
+        return 0
+    }
+    c.memcpy(reference, item, 40)
+    c.set_u32(reference + 32, 0)
+    c.set_i32(reference + 12, c.i32(reference + 12) | K_cJSON_IsReference)
+    c.set_u32(reference, { c.set_u32(reference + 4, 0); 0u32 })
+    return reference
+}
+
+@overflow(wrap)
+fn add_item_to_array(mut c: cjson.mem.Cx, array: u32, item: u32) -> i32 needs { cjson.mem.World } {
+    let child: u32 = 0
+    if item == 0 || array == 0 || array == item {
+        return 0
+    }
+    child = c.u32(array + 8)
+    // To find the last item in array quickly, we use prev in array
+    if child == 0 {
+        // list is empty, start new one
+        c.set_u32(array + 8, item)
+        c.set_u32(item + 4, item)
+        c.set_u32(item, 0)
+    } else {
+        // append to the end
+        if c.u32(child + 4) != 0 {
+            suffix_object(mut c, c.u32(child + 4), item)
+            c.set_u32(c.u32(array + 8) + 4, item)
+        }
+    }
+    return 1
+}
+
+/// helper function to cast away const
+@inline(always) @overflow(wrap)
+fn cast_away_const(mut c: cjson.mem.Cx, string: u32) -> u32 needs { cjson.mem.World } {
+    return string
+}
+
+@overflow(wrap)
+fn add_item_to_object(mut c: cjson.mem.Cx, object: u32, string: u32, item: u32, hooks: u32, constant_key: i32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let new_key: u32 = 0
+    let new_type: i32 = K_cJSON_Invalid
+    if object == 0 || string == 0 || item == 0 || object == item {
+        return 0
+    }
+    if constant_key != 0 {
+        new_key = cast_away_const(mut c, string)
+        new_type = c.i32(item + 12) | K_cJSON_StringIsConst
+    } else {
+        new_key = cJSON_strdup(mut c, string, hooks)?
+        if new_key == 0 {
+            return 0
+        }
+        new_type = c.i32(item + 12) & (-513)
+    }
+    if c.i32(item + 12) & K_cJSON_StringIsConst == 0 && c.u32(item + 32) != 0 {
+        let _ = c.call(c.u32(hooks + 4), [c.u32(item + 32).to_u64()])?
+    }
+    c.set_u32(item + 32, new_key)
+    c.set_i32(item + 12, new_type)
+    return add_item_to_array(mut c, object, item)
+}
+
+@overflow(wrap)
+fn replace_item_in_object(mut c: cjson.mem.Cx, object: u32, string: u32, replacement: u32, case_sensitive: i32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    if replacement == 0 || string == 0 {
+        return 0
+    }
+    // replace the name in the replacement
+    if c.i32(replacement + 12) & K_cJSON_StringIsConst == 0 && c.u32(replacement + 32) != 0 {
+        c.cJSON_free(c.u32(replacement + 32))?
+    }
+    c.set_u32(replacement + 32, cJSON_strdup(mut c, string, global_hooks)?)
+    if c.u32(replacement + 32) == 0 {
+        return 0
+    }
+    c.set_i32(replacement + 12, c.i32(replacement + 12) & (-513))
+    return c.cJSON_ReplaceItemViaPointer(object, get_object_item(mut c, object, string, case_sensitive), replacement)?
+}
+
+@overflow(wrap)
+pub fn cjson.mem.Cx.cJSON_Duplicate_rec(mut c: cjson.mem.Cx, item: u32, depth: u32, recurse: i32) -> u32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    let newitem: u32 = 0
+    let child: u32 = 0
+    let next: u32 = 0
+    let newchild: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            newitem = 0
+            child = 0
+            next = 0
+            newchild = 0
+            // Bail on bad ptr
+            if item == 0 {
+                _1 = 1
+                continue
+            }
+            // Create new item
+            newitem = cJSON_New_Item(mut c, global_hooks)?
+            if newitem == 0 {
+                _1 = 1
+                continue
+            }
+            // Copy over all vars
+            c.set_i32(newitem + 12, c.i32(item + 12) & (-257))
+            c.set_i32(newitem + 20, c.i32(item + 20))
+            c.set_f64(newitem + 24, c.f64(item + 24))
+            if c.u32(item + 16) != 0 {
+                c.set_u32(newitem + 16, cJSON_strdup(mut c, c.u32(item + 16), global_hooks)?)
+                if c.u32(newitem + 16) == 0 {
+                    _1 = 1
+                    continue
+                }
+            }
+            if c.u32(item + 32) != 0 {
+                c.set_u32(newitem + 32, if c.i32(item + 12) & K_cJSON_StringIsConst != 0 { c.u32(item + 32) } else { cJSON_strdup(mut c, c.u32(item + 32), global_hooks)? })
+                if c.u32(newitem + 32) == 0 {
+                    _1 = 1
+                    continue
+                }
+            }
+            // If non-recursive, then we're done!
+            if recurse == 0 {
+                return newitem
+            }
+            // Walk the ->next chain for the child.
+            child = c.u32(item + 8)
+            while child != 0 {
+                if depth >= CJSON_CIRCULAR_LIMIT {
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                newchild = c.cJSON_Duplicate_rec(child, depth + 1, 1)?
+                // Duplicate (with recurse) each item in the ->next chain
+                if newchild == 0 {
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                if next != 0 {
+                    // If newitem->child already set, then crosswire ->prev and ->next and move on
+                    c.set_u32(next, newchild)
+                    c.set_u32(newchild + 4, next)
+                    next = newchild
+                } else {
+                    // Set newitem->child and move to it
+                    c.set_u32(newitem + 8, newchild)
+                    next = newchild
+                }
+                child = c.u32(child)
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            if newitem != 0 && c.u32(newitem + 8) != 0 {
+                c.set_u32(c.u32(newitem + 8) + 4, newchild)
+            }
+            return newitem
+        }
+        if newitem != 0 {
+            c.cJSON_Delete(newitem)?
+        }
+        return 0
+    }
+    0
+}
+
+@overflow(wrap)
+fn skip_oneline_comment(mut c: cjson.mem.Cx, input: u32) needs { cjson.mem.World } {
+    c.set_u32(input, c.u32(input) + 2)
+    while c.i8(c.u32(input)).to_i32() != 0 {
+        if c.i8(c.u32(input)).to_i32() == 10 {
+            c.set_u32(input, c.u32(input) + 1)
+            return
+        }
+        c.set_u32(input, c.u32(input) + 1)
+    }
+}
+
+@overflow(wrap)
+fn skip_multiline_comment(mut c: cjson.mem.Cx, input: u32) needs { cjson.mem.World } {
+    c.set_u32(input, c.u32(input) + 2)
+    while c.i8(c.u32(input)).to_i32() != 0 {
+        if c.i8(c.u32(input)).to_i32() == 42 && c.i8(c.u32(input) + 1).to_i32() == 47 {
+            c.set_u32(input, c.u32(input) + 2)
+            return
+        }
+        c.set_u32(input, c.u32(input) + 1)
+    }
+}
+
+@overflow(wrap)
+fn minify_string(mut c: cjson.mem.Cx, input: u32, output: u32) needs { cjson.mem.World } {
+    c.set_i8(c.u32(output), c.i8(c.u32(input)))
+    c.set_u32(input, c.u32(input) + 1)
+    c.set_u32(output, c.u32(output) + 1)
+    while c.i8(c.u32(input)).to_i32() != 0 {
+        c.set_i8(c.u32(output), c.i8(c.u32(input)))
+        if c.i8(c.u32(input)).to_i32() == 34 {
+            c.set_i8(c.u32(output), 34)
+            c.set_u32(input, c.u32(input) + 1)
+            c.set_u32(output, c.u32(output) + 1)
+            return
+        } else {
+            if c.i8(c.u32(input)).to_i32() == 92 && c.i8(c.u32(input) + 1).to_i32() == 34 {
+                c.set_i8(c.u32(output) + 1, c.i8(c.u32(input) + 1))
+                c.set_u32(input, c.u32(input) + 1)
+                c.set_u32(output, c.u32(output) + 1)
+            }
+        }
+        c.set_u32(input, c.u32(input) + 1); c.set_u32(output, c.u32(output) + 1)
+    }
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: cjson.mem.Cx, k: u32, a: [u64]) -> u64 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}
