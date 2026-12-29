@@ -202,7 +202,15 @@ priv fn validate_https_url(url: str) fails { CliError } {
 pub fn load_pins(ws: Workspace, lock_file: Option<str>) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { CliError } {
     let target = match lock_file {
         .Some(p) => p
-        .None => checked(ws.root, ws.root, "sources.lock.json")?
+        .None => match ws.root {
+            .Some(r) => checked(r, r, "sources.lock.json")?
+            .None => {
+                let cwd_lock = external_path("sources.lock.json")?
+                require(is_file_nofollow(cwd_lock),
+                        "missing sources.lock.json (place sources.lock.json beside the recipe or in the current directory)")?
+                cwd_lock
+            }
+        }
     }
     let parsed = read_json_file(target)?
     let .Object { keys, values } = parsed else {
@@ -248,13 +256,16 @@ pub fn SourcePin.load(ws: Workspace, key: str, lock_file: Option<str>) -> Source
         _ => { fail CliError { msg: "invalid source URL" } }
     }
     validate_https_url(url)?
-    let archive = checked(ws.root, ws.inputs, "$key.tar.gz")?
+    let archive = match ws.root {
+        .Some(r) => checked(r, ws.inputs, "$key.tar.gz")?
+        .None => checked_in(ws.inputs, "$key.tar.gz")?
+    }
     SourcePin { key: key.clone(), url, root, sha256: digest, verification, archive, raw: lock }
 }
 
 pub fn SourcePin.verify(pin: SourcePin) needs { std.sys.Fs } fails { CliError } {
     let fname = path_name(pin.archive)
-    require(is_file_follow(pin.archive), "input missing: $fname. Run ./c2blood fetch --all")?
+    require(is_file_follow(pin.archive), "input missing: $fname. Run c2blood fetch --all")?
     require(sha256_file(pin.archive)? == pin.sha256, "SHA-256 mismatch for $fname")?
 }
 
@@ -268,7 +279,7 @@ pub fn SourcePin.fetch(pin: SourcePin, ws: Workspace) needs { std.sys.Fs, std.sy
             "--location", "--proto", "=https", "--proto-redir", "=https",
             "--retry", "2", "--max-time", "90", "--max-filesize", "67108864",
             "-o", part.clone(), pin.url.clone()
-        ], ws.root, [], 300u64, .None)?
+        ], ws.inputs, [], 300u64, .None)?
         require(sha256_file(part)? == pin.sha256, "SHA-256 mismatch for ${pin.key}")?
         std.sys.Fs.rename(part, pin.archive) catch { e => { fail io_err(e, "cannot install fetched archive") } }
     }
@@ -341,9 +352,10 @@ pub fn load_recipe_at(
         }
         .None => {
             let safe_key = check_ident_str(key, "name")?
-            let recipes_dir = checked(ws.root, ws.root, "recipes")?
-            rpath = checked(ws.root, recipes_dir, safe_key)?
-            rfile = checked(ws.root, rpath, "recipe.json")?
+            let root = ws.require_checkout("catalog recipe '$key'")?
+            let recipes_dir = checked(root, root, "recipes")?
+            rpath = checked(root, recipes_dir, safe_key)?
+            rfile = checked(root, rpath, "recipe.json")?
             require(is_file_nofollow(rfile), "unknown recipe $key (expected recipes/$key/recipe.json)")?
             label = key.clone()
         }
@@ -429,6 +441,13 @@ pub fn load_recipe(ws: Workspace, spec: str, alt_source: Option<str>) -> Recipe 
     if spec.contains("/") || spec.ends_with(".json") || spec == "." || spec == ".." {
         let resolved = external_path(spec)?
         load_recipe_at(ws, spec, alt_source, .Some(resolved))?
+    } else if ws.root.is_none() {
+        let cand = external_path(spec)?
+        if is_dir_nofollow(cand) && is_file_nofollow(path_join(cand, "recipe.json")) {
+            load_recipe_at(ws, spec, alt_source, .Some(cand))?
+        } else {
+            fail CliError { msg: "recipe '$spec' not found (pass a recipe directory or recipe.json path, or set C2BLOOD_HOME for catalog recipes)" }
+        }
     } else {
         load_recipe_at(ws, spec, alt_source, .None)?
     }

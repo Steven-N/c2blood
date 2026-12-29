@@ -1,20 +1,22 @@
 # Adding a library
 
-Work from a `c2blood` checkout or unpacked source release. The CLI locates the compiler from its own path and keeps caches and build products in `<c2blood>/.local/`. Use reviewed sources. Clang, the translated code and native test libraries all process your inputs with your privileges.
+You can run `c2blood` either as a standalone installed binary (recommended for external workspaces) or directly from a `c2blood` checkout. Install a standalone binary with `./c2blood install` (defaults to `~/.local/bin/c2blood`, override with `--dir DIR`); it embeds `runtime/`, `include/`, and `notices/` and keeps caches and scratch builds in `$XDG_CACHE_HOME/c2blood` (`~/.cache/c2blood` or `$C2BLOOD_STATE`). Checkout runs (`./c2blood`) read assets directly from the repo and keep state in `<c2blood>/.local/`. Use reviewed sources. Clang, the translated code and native test libraries all process your inputs with your privileges.
 
 ## Start in an external Blood workspace
 
-From your own Blood workspace directory, scaffold a working recipe and package wrapper:
+After installing `c2blood` onto `PATH`, scaffold a working recipe and package wrapper inside your own Blood workspace directory:
 
 ~~~sh
-/path/to/c2blood/c2blood init mylib
-/path/to/c2blood/c2blood analyze ./ports/mylib
-/path/to/c2blood/c2blood build ./ports/mylib --dest ./packages/mylib
-/path/to/c2blood/c2blood test ./ports/mylib --dest ./packages/mylib
-/path/to/c2blood/c2blood verify ./ports/mylib --dest ./packages/mylib
+c2blood init mylib
+c2blood analyze ./ports/mylib
+c2blood build ./ports/mylib --dest ./packages/mylib
+c2blood test ./ports/mylib --dest ./packages/mylib
+c2blood verify ./ports/mylib --dest ./packages/mylib
 ~~~
 
-Use `--recipe DIR` and `--dest DIR` with `init` to choose custom locations. External recipes may place their own `sources.lock.json` beside `recipe.json` for pinned upstream tarballs; `fetch ./ports/mylib` verifies and stages those archives under `<c2blood>/.local/inputs/`. Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`.
+Use `--recipe DIR` and `--dest DIR` with `init` to choose custom locations. External recipes may place their own `sources.lock.json` beside `recipe.json` for pinned upstream tarballs; `c2blood fetch ./ports/mylib` verifies and stages those archives under your `c2blood` state `inputs/` directory. Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`.
+
+If you edit `runtime/`, `include/`, or `notices/` inside a `c2blood` checkout, run `./c2blood bundle-assets` to refresh `compiler/src/assets.blood` before running `./c2blood install` (verified automatically by `blood test` and `./ci`).
 
 ## Learn the complete loop with one small recipe
 

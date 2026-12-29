@@ -22,7 +22,7 @@ For a smaller single-library example (raw LZ4 blocks), run `./c2blood demo`. To 
 ./c2blood consumer job cjson lua qoi lz4
 ```
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.24, Clang (tested with Apple Clang 17.0.0 on macOS 15.4.1 Apple Silicon; Linux x86_64 is also configured in [CI](.github/workflows/ci.yml)), and system `otool` (macOS) or `ldd` (Linux). On first run, `./c2blood` compiles the Blood CLI into `.local/bin/c2blood`; it finds `blood` on `PATH` or `~/.blood/bin` (override with `C2BLOOD_BLOOD` and `C2BLOOD_CLANG`), and keeps caches, downloads, and scratch builds under `.local/`. Python 3.9+ (stdlib only) and `time` are only needed for the repo's differential test and benchmark scripts in [tools/](tools).
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.24, Clang (tested with Apple Clang 17.0.0 on macOS 15.4.1 Apple Silicon; Linux x86_64 is also configured in [CI](.github/workflows/ci.yml)), and system `otool` (macOS) or `ldd` (Linux). On first run inside a checkout, `./c2blood` compiles the Blood CLI into `.local/bin/c2blood`; run `./c2blood install` (or `--dir DIR`) to install a self-contained standalone `c2blood` binary with embedded runtime, headers, and notices onto `PATH`. Both modes find `blood` on `PATH` or `~/.blood/bin` (override with `C2BLOOD_BLOOD` and `C2BLOOD_CLANG`); checkout runs store state under `.local/` while standalone binaries store state under your cache dir (`$XDG_CACHE_HOME/c2blood`, `~/.cache/c2blood`, or `$C2BLOOD_STATE`). Python 3.9+ (stdlib only) and `time` are only needed for the repo's differential test and benchmark scripts in [tools/](tools).
 
 ## Included packages
 
@@ -69,19 +69,25 @@ The compiler reads the JSON AST, translates each C file into readable Blood sour
 
 Because translated C code still expects pointers, a stack, `malloc`/`free`, and a subset of libc, each generated package bundles the [runtime](runtime) modules it selects (`core`, plus optional `text`, `scan`, `math`, `sort`, and `control`). Every live instance gets its own 32-bit flat byte-vector address space with an 8 MiB stack, a fresh copy of its global data, a slab/TLSF allocator, and a package-scoped function-pointer dispatch table. Multiple translated libraries coexist in one binary without colliding, and mixing one package's context or dispatch table with another's is a compile-time error. Handwritten Blood files sit at the package root (outside `generated/`) to validate inputs, copy bytes across the guest boundary, and turn C-side failures into typed Blood errors.
 
-## Porting and regenerating libraries
+## Install and port your own libraries
 
-To scaffold a new port inside your own Blood workspace (outside this repository):
+Install a standalone `c2blood` binary (bundles the compiler, runtime, freestanding C headers, and notices into one executable; defaults to `~/.local/bin/c2blood`, override with `--dir DIR`):
 
 ```sh
-/path/to/c2blood/c2blood init mylib
-/path/to/c2blood/c2blood analyze ./ports/mylib
-/path/to/c2blood/c2blood build ./ports/mylib --dest ./packages/mylib
-/path/to/c2blood/c2blood test ./ports/mylib --dest ./packages/mylib
-/path/to/c2blood/c2blood verify ./ports/mylib --dest ./packages/mylib
+./c2blood install
 ```
 
-`init` creates a starter recipe under `./ports/mylib` and a Blood package wrapper under `./packages/mylib` (override either path with `--recipe` and `--dest`). External recipes can include a sibling `sources.lock.json` for pinned upstream tarballs. Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`.
+Then, from any Blood workspace (no `c2blood` checkout required):
+
+```sh
+c2blood init mylib
+c2blood analyze ./ports/mylib
+c2blood build ./ports/mylib --dest ./packages/mylib
+c2blood test ./ports/mylib --dest ./packages/mylib
+c2blood verify ./ports/mylib --dest ./packages/mylib
+```
+
+`init` creates a starter recipe under `./ports/mylib` and a Blood package wrapper under `./packages/mylib` (override either path with `--recipe` and `--dest`). External recipes can include a sibling `sources.lock.json` for pinned upstream tarballs (downloaded via `c2blood fetch`). Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`. Shell completions are available via `c2blood --completions bash|zsh|fish`.
 
 To exercise the same loop inside this repository with no downloads, run it on the tiny local [answer](recipes/answer/recipe.json) recipe:
 

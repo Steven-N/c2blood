@@ -49,11 +49,24 @@ pub struct BuildResult {
 
 pub fn output_for(ws: Workspace, recipe: Recipe, out: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
     match out {
-        .None => checked(ws.root, ws.root, "catalog/packages/${recipe.package}")?
+        .None => {
+            let root = ws.require_checkout("catalog package output")?
+            checked(root, root, "catalog/packages/${recipe.package}")?
+        }
         .Some(name) => {
-            let exp_root = checked(ws.root, ws.root, ".local/exports")?
             let rel = relative_path(name, false)?
-            let dest = checked(ws.root, exp_root, rel)?
+            let exp_root = match ws.root {
+                .Some(r) => checked(r, r, ".local/exports")?
+                .None => {
+                    let e = checked_in(ws.state, "exports")?
+                    std.sys.Fs.make_dir_all(e) catch { err => { fail io_err(err, "cannot create exports dir") } }
+                    e
+                }
+            }
+            let dest = match ws.root {
+                .Some(r) => checked(r, exp_root, rel)?
+                .None => checked_in(exp_root, rel)?
+            }
             for seg in rel.split("/") {
                 require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
             }
@@ -66,7 +79,10 @@ pub fn output_for(ws: Workspace, recipe: Recipe, out: Option<str>) -> str needs 
                 cur = next
             }
             if is_dir_nofollow(dest) && dir_has_entries(dest)? {
-                let mf = checked(ws.root, dest, "package.blood")?
+                let mf = match ws.root {
+                    .Some(r) => checked(r, dest, "package.blood")?
+                    .None => checked_in(dest, "package.blood")?
+                }
                 require(is_file_nofollow(mf), "refusing non-package export directory $dest")?
             }
             dest
@@ -79,12 +95,18 @@ pub fn external_dest(ws: Workspace, raw: str, allow_existing_package: bool) -> s
     for seg in raw.split("/") {
         require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
     }
-    if relative_under(ws.root, dest) is .Some(parts) {
-        let ok = parts.len() >= 3u64 && parts[0] == ".local" && (parts[1] == "exports" || parts[1] == "tmp")
-        require(ok, "refusing to target c2blood repository path $dest")?
+    if ws.root is .Some(r) {
+        if relative_under(r, dest) is .Some(parts) {
+            let ok = parts.len() >= 3u64 && parts[0] == ".local" && (parts[1] == "exports" || parts[1] == "tmp")
+            require(ok, "refusing to target c2blood repository path $dest")?
+        }
+    } else if relative_under(ws.state, dest) is .Some(parts) {
+        let ok = parts.len() >= 2u64 && (parts[0] == "exports" || parts[0] == "tmp")
+        require(ok, "refusing to target c2blood state path $dest")?
     }
+    let root_stop = ws.root ?? "/"
     let cur = path_parent(dest)
-    while cur != ws.root && cur != ws.state && cur != "/" {
+    while cur != root_stop && cur != ws.state && cur != "/" {
         require(!path_exists_nofollow(path_join(cur, "package.blood")),
                 "output inside a package: $dest")?
         let next = path_parent(cur)
@@ -376,6 +398,54 @@ priv fn make_candidate_package(
     gen
 }
 
+priv fn write_runtime_asset(ws: Workspace, name: str, dst: str) needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => {
+            let src = path_join(r, "runtime/$name")
+            let _ = std.sys.Fs.copy_file(src, dst) catch { e => { fail io_err(e, "cannot copy runtime file") } }
+        }
+        .None => {
+            let .Some(text) = embedded_runtime_file(name) else {
+                fail CliError { msg: "missing embedded runtime asset $name" }
+            }
+            std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write runtime file") } }
+        }
+    }
+}
+
+priv fn stage_includes(ws: Workspace, dest: str) needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => { copy_tree(path_join(r, "include"), dest)? }
+        .None => {
+            std.sys.Fs.make_dir_all(dest) catch { e => { fail io_err(e, "cannot create include dir") } }
+            for name in embedded_include_names() {
+                let .Some(text) = embedded_include_file(name) else {
+                    fail CliError { msg: "missing embedded header $name" }
+                }
+                let dst = checked_in(dest, name)?
+                std.sys.Fs.make_dir_all(path_parent(dst)) catch { e => { fail io_err(e, "cannot create include subdir") } }
+                std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write include file") } }
+            }
+        }
+    }
+}
+
+priv fn write_notice_asset(ws: Workspace, name: str, dst: str) needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => {
+            let _ = std.sys.Fs.copy_file(path_join(r, "notices/$name"), dst) catch {
+                e => { fail io_err(e, "cannot copy notice $name") }
+            }
+        }
+        .None => {
+            let .Some(text) = embedded_notice_file(name) else {
+                fail CliError { msg: "missing embedded notice $name" }
+            }
+            std.sys.write_text(dst, text) catch { e => { fail io_err(e, "cannot write notice $name") } }
+        }
+    }
+}
+
 priv fn stage_runtime(ws: Workspace, recipe: Recipe, base: str) -> str needs { std.sys.Fs } fails { CliError } {
     std.sys.Fs.make_dir_all(base) catch { e => { fail io_err(e, "cannot create runtime staging dir") } }
     for mod_name in recipe.modules {
@@ -383,9 +453,7 @@ priv fn stage_runtime(ws: Workspace, recipe: Recipe, base: str) -> str needs { s
             fail CliError { msg: "unknown runtime '$mod_name'" }
         }
         for stem in stems {
-            let src = path_join(ws.root, "runtime/$stem.blood")
-            let dst = path_join(base, "$stem.blood")
-            let _ = std.sys.Fs.copy_file(src, dst) catch { e => { fail io_err(e, "cannot copy runtime file") } }
+            write_runtime_asset(ws, "$stem.blood", path_join(base, "$stem.blood"))?
         }
     }
     for extra in recipe.support {
@@ -396,9 +464,7 @@ priv fn stage_runtime(ws: Workspace, recipe: Recipe, base: str) -> str needs { s
     }
     let host_dst = path_join(base, "host.blood")
     if !path_exists_nofollow(host_dst) {
-        let _ = std.sys.Fs.copy_file(path_join(ws.root, "runtime/host.blood"), host_dst) catch {
-            e => { fail io_err(e, "cannot copy host.blood") }
-        }
+        write_runtime_asset(ws, "host.blood", host_dst)?
     }
     base.clone()
 }
@@ -447,13 +513,9 @@ priv fn emit_generated(
     std.sys.write_text(path_join(gen, "image.blood"), embed_image(image, recipe.ns, constructors)) catch {
         e => { fail io_err(e, "cannot write image.blood") }
     }
-    let _ = std.sys.Fs.copy_file(path_join(ws.root, "notices/$NOTICE_MIT"), path_join(gen, NOTICE_MIT)) catch {
-        e => { fail io_err(e, "cannot copy MIT notice") }
-    }
+    write_notice_asset(ws, NOTICE_MIT, path_join(gen, NOTICE_MIT))?
     if recipe.modules.contains("sort") || recipe.modules.contains("scan") {
-        let _ = std.sys.Fs.copy_file(path_join(ws.root, "notices/$NOTICE_BSD"), path_join(gen, NOTICE_BSD)) catch {
-            e => { fail io_err(e, "cannot copy BSD notice") }
-        }
+        write_notice_asset(ws, NOTICE_BSD, path_join(gen, NOTICE_BSD))?
     }
     for i in 0u64..recipe.notices.len() {
         let p = checked_in(src, recipe.notices[i])?
@@ -463,13 +525,76 @@ priv fn emit_generated(
 }
 
 priv fn driver_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
-    let stems = ["cli.blood", "driver.blood", "env.blood", "json.blood", "main.blood", "recipe.blood", "tar.blood"]
-    let entries: Vec<(str, str)> = []
-    for s in stems {
-        let p = path_join(ws.root, "compiler/src/$s")
-        entries.push((s.clone(), sha256_file(p)?))
+    match ws.root {
+        .Some(r) => {
+            let stems = ["bundle.blood", "cli.blood", "driver.blood", "env.blood", "json.blood", "main.blood", "recipe.blood", "tar.blood"]
+            let entries: Vec<(str, str)> = []
+            for s in stems {
+                let p = path_join(r, "compiler/src/$s")
+                entries.push((s.clone(), sha256_file(p)?))
+            }
+            fingerprint(entries)
+        }
+        .None => sha256_file(ws.self_bin)?
     }
-    fingerprint(entries)
+}
+
+priv fn compiler_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => fingerprint(hashes(path_join(r, "compiler"))?)
+        .None => sha256_file(ws.self_bin)?
+    }
+}
+
+priv fn headers_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => fingerprint(hashes(path_join(r, "include"))?)
+        .None => embedded_headers_fingerprint()?
+    }
+}
+
+pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let root = ws.require_checkout("install")?
+    verify_embedded_assets(root)?
+    let target_dir = match dir_opt {
+        .Some(d) => external_path(d)?
+        .None => {
+            let .Some(h) = std.sys.home_dir() else {
+                fail CliError { msg: "cannot determine home directory (pass --dir PATH)" }
+            }
+            external_path(path_join(h, ".local/bin"))?
+        }
+    }
+    require(!is_symlink(target_dir), "unsafe symlink at $target_dir")?
+    std.sys.Fs.make_dir_all(target_dir) catch { e => { fail io_err(e, "cannot create install directory") } }
+    let dest = checked_in(target_dir, "c2blood")?
+    require(!is_symlink(dest), "unsafe symlink at $dest")?
+
+    let work = make_temp_dir(ws.build, "install-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let staged_bin = path_join(work, "c2blood")
+    let _ = run_cmd(
+        ws,
+        ["blood", "--db", path_join(work, "install-db"), "build", "port.main", "--opt", "3", "-o", staged_bin.clone()],
+        path_join(root, "compiler"),
+        [],
+        300u64,
+        .None
+    )?
+    let _ = std.sys.Fs.copy_file(staged_bin, dest) catch { e => { fail io_err(e, "cannot install c2blood binary") } }
+    let st = std.sys.Fs.lstat(dest) catch { e => { fail io_err(e, "cannot stat installed binary") } }
+    let sha = sha256_file(dest)?
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let in_path = for entry in path_env.split(":") {
+        if !entry.is_empty() && std.path.normalize(entry) == target_dir { break true }
+    } else { false }
+    json_obj([
+        ("binary", std.json.Value.Str { value: dest }),
+        ("bytes", std.json.Value.from_i64(st.len.to_i64())),
+        ("in_path", std.json.Value.Bool { value: in_path }),
+        ("sha256", std.json.Value.Str { value: sha }),
+        ("version", std.json.Value.Str { value: C2BLOOD_VERSION })
+    ])
 }
 
 pub fn translate_recipe(
@@ -503,8 +628,8 @@ pub fn translate_recipe(
         }
     }
     recipe.verify()?
-    let blood_ver = run_cmd(ws, ["blood", "--version"], ws.root, [], 30u64, .None)?.trim().clone()
-    let clang_out = run_cmd(ws, ["clang", "--version"], ws.root, [], 30u64, .None)?
+    let blood_ver = run_cmd(ws, ["blood", "--version"], ws.build, [], 30u64, .None)?.trim().clone()
+    let clang_out = run_cmd(ws, ["clang", "--version"], ws.build, [], 30u64, .None)?
     let clang_lines = clang_out.lines()
     let clang_ver = if clang_lines.is_empty() { "" } else { clang_lines[0].clone() }
 
@@ -516,7 +641,7 @@ pub fn translate_recipe(
     let sources = hashes(src)?
     let rt = stage_runtime(ws, recipe, path_join(work, "runtime"))?
     let rt_env: Vec<str> = ["C2BLOOD_RUNTIME=$rt"]
-    copy_tree(path_join(ws.root, "include"), path_join(src, "__c2include"))?
+    stage_includes(ws, path_join(src, "__c2include"))?
 
     let layout_unit: Option<str> = if !recipe.layouts.is_empty() {
         let buf = std.bytes.Bytes.new()
@@ -770,8 +895,8 @@ pub fn translate_recipe(
     record_fields.push(("source_pin", pin_json))
     record_fields.push(("runtime", json_str_map(hashes(rt)?)))
     record_fields.push(("flags", json_str_list(base_flags)))
-    record_fields.push(("compiler", std.json.Value.Str { value: fingerprint(hashes(path_join(ws.root, "compiler"))?) }))
-    record_fields.push(("headers", std.json.Value.Str { value: fingerprint(hashes(path_join(ws.root, "include"))?) }))
+    record_fields.push(("compiler", std.json.Value.Str { value: compiler_fingerprint(ws)? }))
+    record_fields.push(("headers", std.json.Value.Str { value: headers_fingerprint(ws)? }))
     record_fields.push(("driver", std.json.Value.Str { value: driver_fingerprint(ws)? }))
     record_fields.push(("patches", json_str_map(patch_hashes)))
     record_fields.push(("generated", json_str_map(hashes(gen)?)))

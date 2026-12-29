@@ -139,6 +139,12 @@ priv enum Subcmd {
     Job,
     /// Build and run the single-package LZ4 blocks demo
     Demo,
+    /// Build and install a standalone c2blood binary onto PATH
+    Install {
+        /// Installation directory (default: ~/.local/bin)
+        @cli.Command(value_name: "DIR")
+        dir: Option<str>
+    },
 }
 
 pub fn run_consumer(
@@ -146,6 +152,7 @@ pub fn run_consumer(
     example: str,
     packages: Vec<(str, str)>
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let root = ws.require_checkout("consumer")?
     let key = check_ident_str(example, "name")?
     let workspace = make_temp_dir(ws.build, "offline workspace ")?
     let db = "$workspace-db"
@@ -154,10 +161,10 @@ pub fn run_consumer(
         let _ = try std.sys.Fs.remove_tree(db)
     }
 
-    let _ = std.sys.Fs.copy_file(path_join(ws.root, "catalog/workspace.blood"), path_join(workspace, "workspace.blood")) catch {
+    let _ = std.sys.Fs.copy_file(path_join(root, "catalog/workspace.blood"), path_join(workspace, "workspace.blood")) catch {
         e => { fail io_err(e, "cannot copy workspace.blood") }
     }
-    let sample = checked(ws.root, ws.root, "catalog/examples/$key")?
+    let sample = checked(root, root, "catalog/examples/$key")?
     reject_links(sample)?
     copy_tree(sample, path_join(workspace, "examples/$key"))?
     for (name, src) in packages {
@@ -174,7 +181,7 @@ pub fn run_consumer(
                 std.sys.IoError { .. } => { fail CliError { msg: "cannot read $rel" } }
                 std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $rel" } }
             }
-            require(!s.contains(ws.root) && !s.contains("allow_ffi") && !s.contains("extern service"),
+            require(!s.contains(root) && !s.contains("allow_ffi") && !s.contains("extern service"),
                     "unexpected host reference in $rel")?
         }
     }
@@ -196,7 +203,7 @@ pub fn run_consumer(
     ]
     if key == "job" {
         let _ = std.sys.Fs.copy_file(
-            path_join(ws.root, "tests/fixtures/wrong_layer.blood"),
+            path_join(root, "tests/fixtures/wrong_layer.blood"),
             path_join(workspace, "examples/job/wrong_layer.blood")
         ) catch { e => { fail io_err(e, "cannot copy wrong_layer.blood") } }
         let rejected = try {
@@ -223,7 +230,10 @@ pub fn check_package(
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     let pkg = match pkg_override {
         .Some(p) => p.clone()
-        .None => path_join(ws.packages, recipe.package)
+        .None => match ws.packages {
+            .Some(pkgs) => path_join(pkgs, recipe.package)
+            .None => { fail CliError { msg: "test requires --dest DIR for external recipes" } }
+        }
     }
     let _ = run_cmd(ws, ["blood", "check"], pkg, [], 180u64, .None)?
     let tests = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?.trim().clone()
@@ -235,19 +245,23 @@ pub fn check_package(
         fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
         return json_obj(fields)
     }
-    let oracle_script = checked(ws.root, ws.root, "tools/check_${recipe.package}.py")?
+    let .Some(root) = ws.root else {
+        fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
+        return json_obj(fields)
+    }
+    let oracle_script = checked(root, root, "tools/check_${recipe.package}.py")?
     if !is_file_nofollow(oracle_script) {
         fields.push(("oracle", std.json.Value.Str { value: "not configured" }))
         return json_obj(fields)
     }
     // Built-in catalog packages use Python ctypes to dlopen native C reference dylibs.
-    let argv: Vec<str> = ["python3", "-B", path_join(ws.root, "tools/checks.py"), "--oracle", recipe.package.clone(), pkg.clone()]
+    let argv: Vec<str> = ["python3", "-B", path_join(root, "tools/checks.py"), "--oracle", recipe.package.clone(), pkg.clone()]
     if recipe.source_name is .Some(pin) {
         argv.push("--source")
         argv.push(pin.clone())
     }
     if full { argv.push("--full") }
-    let raw = run_cmd(ws, argv, ws.root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
+    let raw = run_cmd(ws, argv, root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
     let parsed = parse_json_strict(raw, "oracle")?
     let .Object { keys: ek, values: ev } = parsed else { fail CliError { msg: "invalid oracle output" } }
     let en = std.num.min<u64>(ek.len(), ev.len())
@@ -350,8 +364,9 @@ priv fn median_phases(
 }
 
 pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let root = ws.require_checkout("bench build")?
     require(trials >= 1u64 && trials <= 20u64, "expected 1 to 20 trials")?
-    let exp_root = checked(ws.root, ws.state, "exports")?
+    let exp_root = checked(root, ws.state, "exports")?
     std.sys.Fs.make_dir_all(exp_root) catch { e => { fail io_err(e, "cannot create exports dir") } }
     let folder = make_temp_dir(exp_root, "measure ")?
     defer { let _ = try std.sys.Fs.remove_tree(folder) }
@@ -359,7 +374,7 @@ pub fn bench_build(ws: Workspace, trials: u64) -> std.json.Value needs { std.sys
     let out_name = "${path_name(folder)}/output"
     let installed = path_join(folder, "output/generated")
     let lua_copy = path_join(folder, "lua")
-    copy_tree(path_join(ws.root, "recipes/lua"), lua_copy)?
+    copy_tree(path_join(root, "recipes/lua"), lua_copy)?
     let recipe = load_recipe_at(ws, "lua", .None, .Some(lua_copy.clone()))?
     let embed_path = path_join(lua_copy, "src/embed.c")
     let original = std.sys.Fs.read(embed_path) catch { e => { fail io_err(e, "cannot read embed.c") } }
@@ -538,33 +553,41 @@ priv fn run_translate_batch(
 }
 
 priv fn run_example_entry(ws: Workspace, entry: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let root = ws.require_checkout(entry)?
     let binary = path_join(ws.build, entry)
     let _ = run_cmd(ws, ["blood", "build", "$entry.main", "--opt", "3", "-o", binary.clone()],
-                    path_join(ws.root, "catalog"), [], 180u64, .None)?
+                    path_join(root, "catalog"), [], 180u64, .None)?
     let out = run_cmd(ws, [binary], ws.build, [], 180u64, .None)?
     write_stdout(out)?
 }
 
-priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
     match cmd {
         .Init { name, recipe, dest } => {
             let res = init_project(ws, name, recipe, dest)?
             write_stdout("${json_encode_compact(res)}\n")?
         }
+        .Install { dir } => {
+            let res = install_binary(ws, dir)?
+            write_stdout("${json_encode_compact(res)}\n")?
+        }
         .Demo => { run_example_entry(ws, "blocks")? }
         .Job => { run_example_entry(ws, "job")? }
         .Consumer { example, packages } => {
+            let root = ws.require_checkout("consumer")?
+            let .Some(pkg_root) = ws.packages else { fail CliError { msg: "consumer requires a c2blood repository checkout" } }
             require(!packages.is_empty(), "consumer requires EXAMPLE and at least one PACKAGE")?
             let pkgs: Vec<(str, str)> = []
             for p in packages {
                 let pname = check_ident_str(p, "name")?
-                let pdir = checked(ws.root, ws.packages, pname)?
+                let pdir = checked(root, pkg_root, pname)?
                 pkgs.push((pname, pdir))
             }
             let res = run_consumer(ws, example, pkgs)?
             write_stdout("${json_encode_compact(res)}\n")?
         }
         .Update { full, key, pin } => {
+            let _ = ws.require_checkout("update")?
             let res = run_update(ws, key, pin, full)?
             write_stdout("${json_encode_compact(res)}\n")?
         }
@@ -575,9 +598,10 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std
                     write_stdout(json_encode_pretty(res))?
                 }
                 .Blocks | .Job => {
-                    let argv: Vec<str> = ["python3", "-B", path_join(ws.root, "tools/benchmark.py")]
+                    let root = ws.require_checkout("bench")?
+                    let argv: Vec<str> = ["python3", "-B", path_join(root, "tools/benchmark.py")]
                     if target == .Job { argv.push("--job") }
-                    let out = run_cmd(ws, argv, ws.root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
+                    let out = run_cmd(ws, argv, root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
                     write_stdout(out)?
                 }
             }

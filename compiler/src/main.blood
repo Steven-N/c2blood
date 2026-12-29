@@ -73,6 +73,14 @@ pub fn main() -> u8 {
         if args.len() >= 5u64 && args[0] == "unit" { return unit(args) catch { std.sys.IoError { path, .. } => { say("cannot read or write $path"); 1u8 } } }
         if args.len() >= 3u64 && args[0] == "link" { return link(args) catch { std.sys.IoError { path, .. } => { say("cannot read or write $path"); 1u8 } } }
         if args.len() >= 3u64 && args[0] == "layout" { return layout(args) catch { std.sys.IoError { path, .. } => { say("cannot read or write $path"); 1u8 } } }
+        if args.len() >= 1u64 && args[0] == "bundle-assets" {
+            return bundle_assets_cmd(args) catch {
+                CliError { msg } => {
+                    say("c2blood: $msg")
+                    1u8
+                }
+            }
+        }
         run_cli(args) catch {
             CliError { msg } => {
                 say("c2blood: $msg")
@@ -80,4 +88,18 @@ pub fn main() -> u8 {
             }
         }
     }
+}
+
+priv fn bundle_assets_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let root = if args.len() >= 2u64 {
+        external_path(args[1])?
+    } else {
+        let ws = Workspace.init()?
+        ws.require_checkout("bundle-assets")?
+    }
+    let digest = write_assets_bundle(root)?
+    std.sys.Stdio.write_out(std.bytes.of_str("compiler/src/assets.blood $digest\n")) catch {
+        e => { fail io_err(e, "cannot write stdout") }
+    }
+    0u8
 }

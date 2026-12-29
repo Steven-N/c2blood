@@ -274,9 +274,99 @@ def check():
         run(["blood", "--db", p / ".local/verify-db", "test", "."], cwd=pkg, env={"BLOOD_NO_VERDICT_CACHE": "1"})
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         require(hashes(pkg) == good, "regeneration changed a wrapper or an unrelated file")
+        # Exercise standalone installation (`c2blood install`) and isolated binary execution
+        # with no c2blood checkout, no C2BLOOD_HOME, and an unrelated working directory.
+        solo_bin_dir = p / ".local/tmp/standalone bin"
+        mit_notice = p / "notices/MIT.txt"
+        mit_orig = mit_notice.read_bytes()
+        mit_notice.write_bytes(mit_orig + b"\n")
+        bad("stale-assets-install", "embedded asset content mismatch",
+            ("install", "--dir", str(solo_bin_dir)))
+        mit_notice.write_bytes(mit_orig)
+        inst = json.loads(run([cli, "install", "--dir", str(solo_bin_dir)], cwd=BUILD, env=env).decode())
+        solo_bin = Path(inst["binary"])
+        require(solo_bin.is_file() and not solo_bin.is_symlink() and os.access(solo_bin, os.X_OK),
+                f"installed binary invalid: {inst}")
+        solo_state = p / ".local/tmp/standalone state"
+        solo_work = p / ".local/tmp/standalone work"
+        solo_home = p / ".local/tmp/standalone home"
+        solo_work.mkdir(parents=True)
+        solo_home.mkdir(parents=True)
+        solo_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(solo_home),
+            "C2BLOOD_BLOOD": TOOLS["blood"],
+            "C2BLOOD_CLANG": TOOLS["clang"],
+            "C2BLOOD_STATE": str(solo_state),
+            "LC_ALL": env["LC_ALL"],
+        }
+        require(inst["version"] in run([str(solo_bin), "--version"], cwd=solo_work, env=solo_env).decode(),
+                "standalone --version mismatch")
+        require("c2blood" in run([str(solo_bin), "--help"], cwd=solo_work, env=solo_env).decode(),
+                "standalone --help mismatch")
+        run([str(solo_bin), "init", "solo"], cwd=solo_work, env=solo_env)
+        run([str(solo_bin), "analyze", "./ports/solo"], cwd=solo_work, env=solo_env)
+        solo_b = json.loads(run([str(solo_bin), "build", "./ports/solo", "--dest", "./packages/solo"],
+                                cwd=solo_work, env=solo_env).decode())
+        run([str(solo_bin), "verify", "./ports/solo", "--dest", "./packages/solo"], cwd=solo_work, env=solo_env)
+        solo_t = json.loads(run([str(solo_bin), "test", "./ports/solo", "--dest", "./packages/solo"],
+                                cwd=solo_work, env=solo_env).decode())
+        require("passed=1 failed=0" in solo_t["blood_tests"], f"standalone test failed: {solo_t}")
+        # Confirm standalone binary output matches checkout build byte-for-byte on generated files.
+        checkout_dest = solo_work / "packages/solo_checkout"
+        run([cli, "build", str(solo_work / "ports/solo"), "--dest", str(checkout_dest)], cwd=solo_work, env=env)
+        solo_gen = {k: v for k, v in hashes(solo_work / "packages/solo/generated").items() if k != "provenance.json"}
+        chk_gen = {k: v for k, v in hashes(checkout_dest / "generated").items() if k != "provenance.json"}
+        require(solo_gen == chk_gen, "standalone generated files differed from checkout build")
+        solo_prov = json.loads((solo_work / "packages/solo/generated/provenance.json").read_text())
+        chk_prov = json.loads((checkout_dest / "generated/provenance.json").read_text())
+        require(solo_prov["headers"] == chk_prov["headers"] and solo_prov["image_sha256"] == chk_prov["image_sha256"]
+                and solo_prov["compiler"] == inst["sha256"] and solo_b["image_sha256"] == chk_prov["image_sha256"],
+                "standalone provenance metadata mismatch")
+        # Exercise a pinned .tar.gz archive + sibling sources.lock.json in standalone mode (offline).
+        import hashlib, io, tarfile
+        mini_recipe = solo_work / "mini_recipe"
+        mini_recipe.mkdir()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            c_bytes = b"int mini_add(int a, int b) { return a + b; }\n"
+            info = tarfile.TarInfo("mini-1.0/mini.c")
+            info.size = len(c_bytes)
+            tf.addfile(info, io.BytesIO(c_bytes))
+        archive_bytes = buf.getvalue()
+        (solo_state / "inputs").mkdir(parents=True, exist_ok=True)
+        (solo_state / "inputs/mini-1.0.tar.gz").write_bytes(archive_bytes)
+        save_json(mini_recipe / "sources.lock.json", {
+            "mini-1.0": {
+                "url": "https://example.invalid/mini-1.0.tar.gz",
+                "root": "mini-1.0",
+                "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "verification": "synthetic offline standalone test archive",
+            }
+        })
+        save_json(mini_recipe / "recipe.json", {
+            "package": "mini",
+            "namespace": "mini",
+            "source": "mini-1.0",
+            "files": ["mini.c"],
+            "units": [{"path": "mini.c"}],
+            "exports": ["mini_add"],
+            "runtime": ["core"],
+        })
+        run([str(solo_bin), "fetch", str(mini_recipe)], cwd=solo_work, env=solo_env)
+        run([str(solo_bin), "build", str(mini_recipe), "--dest", str(solo_work / "packages/mini")],
+            cwd=solo_work, env=solo_env)
+        run([str(solo_bin), "verify", str(mini_recipe), "--dest", str(solo_work / "packages/mini")],
+            cwd=solo_work, env=solo_env)
+        # Checkout-only command fails cleanly in standalone mode.
+        job_fail = subprocess.run([str(solo_bin), "job"], cwd=solo_work, env=solo_env,
+                                  capture_output=True, text=True, timeout=30)
+        require(job_fail.returncode > 0 and "requires a c2blood repository checkout" in job_fail.stderr,
+                f"standalone job did not refuse cleanly: {job_fail.returncode} {job_fail.stderr[:400]}")
+        passes.append("standalone-checkout-only")
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
                 "isolated_patch_test": "passed", "nested_wildcard_test": "passed",
-                "external_init_test": "passed"}
+                "external_init_test": "passed", "standalone_binary_test": "passed"}
 
 
 if __name__ == "__main__":
