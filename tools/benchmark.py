@@ -88,38 +88,50 @@ if __name__ == "__main__":
     print(json.dumps(benchmark(), indent=2))
 
 
+PHASES = ["setup", "parse_and_eval", "paint", "qoi_encode", "frame_encode",
+          "frame_decode", "compare_and_qoi_decode", "total"]
+
+
+def build_job(parent, catalog, qoi=None):
+    work = parent / "workspace"
+    app = work / "examples/job"
+    shutil.copytree(catalog / "examples/job", app)
+    shutil.copyfile(catalog / "workspace.blood", work / "workspace.blood")
+    for name in ("qoi", "lz4", "lua", "cjson"):
+        folder = work / "packages" / name
+        shutil.copytree(catalog / "packages" / name, folder)
+        if qoi and name == "qoi":
+            # Compare a different generated tree with identical wrappers and dependencies.
+            shutil.rmtree(folder / "generated")
+            shutil.copytree(qoi, folder / "generated")
+    main = app / "main.blood"
+    pipeline, sep, _ = main.read_text().partition("pub fn main()")
+    require(sep, "missing job entry")
+    main.write_text(pipeline + (BENCH / "job.blood").read_text().split("namespace job", 1)[1])
+    binary = parent / "profile"
+    _, build = measure(["blood", "--db", parent / "db", "build", "job.main", "--opt", "3",
+                        "-o", binary], work)
+    build["binary_bytes"] = binary.stat().st_size
+    return binary, build
+
+
+def run_job(binary):
+    raw, stats = measure([binary], binary.parent)
+    rows = [[int(v) for v in row.split()] for row in raw.splitlines()]
+    require(len(rows) == 9 and all(len(row) == len(PHASES) for row in rows),
+            "unexpected job benchmark output")
+    stats.update(first_ns=dict(zip(PHASES, rows[0])),
+                 median_ns={k: statistics.median(row[i] for row in rows[2:])
+                            for i, k in enumerate(PHASES)},
+                 samples_ns=rows[2:])
+    return stats
+
+
 def benchmark_job(catalog=None):
-    catalog = catalog or ROOT / "catalog"
-    packages = ["qoi", "lz4", "lua", "cjson"]
-    phases = ["setup", "parse_and_eval", "paint", "qoi_encode", "frame_encode",
-              "frame_decode", "compare_and_qoi_decode", "total"]
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="job timing ") as tmp:
-        parent = Path(tmp)
-        work = parent / "workspace"
-        app = work / "examples/job"
-        shutil.copytree(catalog / "examples/job", app)
-        shutil.copyfile(catalog / "workspace.blood", work / "workspace.blood")
-        for name in packages:
-            shutil.copytree(catalog / "packages" / name, work / "packages" / name)
-        # Swap only the entry in this private copy. The application pipeline is unchanged.
-        main = app / "main.blood"
-        pipeline, sep, _ = main.read_text().partition("pub fn main()")
-        require(sep, "missing job entry")
-        main.write_text(pipeline + (BENCH / "job.blood").read_text().split("namespace job", 1)[1])
-        binary = parent / "profile"
-        _, build = measure(["blood", "--db", parent / "db", "build", "job.main", "--opt", "3",
-                            "-o", binary], work)
-        build["binary_bytes"] = binary.stat().st_size
-        raw, stats = measure([binary], parent)
-        rows = [[int(v) for v in row.split()] for row in raw.splitlines()]
-        require(len(rows) == 9 and all(len(row) == len(phases) for row in rows),
-                "unexpected job benchmark output")
-        stats.update(first_ns=dict(zip(phases, rows[0])),
-                     median_ns={k: statistics.median(row[i] for row in rows[2:])
-                                for i, k in enumerate(phases)},
-                     samples_ns=rows[2:])
-        return dict(build=build, run=stats, blood=run(["blood", "--version"]).decode().strip(),
-                    opt=3, trials=7, warmups=2, columns=phases,
+        binary, build = build_job(Path(tmp), catalog or ROOT / "catalog")
+        return dict(build=build, run=run_job(binary), blood=run(["blood", "--version"]).decode().strip(),
+                    opt=3, trials=7, warmups=2, columns=PHASES,
                     setup="construct cJSON, Lua, QOI and both frame streams each iteration",
                     total="includes pixel and metadata comparison plus Lua callback and close",
                     guest_reservations_bytes=5 * 0x100000010, input_pixels=320*192)

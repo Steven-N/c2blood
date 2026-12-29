@@ -829,6 +829,30 @@ fn G.settle(mut g: G, id: u64, size: u32) {
     }
 }
 
+/// Only unaddressed records composed of unsigned integer fields can be
+/// held in one word. Nested records must use the same four-byte storage.
+/// Keep arrays, packed bit-fields and volatile accesses in guest memory.
+priv fn G.word_record(g: G, ty: u32) -> bool {
+    let r = g.y.at(ty).of.to_u64()
+    if g.y.recs[r].size != 4 || g.y.recs[r].members.is_empty() { return false }
+    let k = g.t.at(g.y.recs[r].node).child
+    while k != 0 {
+        let field = g.t.at(k)
+        if field.kind == .Field && (g.t.text(field.ty).contains("volatile") ||
+            g.t.text(field.dty).contains("volatile")) { return false }
+        k = field.next
+    }
+    for m in g.y.recs[r].members {
+        if m.is_bits { return false }
+        let q = g.y.at(m.ty)
+        if q.shape == .Rec {
+            if m.off != 0 || !g.word_record(m.ty) { return false }
+        } else if q.shape != .Int || q.signed || (q.size != 1 && q.size != 2 && q.size != 4) ||
+            m.off + q.size > 4 { return false }
+    }
+    true
+}
+
 fn G.declaration(mut g: G, n: u32) {
     let v = g.t.at(n)
     if v.kind == .Record || v.kind == .Enum || v.kind == .Typedef { g.collect(n); return }
@@ -854,6 +878,14 @@ fn G.declaration(mut g: G, n: u32) {
     }
     let size = g.y.size(g.t, ty)
     let q = g.y.at(ty)
+    if q.shape == .Rec && size == 4 && init == 0 && !g.mem_ids.contains(v.id) &&
+        !g.hoisted.contains(v.id) && !g.settled.contains(v.id) &&
+        !g.t.text(v.ty).contains("volatile") && !g.t.text(v.dty).contains("volatile") && g.word_record(ty) {
+        g.words.insert(v.id)
+        g.settled.insert(v.id)
+        g.tops.push("let $name: u32 = 0")
+        return
+    }
     if q.shape == .Arr && size == 0u32 {
         let count = g.variable_size(n)
         let each = g.y.size(g.t, q.of)

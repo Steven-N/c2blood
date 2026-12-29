@@ -11,6 +11,7 @@ import sys
 import tempfile
 from time import perf_counter
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from common import BUILD, PACKAGES, ROOT, STATE, Problem, checked, hashes, run, save_json, sha
 from inputs import MODULES, Recipe, obj, require
 
@@ -225,25 +226,47 @@ class Builder:
         linked = work / "linked"
         names, exports, files = [], set(), []
         timings = {key: 0.0 for key in ("clang", "unit", "link", "emit", "check")}
-        for name, path, flags, isolate in recipe.units:
+        for _, path, flags, _ in recipe.units:
             ensure_input(src, path, flags)
-            names.append(name)
-            files.append(path)
+
+        def lower(entry):
+            name, path, flags, isolate = entry
             tree = objects / (name + ".json")
-            stamp = perf_counter()
+            started = perf_counter()
             with tree.open("wb") as stream:
                 run(["clang", *BASE, *flags, "-ivfsoverlay", overlay, "-Xclang", "-ast-dump=json", path],
                     cwd=src, stdout=stream)
-            timings["clang"] += perf_counter() - stamp
-            stamp = perf_counter()
+            parsed = perf_counter()
             run([self.bin, "unit", tree, name, path, objects / name] +
                 (["alone"] if isolate else []), env=env, cwd=src)
-            timings["unit"] += perf_counter() - stamp
+            lowered = perf_counter()
             tree.unlink()
-            for line in (objects / (name + ".link")).read_text().splitlines():
-                constructors |= line.startswith("start ")
-                if line.startswith(("fn ", "var ")):
-                    exports.add(line.split()[1])
+            return name, path, parsed - started, lowered - parsed
+
+        # A worker owns all files named by its unit. Resolve results and diagnose
+        # failures in manifest order, regardless of which process finishes first.
+        started = perf_counter()
+        pool = ThreadPoolExecutor(max_workers=min(4, len(recipe.units))) if len(recipe.units) > 1 else None
+        try:
+            if pool:
+                by_size = sorted(recipe.units, key=lambda entry: (src / entry[1]).stat().st_size, reverse=True)
+                jobs = {entry[0]: pool.submit(lower, entry) for entry in by_size}
+                results = (jobs[entry[0]].result() for entry in recipe.units)
+            else:
+                results = map(lower, recipe.units)
+            for name, path, parse_time, lower_time in results:
+                names.append(name)
+                files.append(path)
+                timings["clang"] += parse_time
+                timings["unit"] += lower_time
+                for line in (objects / (name + ".link")).read_text().splitlines():
+                    constructors |= line.startswith("start ")
+                    if line.startswith(("fn ", "var ")):
+                        exports.add(line.split()[1])
+        finally:
+            if pool:
+                pool.shutdown(cancel_futures=True)
+        timings["units_wall"] = perf_counter() - started
         units = objects / "units"
         units.write_text("".join(n + "\n" for n in names))
         stamp = perf_counter()
