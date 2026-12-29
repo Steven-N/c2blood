@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""c2blood, an offline-first C-to-Blood package builder."""
+import sys
+sys.dont_write_bytecode = True
+import argparse
+import json
+from pathlib import Path
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+from common import BUILD, ROOT, Problem, run
+from inputs import Recipe
+from build import Builder, VERSION, exclusive
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for cmd, helptext in [
+        ("fetch", "stage and verify upstream archives (only network command)"),
+        ("analyze", "translate and validate links, then report symbols and static data"),
+        ("build", "regenerate and typecheck an independent package offline"),
+        ("verify", "compare a fresh generation against installed files, without replacing"),
+        ("test", "run package tests and its native differential checks"),
+    ]:
+        sub = commands.add_parser(cmd, help=helptext)
+        sub.add_argument("recipes", nargs="+", metavar="RECIPE")
+        if cmd == "build":
+            sub.add_argument("--out", help="private destination relative to .local/exports")
+    commands.add_parser("demo", help="build and run the standalone block consumer")
+    args = parser.parse_args()
+    with exclusive():
+        if args.command == "demo":
+            binary = BUILD / "blocks"
+            run(["blood", "build", "blocks.main", "--opt", "2", "-o", binary], cwd=ROOT / "catalog")
+            print(run([binary], cwd=BUILD).decode(), end="")
+            return
+        builder = Builder()
+        for key in args.recipes:
+            r = Recipe(key)
+            if args.command == "fetch":
+                r.fetch()
+                print(key, r.source or "local", "verified")
+            elif args.command == "test":
+                from checks import check
+                print(json.dumps(check(r), sort_keys=True))
+            else:
+                if getattr(args, "out", None) and len(args.recipes) != 1:
+                    parser.error("--out needs a single recipe")
+                result = builder.translate(r, out=getattr(args, "out", None),
+                                           analyze=args.command == "analyze",
+                                           check_only=args.command == "verify")
+                print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Problem, OSError, ValueError, KeyError) as error:
+        print(f"c2blood: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("c2blood: interrupted", file=sys.stderr)
+        sys.exit(130)

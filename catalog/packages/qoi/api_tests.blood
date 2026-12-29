@@ -1,0 +1,21 @@
+namespace qoi
+
+test "RGBA round trip preserves metadata" {
+    let info = Info { width: 2, height: 1, channels: 4, colorspace: 1 }
+    let pixels = b"\x00\x01\x02\xff\xff\x7f\x00\x00"
+    let blob = encode(info, pixels)?
+    let img = decode(blob)?
+    assert img.info == info
+    assert img.pixels.view_of() == pixels
+}
+
+test "dimensions are checked before guest allocation, then recover" {
+    let codec = Codec.new()
+    let too_big = Info { width: 0xffffffff, height: 0xffffffff, channels: 4 }
+    assert (try codec.encode(too_big, b"")) is .Err(.TooLarge)
+    assert (try codec.decode(b"qoif")) is .Err(.InvalidImage)
+    let info = Info { width: 1, height: 1, channels: 3 }
+    assert (try codec.encode(info, b"ab")) is .Err(.InvalidImage)
+    let encoded = codec.encode(info, b"abc")?
+    assert codec.decode(encoded)?.pixels.view_of() == b"abc"
+}

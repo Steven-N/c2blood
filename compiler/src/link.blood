@@ -1,0 +1,434 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// Adapted for standalone c2blood.
+
+// ============================================================================
+// Linking: addresses for all static data, numbers for functions, and the calls between
+// ============================================================================
+
+priv struct Unit { name: str, ro_len: u32, rw_len: u32, taken: u32, ro: u32, rw: u32, slot: u32 }
+priv struct Var { unit: u64, ro: bool, off: u32, name: str }
+
+pub struct Linker {
+    units: Vec<Unit>
+    vars: Map<str, Var>
+    fns: Map<str, str>
+    owner: Map<str, str>
+    want_var: Set<str>
+    want_fn: Set<str>
+    take_fn: Vec<str>
+    take_seen: Map<str, u32>
+    sites: Map<str, str>
+    types: Map<str, str>
+    double: Vec<str>
+    /// Functions that run before `main`: the unit and the number there.
+    starts: Vec<(u64, str)>
+    image: Vec<u8>
+    /// Candidate non-throwing function keys (`NAME` or `unit:NAME`) to their callees.
+    ef: Map<str, Vec<str>>
+    ef_dup: Set<str>
+    /// Extern function names called from hand-written `C2BLOOD_RUNTIME` Blood code (kept `fails { rt.Thrown }`).
+    pinned_failing: Set<str>
+}
+
+priv const PER_SLOT: u32 = 16384u32
+priv const FN_BASE: u32 = 0xf0000000u32
+priv const DATA: u32 = 0x810000u32
+
+fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    // port link DIR UNITS [PACKAGE]: DIR has the parts of each unit, UNITS lists their names
+    let dir = args[1].clone()
+    let linked_dir = "$dir/linked"
+    std.sys.Fs.make_dir_all(linked_dir)?
+    let list = std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?)
+    let rt_dir = std.sys.Env.var("C2BLOOD_RUNTIME") ?? "runtime"
+    let natives = read_natives(rt_dir)?
+    let native_vars = read_native_vars(rt_dir)?
+    let rt_texts = native_texts(rt_dir)?
+    let requested_units: Vec<str> = []
+    for name in list.lines() {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() { requested_units.push(trimmed) }
+    }
+    let k = Linker {
+        units: [], vars: Map.new<str, Var>(), fns: Map.new<str, str>(), owner: Map.new<str, str>(),
+        want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
+        sites: Map.new<str, str>(), types: Map.new<str, str>(), double: [], starts: [], image: [],
+        ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>()
+    }
+    let texts: Vec<str> = []
+    for name in requested_units {
+        let got = std.sys.Fs.read("$dir/$name.link")?
+        if got.is_empty() { std.sys.Stdio.eprintln("no unit $name"); return 1u8 }
+        let text = std.text.from_utf8_lossy(got)
+        k.read(text)
+        texts.push(move text)
+    }
+    for text in rt_texts { k.read_own(text) }
+    let non_throwing = compute_non_throwing(k.ef, k.ef_dup, natives, k.pinned_failing)
+    let invalid = false
+    for w in k.want_var.items_view() {
+        if !k.vars.contains(w) && !native_vars.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved global $w"); invalid = true }
+    }
+    for w in k.want_fn.items_view() {
+        if !k.fns.contains(w) && !natives.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved function $w"); invalid = true }
+    }
+    for w in k.take_fn {
+        if !k.fns.contains(w) && !natives.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved callback $w"); invalid = true }
+    }
+    for w in k.fns.keys() {
+        if k.vars.contains(w) || natives.contains(w) { say("conflicting definition $w"); invalid = true }
+    }
+    for w in k.double { say("duplicate definition $w"); invalid = true }
+    if invalid { return 1u8 }
+    k.place()
+    // the image: data of all units, then the relocations
+    for i in 0u64..k.units.len() {
+        let u = k.units[i].name.clone()
+        let ro = std.sys.Fs.read("$dir/$u.ro")?
+        let rw = std.sys.Fs.read("$dir/$u.rw")?
+        if ro.len() != k.units[i].ro_len.to_u64() || rw.len() != k.units[i].rw_len.to_u64() { say("$u: static data length mismatch"); return 1u8 }
+        k.lay(k.units[i].ro, ro)
+        k.lay(k.units[i].rw, rw)
+    }
+    for i in 0u64..texts.len() { k.relocate(i, texts[i], native_vars) }
+    std.sys.Fs.write("$linked_dir/image.bin", k.image)?
+
+    let o = std.bytes.Bytes.new()
+    o.push_str("$NOTICE\n/// Where the static data of each unit is, and the numbers of its functions.\nnamespace c2gen.at\n\n")
+    for u in k.units { o.push_str("pub const ${u.name}_ro: u32 = ${u.ro}\npub const ${u.name}_rw: u32 = ${u.rw}\npub const ${u.name}_fn: u32 = ${FN_BASE + u.slot * PER_SLOT}\n") }
+    std.sys.Fs.write("$linked_dir/at.blood", o.into_vec())?
+
+    let g = std.bytes.Bytes.new()
+    g.push_str("$NOTICE\n/// Variables that several C files share.\nnamespace c2gen.g\n\n")
+    for w in k.want_var.items_view() {
+        let v = k.vars.get_view(w)
+        if v is .Some(x) { let u = k.units[x.unit].name.clone(); g.push_str("pub const ${safe(w)}: u32 = c2gen.at.${u}_${if x.ro { "ro" } else { "rw" }} + ${x.off}\n"); continue }
+        if native_vars.contains(w) { g.push_str("pub const ${safe(w)}: u32 = rt.var_$w\n"); continue }
+    }
+    std.sys.Fs.write("$linked_dir/g.blood", g.into_vec())?
+
+    // functions of other units (and `rt`) that pointers point to, 1000 to a file
+    let f = std.bytes.Bytes.new()
+    f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
+    for i in 0u64..k.take_fn.len() { f.push_str("pub const ${safe(k.take_fn[i])}: u32 = ${FN_BASE + i.to_u32()}\n") }
+    std.sys.Fs.write("$linked_dir/f.blood", f.into_vec())?
+    let call = std.bytes.Bytes.new()
+    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls {\n    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n}\n")
+    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = f & 16383\n    if f < 4026531840 { return c.bad_call()? }\n    match (f - 4026531840) >> 14 {\n")
+    let parts = (k.take_fn.len() + 999u64) / 1000u64
+    let slots = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
+    for s in 0u32..slots { call.push_str("        $s => outer(mut c, f - 4026531840, a)?\n") }
+    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
+    call.push_str("        _ => c.bad_call()?\n    }\n}\n\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k / 1000 {\n")
+    for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
+    call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {\n")
+    for s in k.starts {
+        let (u, i) = s
+        let own = i.byte(0u64) >= '0' && i.byte(0u64) <= '9'
+        call.push_str(if own { "    let _ = c.call(c2gen.at.${k.units[u].name}_fn + $i, rt.NO_ARGS)?\n" } else { "    let _ = c.call(c2gen.f.$i, rt.NO_ARGS)?\n" })
+    }
+    call.push_str("}\n")
+    std.sys.Fs.write("$linked_dir/call.blood", call.into_vec())?
+
+    for p in 0u64..parts {
+        let b = std.bytes.Bytes.new()
+        b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n")
+        for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, k.take_fn.len()) {
+            let w = k.take_fn[i].clone()
+            let body = if natives.contains(w) { let sig = k.types.lookup(w) ?? "()"; thunk_of(sig, "c.${w}(", false, natives.lookup(w) is .Some(Native { fails: true })) }
+                else if k.fns.lookup(w) is .Some(t) { if non_throwing.contains(w) { thunk_without_qmark(t) } else { move t } }
+                else { let sig = k.types.lookup(w) ?? "()"; thunk_of(sig, "c.${method(w)}(", false, true) }
+            b.push_str("        $i => $body\n")
+        }
+        b.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        let cname = "call$p.blood"
+        std.sys.Fs.write("$linked_dir/$cname", b.into_vec())?
+    }
+    std.sys.Stdio.eprintln("${k.units.len()} units, ${k.fns.len()} shared functions, ${k.take_fn.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
+    if args.len() > 3u64 {
+        let names: Vec<str> = []
+        for u in k.units { names.push(u.name.clone()) }
+        deliver(dir, args[3], names, natives, non_throwing)?
+    }
+    0u8
+}
+
+const NOTICE: str = "// Support generated by c2blood. Do not edit.\n// SPDX-License-Identifier: GPL-2.0-or-later"
+
+fn read_native_vars(dir: str) -> Map<str, u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = Map.new<str, u32>()
+    for text in native_texts(dir)? {
+        for l in text.lines() {
+            // `pub const var_NAME: u32 = 0x1234u32`
+            if !l.starts_with("pub const var_") { continue }
+            let colon = l.find(":") catch { NotFound => { continue } }
+            let eq = l.find("= ") catch { NotFound => { continue } }
+            m.insert(l[14u64..colon].clone(), address_in(l[eq + 2u64..l.len()].clone()))
+        }
+    }
+    m
+}
+
+fn Linker.read(mut k: Linker, text: str) {
+    let me = k.units.len()
+    let unit = ""
+    for l in text.lines() {
+        let w = l.split(" ")
+        match w[0] {
+            "unit" => { unit = w[1].clone(); k.units.push(Unit { name: w[1].clone(), ro_len: 0u32, rw_len: 0u32, taken: 0u32, ro: 0u32, rw: 0u32, slot: 0u32 }) }
+            "size" => { k.units[me].ro_len = num(w[1]); k.units[me].rw_len = num(w[2]); k.units[me].taken = num(w[3]) }
+            "var" => { if k.vars.contains(w[1]) { k.double.push("var ${w[1]} $unit") } else { k.vars.insert(w[1].clone(), Var { unit: me, ro: w[2] == "ro", off: num(w[3]), name: w[4].clone() }) } }
+            "fn" => {
+                let name = w[1].clone()
+                if k.fns.contains(name) { k.double.push("fn $name $unit ${k.owner.lookup(name) ?? ""}"); continue }
+                let cut = 4u64 + name.len()
+                k.owner.insert(name.clone(), unit.clone())
+                k.fns.insert(name, l[cut..l.len()].clone())
+            }
+            "want" => { if w[1] == "var" { k.want_var.insert(w[2].clone()) } else { k.want_fn.insert(w[2].clone()) } }
+            "take" => k.take(w[2])
+            "start" => k.starts.push((me, w[1].clone()))
+            "site" => { if !k.sites.contains(w[1]) { k.sites.insert(w[1].clone(), l[6u64 + w[1].len()..l.len()].clone()) } }
+            "type" => {
+                if k.types.lookup(w[1]) is .Some(old) {
+                    if old != w[2] { k.double.push("incompatible signatures for ${w[1]} ($old vs ${w[2]})") }
+                } else { k.types.insert(w[1].clone(), w[2].clone()) }
+            }
+            "reloc" => { if w[3] == "4" { k.take(w[5]) } else if w[3] == "3" { k.want_var.insert(w[5].clone()) } }
+            "ef" => {
+                if w.len() >= 2u64 {
+                    let key = w[1].clone()
+                    if k.ef.contains(key) {
+                        k.ef_dup.insert(key)
+                    } else {
+                        let cs: Vec<str> = []
+                        for j in 2u64..w.len() { if !w[j].is_empty() { cs.push(w[j].clone()) } }
+                        k.ef.insert(key, cs)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strips the trailing `?` from a generated call thunk when its target is proved non-throwing.
+pub fn thunk_without_qmark(t: str) -> str { t.replace(")?", ")") }
+
+/// Conservative whole-program fixpoint computing the maximal set of translated functions
+/// guaranteed never to throw `rt.Thrown`.
+pub fn compute_non_throwing(
+    ef: Map<str, Vec<str>>,
+    ef_dup: Set<str>,
+    natives: Map<str, Native>,
+    pinned_failing: Set<str>
+) -> Set<str> {
+    let names: Vec<str> = []
+    let id_of = Map.new<str, u64>()
+    let keys = ef.keys()
+    keys.sort()
+    for key in keys {
+        if ef_dup.contains(key) { continue }
+        if !key.contains(":") {
+            if natives.contains(key) { continue }
+            if pinned_failing.contains(key) || pinned_failing.contains(method(key)) { continue }
+        }
+        let id = names.len()
+        id_of.insert(key.clone(), id)
+        names.push(key.clone())
+    }
+    let n = names.len()
+    let alive = Vec.filled<bool>(n, true)
+    let rev: Vec<Vec<u64>> = []
+    for _ in 0u64..n { rev.push(Vec.new<u64>()) }
+    let queue: Vec<u64> = []
+    for i in 0u64..n {
+        let bad = false
+        if ef.get_view(names[i]) is .Some(callees) {
+            for callee in callees {
+                if !callee.contains(":") {
+                    if natives.lookup(callee) is .Some(nat) {
+                        if nat.fails { bad = true }
+                        continue
+                    }
+                }
+                if id_of.lookup(callee) is .Some(cid) {
+                    rev[cid].push(i)
+                } else {
+                    bad = true
+                }
+            }
+        }
+        if bad {
+            alive[i] = false
+            queue.push(i)
+        }
+    }
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let cur = queue[qh]
+        qh += 1u64
+        for caller in rev[cur] {
+            if alive[caller] {
+                alive[caller] = false
+                queue.push(caller)
+            }
+        }
+    }
+    let pure = Set.new<str>()
+    for i in 0u64..n {
+        if alive[i] { pure.insert(names[i].clone()) }
+    }
+    pure
+}
+
+/// What a file written by hand needs of the linker: a number for each of its own functions that C calls through a
+/// pointer (`pub fn rt.Cx.cb_NAME`), and the numbers and variables it names as `c2gen.f.NAME` and `c2gen.g.NAME`.
+fn Linker.read_own(mut k: Linker, text: str) {
+    for l in text.lines() {
+        if l.starts_with("pub fn rt.Cx.cb_") {
+            let open = l.find("(") catch { NotFound => { continue } }
+            let name = l[13u64..open].clone()
+            k.types.insert(name.clone(), signature_in(l))
+            k.take(name)
+        }
+        // What a comment says is no use of a function.
+        if l.trim().starts_with("//") { continue }
+        for w in words_after(l, "c2gen.f.") { k.take(w) }
+        for w in words_after(l, "c2gen.g.") { k.want_var.insert(w.clone()) }
+        for w in method_calls_in(l) {
+            k.pinned_failing.insert(w.clone())
+            if w.ends_with("_") && w.len() > 1u64 { k.pinned_failing.insert(w[0u64..w.len() - 1u64].clone()) }
+        }
+    }
+}
+
+/// Extracts method call names invoked on lowercase receivers (e.g. `c.foo(`) on a non-comment line.
+pub fn method_calls_in(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cut = l.find("//") catch { NotFound => l.len() }
+    let s = l[0u64..cut]
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != '.' { i += 1u64; continue }
+        // Check that receiver immediately before '.' is a lowercase identifier (e.g. `c`, `cx`, not `Cx` or `rt`/`std`/`ws`).
+        if i == 0u64 || !is_word(b[i - 1u64]) { i += 1u64; continue }
+        let rs = i
+        while rs > 0u64 && is_word(b[rs - 1u64]) { rs -= 1u64 }
+        let r0 = b[rs]
+        if !(r0 >= 'a' && r0 <= 'z' || r0 == '_') { i += 1u64; continue }
+        let recv = s[rs..i]
+        if recv == "rt" || recv == "std" || recv == "ws" || recv == "vamptap" { i += 1u64; continue }
+        let from = i + 1u64
+        let end = from
+        while end < b.len() && is_word(b[end]) { end += 1u64 }
+        if end > from && end < b.len() && b[end] == '(' {
+            out.push(s[from..end].clone())
+        }
+        i = end
+    }
+    out
+}
+
+/// `pub fn rt.Cx.cb_x(mut c: rt.Cx, a: u32, b: bool) -> i32 needs ...` gives `i32,u32,bool`.
+fn signature_in(l: str) -> str {
+    let open = l.find("(") catch { NotFound => { return "()" } }
+    let close = l.find_from(")", open) catch { NotFound => { return "()" } }
+    let o = "()"
+    if l[close..l.len()].starts_with(") -> ") {
+        let rest = l[close + 5u64..l.len()].clone()
+        let end = rest.find(" ") catch { NotFound => { rest.len() } }
+        o = rest[0u64..end].clone()
+    }
+    let i: u64 = 0u64
+    for p in l[open + 1u64..close].clone().split(",") {
+        if i > 0u64 { let at = p.find(": ") catch { NotFound => { continue } }; o.push(","); o.push(p[at + 2u64..p.len()].trim()) }
+        i += 1u64
+    }
+    o
+}
+
+fn words_after(l: str, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    while true {
+        let i = l.find_from(mark, at) catch { NotFound => { break } }
+        let from = i + mark.len()
+        let end = from
+        while end < l.len() && is_word(l.byte(end)) { end += 1u64 }
+        if end > from { out.push(l[from..end].clone()) }
+        at = end
+    }
+    out
+}
+
+fn num(s: str) -> u32 { number_in(std.bytes.of_str(s)).to_u32() }
+
+fn Linker.take(mut k: Linker, name: str) {
+    if k.take_seen.contains(name) { return }
+    k.take_seen.insert(name.clone(), k.take_fn.len().to_u32())
+    k.take_fn.push(name.clone())
+}
+
+/// Constant data of all units first, then what changes.
+fn Linker.place(mut k: Linker) {
+    let at = DATA
+    for i in 0u64..k.units.len() { k.units[i].ro = at; at = round_up(at + k.units[i].ro_len, 16u32) }
+    at = round_up(at, 4096u32)
+    for i in 0u64..k.units.len() { k.units[i].rw = at; at = round_up(at + k.units[i].rw_len, 16u32) }
+    let slot = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
+    for i in 0u64..k.units.len() {
+        k.units[i].slot = slot
+        slot += (k.units[i].taken + PER_SLOT - 1u32) / PER_SLOT
+    }
+    k.image = Vec.filled<u8>((at - DATA).to_u64(), 0u8)
+}
+
+fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
+    let o = (at - DATA).to_u64()
+    for i in 0u64..data.len() { k.image[o + i] = data[i] }
+}
+
+fn Linker.relocate(mut k: Linker, me: u64, text: str, native_vars: Map<str, u32>) {
+    let ro = k.units[me].ro
+    let rw = k.units[me].rw
+    let own = FN_BASE + k.units[me].slot * PER_SLOT
+    for l in text.lines() {
+        if !l.starts_with("reloc ") { continue }
+        let w = l.split(" ")
+        let at = (if w[1] == "ro" { ro } else { rw }) + num(w[2])
+        let add = num(w[4])
+        let v: u32 = match w[3] {
+            "1" => ro + add
+            "2" => rw + add
+            "3" => {
+                let name = w[5].clone()
+                let x = k.vars.get_view(name)
+                if x is .Some(y) { (if y.ro { k.units[y.unit].ro } else { k.units[y.unit].rw }) + y.off + add } else { (native_vars.lookup(name) ?? 0u32) + add }
+            }
+            "4" => FN_BASE + (k.take_seen.lookup(w[5]) ?? 0u32)
+            _ => own + add
+        }
+        let p = (at - DATA).to_u64()
+        for i in 0u64..4u64 { k.image[p + i] = ((v >> (i * 8u64).to_u32()) & 255u32).to_u8() }
+    }
+}
+
+/// `0x1234u32` or `4660`.
+fn address_in(s: str) -> u32 {
+    if !s.starts_with("0x") { return num(s) }
+    let v: u32 = 0u32
+    for i in 2u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '_' { continue }
+        if ch == '0' || hex_of(ch) != 0u32 { v = v * 16u32 + hex_of(ch) } else { break }
+    }
+    v
+}
+

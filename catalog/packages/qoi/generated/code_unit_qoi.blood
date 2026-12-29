@@ -1,0 +1,460 @@
+// Translated by c2blood from qoi.h. Do not edit.
+// SPDX-License-Identifier: MIT
+//   Copyright (c) 2021, Dominic Szablewski - https://phoboslab.org
+//   SPDX-License-Identifier: MIT
+//
+//
+//   QOI - The "Quite OK Image" format for fast, lossless image compression
+//
+//   About
+//
+//   QOI encodes and decodes images in a lossless format. Compared to stb_image and
+//   stb_image_write QOI offers 20x-50x faster encoding, 3x-4x faster decoding and
+//   20% better compression.
+//
+//
+//   Synopsis
+//
+//   // Define `QOI_IMPLEMENTATION` in *one* C/C++ file before including this
+//   // library to create the implementation.
+//
+//   #define QOI_IMPLEMENTATION
+//   #include "qoi.h"
+//
+//   // Encode and store an RGBA buffer to the file system. The qoi_desc describes
+//   // the input pixel data.
+//   qoi_write("image_new.qoi", rgba_pixels, &(qoi_desc){
+//   .width = 1920,
+//   .height = 1080,
+//   .channels = 4,
+//   .colorspace = QOI_SRGB
+//   });
+//
+//   // Load and decode a QOI image from the file system into a 32bbp RGBA buffer.
+//   // The qoi_desc struct will be filled with the width, height, number of channels
+//   // and colorspace read from the file header.
+//   qoi_desc desc;
+//   void *rgba_pixels = qoi_read("image.qoi", &desc, 4);
+//
+//
+//
+//   Documentation
+//
+//   This library provides the following functions;
+//   - qoi_read    -- read and decode a QOI file
+//   - qoi_decode  -- decode the raw bytes of a QOI image from memory
+//   - qoi_write   -- encode and write a QOI file
+//   - qoi_encode  -- encode an rgba buffer into a QOI image in memory
+//
+//   See the function declaration below for the signature and more information.
+//
+//   If you don't want/need the qoi_read and qoi_write functions, you can define
+//   QOI_NO_STDIO before including this library.
+//
+//   This library uses malloc() and free(). To supply your own malloc implementation
+//   you can define QOI_MALLOC and QOI_FREE before including this library.
+//
+//   This library uses memset() to zero-initialize the index. To supply your own
+//   implementation you can define QOI_ZEROARR before including this library.
+//
+//
+//   Data Format
+//
+//   A QOI file has a 14 byte header, followed by any number of data "chunks" and an
+//   8-byte end marker.
+//
+//   struct qoi_header_t {
+//   char     magic[4];   // magic bytes "qoif"
+//   uint32_t width;      // image width in pixels (BE)
+//   uint32_t height;     // image height in pixels (BE)
+//   uint8_t  channels;   // 3 = RGB, 4 = RGBA
+//   uint8_t  colorspace; // 0 = sRGB with linear alpha, 1 = all channels linear
+//   };
+//
+//   Images are encoded row by row, left to right, top to bottom. The decoder and
+//   encoder start with {r: 0, g: 0, b: 0, a: 255} as the previous pixel value. An
+//   image is complete when all pixels specified by width * height have been covered.
+//
+//   Pixels are encoded as
+//   - a run of the previous pixel
+//   - an index into an array of previously seen pixels
+//   - a difference to the previous pixel value in r,g,b
+//   - full r,g,b or r,g,b,a values
+//
+//   The color channels are assumed to not be premultiplied with the alpha channel
+//   ("un-premultiplied alpha").
+//
+//   A running array[64] (zero-initialized) of previously seen pixel values is
+//   maintained by the encoder and decoder. Each pixel that is seen by the encoder
+//   and decoder is put into this array at the position formed by a hash function of
+//   the color value. In the encoder, if the pixel value at the index matches the
+//   current pixel, this index position is written to the stream as QOI_OP_INDEX.
+//   The hash function for the index is:
+//
+//   index_position = (r * 3 + g * 5 + b * 7 + a * 11) % 64
+//
+//   Each chunk starts with a 2- or 8-bit tag, followed by a number of data bits. The
+//   bit length of chunks is divisible by 8 - i.e. all chunks are byte aligned. All
+//   values encoded in these data bits have the most significant bit on the left.
+//
+//   The 8-bit tags have precedence over the 2-bit tags. A decoder must check for the
+//   presence of an 8-bit tag first.
+//
+//   The byte stream's end is marked with 7 0x00 bytes followed a single 0x01 byte.
+//
+//
+//   The possible chunks are:
+//
+//
+//   .- QOI_OP_INDEX ----------.
+//   |         Byte[0]         |
+//   |  7  6  5  4  3  2  1  0 |
+//   |-------+-----------------|
+//   |  0  0 |     index       |
+//   `-------------------------`
+//   2-bit tag b00
+//   6-bit index into the color index array: 0..63
+//
+//   A valid encoder must not issue 2 or more consecutive QOI_OP_INDEX chunks to the
+//   same index. QOI_OP_RUN should be used instead.
+//
+//
+//   .- QOI_OP_DIFF -----------.
+//   |         Byte[0]         |
+//   |  7  6  5  4  3  2  1  0 |
+//   |-------+-----+-----+-----|
+//   |  0  1 |  dr |  dg |  db |
+//   `-------------------------`
+//   2-bit tag b01
+//   2-bit   red channel difference from the previous pixel between -2..1
+//   2-bit green channel difference from the previous pixel between -2..1
+//   2-bit  blue channel difference from the previous pixel between -2..1
+//
+//   The difference to the current channel values are using a wraparound operation,
+//   so "1 - 2" will result in 255, while "255 + 1" will result in 0.
+//
+//   Values are stored as unsigned integers with a bias of 2. E.g. -2 is stored as
+//   0 (b00). 1 is stored as 3 (b11).
+//
+//   The alpha value remains unchanged from the previous pixel.
+//
+//
+//   .- QOI_OP_LUMA -------------------------------------.
+//   |         Byte[0]         |         Byte[1]         |
+//   |  7  6  5  4  3  2  1  0 |  7  6  5  4  3  2  1  0 |
+//   |-------+-----------------+-------------+-----------|
+//   |  1  0 |  green diff     |   dr - dg   |  db - dg  |
+//   `---------------------------------------------------`
+//   2-bit tag b10
+//   6-bit green channel difference from the previous pixel -32..31
+//   4-bit   red channel difference minus green channel difference -8..7
+//   4-bit  blue channel difference minus green channel difference -8..7
+//
+//   The green channel is used to indicate the general direction of change and is
+//   encoded in 6 bits. The red and blue channels (dr and db) base their diffs off
+//   of the green channel difference and are encoded in 4 bits. I.e.:
+//   dr_dg = (cur_px.r - prev_px.r) - (cur_px.g - prev_px.g)
+//   db_dg = (cur_px.b - prev_px.b) - (cur_px.g - prev_px.g)
+//
+//   The difference to the current channel values are using a wraparound operation,
+//   so "10 - 13" will result in 253, while "250 + 7" will result in 1.
+//
+//   Values are stored as unsigned integers with a bias of 32 for the green channel
+//   and a bias of 8 for the red and blue channel.
+//
+//   The alpha value remains unchanged from the previous pixel.
+//
+//
+//   .- QOI_OP_RUN ------------.
+//   |         Byte[0]         |
+//   |  7  6  5  4  3  2  1  0 |
+//   |-------+-----------------|
+//   |  1  1 |       run       |
+//   `-------------------------`
+//   2-bit tag b11
+//   6-bit run-length repeating the previous pixel: 1..62
+//
+//   The run-length is stored with a bias of -1. Note that the run-lengths 63 and 64
+//   (b111110 and b111111) are illegal as they are occupied by the QOI_OP_RGB and
+//   QOI_OP_RGBA tags.
+//
+//
+//   .- QOI_OP_RGB ------------------------------------------.
+//   |         Byte[0]         | Byte[1] | Byte[2] | Byte[3] |
+//   |  7  6  5  4  3  2  1  0 | 7 .. 0  | 7 .. 0  | 7 .. 0  |
+//   |-------------------------+---------+---------+---------|
+//   |  1  1  1  1  1  1  1  0 |   red   |  green  |  blue   |
+//   `-------------------------------------------------------`
+//   8-bit tag b11111110
+//   8-bit   red channel value
+//   8-bit green channel value
+//   8-bit  blue channel value
+//
+//   The alpha value remains unchanged from the previous pixel.
+//
+//
+//   .- QOI_OP_RGBA ---------------------------------------------------.
+//   |         Byte[0]         | Byte[1] | Byte[2] | Byte[3] | Byte[4] |
+//   |  7  6  5  4  3  2  1  0 | 7 .. 0  | 7 .. 0  | 7 .. 0  | 7 .. 0  |
+//   |-------------------------+---------+---------+---------+---------|
+//   |  1  1  1  1  1  1  1  1 |   red   |  green  |  blue   |  alpha  |
+//   `-----------------------------------------------------------------`
+//   8-bit tag b11111111
+//   8-bit   red channel value
+//   8-bit green channel value
+//   8-bit  blue channel value
+//   8-bit alpha channel value
+
+namespace qoi.code.unit_qoi
+
+const S: u32 = qoi.code.at.unit_qoi_ro
+const D: u32 = qoi.code.at.unit_qoi_rw
+const F: u32 = qoi.code.at.unit_qoi_fn
+
+const QOI_PIXELS_MAX: u32 = 400000000
+const QOI_HEADER_SIZE: u32 = 14
+const QOI_MAGIC: u32 = 1903126886
+const QOI_OP_RUN: i32 = 192
+const QOI_OP_INDEX: i32 = 0
+const QOI_OP_DIFF: i32 = 64
+const QOI_OP_LUMA: i32 = 128
+const QOI_OP_RGB: u8 = 254
+const QOI_OP_RGBA: u8 = 255
+const QOI_OP_RGB_i32: i32 = 254
+const QOI_OP_RGBA_i32: i32 = 255
+const QOI_MASK_2: i32 = 192
+const qoi_padding: u32 = S + 0
+
+@overflow(wrap)
+pub fn qoi.mem.Cx.qoi_encode(mut c: qoi.mem.Cx, data: u32, desc: u32, out_len: u32) -> u32 needs { qoi.mem.World } fails { qoi.mem.Thrown } {
+    let fp = c.enter(268)?
+    let p = fp
+    let index = fp + 4
+    let px = fp + 260
+    let px_prev = fp + 264
+    let i: i32 = 0
+    let max_size: i32 = 0
+    let run: i32 = 0
+    let px_len: i32 = 0
+    let px_end: i32 = 0
+    let px_pos: i32 = 0
+    let channels: i32 = 0
+    let bytes: u32 = 0
+    let pixels: u32 = 0
+    if data == 0 || out_len == 0 || desc == 0 || c.u32(desc) == 0 || c.u32(desc + 4) == 0 || c.u8(desc + 8).to_i32() < 3 || c.u8(desc + 8).to_i32() > 4 || c.u8(desc + 9).to_i32() > 1 || c.u32(desc + 4) >= qoi.mem.div_u32(QOI_PIXELS_MAX, c.u32(desc)) {
+        c.leave(fp)
+        return 0
+    }
+    max_size = (c.u32(desc) * c.u32(desc + 4) * (c.u8(desc + 8).to_i32() + 1).to_u32() + QOI_HEADER_SIZE + 8).to_i32()
+    c.set_i32(p, 0)
+    bytes = c.malloc(max_size.to_u32())
+    if bytes == 0 {
+        c.leave(fp)
+        return 0
+    }
+    qoi_write_32(mut c, bytes, p, QOI_MAGIC)
+    qoi_write_32(mut c, bytes, p, c.u32(desc))
+    qoi_write_32(mut c, bytes, p, c.u32(desc + 4))
+    c.set_u8(bytes + { let _1 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _1 }.to_u32(), c.u8(desc + 8))
+    c.set_u8(bytes + { let _2 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _2 }.to_u32(), c.u8(desc + 9))
+    pixels = data
+    c.memset(index, 0, 256)
+    run = 0
+    c.set_u8(px_prev, 0)
+    c.set_u8(px_prev + 1, 0)
+    c.set_u8(px_prev + 2, 0)
+    c.set_u8(px_prev + 3, 255)
+    c.copy_to(px, px_prev, 4)
+    px_len = (c.u32(desc) * c.u32(desc + 4) * c.u8(desc + 8).to_u32()).to_i32()
+    px_end = px_len - c.u8(desc + 8).to_i32()
+    channels = c.u8(desc + 8).to_i32()
+    px_pos = 0
+    while px_pos < px_len {
+        c.set_u8(px, c.u8(pixels + (px_pos + 0).to_u32()))
+        c.set_u8(px + 1, c.u8(pixels + (px_pos + 1).to_u32()))
+        c.set_u8(px + 2, c.u8(pixels + (px_pos + 2).to_u32()))
+        if channels == 4 {
+            c.set_u8(px + 3, c.u8(pixels + (px_pos + 3).to_u32()))
+        }
+        if c.u32(px) == c.u32(px_prev) {
+            run += 1
+            if run == 62 || px_pos == px_end {
+                c.set_u8(bytes + { let _3 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _3 }.to_u32(), (QOI_OP_RUN | (run - 1)).to_u8())
+                run = 0
+            }
+        } else {
+            let index_pos: i32 = 0
+            if run > 0 {
+                c.set_u8(bytes + { let _4 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _4 }.to_u32(), (QOI_OP_RUN | (run - 1)).to_u8())
+                run = 0
+            }
+            index_pos = (c.u8(px).to_i32() * 3 + c.u8(px + 1).to_i32() * 5 + c.u8(px + 2).to_i32() * 7 + c.u8(px + 3).to_i32() * 11) & 63
+            if c.u32(index + index_pos.to_u32() * 4) == c.u32(px) {
+                c.set_u8(bytes + { let _5 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _5 }.to_u32(), (QOI_OP_INDEX | index_pos).to_u8())
+            } else {
+                c.copy_to(index + index_pos.to_u32() * 4, px, 4)
+                if c.u8(px + 3).to_i32() == c.u8(px_prev + 3).to_i32() {
+                    let vr: i8 = (c.u8(px).to_i32() - c.u8(px_prev).to_i32()).to_i8()
+                    let vg: i8 = (c.u8(px + 1).to_i32() - c.u8(px_prev + 1).to_i32()).to_i8()
+                    let vb: i8 = (c.u8(px + 2).to_i32() - c.u8(px_prev + 2).to_i32()).to_i8()
+                    let vg_r: i8 = (vr.to_i32() - vg.to_i32()).to_i8()
+                    let vg_b: i8 = (vb.to_i32() - vg.to_i32()).to_i8()
+                    if vr.to_i32() > -3 && vr.to_i32() < 2 && vg.to_i32() > -3 && vg.to_i32() < 2 && vb.to_i32() > -3 && vb.to_i32() < 2 {
+                        c.set_u8(bytes + { let _6 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _6 }.to_u32(), (QOI_OP_DIFF | ((vr.to_i32() + 2) << 4) | ((vg.to_i32() + 2) << 2) | (vb.to_i32() + 2)).to_u8())
+                    } else {
+                        if vg_r.to_i32() > -9 && vg_r.to_i32() < 8 && vg.to_i32() > -33 && vg.to_i32() < 32 && vg_b.to_i32() > -9 && vg_b.to_i32() < 8 {
+                            c.set_u8(bytes + { let _7 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _7 }.to_u32(), (QOI_OP_LUMA | (vg.to_i32() + 32)).to_u8())
+                            c.set_u8(bytes + { let _8 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _8 }.to_u32(), (((vg_r.to_i32() + 8) << 4) | (vg_b.to_i32() + 8)).to_u8())
+                        } else {
+                            c.set_u8(bytes + { let _9 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _9 }.to_u32(), QOI_OP_RGB)
+                            c.set_u8(bytes + { let _10 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _10 }.to_u32(), c.u8(px))
+                            c.set_u8(bytes + { let _11 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _11 }.to_u32(), c.u8(px + 1))
+                            c.set_u8(bytes + { let _12 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _12 }.to_u32(), c.u8(px + 2))
+                        }
+                    }
+                } else {
+                    c.set_u8(bytes + { let _13 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _13 }.to_u32(), QOI_OP_RGBA)
+                    c.set_u8(bytes + { let _14 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _14 }.to_u32(), c.u8(px))
+                    c.set_u8(bytes + { let _15 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _15 }.to_u32(), c.u8(px + 1))
+                    c.set_u8(bytes + { let _16 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _16 }.to_u32(), c.u8(px + 2))
+                    c.set_u8(bytes + { let _17 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _17 }.to_u32(), c.u8(px + 3))
+                }
+            }
+        }
+        c.copy_to(px_prev, px, 4)
+        px_pos += channels
+    }
+    i = 0
+    while i < 8 {
+        c.set_u8(bytes + { let _18 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _18 }.to_u32(), c.u8(qoi_padding + i.to_u32()))
+        i += 1
+    }
+    c.set_i32(out_len, c.i32(p))
+    c.leave(fp)
+    return bytes
+}
+
+@overflow(wrap)
+pub fn qoi.mem.Cx.qoi_decode(mut c: qoi.mem.Cx, data: u32, size: i32, desc: u32, channels: i32) -> u32 needs { qoi.mem.World } fails { qoi.mem.Thrown } {
+    let fp = c.enter(264)?
+    let index = fp
+    let px = fp + 256
+    let p = fp + 260
+    let channels = channels
+    let bytes: u32 = 0
+    let header_magic: u32 = 0
+    let pixels: u32 = 0
+    let px_len: i32 = 0
+    let chunks_len: i32 = 0
+    let px_pos: i32 = 0
+    c.set_i32(p, 0)
+    let run: i32 = 0
+    if data == 0 || desc == 0 || (channels != 0 && channels != 3 && channels != 4) || size < 22 {
+        c.leave(fp)
+        return 0
+    }
+    bytes = data
+    header_magic = qoi_read_32(mut c, bytes, p)
+    c.set_u32(desc, qoi_read_32(mut c, bytes, p))
+    c.set_u32(desc + 4, qoi_read_32(mut c, bytes, p))
+    c.set_u8(desc + 8, c.u8(bytes + { let _1 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _1 }.to_u32()))
+    c.set_u8(desc + 9, c.u8(bytes + { let _2 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _2 }.to_u32()))
+    if c.u32(desc) == 0 || c.u32(desc + 4) == 0 || c.u8(desc + 8).to_i32() < 3 || c.u8(desc + 8).to_i32() > 4 || c.u8(desc + 9).to_i32() > 1 || header_magic != QOI_MAGIC || c.u32(desc + 4) >= qoi.mem.div_u32(QOI_PIXELS_MAX, c.u32(desc)) {
+        c.leave(fp)
+        return 0
+    }
+    if channels == 0 {
+        channels = c.u8(desc + 8).to_i32()
+    }
+    px_len = (c.u32(desc) * c.u32(desc + 4) * channels.to_u32()).to_i32()
+    pixels = c.malloc(px_len.to_u32())
+    if pixels == 0 {
+        c.leave(fp)
+        return 0
+    }
+    c.memset(index, 0, 256)
+    c.set_u8(px, 0)
+    c.set_u8(px + 1, 0)
+    c.set_u8(px + 2, 0)
+    c.set_u8(px + 3, 255)
+    chunks_len = size - 8
+    px_pos = 0
+    while px_pos < px_len {
+        if run > 0 {
+            run -= 1
+        } else {
+            if c.i32(p) < chunks_len {
+                let b1: i32 = c.u8(bytes + { let _3 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _3 }.to_u32()).to_i32()
+                if b1 == QOI_OP_RGB_i32 {
+                    c.set_u8(px, c.u8(bytes + { let _4 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _4 }.to_u32()))
+                    c.set_u8(px + 1, c.u8(bytes + { let _5 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _5 }.to_u32()))
+                    c.set_u8(px + 2, c.u8(bytes + { let _6 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _6 }.to_u32()))
+                } else {
+                    if b1 == QOI_OP_RGBA_i32 {
+                        c.set_u8(px, c.u8(bytes + { let _7 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _7 }.to_u32()))
+                        c.set_u8(px + 1, c.u8(bytes + { let _8 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _8 }.to_u32()))
+                        c.set_u8(px + 2, c.u8(bytes + { let _9 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _9 }.to_u32()))
+                        c.set_u8(px + 3, c.u8(bytes + { let _10 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _10 }.to_u32()))
+                    } else {
+                        if (b1 & QOI_MASK_2) == QOI_OP_INDEX {
+                            c.copy_to(px, index + b1.to_u32() * 4, 4)
+                        } else {
+                            if (b1 & QOI_MASK_2) == QOI_OP_DIFF {
+                                c.set_u8(px, c.u8(px) + (((b1 >> 4) & 3) - 2).to_u8())
+                                c.set_u8(px + 1, c.u8(px + 1) + (((b1 >> 2) & 3) - 2).to_u8())
+                                c.set_u8(px + 2, c.u8(px + 2) + ((b1 & 3) - 2).to_u8())
+                            } else {
+                                if (b1 & QOI_MASK_2) == QOI_OP_LUMA {
+                                    let b2: i32 = c.u8(bytes + { let _11 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _11 }.to_u32()).to_i32()
+                                    let vg: i32 = (b1 & 63) - 32
+                                    c.set_u8(px, c.u8(px) + (vg - 8 + ((b2 >> 4) & 15)).to_u8())
+                                    c.set_u8(px + 1, c.u8(px + 1) + vg.to_u8())
+                                    c.set_u8(px + 2, c.u8(px + 2) + (vg - 8 + (b2 & 15)).to_u8())
+                                } else {
+                                    if (b1 & QOI_MASK_2) == QOI_OP_RUN {
+                                        run = b1 & 63
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                c.copy_to(index + ((c.u8(px).to_i32() * 3 + c.u8(px + 1).to_i32() * 5 + c.u8(px + 2).to_i32() * 7 + c.u8(px + 3).to_i32() * 11) & 63).to_u32() * 4, px, 4)
+            }
+        }
+        c.set_u8(pixels + (px_pos + 0).to_u32(), c.u8(px))
+        c.set_u8(pixels + (px_pos + 1).to_u32(), c.u8(px + 1))
+        c.set_u8(pixels + (px_pos + 2).to_u32(), c.u8(px + 2))
+        if channels == 4 {
+            c.set_u8(pixels + (px_pos + 3).to_u32(), c.u8(px + 3))
+        }
+        px_pos += channels
+    }
+    c.leave(fp)
+    return pixels
+}
+
+@inline(always) @overflow(wrap)
+fn qoi_write_32(mut c: qoi.mem.Cx, bytes: u32, p: u32, v: u32) needs { qoi.mem.World } {
+    c.set_u8(bytes + { let _1 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _1 }.to_u32(), ((4278190080 & v) >> 24).to_u8())
+    c.set_u8(bytes + { let _2 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _2 }.to_u32(), ((16711680 & v) >> 16).to_u8())
+    c.set_u8(bytes + { let _3 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _3 }.to_u32(), ((65280 & v) >> 8).to_u8())
+    c.set_u8(bytes + { let _4 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _4 }.to_u32(), (255 & v).to_u8())
+}
+
+@inline(always) @overflow(wrap)
+fn qoi_read_32(mut c: qoi.mem.Cx, bytes: u32, p: u32) -> u32 needs { qoi.mem.World } {
+    let a: u32 = c.u8(bytes + { let _1 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _1 }.to_u32()).to_u32()
+    let b: u32 = c.u8(bytes + { let _2 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _2 }.to_u32()).to_u32()
+    let c_: u32 = c.u8(bytes + { let _3 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _3 }.to_u32()).to_u32()
+    let d: u32 = c.u8(bytes + { let _4 = c.i32(p); c.set_i32(p, c.i32(p) + 1); _4 }.to_u32()).to_u32()
+    return (a << 24) | (b << 16) | (c_ << 8) | d
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: qoi.mem.Cx, k: u32, a: [u64]) -> u64 needs { qoi.mem.World } fails { qoi.mem.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

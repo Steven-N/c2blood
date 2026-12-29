@@ -1,0 +1,89 @@
+namespace qoi
+
+/// RGB (3) or RGBA (4) in row-major order. Colorspace 0 means sRGB with linear alpha.
+@derive(Copy, Eq, Show)
+pub struct Info { width: u32, height: u32, channels: u8, colorspace: u8 = 0 }
+pub struct Image { info: Info, pixels: Vec<u8> }
+pub struct Codec { priv vm: qoi.mem.Cx }
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidImage, TooLarge, NoMemory, Runtime }
+
+pub const MAX_PIXELS: u64 = 4194304u64
+
+pub fn Codec.new() -> Codec { Codec { vm: machine() } }
+
+priv fn size(info: Info) -> u64 fails { Error } {
+    if info.width == 0 || info.height == 0 || info.channels < 3 ||
+        info.channels > 4 || info.colorspace > 1 { fail .InvalidImage }
+    let count = info.width.to_u64() * info.height.to_u64()
+    if count > MAX_PIXELS { fail .TooLarge }
+    count * info.channels.to_u64()
+}
+
+/// The reference decoder is permissive about the end marker. Bound allocations before calling it.
+priv fn header(input: [u8]) -> Info fails { Error } {
+    if input.len() < 22 || input[..4] != b"qoif" { fail .InvalidImage }
+    if input.len() > MAX_PIXELS * 5 + 22 { fail .TooLarge }
+    Info {
+        width: std.bytes.load_u32_be(input, 4), height: std.bytes.load_u32_be(input, 8),
+        channels: input[12], colorspace: input[13]
+    }
+}
+
+priv fn read_desc(c: qoi.mem.Cx, p: u32) -> Info {
+    Info { width: c.u32(p), height: c.u32(p+4), channels: c.u8(p+8), colorspace: c.u8(p+9) }
+}
+
+pub fn Codec.encode(mut codec: Codec, info: Info, pixels: [u8]) -> Vec<u8> fails { Error } {
+    if pixels.len() != size(info)? { fail .InvalidImage }
+    provide { qoi.code.call.All } { convert(mut codec.vm, info, pixels, true)?.pixels }
+}
+
+pub fn Codec.decode(mut codec: Codec, encoded: [u8]) -> Image fails { Error } {
+    let desc = header(encoded)?
+    let _ = size(desc)?
+    provide { qoi.code.call.All } { convert(mut codec.vm, desc, encoded, false)? }
+}
+
+priv fn convert(mut c: qoi.mem.Cx, info: Info, input: [u8], encode: bool) -> Image
+    needs { qoi.mem.World } fails { Error } {
+    let sp = c.sp
+    defer c.leave(sp)
+    // wasm32 qoi_desc is 12 bytes. The following int holds the encoded length.
+    let p = c.malloc(16)
+    if p == 0 { fail .NoMemory }
+    defer c.free(p)
+    let src = c.malloc(input.len().to_u32())
+    if src == 0 { fail .NoMemory }
+    defer c.free(src)
+    c.m.copy_from_slice(src.to_u64(), input, 0, input.len())
+    let out = try {
+        if encode {
+            c.set_u32(p, info.width)
+            c.set_u32(p+4, info.height)
+            c.set_u8(p+8, info.channels)
+            c.set_u8(p+9, info.colorspace)
+            c.qoi_encode(src, p, p+12)?
+        } else {
+            c.qoi_decode(src, input.len().to_i32(), p, 0)?
+        }
+    } catch { qoi.mem.Thrown { .. } => { fail .Runtime } }
+    if out == 0 { fail .NoMemory }
+    defer c.free(out)
+    let actual = read_desc(c, p)
+    let n = if encode { c.u32(p+12).to_u64() } else { size(actual)? }
+    if actual != info || n == 0 || n > MAX_PIXELS * 5 + 22 ||
+        c.fault || out.to_u64() + n > c.brk { fail .Runtime }
+    Image { info: actual, pixels: c.m[out.to_u64()..out.to_u64()+n].to_vec() }
+}
+
+pub fn encode(info: Info, pixels: [u8]) -> Vec<u8> fails { Error } {
+    let codec = Codec.new()
+    codec.encode(info, pixels)?
+}
+
+pub fn decode(encoded: [u8]) -> Image fails { Error } {
+    let codec = Codec.new()
+    codec.decode(encoded)?
+}

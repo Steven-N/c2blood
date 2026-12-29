@@ -1,0 +1,19 @@
+import tempfile
+from pathlib import Path
+from common import BUILD, PACKAGES, run
+from check_qoi import check as images
+from check_lz4 import check as blocks
+
+
+def check(recipe, package=None, full=False):
+    package = package or PACKAGES / recipe.package
+    run(["blood", "check"], cwd=package)
+    tests = run(["blood", "test", "."], cwd=package, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+    result = dict(package=recipe.package, blood_tests=tests)
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        src = recipe.stage(Path(tmp) / "reference", translated=False)
+        if recipe.package == "lz4":
+            result["blocks"] = blocks(src, 2400 if full else 128, package)
+        if recipe.package == "qoi":
+            result["images"] = images(src, 2200 if full else 64, package)
+    return result

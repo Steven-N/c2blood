@@ -1,0 +1,26 @@
+namespace verify
+struct State { codec: qoi.Codec }
+fn State.new() -> State { State { codec: qoi.Codec.new() } }
+fn State.invoke(mut s: State, op: u32, arg: u32, data: [u8]) -> Option<Vec<u8>> fails { qoi.Error } {
+    let _ = arg
+    try {
+        if op == 0 {
+            let info = qoi.Info {
+                width: data.load_u32_le(0), height: data.load_u32_le(4),
+                channels: data[8], colorspace: data[9]
+            }
+            return .Some(s.codec.encode(info, data[10..])?)
+        }
+        let image = s.codec.decode(data)?
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(image.info.width)
+        out.push_u32_le(image.info.height)
+        out.push_byte(image.info.channels)
+        out.push_byte(image.info.colorspace)
+        out.push_bytes(image.pixels)
+        .Some(out.into_vec())
+    } catch {
+        qoi.Error.InvalidImage | qoi.Error.TooLarge => .None
+        _ => ?
+    }
+}

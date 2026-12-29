@@ -1,0 +1,200 @@
+"""Declarative input staging. Translation never fetches, edits or runs upstream tools."""
+import fnmatch
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+from common import INPUTS, ROOT, Problem, checked, run, sha
+
+LOCK = ROOT / "sources.lock.json"
+IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+NAME = r"[a-z][a-z0-9_]*"
+SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
+         "-std=gnu17", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno",
+         "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
+MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "ops"]}
+
+
+def require(ok, message):
+    if not ok:
+        raise Problem(message)
+
+
+def obj(path):
+    def unique(pairs):
+        d = {}
+        for name, value in pairs:
+            require(name not in d, f"{path}: duplicate key {name!r}")
+            d[name] = value
+        return d
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+
+def fields(node, keys, label):
+    require(isinstance(node, dict), f"expected object for {label}")
+    bad = set(node) - set(keys.split())
+    require(not bad, f"{label}: unknown keys {sorted(bad)}")
+
+
+def ident(val, regex=IDENT):
+    require(isinstance(val, str) and re.fullmatch(regex, val), f"invalid identifier {val!r}")
+    return val
+
+
+def relative(s, glob=False):
+    valid = r"[a-zA-Z0-9_./+ *-]+" if glob else r"[a-zA-Z0-9_./+ -]+"
+    require(isinstance(s, str) and re.fullmatch(valid, s) and
+            all(piece not in ("", ".", "..") and not piece.startswith("-")
+                for piece in s.split("/")), f"unsafe path {s!r}")
+    return s
+
+
+def array(node, key, mandatory=False):
+    v = node.get(key, [])
+    require(isinstance(v, list) and (v or not mandatory), f"{key} must be a list" +
+            (" with at least one item" if mandatory else ""))
+    return v
+
+
+def options(group):
+    flags = array(group, "flags")
+    for flag in flags:
+        require(isinstance(flag, str) and flag in FLAGS, f"unsupported compiler flag {flag!r}")
+    inc = ["-I" + relative(p) for p in array(group, "includes")]
+    defs = group.get("defines", {})
+    require(isinstance(defs, dict), "defines must be an object")
+    values = []
+    for k, v in sorted(defs.items()):
+        ident(k)
+        require(type(v) in (int, str) and re.fullmatch(r'[a-zA-Z0-9_()+ .*/"-]*', str(v)),
+                f"invalid value for define {k}")
+        values.append(f"-D{k}={v}")
+    return flags + inc + values
+
+
+class Recipe:
+    def __init__(self, key, source=None):
+        self.path = checked(ROOT / "recipes", ident(key, NAME))
+        self.file = checked(self.path, "recipe.json")
+        require(self.file.is_file(), f"unknown recipe {key} (expected recipes/{key}/recipe.json)")
+        m = self.data = obj(self.file)
+        fields(m, "package namespace source files units includes defines flags exports runtime "
+               "patches notices extra support", key)
+        self.package = ident(m.get("package"), NAME)
+        self.namespace = ident(m.get("namespace", self.package), NAME)
+        self.source = source or m.get("source")
+        self.lock = None
+        if self.source:
+            ident(self.source, SOURCE)
+            self.lock = obj(LOCK).get(self.source)
+            require(self.lock, f"unknown source pin {self.source}")
+            ident(self.lock["root"], SOURCE)
+            require(re.fullmatch("[a-f0-9]{64}", self.lock["sha256"]), "invalid SHA-256")
+            require(urlsplit(self.lock["url"]).scheme == "https", "require HTTPS URL")
+            self.archive = checked(INPUTS, self.source + ".tar.gz")
+        for file in array(m, "files", True):
+            relative(file, glob=True)
+        for k in ("notices", "extra", "support", "patches"):
+            for file in array(m, k):
+                relative(file)
+        self.units = []
+        names = set()
+        for unit in array(m, "units", True):
+            fields(unit, "name path flags includes defines isolate", "unit")
+            path = relative(unit.get("path"))
+            name = ident(unit.get("name", Path(path).stem), IDENT)
+            require(type(unit.get("isolate", False)) is bool, "isolate must be boolean")
+            require(name.lower() not in names, f"duplicate unit {name}")
+            names.add(name.lower())
+            self.units.append(("unit_" + name, path, options(m) + options(unit),
+                               unit.get("isolate", False)))
+        for symbol in array(m, "exports", True):
+            ident(symbol)
+        self.modules = array(m, "runtime", True)
+        require("core" in self.modules, "runtime must include core")
+        for module in self.modules:
+            require(isinstance(module, str) and module in MODULES, f"unknown runtime {module!r}")
+
+    def verify(self):
+        if not self.lock:
+            return
+        require(self.archive.is_file(), f"input missing: {self.archive.name}. Run ./c2blood fetch {self.path.name}")
+        require(sha(self.archive) == self.lock["sha256"], f"SHA-256 mismatch for {self.archive.name}")
+
+    def fetch(self):
+        if not self.lock:
+            return
+        if not self.archive.exists():
+            with tempfile.TemporaryDirectory(dir=INPUTS) as tmp:
+                part = Path(tmp) / "archive"
+                run(["curl", "--disable", "--fail", "--silent", "--show-error",
+                     "--location", "--proto", "=https", "--proto-redir", "=https",
+                     "--retry", "2", "--max-time", "90", "--max-filesize", "67108864",
+                     "-o", part, self.lock["url"]], timeout=300)
+                require(sha(part) == self.lock["sha256"], f"SHA-256 mismatch for {self.source}")
+                os.replace(part, self.archive)
+        self.verify()
+
+    def stage(self, dest, *, translated):
+        """Copy a closed set of regular files. An oracle never sees patches or overlays."""
+        self.verify()
+        dest.mkdir(parents=True)
+        pats = self.data["files"]
+        seen = set()
+
+        def wanted(name):
+            found = [p for p in pats if fnmatch.fnmatchcase(name, p)]
+            seen.update(found)
+            return bool(found)
+
+        if self.lock:
+            total = 0
+            with tarfile.open(self.archive, "r:gz") as tf:
+                for member in tf:
+                    p = PurePosixPath(member.name)
+                    require(not p.is_absolute() and ".." not in p.parts and p.parts
+                            and p.parts[0] == self.lock["root"], f"unsafe archive path {member.name}")
+                    name = "/".join(p.parts[1:])
+                    if member.isdir() or not wanted(name):
+                        continue
+                    total += member.size
+                    require(member.isfile() and total <= 64 * 1024 * 1024, f"unsafe archive member {name}")
+                    f = checked(dest, relative(name))
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    with f.open("xb") as out, tf.extractfile(member) as inp:
+                        shutil.copyfileobj(inp, out)
+        else:
+            src = checked(self.path, "src")
+            for f in sorted(src.rglob("*")):
+                name = f.relative_to(src).as_posix()
+                if wanted(name):
+                    self.copy(src, name, dest)
+        require(seen == set(pats), f"missing source files {sorted(set(pats)-seen)}")
+        if translated:
+            for name in self.data.get("extra", []):
+                self.copy(checked(self.path, "src"), name, dest)
+            for patch in self.data.get("patches", []):
+                edits = obj(checked(self.path, patch))
+                require(isinstance(edits, list) and edits, f"empty patch {patch}")
+                for edit in edits:
+                    fields(edit, "file before after reason", "patch")
+                    f = checked(dest, relative(edit["file"]))
+                    before = edit["before"].encode()
+                    raw = f.read_bytes()
+                    require(edit.get("reason") and before and raw.count(before) == 1,
+                            f"{patch}: expected a reason and one exact match in {f.name}")
+                    f.write_bytes(raw.replace(before, edit["after"].encode(), 1))
+        return dest
+
+    @staticmethod
+    def copy(src, name, dest):
+        f = checked(src, relative(name))
+        out = checked(dest, name)
+        require(f.is_file() and not out.exists(), f"missing or conflicting input {name}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, out)

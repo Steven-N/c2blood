@@ -1,0 +1,149 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Unit tests for incremental `port link` cache fingerprinting, invalidation, and summary diffing.
+namespace port
+
+// Adapted for standalone c2blood.
+
+test "Node flags are distinct u32 bits without collision" {
+    let flags: Vec<u32> = [
+        F_ARROW, F_POSTFIX, F_STATIC, F_EXTERN, F_INLINE, F_COMPLETE, F_BITFIELD,
+        F_ELSE, F_INIT, F_VARIADIC, F_UNION, F_RANGE, F_FILLER, F_MACRO, F_CONDVAR,
+        F_MACRO_ARG, F_OWN_COPY, F_STARTS, F_ALWAYS_INLINE, F_NO_INLINE, F_THREAD_LOCAL, F_UNSUPPORTED_ATTR
+    ]
+    let seen: u32 = 0u32
+    for f in flags {
+        assert f != 0u32
+        assert (seen & f) == 0u32
+        seen = seen | f
+    }
+    assert F_OWN_COPY != F_RANGE
+    assert F_STARTS != F_COMPLETE
+}
+
+test "compute_non_throwing handles leaves, chains, cycles, throws, natives, pinned callers, and duplicates" {
+    let ef = Map.new<str, Vec<str>>()
+    // Pure leaf & chain calling pure native `strlen`
+    ef.insert("u:leaf", [])
+    ef.insert("u:caller", ["u:leaf", "strlen"])
+    // Pure mutual recursion cycle (no throws)
+    ef.insert("u:even", ["u:odd"])
+    ef.insert("u:odd", ["u:even"])
+    // Throwing chain: `proto_report_dissector_bug` -> `except_throw` (failing native)
+    ef.insert("proto_report_dissector_bug", ["except_throw"])
+    ef.insert("proto_tree_add_uint", ["proto_report_dissector_bug", "u:leaf"])
+    // Cycle poisoned by one throwing node (`u:cy_b` calls `u:direct_throw` which is omitted from `ef`)
+    ef.insert("u:cy_a", ["u:cy_b"])
+    ef.insert("u:cy_b", ["u:cy_a", "u:direct_throw"])
+    // Extern pure function vs pinned failing (called from the runtime) vs _main entry point vs duplicate
+    ef.insert("pure_ext", ["u:leaf"])
+    ef.insert("desk_called", ["u:leaf"])
+    ef.insert("o_bits_main", ["u:leaf"])
+    ef.insert("dup_ext", [])
+    ef.insert("calls_desk_called", ["desk_called"])
+
+    let dup = Set.new<str>()
+    dup.insert("dup_ext")
+
+    let natives = Map.new<str, Native>()
+    natives.insert("strlen", Native { fails: false })
+    natives.insert("except_throw", Native { fails: true })
+
+    let pinned = Set.new<str>()
+    pinned.insert("desk_called")
+
+    let pure = compute_non_throwing(ef, dup, natives, pinned)
+    assert pure.contains("u:leaf")
+    assert pure.contains("u:caller")
+    assert pure.contains("u:even")
+    assert pure.contains("u:odd")
+    assert pure.contains("pure_ext")
+
+    assert !pure.contains("proto_report_dissector_bug")
+    assert !pure.contains("proto_tree_add_uint")
+    assert !pure.contains("u:cy_a")
+    assert !pure.contains("u:cy_b")
+    assert !pure.contains("desk_called")
+    assert !pure.contains("calls_desk_called")
+    assert pure.contains("o_bits_main")
+    assert !pure.contains("dup_ext")
+}
+
+test "fn_throw_info detects direct throw sources and ignores ? inside comments" {
+    let pure_body = "@inline(always) @overflow(wrap)\nfn pntohu16(mut c: rt.Cx, p: u32) -> u16 needs { rt.World }\x0eu:pntohu16\x04 {\n    return rt.swap16(c.u16(p))  // \"what?\"\n}\n"
+    let (d1, c1) = fn_throw_info(pure_body)
+    assert !d1 && c1.is_empty()
+
+    let chain_body = "@overflow(wrap)\nfn helper(mut c: rt.Cx) needs { rt.World }\x0eu:helper\x04 {\n    leaf(mut c)\x03u:leaf\x04\n    c.strlen(0)\x03strlen\x04\n    leaf(mut c)\x03u:leaf\x04\n}\n"
+    let (d2, c2) = fn_throw_info(chain_body)
+    assert !d2 && c2.len() == 2u64 && c2[0] == "u:leaf" && c2[1] == "strlen"
+
+    let frame_body = "@overflow(wrap)\nfn framed(mut c: rt.Cx) needs { rt.World }\x0eu:framed\x04 {\n    let fp = c.enter(4)?\n    c.leave(fp)\n}\n"
+    let (d3, _) = fn_throw_info(frame_body)
+    assert d3
+
+    let try_body = "@overflow(wrap)\nfn tries(mut c: rt.Cx) needs { rt.World }\x0eu:tries\x04 {\n    try {\n        c.may_throw()?\n        leaf(mut c)\x03u:leaf\x04\n    } catch { rt.Thrown { .. } => { c.caught(m, e)?; _1 = 1 } }\n    c.endtry(_1, e)?\n}\n"
+    let (d4, _) = fn_throw_info(try_body)
+    assert d4
+}
+
+test "settled strips fails and ? for proven non-throwing extern/static functions and dispatch thunks" {
+    let raw = "\x05pure_ext\n@overflow(wrap)\npub fn rt.Cx.pure_ext(mut c: rt.Cx) -> u32 needs { rt.World }\x0epure_ext\x04 {\n    return leaf(mut c)\x03u:leaf\x04\n}\n\x06\n"
+    raw.push("@inline(always) @overflow(wrap)\nfn leaf(mut c: rt.Cx) -> u32 needs { rt.World }\x0eu:leaf\x04 {\n    return c.strlen(0)\x03strlen\x04\n}\n")
+    raw.push("@overflow(wrap)\nfn thrower(mut c: rt.Cx) -> u32 needs { rt.World }\x0eu:thrower\x04 {\n    c.except_throw(1, 1, 0)\x03except_throw\x04; return 0\n}\n")
+    raw.push("pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n        0u32 => leaf(mut c)\x03u:leaf\x04.to_u64()\n        1u32 => thrower(mut c)\x03u:thrower\x04.to_u64()\n        _ => c.bad_call()?\n    }\n}\n")
+    let natives = Map.new<str, Native>()
+    natives.insert("strlen", Native { fails: false })
+    natives.insert("except_throw", Native { fails: true })
+    let nt = Set.new<str>()
+    nt.insert("pure_ext")
+    nt.insert("u:leaf")
+
+    let out = std.text.from_utf8_lossy(settled(std.bytes.of_str(raw), natives, nt))
+    assert out.contains("pub fn rt.Cx.pure_ext(mut c: rt.Cx) -> u32 needs { rt.World } {")
+    assert out.contains("return leaf(mut c)\n")
+    assert out.contains("fn leaf(mut c: rt.Cx) -> u32 needs { rt.World } {")
+    assert out.contains("return c.strlen(0)\n")
+    assert out.contains("fn thrower(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } {")
+    assert out.contains("c.except_throw(1, 1, 0)?; return 0")
+    assert out.contains("0u32 => leaf(mut c).to_u64()")
+    assert out.contains("1u32 => thrower(mut c)?.to_u64()")
+    assert thunk_without_qmark("c.foo(rt.arg(a, 0).to_u32())?.to_u64()") == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
+    assert thunk_without_qmark("{ c.bar()?; 0u64 }") == "{ c.bar(); 0u64 }"
+}
+
+test "can_reg_overflow accepts sound register combinations and rejects exotic mixed 64-bit cases" {
+    let y = Types.new()
+    // All <=32-bit combinations (including mixed sign) fit in i64/u64
+    assert can_reg_overflow(y, "__builtin_add_overflow", T_U32, T_U32, T_U32)
+    assert can_reg_overflow(y, "__builtin_add_overflow", T_U32, T_I32, T_U32)
+    assert can_reg_overflow(y, "__builtin_sub_overflow", T_I32, T_U32, T_I32)
+    assert can_reg_overflow(y, "__builtin_mul_overflow", T_U32, T_U32, T_I32)
+    assert can_reg_overflow(y, "__builtin_mul_overflow", T_I32, T_I32, T_I32)
+    assert can_reg_overflow(y, "__builtin_add_overflow", T_U16, T_I8, T_U8)
+    // 64-bit matching signedness / safe widening
+    assert can_reg_overflow(y, "__builtin_add_overflow", T_U64, T_U64, T_U64)
+    assert can_reg_overflow(y, "__builtin_sub_overflow", T_I64, T_I64, T_I64)
+    assert can_reg_overflow(y, "__builtin_mul_overflow", T_I64, T_U32, T_I64)
+    // Exotic mixed 64-bit falls back to c.*_overflow
+    assert !can_reg_overflow(y, "__builtin_add_overflow", T_U64, T_I64, T_U64)
+    assert !can_reg_overflow(y, "__builtin_add_overflow", T_U64, T_I32, T_U64)
+    assert !can_reg_overflow(y, "__builtin_add_overflow", T_U64, T_U32, T_U32)
+    assert !can_reg_overflow(y, "__builtin_add_overflow", T_I64, T_U64, T_I64)
+    // Non-integers rejected
+    assert !can_reg_overflow(y, "__builtin_add_overflow", T_F64, T_U32, T_U32)
+}
+
+test "only standard fatal functions get terminal handling" {
+    assert is_fatal_call("abort")
+    assert is_fatal_call("__builtin_trap")
+    assert !is_fatal_call("user_fatal")
+}
+
+test "method_calls_in identifies lowercase receiver calls while ignoring comments and type names" {
+    let calls = method_calls_in("let x = c.g_free(p)?; let y = Vec.new(); let z = cx.wtap_close(w)? // c.ignored(1)")
+    assert calls.len() == 2u64
+    assert calls[0] == "g_free"
+    assert calls[1] == "wtap_close"
+}
