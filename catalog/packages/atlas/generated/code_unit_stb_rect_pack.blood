@@ -1,0 +1,355 @@
+// Translated by c2blood from stb_rect_pack.h. Do not edit.
+//   stb_rect_pack.h - v1.02 - public domain - rectangle packing
+
+namespace atlas.code.unit_stb_rect_pack
+
+const S: u32 = atlas.code.at.unit_stb_rect_pack_ro
+const D: u32 = atlas.code.at.unit_stb_rect_pack_rw
+const F: u32 = atlas.code.at.unit_stb_rect_pack_fn
+
+const STBRP__MAXVAL: i32 = 2147483647
+const STBRP__INIT_skyline: i32 = 1
+const STBRP_HEURISTIC_Skyline_default: i32 = 0
+const STBRP_HEURISTIC_Skyline_BL_sortHeight: i32 = 0
+const STBRP_HEURISTIC_Skyline_BF_sortHeight: i32 = 1
+const fn_rect_height_compare: u32 = F + 0
+const fn_rect_original_order: u32 = F + 1
+
+@overflow(wrap)
+pub fn atlas.mem.Cx.stbrp_pack_rects(mut c: atlas.mem.Cx, context: u32, rects: u32, num_rects: i32) -> i32 needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    let fp = c.enter(24)?
+    let fr = fp
+    let i: i32 = 0
+    let all_rects_packed: i32 = 1
+    // we use the 'was_packed' field internally to allow sorting/unsorting
+    i = 0
+    while i < num_rects {
+        c.set_i32(rects + i.to_u32() * 24 + 20, i)
+        i += 1
+    }
+    // sort according to heuristic
+    c.qsort(rects, num_rects.to_u32(), 24, fn_rect_height_compare)?
+    i = 0
+    while i < num_rects {
+        if c.i32(rects + i.to_u32() * 24 + 4) == 0 || c.i32(rects + i.to_u32() * 24 + 8) == 0 {
+            c.set_i32(rects + i.to_u32() * 24 + 12, { c.set_i32(rects + i.to_u32() * 24 + 16, 0); 0i32 })
+        } else {
+            // empty rect needs no space
+            c.copy_to(fr, stbrp__skyline_pack_rectangle(mut c, (fp + 12), context, c.i32(rects + i.to_u32() * 24 + 4), c.i32(rects + i.to_u32() * 24 + 8))?, 12)
+            if c.u32(fr + 8) != 0 {
+                c.set_i32(rects + i.to_u32() * 24 + 12, c.i32(fr))
+                c.set_i32(rects + i.to_u32() * 24 + 16, c.i32(fr + 4))
+            } else {
+                c.set_i32(rects + i.to_u32() * 24 + 12, { c.set_i32(rects + i.to_u32() * 24 + 16, STBRP__MAXVAL); STBRP__MAXVAL })
+            }
+        }
+        i += 1
+    }
+    // unsort
+    c.qsort(rects, num_rects.to_u32(), 24, fn_rect_original_order)?
+    // set was_packed flags and all_rects_packed status
+    i = 0
+    while i < num_rects {
+        c.set_i32(rects + i.to_u32() * 24 + 20, atlas.mem.int(!(c.i32(rects + i.to_u32() * 24 + 12) == STBRP__MAXVAL && c.i32(rects + i.to_u32() * 24 + 16) == STBRP__MAXVAL)))
+        if c.i32(rects + i.to_u32() * 24 + 20) == 0 {
+            all_rects_packed = 0
+        }
+        i += 1
+    }
+    // return the all_rects_packed status
+    c.leave(fp)
+    return all_rects_packed
+}
+
+@overflow(wrap)
+pub fn atlas.mem.Cx.stbrp_init_target(mut c: atlas.mem.Cx, context: u32, width: i32, height: i32, nodes: u32, num_nodes: i32) needs { atlas.mem.World } {
+    let i: i32 = 0
+    while i < num_nodes - 1 {
+        c.set_u32(nodes + i.to_u32() * 12 + 8, nodes + (i + 1).to_u32() * 12)
+        i += 1
+    }
+    c.set_u32(nodes + i.to_u32() * 12 + 8, 0)
+    c.set_i32(context + 12, STBRP__INIT_skyline)
+    c.set_i32(context + 16, STBRP_HEURISTIC_Skyline_default)
+    c.set_u32(context + 28, nodes)
+    c.set_u32(context + 24, context + 32)
+    c.set_i32(context, width)
+    c.set_i32(context + 4, height)
+    c.set_i32(context + 20, num_nodes)
+    c.stbrp_setup_allow_out_of_mem(context, 0)
+    // node 0 is the full width, node 1 is the sentinel (lets us not store width explicitly)
+    c.set_i32(context + 32, 0)
+    c.set_i32(context + 36, 0)
+    c.set_u32(context + 40, context + 44)
+    c.set_i32(context + 44, width)
+    c.set_i32(context + 48, 1073741824)
+    c.set_u32(context + 52, 0)
+}
+
+@overflow(wrap)
+pub fn atlas.mem.Cx.stbrp_setup_allow_out_of_mem(mut c: atlas.mem.Cx, context: u32, allow_out_of_mem: i32) needs { atlas.mem.World } {
+    if allow_out_of_mem != 0 {
+        // if it's ok to run out of memory, then don't bother aligning them;
+        // this gives better packing, but may fail due to OOM (even though
+        // the rectangles easily fit). @TODO a smarter approach would be to only
+        // quantize once we've hit OOM, then we could get rid of this parameter.
+        c.set_i32(context + 8, 1)
+    } else {
+        // if it's not ok to run out of memory, then quantize the widths
+        // so that num_nodes is always enough nodes.
+        // I.e. num_nodes * align >= width
+        // align >= width / num_nodes
+        // align = ceil(width/num_nodes)
+        c.set_i32(context + 8, atlas.mem.div_i32(c.i32(context) + c.i32(context + 20) - 1, c.i32(context + 20)))
+    }
+}
+
+@overflow(wrap)
+pub fn atlas.mem.Cx.stbrp_setup_heuristic(mut c: atlas.mem.Cx, context: u32, heuristic: i32) needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    match c.i32(context + 12) {
+        STBRP__INIT_skyline => {
+            if !(heuristic == STBRP_HEURISTIC_Skyline_BL_sortHeight || heuristic == STBRP_HEURISTIC_Skyline_BF_sortHeight) { c.__assert_rtn(S, S + 22, 234, S + 38)?; return }  // "stb_rect_pack.h", "heuristic == STBRP_HEURISTIC_Skyline_BL_sortHeight || h..."
+            c.set_i32(context + 16, heuristic)
+        }
+        _ => {
+            if true { c.__assert_rtn(S, S + 22, 238, S + 143)?; return }  // "stb_rect_pack.h", "0"
+        }
+    }
+}
+
+/// find minimum y position if it starts at x1
+@overflow(wrap)
+fn stbrp__skyline_find_min_y(mut c: atlas.mem.Cx, c_: u32, first: u32, x0: i32, width: i32, pwaste: u32) -> i32 needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    let node: u32 = first
+    let x1: i32 = x0 + width
+    let min_y: i32 = 0
+    let visited_width: i32 = 0
+    let waste_area: i32 = 0
+    if !(c.i32(first) <= x0) { c.__assert_rtn(S + 258, S + 22, 296, S + 284)?; return 0 }  // "stb_rect_pack.h", "first->x <= x0"
+    // skip in case we're past the node
+    if !(c.i32(c.u32(node + 8)) > x0) { c.__assert_rtn(S + 258, S + 22, 303, S + 299)?; return 0 }  // "stb_rect_pack.h", "node->next->x > x0"
+    // we ended up handling this in the caller for efficiency
+    if !(c.i32(node) <= x0) { c.__assert_rtn(S + 258, S + 22, 306, S + 318)?; return 0 }  // "stb_rect_pack.h", "node->x <= x0"
+    min_y = 0
+    waste_area = 0
+    visited_width = 0
+    while c.i32(node) < x1 {
+        if c.i32(node + 4) > min_y {
+            // raise min_y higher.
+            // we've accounted for all waste up to min_y,
+            // but we'll now add more waste for everything we've visited
+            waste_area += visited_width * (c.i32(node + 4) - min_y)
+            min_y = c.i32(node + 4)
+            // the first time through, visited_width might be reduced
+            if c.i32(node) < x0 {
+                visited_width += c.i32(c.u32(node + 8)) - x0
+            } else {
+                visited_width += c.i32(c.u32(node + 8)) - c.i32(node)
+            }
+        } else {
+            // add waste area
+            let under_width: i32 = c.i32(c.u32(node + 8)) - c.i32(node)
+            if under_width + visited_width > width {
+                under_width = width - visited_width
+            }
+            waste_area += under_width * (min_y - c.i32(node + 4))
+            visited_width += under_width
+        }
+        node = c.u32(node + 8)
+    }
+    c.set_i32(pwaste, waste_area)
+    return min_y
+}
+
+@overflow(wrap)
+fn stbrp__skyline_find_best_pos(mut c: atlas.mem.Cx, ret: u32, c_: u32, width: i32, height: i32) -> u32 needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    let fp = c.enter(20)?
+    let fr = fp
+    let waste = fp + 12
+    let waste_2 = fp + 16
+    let width = width
+    let best_waste: i32 = 1073741824
+    let best_x: i32 = 0
+    let best_y: i32 = 1073741824
+    let prev: u32 = 0
+    let node: u32 = 0
+    let tail: u32 = 0
+    let best: u32 = 0
+    // align to multiple of c->align
+    width = width + c.i32(c_ + 8) - 1
+    width -= atlas.mem.rem_i32(width, c.i32(c_ + 8))
+    if atlas.mem.rem_i32(width, c.i32(c_ + 8)) != 0 { c.__assert_rtn(S + 145, S + 22, 353, S + 174)?; return ret }  // "stb_rect_pack.h", "width % c->align == 0"
+    // if it can't possibly fit, bail immediately
+    if width > c.i32(c_) || height > c.i32(c_ + 4) {
+        c.set_u32(fr + 8, 0)
+        c.set_i32(fr, { c.set_i32(fr + 4, 0); 0i32 })
+        c.copy_to(ret, fr, 12)
+        c.leave(fp)
+        return ret
+    }
+    node = c.u32(c_ + 24)
+    prev = c_ + 24
+    while c.i32(node) + width <= c.i32(c_) {
+        let y: i32 = stbrp__skyline_find_min_y(mut c, c_, node, c.i32(node), width, waste)?
+        if c.i32(c_ + 16) == STBRP_HEURISTIC_Skyline_BL_sortHeight {
+            // actually just want to test BL
+            // bottom left
+            if y < best_y {
+                best_y = y
+                best = prev
+            }
+        } else {
+            // best-fit
+            if y + height <= c.i32(c_ + 4) {
+                // can only use it if it first vertically
+                if y < best_y || (y == best_y && c.i32(waste) < best_waste) {
+                    best_y = y
+                    best_waste = c.i32(waste)
+                    best = prev
+                }
+            }
+        }
+        prev = node + 8
+        node = c.u32(node + 8)
+    }
+    best_x = if best == 0 { 0i32 } else { c.i32(c.u32(best)) }
+    // if doing best-fit (BF), we also have to try aligning right edge to each node position
+    // e.g, if fitting
+    // ____________________
+    // |____________________|
+    // into
+    // |                         |
+    // |             ____________|
+    // |____________|
+    // then right-aligned reduces waste, but bottom-left BL is always chooses left-aligned
+    // This makes BF take about 2x the time
+    if c.i32(c_ + 16) == STBRP_HEURISTIC_Skyline_BF_sortHeight {
+        tail = c.u32(c_ + 24)
+        node = c.u32(c_ + 24)
+        prev = c_ + 24
+        // find first node that's admissible
+        while c.i32(tail) < width {
+            tail = c.u32(tail + 8)
+        }
+        while tail != 0 {
+            let xpos: i32 = c.i32(tail) - width
+            let y_2: i32 = 0
+            if !(xpos >= 0) { c.__assert_rtn(S + 145, S + 22, 417, S + 196)?; return ret }  // "stb_rect_pack.h", "xpos >= 0"
+            // find the left position that matches this
+            while c.i32(c.u32(node + 8)) <= xpos {
+                prev = node + 8
+                node = c.u32(node + 8)
+            }
+            if !(c.i32(c.u32(node + 8)) > xpos && c.i32(node) <= xpos) { c.__assert_rtn(S + 145, S + 22, 423, S + 206)?; return ret }  // "stb_rect_pack.h", "node->next->x > xpos && node->x <= xpos"
+            y_2 = stbrp__skyline_find_min_y(mut c, c_, node, xpos, width, waste_2)?
+            if y_2 + height <= c.i32(c_ + 4) {
+                if y_2 <= best_y {
+                    if y_2 < best_y || c.i32(waste_2) < best_waste || (c.i32(waste_2) == best_waste && xpos < best_x) {
+                        best_x = xpos
+                        if !(y_2 <= best_y) { c.__assert_rtn(S + 145, S + 22, 429, S + 246)?; return ret }  // "stb_rect_pack.h", "y <= best_y"
+                        best_y = y_2
+                        best_waste = c.i32(waste_2)
+                        best = prev
+                    }
+                }
+            }
+            tail = c.u32(tail + 8)
+        }
+    }
+    c.set_u32(fr + 8, best)
+    c.set_i32(fr, best_x)
+    c.set_i32(fr + 4, best_y)
+    c.copy_to(ret, fr, 12)
+    c.leave(fp)
+    return ret
+}
+
+@overflow(wrap)
+fn stbrp__skyline_pack_rectangle(mut c: atlas.mem.Cx, ret: u32, context: u32, width: i32, height: i32) -> u32 needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    let fp = c.enter(24)?
+    let res = fp
+    // find best position according to heuristic
+    c.copy_to(res, stbrp__skyline_find_best_pos(mut c, (fp + 12), context, width, height)?, 12)
+    let node: u32 = 0
+    let cur: u32 = 0
+    // bail if:
+    // 1. it failed
+    // 2. the best node doesn't fit (we don't always check this)
+    // 3. we're out of memory
+    if c.u32(res + 8) == 0 || c.i32(res + 4) + height > c.i32(context + 4) || c.u32(context + 28) == 0 {
+        c.set_u32(res + 8, 0)
+        c.copy_to(ret, res, 12)
+        c.leave(fp)
+        return ret
+    }
+    // on success, create new node
+    node = c.u32(context + 28)
+    c.set_i32(node, c.i32(res))
+    c.set_i32(node + 4, c.i32(res + 4) + height)
+    c.set_u32(context + 28, c.u32(node + 8))
+    // insert the new node into the right starting point, and
+    // let 'cur' point to the remaining nodes needing to be
+    // stiched back in
+    cur = c.u32(c.u32(res + 8))
+    if c.i32(cur) < c.i32(res) {
+        // preserve the existing one, so start testing with the next one
+        let next: u32 = c.u32(cur + 8)
+        c.set_u32(cur + 8, node)
+        cur = next
+    } else {
+        c.set_u32(c.u32(res + 8), node)
+    }
+    // from here, traverse cur and free the nodes, until we get to one
+    // that shouldn't be freed
+    while c.u32(cur + 8) != 0 && c.i32(c.u32(cur + 8)) <= c.i32(res) + width {
+        let next_2: u32 = c.u32(cur + 8)
+        // move the current node to the free list
+        c.set_u32(cur + 8, c.u32(context + 28))
+        c.set_u32(context + 28, cur)
+        cur = next_2
+    }
+    // stitch the list back in
+    c.set_u32(node + 8, cur)
+    if c.i32(cur) < c.i32(res) + width {
+        c.set_i32(cur, c.i32(res) + width)
+    }
+    c.copy_to(ret, res, 12)
+    c.leave(fp)
+    return ret
+}
+
+@overflow(wrap)
+fn rect_height_compare(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+    let p: u32 = a
+    let q: u32 = b
+    if c.i32(p + 8) > c.i32(q + 8) {
+        return -1
+    }
+    if c.i32(p + 8) < c.i32(q + 8) {
+        return 1
+    }
+    if c.i32(p + 4) > c.i32(q + 4) {
+        return -1
+    }
+    if c.i32(p + 4) < c.i32(q + 4) {
+        return 1
+    }
+    return if c.i32(p + 20) < c.i32(q + 20) { -1i32 } else { atlas.mem.int(c.i32(p + 20) > c.i32(q + 20)) }
+}
+
+@overflow(wrap)
+fn rect_original_order(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+    let p: u32 = a
+    let q: u32 = b
+    return if c.i32(p + 20) < c.i32(q + 20) { -1i32 } else { atlas.mem.int(c.i32(p + 20) > c.i32(q + 20)) }
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: atlas.mem.Cx, k: u32, a: [u64]) -> u64 needs { atlas.mem.World } fails { atlas.mem.Thrown } {
+    match k {
+        0u32 => rect_height_compare(mut c, atlas.mem.arg(a, 0).to_u32(), atlas.mem.arg(a, 1).to_u32()).to_u64()
+        1u32 => rect_original_order(mut c, atlas.mem.arg(a, 0).to_u32(), atlas.mem.arg(a, 1).to_u32()).to_u64()
+        _ => c.bad_call()?
+    }
+}

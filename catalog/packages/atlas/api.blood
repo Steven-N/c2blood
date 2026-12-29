@@ -1,0 +1,87 @@
+namespace atlas
+
+@derive(Copy, Eq, Show)
+pub struct Size { width: u32, height: u32 }
+@derive(Copy, Eq, Show)
+pub struct Point { x: u32, y: u32 }
+@derive(Copy, Eq, Show)
+pub enum Heuristic { BottomLeft, BestFit }
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidTarget, TooLarge, NoMemory, Runtime }
+
+/// Coordinates in input order. A missing point means that rectangle did not fit.
+pub struct Layout { complete: bool, positions: Vec<Option<Point>> }
+pub struct Packer { priv vm: atlas.mem.Cx }
+
+pub fn Packer.new() -> Packer { Packer { vm: machine() } }
+
+/// Bound the skyline's signed 32-bit waste calculation and the sort workload.
+pub const MAX_SIDE: u32 = 32767
+pub const MAX_RECTS: u64 = 4096
+
+pub fn Packer.pack(mut packer: Packer, target: Size, sizes: [Size], mode: Heuristic)
+    -> Layout fails { Error } {
+    if target.width == 0 || target.height == 0 { fail .InvalidTarget }
+    if target.width > MAX_SIDE || target.height > MAX_SIDE || sizes.len() > MAX_RECTS { fail .TooLarge }
+    for size in sizes {
+        if size.width > MAX_SIDE || size.height > MAX_SIDE { fail .TooLarge }
+    }
+    provide { atlas.code.call.All } {
+        run(mut packer.vm, target, sizes, mode)?
+    }
+}
+
+priv fn run(mut c: atlas.mem.Cx, target: Size, sizes: [Size], mode: Heuristic)
+    -> Layout needs { atlas.mem.World } fails { Error } {
+    let sp = c.sp
+    defer c.leave(sp)
+    // wasm32 layout from the public header. Context = 6 ints, 2 pointers, 2 nodes.
+    let ctx = c.malloc(56)
+    if ctx == 0 { fail .NoMemory }
+    defer c.free(ctx)
+    let nodes = c.malloc(12*target.width)
+    if nodes == 0 { fail .NoMemory }
+    defer c.free(nodes)
+    let count = sizes.len().to_u32()
+    let rects = c.malloc(24*(count+1))
+    if rects == 0 { fail .NoMemory }
+    defer c.free(rects)
+    for i in 0u32..count {
+        let p = rects + i*24
+        c.set_u32(p, i)
+        c.set_u32(p+4, sizes[i.to_u64()].width)
+        c.set_u32(p+8, sizes[i.to_u64()].height)
+    }
+    let w = target.width.to_i32()
+    c.stbrp_init_target(ctx, w, target.height.to_i32(), nodes, w)
+    let all = try {
+        c.stbrp_setup_heuristic(ctx, if mode == .BestFit { 1 } else { 0 })?
+        c.stbrp_pack_rects(ctx, rects, count.to_i32())?
+    } catch { atlas.mem.Thrown { .. } => { fail .Runtime } }
+    if c.fault { fail .Runtime }
+    let positions = Vec.new<Option<Point>>()
+    let complete = true
+    for i in 0u32..count {
+        let p = rects + i*24
+        let size = sizes[i.to_u64()]
+        if c.u32(p) != i { fail .Runtime }
+        if c.i32(p+20) == 0 {
+            complete = false
+            positions.push(.None)
+        } else {
+            let x = c.u32(p+12)
+            let y = c.u32(p+16)
+            if size.width != 0 && size.height != 0 &&
+                (x.to_u64()+size.width.to_u64() > target.width.to_u64() ||
+                 y.to_u64()+size.height.to_u64() > target.height.to_u64()) { fail .Runtime }
+            positions.push(.Some(Point { x, y }))
+        }
+    }
+    if complete != (all != 0) { fail .Runtime }
+    Layout { complete, positions }
+}
+
+pub fn pack(target: Size, sizes: [Size], mode: Heuristic) -> Layout fails { Error } {
+    let packer = Packer.new()
+    packer.pack(target, sizes, mode)?
+}

@@ -20,8 +20,8 @@ Fetch uses curl and HTTPS. It verifies SHA-256 before accepting a source archive
 ```sh
 ./c2blood fetch --all
 ./c2blood analyze lz4
-./c2blood build answer lz4 qoi cjson lua
-./c2blood verify answer lz4 qoi cjson lua
+./c2blood build answer lz4 qoi cjson lua atlas
+./c2blood verify answer lz4 qoi cjson lua atlas
 ./ci smoke
 ```
 

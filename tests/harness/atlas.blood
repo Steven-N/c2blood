@@ -1,0 +1,26 @@
+namespace verify
+
+struct State { packer: atlas.Packer }
+fn State.new() -> Option<State> { .Some(State { packer: atlas.Packer.new() }) }
+
+fn State.invoke(mut s: State, op: u32, arg: u32, data: [u8]) -> Option<Vec<u8>> fails { atlas.Error } {
+    let _ = arg
+    let target = atlas.Size { width: data.load_u32_le(0), height: data.load_u32_le(4) }
+    let sizes = Vec.new<atlas.Size>()
+    let at = 8u64
+    while at < data.len() {
+        sizes.push(atlas.Size { width: data.load_u32_le(at), height: data.load_u32_le(at+4) })
+        at += 8
+    }
+    let mode: atlas.Heuristic = if op == 0 { .BottomLeft } else { .BestFit }
+    let layout = s.packer.pack(target, sizes, mode)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if layout.complete { 1 } else { 0 })
+    for point in layout.positions {
+        if point is .Some(p) {
+            out.push_u32_le(p.x)
+            out.push_u32_le(p.y)
+        } else { out.push_u64_le(0xffffffffffffffffu64) }
+    }
+    .Some(out.into_vec())
+}
