@@ -30,7 +30,7 @@ int main(void)
 	uint32_t a = 4000000000u, b = 4000000000u; int i = -3; uint8_t c = 255; int16_t h = -2;
 	printf("%u %llu %llu\n", a * b, (uint64_t)a * b, (unsigned long long)(a * b));
 	printf("%lld %llu %lld\n", (long long)a + i, (unsigned long long)i, (long long)(a + i));
-	printf("%lld %lld\n", x + i, s * h);
+	printf("%llu %lld\n", (unsigned long long)(x + i), s * h);
 	printf("%d %d %d\n", (int64_t)i < (int64_t)a, i < a, x > i);
 	printf("%llx %llx %llx\n", (uint64_t)c << 56, (unsigned long long)((uint32_t)c << 24), (unsigned long long)((uint32_t)c << 24));
 	printf("%llx %llx\n", 1ULL << 63, ~0ULL >> 1);

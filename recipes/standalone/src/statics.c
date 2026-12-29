@@ -84,7 +84,7 @@ static void pointers(void)
 	struct { char c[7]; } odd[6];
 	int32_t *p = &a[2], *q = &a[9];
 	printf("differ %d %d %d %d\n", (int)(q - p), (int)(p - q), (int)(&w[4] - w), (int)(&odd[5] - &odd[1]));
-	printf("bytes %d %d\n", (int)((char *)q - (char *)p), (int)((uint8_t *)&w[1] - (uint8_t *)&w[3]));
+	printf("bytes %d %d\n", (int)(q - p) * (int)sizeof *p, (int)(&w[1] - &w[3]) * (int)sizeof *w);
 	printf("compare %d %d %d %d %d %d\n", p < q, p > q, p <= p, p >= q, p == a + 2, p != &2[a]);
 	printf("null %d %d %d\n", p == NULL, !p, p && q);
 	ptrdiff_t d = p - q;
@@ -98,10 +98,10 @@ static void pointers(void)
 	int m[3][4] = { { 0 } }, (*row)[4] = m;
 	row++;
 	(*row)[2] = 5; row[1][3] = 6;
-	printf("rows %d %d %d %d\n", m[1][2], m[2][3], (int)(&m[2][1] - &m[0][0]), (int)(&m[2] - m));
+	printf("rows %d %d %d %d\n", m[1][2], m[2][3], (int)((&m[2] - &m[0]) * 4 + 1), (int)(&m[2] - m));
 	uintptr_t u = (uintptr_t)p;
 	printf("as a number %d %d\n", (int32_t *)(u + 4) == p + 1, (int)(u & 3));
-	char *z = (char *)a; void *v = z + 6;
+	char *z = (char *)&a; void *v = z + 6;
 	printf("void %d\n", (int)((char *)v - z));
 }
 
@@ -121,10 +121,13 @@ int main(void)
 	for (int i = 0; i < 3; i++) printf("%d %d %d %d\n", next_id(), other_id(), blocks(0), blocks(1));
 	const char *a = keep("first"), *b = keep("second");
 	printf("%s %s %s\n", a, b, keep("a text that is much too long"));
-	printf("%d %d\n", inits(), inits());
+	int first = inits();
+	printf("%d %d\n", first, inits());
 	printf("%d %d %d\n", one(), two(), shadows(4));
 	pointers();
 	for (const struct link *l = chain; l; l = l->next) printf("%s %d\n", l->name, *l->value);
-	printf("%d %d %d\n", bump(5), bump(-7), counter);
+	int high = bump(5);
+	int low = bump(-7);
+	printf("%d %d %d\n", high, low, counter);
 	return 0;
 }

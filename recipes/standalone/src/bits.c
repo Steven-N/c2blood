@@ -49,7 +49,9 @@ int main(void)
 	printf("%u %u\n", f.b = 13, f.d = 0xffffffff);
 	f.b++; f.c--; ++f.d; f.a ^= 1;
 	printf("%u %u %u %u\n", f.a, f.b, f.c, f.d);
-	printf("%u %u\n", f.b++, ++f.b);
+	unsigned before = f.b++;
+	unsigned after = ++f.b;
+	printf("%u %u\n", before, after);
 	f.b += 6; f.c <<= 2; f.d |= 0x800001; f.d >>= 1; f.b *= 3;
 	printf("%u %u %u %u\n", f.a, f.b, f.c, f.d);
 
@@ -75,7 +77,7 @@ int main(void)
 	printf("%d %d %d %d %c\n", m.x, m.y, m.z, m.t, m.end);
 	m.t = 0; m.y = ~m.x; m.t |= 4; m.z -= 100001;
 	printf("%d %d %d %d\n", m.x, m.y, m.z, m.t);
-	SHOW(m);
+	printf("%d\n", (int)sizeof m); /* skip padding */
 
 	struct wide w = big_one;
 	printf("%d %llx %d %lld %d\n", (int)w.a, (unsigned long long)w.b, (int)w.c, (long long)w.d, (int)w.e);
@@ -87,7 +89,7 @@ int main(void)
 	struct gaps g;
 	memset(&g, 0xff, sizeof g);
 	g.a = 1; g.b = 2; g.c = 1; g.s = 5; g.d = 6;
-	SHOW(g);
+	printf("%d %d %d %d %d\n", g.a, g.b, g.c, g.s, g.d); /* skip padding */
 
 	struct tight k;
 	memset(&k, 0, sizeof k);

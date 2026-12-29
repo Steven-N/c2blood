@@ -6,25 +6,40 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 
 import argparse
-import json
 from build import Builder, exclusive
 from checks import check
-from common import BUILD, PACKAGES, ROOT, STATE, Problem, run, save_json
+from common import PACKAGES, ROOT, STATE, Problem, run, save_json
 from inputs import Recipe
 import isolate
+import conformance
 import negative
 import standalone
 
 CATALOG = ["answer", "lz4", "qoi", "cjson", "lua", "atlas"]
 
 
-def verify(full):
+def compiler_suite(builder, out):
+    print("Running sanitizer-checked standalone programs and strict CLI cases", flush=True)
+    out["standalone"] = standalone.check(builder)
+    out["negative"] = negative.check()
+    print("Comparing eligible public C programs against native and published output", flush=True)
+    out["public_c"] = conformance.public(builder)
+    print("Checking 2,048 generated programs with three inputs per program", flush=True)
+    out["generated_c"] = conformance.generated(builder)
+
+
+def verify(suite):
+    full = suite == "full"
     out = {}
     builder = Builder()
     run(["blood", "check"], cwd=ROOT / "compiler")
     out["compiler"] = run(["blood", "test"], cwd=ROOT / "compiler",
                           env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
     print(out["compiler"], flush=True)
+    out["abi"] = standalone.abi(builder)
+    if suite == "conformance":
+        compiler_suite(builder, out)
+        return out
     for name in CATALOG:
         recipe = Recipe(name)
         print("Rebuilding and checking", name, flush=True)
@@ -33,7 +48,6 @@ def verify(full):
         if name != "answer" and result.get("oracle") == "not configured":
             raise Problem(f"missing native comparison for {name}")
         out[name] = dict(generation=generated, tests=result)
-    out["abi"] = standalone.abi(builder)
     out["consumers"] = {}
     for name, deps in {"blocks": ["lz4"], "image": ["lz4", "qoi"], "tree": ["cjson"], "script": ["lua"], "sprites": ["atlas"],
                        "job": ["cjson", "lua", "qoi", "lz4"]}.items():
@@ -41,9 +55,7 @@ def verify(full):
         print(result["output"], flush=True)
         out["consumers"][name] = result
     if full:
-        print("Running sanitizer-checked standalone programs and strict CLI cases", flush=True)
-        out["standalone"] = standalone.check(builder)
-        out["negative"] = negative.check()
+        compiler_suite(builder, out)
         out["upgrades"] = [isolate.update("lz4", "lz4-1.9.4", full=True),
                            isolate.update("cjson", "cjson-1.7.18", full=True)]
     return out
@@ -51,11 +63,11 @@ def verify(full):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["smoke", "full", "negative"], default="smoke", nargs="?")
+    parser.add_argument("suite", choices=["smoke", "full", "negative", "conformance"], default="smoke", nargs="?")
     suite = parser.parse_args().suite
     try:
         with exclusive():
-            report = negative.check() if suite == "negative" else verify(suite == "full")
+            report = negative.check() if suite == "negative" else verify(suite)
             save_json(STATE / f"{suite}.json", report)
             print(f"PASS {suite} (results in .local/{suite}.json)")
     except (OSError, Problem, ValueError) as e:

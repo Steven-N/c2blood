@@ -811,7 +811,7 @@ pub fn G.declare(mut g: G, n: u32) {
     let mem = q.shape == .Arr || q.shape == .Rec || g.mem_ids.contains(v.id)
     let off: u32 = 0u32
     let _ = off
-    g.locals.insert(v.id, Local { name, ty, mem, off: 0u32 })
+    g.locals.insert(v.id, Local { original: v.name, name, ty, mem, off: 0u32 })
     g.local_ids.push(v.id)
 }
 
@@ -855,40 +855,42 @@ fn G.declaration(mut g: G, n: u32) {
     let size = g.y.size(g.t, ty)
     let q = g.y.at(ty)
     if q.shape == .Arr && size == 0u32 {
-        // a variable array
         let count = g.variable_size(n)
         let each = g.y.size(g.t, q.of)
+        if each == 0u32 { g.trouble(n, "unsupported nested variable array"); return }
+        let bytes = g.fresh()
+        g.array_sizes.insert(v.id, bytes.clone())
         g.has_frame = true
-        g.line("let $name = c.enter(${count.within(2u8)} * $each)?")
+        g.line("let $bytes = c.array_bytes(${count.s}, $each)?")
+        g.line("let $name = c.enter($bytes)?")
         return
     }
     if !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }
     if init != 0u32 { let s = g.init_text(name, 0u32, ty, init); g.line(s) }
 }
 
-/// The length expression of a variable array.
+/// One unambiguous integer parameter or local. Do not recover an expression
+/// with side effects from a type spelling or silently use a shadowed variable.
 fn G.variable_size(mut g: G, n: u32) -> E {
-    let k = g.t.at(n).child
-    while k != 0u32 {
-        let x = g.t.at(k)
-        if x.kind != .TypeNode && x.kind != .Other { let e = g.value(k); return g.convert(e, T_U32) }
-        k = x.next
-    }
-    // clang keeps it in the type: read it from the text of the type
     let text = g.t.text(g.t.at(n).ty)
-    let open = text.find("[") catch { NotFound => { g.trouble(n, "variable array"); return atom("64", T_U32) } }
+    let open = text.find("[") catch { NotFound => { g.trouble(n, "variable array $text"); return atom("", T_BAD) } }
     let word = text[open + 1u64..text.len() - 1u64].clone()
-    for id in g.local_ids.clone() {
-        let found: Option<(u32, bool)> = .None
-        if g.locals.get_view(id) is .Some(l) { if l.name == word { found = .Some((l.ty, l.mem)) } }
-        if found is .Some(f) {
-            let (vt, mem) = f
-            let e = if mem { g.load(.Mem { base: word.clone(), rank: 0u8, off: 0u32, ty: vt }) } else { atom(word.clone(), vt) }
-            return g.convert(e, T_U32)
+    let found: Option<(str, u32, bool)> = .None
+    for id in g.local_ids {
+        if g.locals.get_view(id) is .Some(l) && g.t.text(l.original) == word {
+            if found is .Some(_) { g.trouble(n, "ambiguous variable array bound $word"); return atom("", T_BAD) }
+            found = .Some((l.name.clone(), l.ty, l.mem))
         }
     }
-    g.trouble(n, "variable array $text")
-    atom("64", T_U32)
+    if found is .Some(f) {
+        let (name, vt, mem) = f
+        if g.y.at(vt).shape == .Int {
+            let e = if mem { g.load(.Mem { base: name.clone(), rank: 0u8, off: 0u32, ty: vt }) } else { atom(name.clone(), vt) }
+            return g.convert(e, T_U64)
+        }
+    }
+    g.trouble(n, "unsupported variable array bound $text")
+    atom("", T_BAD)
 }
 
 /// The initializer of a variable, or 0.

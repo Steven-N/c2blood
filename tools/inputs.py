@@ -120,8 +120,8 @@ class Source:
 
 
 class Recipe(Source):
-    def __init__(self, key, source=None):
-        self.path = checked(ROOT / "recipes", ident(key, NAME))
+    def __init__(self, key, source=None, *, recipes=ROOT / "recipes"):
+        self.path = checked(recipes, ident(key, NAME))
         self.file = checked(self.path, "recipe.json")
         require(self.file.is_file(), f"unknown recipe {key} (expected recipes/{key}/recipe.json)")
         m = self.data = obj(self.file)

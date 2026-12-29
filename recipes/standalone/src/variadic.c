@@ -21,10 +21,10 @@ static void vshow(const char *f, va_list ap)
 	case 'u': printf("%u ", va_arg(ap, unsigned)); break;
 	case 'l': printf("%lld ", va_arg(ap, long long)); break;
 	case 'f': printf("%g ", va_arg(ap, double)); break;
-	case 's': printf("%s ", va_arg(ap, const char *)); break;
+	case 's': printf("%s ", va_arg(ap, char *)); break;
 	case 'c': printf("%c ", va_arg(ap, int)); break;
 	case 'p': { pair p = va_arg(ap, pair); printf("{%d %d %c} ", p.a, p.b, p.c); break; }
-	case 'e': printf("%d ", va_arg(ap, enum e)); break;
+	case 'e': printf("%d ", va_arg(ap, int)); break;
 	case '*': ++*va_arg(ap, int *); break;
 	}
 	printf("\n");
@@ -53,7 +53,7 @@ int main(void)
 	show("ddddfc", b, s, w, t, f, ch);
 	show("*d*p", &counter, counter, &counter, make(2, 7, 8)); printf("%d\n", counter);
 	twice("pfld", p, 0.5, 1LL << 50, 9);
-	char buf[40]; int n = format(buf, sizeof buf, "%s-%05d|%-4s|%x|%.2f", "ab", 42, "c", 255, f); printf("%d %s\n", n, buf);
+	char buf[40]; int n = format(buf, sizeof buf, "%s-%05d|%-4s|%x|%.2f", "ab", 42, "c", 255u, f); printf("%d %s\n", n, buf);
 	n = format(buf, 8, "%s", "too long for it"); printf("%d %s\n", n, buf);
 	printf("%s\n", proto(2, "%d-%s", 1, "x"));
 	printf("%s %s\n", proto(0, "a%d", sum(2, 1, 1)), proto(1, "b"));

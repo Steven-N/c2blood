@@ -119,7 +119,8 @@ static void inner(struct state *in, struct state *out, int which)
 
 static void outer(int which)
 {
-	struct state in, out;
+	struct state in;
+	static struct state out; /* survives longjmp with a defined value */
 	memset(&in, 0, sizeof in);
 	memset(&out, 0, sizeof out);
 	if (setjmp(out.top)) {
@@ -160,7 +161,10 @@ int main(void)
 	free(p);
 	p = copy(&st, "much too long", 8);
 	printf("copy %s\n", p ? p : "(none)");
-	printf("%d %d %d\n", compile(&st, 8), compile(&st, 7), compile(&st, -3));
+	int a = compile(&st, 8);
+	int b = compile(&st, 7);
+	int c = compile(&st, -3);
+	printf("%d %d %d\n", a, b, c);
 	for (int i = 2; i < 7; i++) {
 		int out = 0;
 		int r = deep(i, &out);
@@ -169,7 +173,8 @@ int main(void)
 	for (int i = 0; i < 3; i++)
 		outer(i);
 	static const int v[] = { 2, 4, 3, -8, 10, 5, 6, 0, 100 };
-	printf("many %d, errors %d\n", many(&st, v, 9), st.errors);
+	int subtotal = many(&st, v, 9);
+	printf("many %d, errors %d\n", subtotal, st.errors);
 	// the stack is given back each time: this would run out of it otherwise
 	int caught = 0;
 	for (int i = 0; i < 200000; i++) { int out; caught += deep(5, &out); }

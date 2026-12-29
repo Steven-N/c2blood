@@ -354,7 +354,23 @@ priv fn Types.read_suffix(mut t: Types, mut r: Rd, ty: u32) -> u32 {
         }
         // A size that is only known when the program runs.
         let size = std.text.from_utf8_lossy(r.s.view_of()[from..r.p])
-        if !known && !size.starts_with("static ") { t.odd.push("array of a size that is no number: [$size]") }
+        if !known && !size.starts_with("static ") {
+            // Clang omits the bound expression on local declarations. Recognize
+            // one identifier, including digits in it, without inventing a bound.
+            n = 0u32
+            let valid = !size.is_empty()
+            for i in 0u64..size.len() {
+                let ch = size.byte(i)
+                if ch != '_' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+                    !(i > 0 && ch >= '0' && ch <= '9') { valid = false }
+            }
+            let previous = from-1u64
+            while previous > 0 && r.s[previous-1] == ' ' { previous -= 1 }
+            if previous > 0 && (r.s[previous-1] == ')' || r.s[previous-1] == ']') {
+                t.odd.push("unsupported pointer to or nested variable array [$size]")
+            }
+            if !valid { t.odd.push("unsupported variable array bound [$size]") }
+        }
         r.p += 1u64
         let of = t.read_suffix(mut r, ty)
         return t.array_of(of, n)

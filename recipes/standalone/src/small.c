@@ -51,10 +51,10 @@ int main(void)
 	uint16_t w = 65535;
 	printf("%d %d %d %d\n", a + b, (uint8_t)(a + b), a - 2 * b, (a + b) >> 1);
 	printf("%d %d %d\n", c - 1, -c, (int8_t)-c);
-	printf("%u %d %d\n", w * w, w + 1, (uint16_t)(w + 1));
+	printf("%u %d %d\n", (unsigned)w * w, w + 1, (uint16_t)(w + 1));
 	printf("%d %d\n", a > c, (unsigned)a > (unsigned)c);
 	printf("%d %d\n", ~a, (uint8_t)~a);
-	printf("%d %d\n", a << 24 >> 24, (int)((unsigned)a << 24) >> 24);
+	printf("%d %d\n", (int)((unsigned)a << 24 >> 24), (int)((unsigned)a << 24) >> 24);
 	printf("%d\n", c >> 1);
 	a = -1; b = 256 + 3; c = 255; w = -2;
 	printf("%d %d %d %d\n", a, b, c, w);

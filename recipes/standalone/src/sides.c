@@ -32,7 +32,8 @@ static void logic(void)
 	show("steps", i);
 	bool b = trace(1, 256);
 	show("bool", b);
-	show("sum of tests", (trace(1, 2) > 1) + (trace(2, 2) == 2) * 4);
+	int left = trace(1, 2) > 1;
+	show("sum of tests", left + (trace(2, 2) == 2) * 4);
 }
 
 static void commas(void)
@@ -162,7 +163,8 @@ static void order(void)
 	int n = turn();
 	way[0] = n;
 	show("first", first[0]); show("second", second[0]);
-	v[trace(1, 1)] = trace(2, 3);
+	int rhs = trace(2, 3);
+	v[trace(1, 1)] = rhs;
 	show("one slot", v[1]);
 }
 

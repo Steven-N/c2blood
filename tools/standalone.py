@@ -20,10 +20,13 @@ def check(builder=None):
         suffix = "?" if " fails " in line else ""
         arms.append(f'            "{name}" => vm.{unit}_main(){suffix}')
         exe = BUILD / "reference"
-        run(["clang", "-std=gnu11", "-O1", "-ffp-contract=off", "-Werror=unsequenced",
+        run(["clang", "-std=gnu11", "-O1", "-ffp-contract=off", "-Werror=unsequenced", "-Werror=format", "-Werror=uninitialized",
              "-fsanitize=undefined,float-cast-overflow", "-fno-sanitize-recover=all",
              *flags, recipe.path / "src" / path, "-o", exe])
         references.append(run([exe], timeout=10))
+        run(["clang", "-std=gnu11", "-O3", "-ffp-contract=off", *flags,
+             recipe.path / "src" / path, "-o", exe])
+        compare("fixture-native", name, path, references[-1], run([exe], timeout=10))
     (p / "exercise.blood").write_text("""namespace standalone
 pub fn execute(program: str) -> Vec<u8> fails { standalone.mem.Thrown } {
     provide { standalone.code.call.All } {

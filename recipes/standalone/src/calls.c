@@ -50,7 +50,9 @@ int main(void)
 	int (*p0)(void) = f0; bool (*p1)(bool) = f1; uint8_t (*p2)(uint8_t, int8_t) = f2; float (*p5)(float, double, uint16_t, int64_t, char) = f5;
 	const char *(*p6)(const char *, int, bool, char *, size_t, uint8_t) = f6; uint64_t (*p7)(uint64_t, uint32_t, uint16_t, uint8_t, int8_t, int16_t, int32_t) = f7;
 	triple (*p8)(triple, int, triple *, double, bool, uint8_t, int64_t, char) = f8;
-	printf("%d %d %d\n", p0(), (*p0)(), (**p0)());
+	int first = p0();
+	int second = (*p0)();
+	printf("%d %d %d\n", first, second, (**p0)());
 	printf("%d %d %d\n", p1(false), p1(true), p1(256));
 	printf("%d %d %d\n", p2(250, 10), p2(3, -4), p2(511, 200));
 	printf("%lld %lld\n", (long long)ops[0].mul(-5000000000LL, 200, -7), (long long)ops[0].mul(3, -1, 1));
@@ -74,6 +76,7 @@ int main(void)
 	int sum = 0; each(10, total, &sum); printf("%d %d\n", sum, fact(fact, 6));
 	binary both[2][2] = { { add, sub }, { sub, add } }; printf("%d %d\n", both[1][0](9, 1), (*both[0][0])(9, 1));
 	int16_t (*q)(int16_t) = neg16; uint16_t (*q2)(int) = un16; printf("%d %d %d\n", q(-32768), q(40000), q2(-1));
-	const struct ops *o = ops; int (*got)(void) = (o + 1)->init; printf("%d %d\n", got(), (calls++, got)());
+	const struct ops *o = ops; int (*got)(void) = (o + 1)->init; int prev = got();
+	printf("%d %d\n", prev, (calls++, got)());
 	return 0;
 }
