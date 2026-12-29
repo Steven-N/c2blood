@@ -1,0 +1,23 @@
+namespace verify
+
+/// Each record is (operation, bound, length, data) in little endian.
+/// Returned records have a length, or 0xffffffff for a defined rejection.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(67108864u64)?
+    let input = std.bytes.Reader.new(data.view_of())
+    let out = std.bytes.Bytes.new()
+    let state = State.new()
+    while input.remaining() > 0 {
+        let op = input.u32_le() ?? { return 2 }
+        let arg = input.u32_le() ?? { return 2 }
+        let n = input.u32_le() ?? { return 2 }
+        let bytes = input.take(n.to_u64()) ?? { return 2 }
+        let reply = state.invoke(op, arg, bytes) catch { _ => { return 3 } }
+        if reply is .Some(value) {
+            out.push_u32_le(value.len().to_u32())
+            out.push_bytes(value)
+        } else { out.push_u32_le(0xffffffffu32) }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}
