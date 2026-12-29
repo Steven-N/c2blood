@@ -1,0 +1,48 @@
+namespace lz4
+
+/// Compiled only into the benchmark copy. Compare preallocated calls and the public API.
+pub fn measure(data: [u8], loops: u32) -> str fails { Error, lz4.mem.Thrown } {
+    let start = std.perf.now_ns()
+    let codec = Codec.new()
+    let n = data.len().to_u32()
+    let cap = provide { lz4.code.call.All } { codec.vm.LZ4_compressBound(n.to_i32()) }
+    let src = codec.vm.malloc(n)
+    let dst = codec.vm.malloc(cap.to_u32())
+    let out = codec.vm.malloc(n)
+    if src == 0 || dst == 0 || out == 0 { fail Error.NoMemory }
+    let setup = std.perf.now_ns() - start
+    codec.vm.m.copy_from_slice(src.to_u64(), data, 0, data.len())
+    let report = ""
+    for trial in 0u32..9u32 {
+        let k: i32 = 0
+        let m: i32 = 0
+        let a = std.perf.now_ns()
+        provide { lz4.code.call.All } {
+            for _ in 0u32..loops { k = codec.vm.LZ4_compress_default(src, dst, n.to_i32(), cap)? }
+        }
+        let encode = std.perf.now_ns() - a
+        if k <= 0 { fail Error.Runtime }
+        let b = std.perf.now_ns()
+        provide { lz4.code.call.All } {
+            for _ in 0u32..loops { m = codec.vm.LZ4_decompress_safe(dst, out, k, n.to_i32())? }
+        }
+        let decode = std.perf.now_ns() - b
+        if m != n.to_i32() || codec.vm.m[out.to_u64()..(out+n).to_u64()] != data { fail Error.Runtime }
+        let block: Vec<u8> = []
+        let raw: Vec<u8> = []
+        let e = std.perf.now_ns()
+        for _ in 0u32..loops { block = codec.compress(data)? }
+        let wrapper_encode = std.perf.now_ns() - e
+        let d = std.perf.now_ns()
+        for _ in 0u32..loops { raw = codec.decompress(block, data.len())? }
+        let wrapper_decode = std.perf.now_ns() - d
+        if raw.view_of() != data || codec.vm.fault { fail Error.Runtime }
+        if trial >= 2 {
+            report.push("$setup $encode $decode $k $wrapper_encode $wrapper_decode\n")
+        }
+    }
+    codec.vm.free(out)
+    codec.vm.free(dst)
+    codec.vm.free(src)
+    report
+}

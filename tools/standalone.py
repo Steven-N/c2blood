@@ -1,6 +1,6 @@
 """Port the eligible snapshot programs as independent entry points in one build."""
 from pathlib import Path
-import tempfile
+import shutil
 from common import BUILD, ROOT, Problem, run
 from inputs import Recipe, require
 from build import Builder, output_for
@@ -44,6 +44,14 @@ pub fn execute(program: str) -> Vec<u8> fails { standalone.mem.Thrown } {
         compare("fixture", k, (recipe.path / "src" / (k+".c")).read_bytes(), native, blood)
     return dict(passed=len(names), cases=names, failed=0, skipped={
         "except": "requires application-specific exception macros and support code"})
+
+
+def abi(builder):
+    recipe = Recipe("abi")
+    builder.translate(recipe, out="abi")
+    p = output_for(recipe, "abi")
+    shutil.copyfile(recipe.path / "abi_tests.blood", p / "abi_tests.blood")
+    return run(["blood", "test"], cwd=p, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
 
 
 if __name__ == "__main__":

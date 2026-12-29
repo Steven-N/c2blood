@@ -1,0 +1,88 @@
+"""Measure identical buffers in separate native and Blood executables on macOS."""
+import json
+import random
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from common import BUILD, ENV, PACKAGES, ROOT, TOOLS, Problem, hashes, run
+from inputs import Recipe, require
+
+MIB = 1 << 20
+BENCH = ROOT / "tests" / "bench"
+
+
+def measure(args, cwd, data=b""):
+    args = [str(a) for a in args]
+    args[0] = TOOLS.get(args[0], args[0])
+    start = time.perf_counter()
+    result = subprocess.run(["/usr/bin/time", "-l", *args], cwd=cwd, input=data, env=ENV,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240)
+    wall = time.perf_counter() - start
+    notes = result.stderr.decode(errors="replace")
+    if result.returncode:
+        raise Problem(f"timing {args[0]}: exit {result.returncode}\n{notes[:2500]}\n{result.stdout[:500]}")
+    rss = re.search(r"(\d+)\s+maximum resident set size", notes)
+    return result.stdout, {"seconds": round(wall, 5), "peak_rss_bytes": int(rss[1]) if rss else None}
+
+
+def structured():
+    rng = random.Random(234)
+    data = bytearray()
+    for i in range(2000):
+        data.extend((json.dumps({"row": i, "city": rng.choice(["toronto", "paris", "montreal"]),
+                                 "id": rng.randbytes(5).hex(), "status": rng.randrange(10)}) + "\n").encode())
+    return data[:65536]
+
+
+def benchmark(pkg=None, loops=256):
+    pkg = pkg or PACKAGES / "lz4"
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="timing ") as tmp:
+        parent = Path(tmp)
+        work = parent / "bench"
+        app = work / "probe"
+        app.mkdir(parents=True)
+        (work / "workspace.blood").write_text('Workspace { members: ["probe", "lz4"] }\n')
+        (app / "package.blood").write_text('Package { name: "probe", entry: "probe.main", caps: [.Stdio], '
+                                          'deps: [Dep { name: "lz4", caps: [] }] }\n')
+        shutil.copyfile(BENCH / "main.blood", app / "main.blood")
+        shutil.copytree(pkg, work / "lz4")
+        shutil.copyfile(BENCH / "block.blood", work / "lz4" / "measure.blood")
+        src = Recipe("lz4").stage(parent / "pristine", translated=False) / "lib"
+        out = dict(loops=loops, trials=7, warmups=2, setup="first machine and buffers per process",
+                   blood=run(["blood", "--version"]).decode().strip(), native_opt="-O3",
+                   clang=run(["clang", "--version"]).decode().splitlines()[0], blood_opt="--opt 3",
+                   package_bytes=sum(p.stat().st_size for p in pkg.rglob("*") if p.is_file()))
+        commands = {"native": ["clang", "-O3", "-I", src, BENCH / "block.c", src / "lz4.c"],
+                    "translated": ["blood", "--db", parent / "db", "build", "probe.main", "--opt", "3"]}
+        for key, args in commands.items():
+            binary = parent / key
+            _, cost = measure([*args, "-o", binary], work)
+            cost["binary_bytes"] = binary.stat().st_size
+            out[key] = {"build": cost}
+            for label, data in [
+                    ("pattern64k", b"blood/in-memory/"*4096),
+                    ("records64k", structured()),
+                    ("random64k", random.Random(1723152).randbytes(65536)),
+                    ("mixed256k", random.Random(42).randbytes(32768)*8)]:
+                payload = struct.pack("<II", len(data), loops) + data
+                raw, stats = measure([binary], parent, payload)
+                rows = [[int(v) for v in row.split()] for row in raw.splitlines()]
+                require(len(rows) == 7 and all(len(row) == (4 if key == "native" else 6) for row in rows),
+                        "unexpected benchmark output")
+                stats.update(input_bytes=len(data), setup_ns=rows[0][0], compressed_bytes=rows[0][3])
+                for j, metric in [(1, "encode"), (2, "decode"), (4, "api_encode"), (5, "api_decode")]:
+                    if j < len(rows[0]):
+                        times = [v[j] for v in rows]
+                        stats[metric + "_ns"] = times
+                        stats[metric + "_mib_s"] = round(loops*len(data)*1e9 / (statistics.median(times)*MIB), 2)
+                out[key][label] = stats
+        return out
+
+
+if __name__ == "__main__":
+    print(json.dumps(benchmark(), indent=2))

@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Project-local offline verification. Exit nonzero on the first failure."""
+import sys
+sys.dont_write_bytecode = True
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+
+import argparse
+import json
+from build import Builder, exclusive
+from checks import check
+from common import BUILD, PACKAGES, ROOT, STATE, Problem, run, save_json
+from inputs import Recipe
+import isolate
+import negative
+import standalone
+
+CATALOG = ["answer", "lz4", "qoi"]
+
+
+def verify(full):
+    out = {}
+    builder = Builder()
+    run(["blood", "check"], cwd=ROOT / "compiler")
+    out["compiler"] = run(["blood", "test"], cwd=ROOT / "compiler",
+                          env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+    print(out["compiler"], flush=True)
+    for name in CATALOG:
+        recipe = Recipe(name)
+        print("Rebuilding and checking", name, flush=True)
+        generated = builder.translate(recipe, check_only=True)
+        out[name] = dict(generation=generated, tests=check(recipe, full=full))
+    out["abi"] = standalone.abi(builder)
+    out["consumers"] = {}
+    for name, deps in {"blocks": ["lz4"], "image": ["lz4", "qoi"]}.items():
+        result = isolate.consumer(name, {dep: PACKAGES / dep for dep in deps})
+        print(result["output"], flush=True)
+        out["consumers"][name] = result
+    if full:
+        print("Running sanitizer-checked standalone programs and strict CLI cases", flush=True)
+        out["standalone"] = standalone.check(builder)
+        out["negative"] = negative.check()
+        out["upgrades"] = [isolate.update("lz4", "lz4-1.9.4", full=True)]
+    return out
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=["smoke", "full", "negative"], default="smoke", nargs="?")
+    suite = parser.parse_args().suite
+    try:
+        with exclusive():
+            report = negative.check() if suite == "negative" else verify(suite == "full")
+            save_json(STATE / f"{suite}.json", report)
+            print(f"PASS {suite} (results in .local/{suite}.json)")
+    except (OSError, Problem, ValueError) as e:
+        print(f"FAIL {suite}: {e}", file=sys.stderr)
+        sys.exit(1)
