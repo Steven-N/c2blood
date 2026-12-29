@@ -5,6 +5,10 @@ _Static_assert(sizeof(long long) == 8 && _Alignof(double) == 8, "wide types");
 _Static_assert(_Alignof(Padded) == 4 && sizeof(Padded) == 12, "record padding");
 _Static_assert(__builtin_offsetof(Padded, count) == 4, "count offset");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "endianness");
+/* A long double field can enforce alignment without any floating-point operation. */
+union Aligned { long double storage; unsigned char first; };
+struct Envelope { char start; union Aligned item; char end; };
+_Static_assert(sizeof(union Aligned) == 16 && _Alignof(union Aligned) == 16, "wasm32 storage");
 static uint32_t bias = 8;
 static int *const at = &values[2];
 static uint32_t (*const other)(uint32_t) = invoke;
@@ -16,6 +20,10 @@ static unsigned add(unsigned n, ...) {
     return r;
 }
 uint32_t probe(void) {
+    struct Envelope e;
+    e.item.first = 43;
+    if (sizeof(e) != 48 || (char *)&e.item - (char *)&e != 16 ||
+        (char *)&e.end - (char *)&e != 32 || e.item.first != 43) return 7;
     Padded p = { .left = 3, .tag = 1, .count = 42 };
     Storage s = { .word = 0x12345678u };
     unsigned char b[4]; memcpy(b, &s, sizeof b);

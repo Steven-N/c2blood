@@ -230,7 +230,15 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
         let leap = if x.kind == .If { g.leap_buffer(x.child) } else { 0u32 }
         if leap != 0u32 {
             if x.has(F_ELSE) || to < items.len() { g.trouble(n, "setjmp with an else or before a label") }
-            g.leap(leap, g.t.at(x.child).next, items, i + 1u64, to)
+            let branch = g.t.at(x.child).next
+            let condition = g.t.at(g.bare(x.child))
+            if condition.kind == .Unary || (condition.kind == .Binary && g.t.raw(condition.val) == b"==") {
+                g.protect(leap, branch)
+                i += 1u64
+                continue
+            }
+            if !g.ends(branch) && i + 1u64 < to { g.trouble(n, "setjmp landing must exit its block") }
+            g.leap(leap, branch, items, i + 1u64, to)
             return
         }
         if x.kind == .Compound {
@@ -1052,14 +1060,29 @@ priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
 // setjmp and longjmp
 // ---------------------------------------------------------------------------
 
-/// `if (setjmp(BUF)) A` and `if (setjmp(BUF) != 0) A`: gives BUF, or 0 when it is something else.
+/// Recognize only a direct condition, logical negation, or comparison to literal zero.
+/// Other tests need the value passed to longjmp and must never silently act as != 0.
 pub fn G.leap_buffer(g: G, cond: u32) -> u32 {
     let k = g.bare(cond)
     let x = g.t.at(k)
-    if x.kind == .Binary && g.t.raw(x.val) == b"!=" { k = g.bare(x.child) }
+    if x.kind == .Binary && (g.t.raw(x.val) == b"!=" || g.t.raw(x.val) == b"==") {
+        let rhs = g.t.at(g.bare(g.t.at(x.child).next))
+        if rhs.kind != .Int || g.t.raw(rhs.val) != b"0" { return 0u32 }
+        k = g.bare(x.child)
+    } else if x.kind == .Unary && g.t.raw(x.val) == b"!" { k = g.bare(x.child) }
     if g.t.at(k).kind != .Call { return 0u32 }
     let name = g.callee(k)
-    if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { g.t.at(g.t.at(k).child).next } else { 0u32 }
+    if name == "setjmp" || name == "_setjmp" { g.t.at(g.t.at(k).child).next } else { 0u32 }
+}
+
+/// For if (!setjmp(env)) body, landing skips the rest of that protected body.
+priv fn G.protect(mut g: G, buf: u32, body: u32) {
+    let e = g.value(buf)
+    let env = g.fresh()
+    let mark = g.fresh()
+    g.line("let $env = ${e.s}")
+    g.line("let $mark = c.mark()")
+    let _ = g.caught_by("c.landed($mark, $env)?") { g => { g.stmt(body) } }
 }
 
 /// What follows such an `if` in its block runs protected; a `longjmp` to BUF ends it and leads to A.

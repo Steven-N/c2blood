@@ -21,6 +21,8 @@ CASES = [
     ("pragma", "#pragma pack(2)\nstruct X{char a; int b;}; int answer(int x){return sizeof(struct X);}", "pragma pack"),
     ("aligned", "int x __attribute__((aligned(64))); int answer(int i){return i;}", "alignment"),
     ("extended", "int answer(int i){long double x=i;return x;}", "unsupported type"),
+    ("extended-read", "union U{long double x;}; int answer(union U *p){return p->x;}", "unsupported type"),
+    ("jump-status", "#include <setjmp.h>\nint answer(int i){jmp_buf b;if(setjmp(b)!=2)return 2;return i;}", "not alone in an if"),
     ("vector", "typedef int v4 __attribute__((vector_size(16))); int answer(int i){return sizeof(v4);}", "unsupported type"),
     ("zero-layout", "int a[0]; int answer(int i){return sizeof(a);}", "invalid or oversized"),
     ("jump-expression", "#include <setjmp.h>\nint answer(int i){jmp_buf b;return setjmp(b)+i;}", "not alone in an if"),
