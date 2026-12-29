@@ -199,6 +199,9 @@ class Recipe(Source):
         else:
             src = checked(self.path, "src")
             for f in sorted(src.rglob("*")):
+                require(not f.is_symlink(), f"unsafe symlink at {f}")
+                if f.is_dir():
+                    continue
                 name = f.relative_to(src).as_posix()
                 if wanted(name):
                     self.copy(src, name, dest)
@@ -217,7 +220,8 @@ class Recipe(Source):
                     before = edit["before"].encode()
                     after = edit["after"].encode()
                     raw = f.read_bytes()
-                    require(edit["reason"].strip() and before and before != after and raw.count(before) == 1,
+                    require(edit["reason"].strip() and before and before != after and
+                            0 <= raw.find(before) == raw.rfind(before),
                             f"{patch}: expected a reason and one exact match in {f.name}")
                     f.write_bytes(raw.replace(before, after, 1))
         return dest

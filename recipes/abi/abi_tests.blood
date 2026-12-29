@@ -42,3 +42,40 @@ test "checked allocation arithmetic and reserved callback space" {
     vm.free(a)
     assert !vm.fault
 }
+
+test "variadic arguments cannot overwrite static data at a full stack" {
+    let vm = machine()?
+    let boundary = layoutprobe.mem.STACK_HI
+    vm.set_u64(boundary, 0x1122334455667788)
+    vm.set_u64(boundary + 8, 0x2233445566778899)
+    vm.set_u64(boundary + 16, 0x33445566778899aa)
+    vm.sp = boundary
+    assert (try vm.va([9])) is .Err(_)
+    vm.sp = boundary - 16
+    assert (try vm.va([8])) is .Err(_)
+    vm.sp = boundary - 32
+    let args = vm.va([4, 5])?
+    assert vm.u64(args) == 4 && vm.u64(args+8) == 5
+    assert (try vm.enter_va(args, 1)) is .Err(_)
+    assert vm.sp == boundary - 32
+    assert vm.enter_va(args, 0)? == boundary
+    assert vm.u64(boundary) == 0x1122334455667788
+    assert vm.u64(boundary+8) == 0x2233445566778899
+    assert vm.u64(boundary+16) == 0x33445566778899aa
+}
+
+test "packed, mixed-sign, wide and fixed-width enum storage" {
+    provide { layoutprobe.code.call.All } {
+        let vm = machine()?
+        assert vm.enum_layout()? == 0
+        assert !vm.fault && vm.sp == layoutprobe.mem.STACK_LO
+    }
+}
+
+test "opaque records interoperate with a recursive complete definition" {
+    provide { layoutprobe.code.call.All } {
+        let vm = machine()?
+        assert vm.opaque_cell() == 42
+        assert !vm.fault
+    }
+}

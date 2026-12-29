@@ -39,6 +39,7 @@ CASES = [
     ("checked-copy", "int answer(int i){char b[4];__builtin___memcpy_chk(b,&i,4,3);return b[0];}", "unsupported builtin"),
     ("priority", "static void f(void) __attribute__((constructor(200)));static void f(void){} int answer(int i){return i;}", "constructor priorities"),
     ("huge-frame", "int answer(int i){int b[5000000];b[0]=3;return i+b[0];}", "static frame exceeds"),
+    ("unknown-init", "int answer(int i){int x=__builtin_bit_cast(int,1.0f);return x+i;}", "unsupported initializer"),
     ("mode", "typedef int tiny __attribute__((mode(QI)));int answer(int i){return (tiny)i;}", "unsupported declaration"),
     ("undefined-static", "static int f(int);int answer(int i){return f(i);}", "undefined-internal"),
     ("vla-alloca", "int answer(int n){int a[n];void *p=__builtin_alloca(n);a[0]=n;return a[0]+(p!=0);}", "mixed with alloca"),
@@ -97,6 +98,10 @@ def check():
                 ("array-mismatch", "extern int x[2]; int answer(int i){return x[1]+i;}", "int x[1]={43};"),
                 ("record-mismatch", "struct Pt{int x,y;};extern struct Pt p;int answer(int i){return p.y+i;}",
                  "struct Pt{char tag;double y;};struct Pt p={0,1.5};"),
+                ("pointed-record-mismatch", "struct P{int x;};extern int f(struct P *);int answer(int i){struct P p={i};return f(&p);}",
+                 "struct P{int x,y;}; int f(struct P *p){return p->y;}"),
+                ("nested-record-mismatch", "struct N{int x;};struct P{struct N *n;};extern int f(struct P*);int answer(int i){return f(0);}",
+                 "struct N{double x;};struct P{struct N *n;};int f(struct P *p){return p!=0;}"),
                 ("arg-mismatch", "extern int f(unsigned); int answer(int i){return f(i);}", "int f(void *p){return p!=0;}"),
                 ("pointer-mismatch", "extern int *ptr; int answer(int i){return ptr[i];}", "unsigned ptr=4;")]:
             source.write_text(first)
@@ -158,6 +163,10 @@ def check():
                 ("missing-reason", dict(note, reason="   "), "expected a reason")]:
             save_json(patch, [edit])
             bad(name, diagnostic)
+        source.write_text(text + "\n/* aaa */\n")
+        save_json(patch, [dict(note, before="aa")])
+        bad("overlapping-patch", "one exact match")
+        source.write_text(text)
         save_json(patch, [note])
         run([cli, "build", "answer", "--out", "patched copy"], cwd=BUILD, env=env)
         copy = exports / "patched copy"
@@ -175,6 +184,13 @@ def check():
         (exports / "stray").mkdir()
         (exports / "stray" / "notes").write_text("keep")
         bad("non-package-export", "non-package", ("build", "answer", "--out", "stray"))
+        nested = source.parent / "include" / "nested.h"
+        nested.parent.mkdir()
+        nested.write_text("#define C2BLOOD_NESTED 1")
+        save_json(manifest, dict(m, files=["*"]))
+        run([cli, "build", "answer", "--out", "local wildcard"], cwd=BUILD, env=env)
+        provenance = json.loads((exports / "local wildcard/generated/provenance.json").read_text())
+        require("include/nested.h" in provenance["inputs"], "local wildcard missed a nested input")
         (source.parent / "linked.c").symlink_to(source)
         save_json(manifest, dict(m, files=["answer.c", "linked.c"]))
         bad("source-symlink", "unsafe symlink")
@@ -188,6 +204,21 @@ def check():
         other.rename(p / "recipes")
         (exports / "escape").symlink_to(pkg, target_is_directory=True)
         bad("symlink", "unsafe symlink", ("build", "answer", "--out", "escape"))
+        # Exercise the standalone replay entry, before it stages any inputs.
+        parked = p / ".local/previous-exports"
+        exports.rename(parked)
+        off_limits = p / "forbidden output"
+        off_limits.mkdir()
+        exports.symlink_to(off_limits, target_is_directory=True)
+        bad("export-root-symlink", "unsafe symlink", ("build", "answer", "--out", "here"))
+        attempt = subprocess.run(["/usr/bin/python3", "-B", p / "tools/conformance.py", "3"],
+                                 cwd=BUILD, env=env, capture_output=True, text=True, timeout=30)
+        require(attempt.returncode > 0 and "unsafe symlink" in attempt.stderr and
+                "Traceback" not in attempt.stderr and not any(off_limits.iterdir()),
+                f"replay wrote outside its root or failed unclearly: {attempt.stderr[:400]}")
+        passes.append("replay-export-symlink")
+        exports.unlink()
+        parked.rename(exports)
         # A fake Clang announces actual translation and then blocks on its input.
         # Kill only the child process group we just created.
         stop = p / "pause"
@@ -212,7 +243,7 @@ def check():
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         require(hashes(pkg) == good, "regeneration changed a wrapper or an unrelated file")
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
-                "isolated_patch_test": "passed"}
+                "isolated_patch_test": "passed", "nested_wildcard_test": "passed"}
 
 
 if __name__ == "__main__":

@@ -165,7 +165,13 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 
 /// Lays the variadic arguments out above the stack, where the function that is about to be called
 /// finds them, and returns the address of the first. Their number stands before it.
-@overflow(wrap) pub fn Cx.va(mut c: Cx, args: [u64]) -> u32 {
+pub fn Cx.va(mut c: Cx, args: [u64]) -> u32 fails { Thrown } {
+    // The header and every argument must fit before the first store. A
+    // hand-written libc callee may never call enter_va to allocate a frame.
+    if c.sp < STACK_LO || c.sp > STACK_HI - 16 ||
+        args.len() > (STACK_HI - c.sp - 16).to_u64() / 8 {
+        return c.stack_full()?
+    }
     let at = c.sp + 16u32
     let m = c.all_mut()
     std.bytes.store_u64_le_slice(mut m, (at - 8u32).to_u64(), args.len())
@@ -178,8 +184,13 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 }
 
 /// The frame of a variadic function: after its arguments. It ends with `c.leave(va - 16)`.
-@overflow(wrap) pub fn Cx.enter_va(mut c: Cx, va: u32, n: u32) -> u32 fails { Thrown } {
-    c.sp = (va + c.u32(va - 8u32) * 8u32 + 15u32) & 0xfffffff0u32
+pub fn Cx.enter_va(mut c: Cx, va: u32, n: u32) -> u32 fails { Thrown } {
+    if va < STACK_LO + 16 || va > STACK_HI || va != c.sp + 16 { return c.stack_full()? }
+    let count = c.u64(va - 8)
+    if count > (STACK_HI - va).to_u64() / 8 { return c.stack_full()? }
+    let base = (va + count.to_u32() * 8 + 15) & 0xfffffff0u32
+    if n > STACK_HI - base { return c.stack_full()? }
+    c.sp = base
     c.enter(n)?
 }
 

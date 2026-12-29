@@ -3,14 +3,19 @@ from pathlib import Path
 import shutil
 from common import BUILD, ROOT, Problem, run
 from inputs import Recipe, require
-from build import Builder, output_for
+from build import Builder, output_for, scratch_export
 from harness import Driver, compare
 
 
 def check(builder=None):
+    with scratch_export("fixtures") as root:
+        return check_in(builder or Builder(), root.name + "/standalone")
+
+
+def check_in(builder, out):
     recipe = Recipe("standalone")
-    (builder or Builder()).translate(recipe, out="standalone")
-    p = output_for(recipe, "standalone")
+    builder.translate(recipe, out=out)
+    p = output_for(recipe, out)
     names, arms, references = [], [], []
     for unit, path, flags, _ in recipe.units:
         name = Path(path).stem
@@ -51,10 +56,12 @@ pub fn execute(program: str) -> Vec<u8> fails { standalone.mem.Thrown } {
 
 def abi(builder):
     recipe = Recipe("abi")
-    builder.translate(recipe, out="abi")
-    p = output_for(recipe, "abi")
-    shutil.copyfile(recipe.path / "abi_tests.blood", p / "abi_tests.blood")
-    return run(["blood", "test"], cwd=p, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
+    with scratch_export("abi") as root:
+        out = root.name + "/layoutprobe"
+        builder.translate(recipe, out=out)
+        p = output_for(recipe, out)
+        shutil.copyfile(recipe.path / "abi_tests.blood", p / "abi_tests.blood")
+        return run(["blood", "test"], cwd=p, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
 
 
 if __name__ == "__main__":

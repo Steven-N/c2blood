@@ -2,11 +2,46 @@ namespace port
 
 // A callback slot contains bits, so the Blood signature alone conflates
 // pointers, integers and records. Compare guest storage before assigning slots.
-pub fn G.link_type(mut g: G, ty: u32) -> str {
-    g.describe_type(ty, 0)
+pub fn G.link_type(mut g: G, name: str, ty: u32, mut out: std.bytes.Bytes) -> str {
+    let sig = g.describe_type(ty, 0)
+    let seen = Set.new<u32>()
+    g.complete_types(name, ty, mut seen, mut out)
+    sig
+}
+
+// Each reachable complete record contributes a separate constraint. A client
+// with only a forward declaration contributes the tag but no layout. Track
+// record identities to terminate recursive and mutually recursive structures.
+priv fn G.complete_types(mut g: G, path: str, ty: u32, mut seen: Set<u32>, mut out: std.bytes.Bytes) {
+    if seen.contains(ty) { return }
+    seen.insert(ty)
+    let q = g.y.at(ty)
+    match q.shape {
+        .Arr | .Ptr => g.complete_types("$path.*", q.of, mut seen, mut out)
+        .Fun => {
+            g.complete_types("$path.return", q.of, mut seen, mut out)
+            for i in 0u32..q.count {
+                let arg = g.y.params[(q.first+i).to_u64()]
+                g.complete_types("$path.$i", arg, mut seen, mut out)
+            }
+        }
+        .Rec => {
+            let r = q.of.to_u64()
+            if g.y.recs[r].node == 0u32 { return }
+            let desc = g.describe_type(ty, 0)
+            out.push_str("type $path.layout $desc\n")
+            let count = g.y.recs[r].members.len()
+            for i in 0u64..count {
+                let t = g.y.recs[r].members[i].ty
+                g.complete_types("$path.$i", t, mut seen, mut out)
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn G.describe_type(mut g: G, ty: u32, depth: u32) -> str {
+    if ty == T_WIDE_STORAGE { return "binary128-storage" }
     if depth > 48 {
         g.trouble(0, "type nesting too deep to compare across units")
         return "?"
@@ -71,11 +106,11 @@ pub fn G.external_data(mut g: G, mut out: std.bytes.Bytes) {
         let ty = g.globals[i].ty
         let q = g.y.at(ty)
         if q.shape == .Arr {
-            let elem = g.link_type(q.of)
+            let elem = g.link_type(name, q.of, mut out)
             out.push_str("type $name array:$elem\n")
             if q.count > 0 { out.push_str("type $name[] ${q.count}\n") }
         } else {
-            let storage = g.link_type(ty)
+            let storage = g.link_type(name, ty, mut out)
             out.push_str("type $name data:$storage\n")
         }
     }

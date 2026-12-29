@@ -51,12 +51,12 @@ priv fn open_stream(encoding: bool, limit: u64) -> Stream fails { Error } {
             s.vm.set_u32(prefs+28, 1)
             let header = s.vm.malloc(19)
             if header == 0 { fail .NoMemory }
+            defer s.vm.free(header)
             let n = s.vm.LZ4F_compressBegin(s.handle, header, 19, prefs) catch {
                 lz4.mem.Thrown { .. } => { fail .Runtime }
             }
             if n > 19 || s.vm.fault { fail .Runtime }
             s.result.push_bytes(s.vm.m[header.to_u64()..(header+n).to_u64()])
-            s.vm.free(header)
         }
     }
     s
@@ -136,6 +136,8 @@ priv fn feed(mut s: Stream, bytes: [u8]) fails { Error } {
     let max = if s.encoding { LIMIT } else { MAX_FRAME }
     if bytes.len() > max - s.received { fail .TooLarge }
     s.received += bytes.len()
+    let sp = s.vm.sp
+    defer s.vm.leave(sp)
     let src = s.vm.malloc(bytes.len().to_u32())
     if src == 0 { fail .NoMemory }
     defer s.vm.free(src)

@@ -29,6 +29,15 @@ def fingerprint(files):
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
+@contextmanager
+def scratch_export(label):
+    """Keep transient wrappers out of the next run's candidate package."""
+    base = checked(STATE, "exports")
+    base.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=label + " ", dir=base) as path:
+        yield Path(path)
+
+
 def output_for(recipe, out=None):
     if out is None:
         return checked(ROOT, "catalog/packages/" + recipe.package)

@@ -1,5 +1,6 @@
 """Native block interoperability. No changes to the reference C translation unit."""
 import ctypes as ct
+import hashlib
 import random
 from harness import Driver, check_version, compare, native, signature
 
@@ -49,6 +50,9 @@ def check(src, count=128, package=None):
     version = check_version(src / "lib/lz4.h", "LZ4",
                             signature(lib, "LZ4_versionString", ct.c_char_p)(), driver)
     identical = invalid = extra = 0
+    truncated = undersized = 0
+    distinct = set()
+    differences = []
     for start in range(0, count, 64):
         ids = list(range(start, min(start + 64, count)))
         inputs = [raw_case(i) for i in ids]
@@ -56,13 +60,21 @@ def check(src, count=128, package=None):
         b = driver((0, 0, x) for x in inputs)
         tests = []
         for i, x, cblock, bblock in zip(ids, inputs, c, b):
+            distinct.add(hashlib.sha256(x).digest())
             identical += bblock == cblock
+            if bblock != cblock:
+                differences.append(SEED+i)
             compare("block-native", SEED+i, bblock, x, ref.unpack(bblock, len(x)))
             tests.extend([(i, 2, len(x), cblock, x), (i, 2, len(x), bblock, x),
                           (i, 2, len(x)+1, cblock, None)])
             if x:
-                tests.append((i, 1, len(x)-1, cblock, ref.unpack(cblock, len(x)-1)))
-            tests.append((i, 1, len(x), cblock[:-1], ref.unpack(cblock[:-1], len(x))))
+                short = ref.unpack(cblock, len(x)-1)
+                compare("block-small-buffer", SEED+i, cblock, None, short)
+                undersized += 1
+                tests.append((i, 1, len(x)-1, cblock, short))
+            partial = ref.unpack(cblock[:-1], len(x))
+            truncated += partial is None
+            tests.append((i, 1, len(x), cblock[:-1], partial))
             tests.append((i, 2, len(x), cblock, x))
         actual = driver((op, cap, block) for i, op, cap, block, expected in tests)
         for (i, op, cap, block, expected), got in zip(tests, actual):
@@ -73,7 +85,11 @@ def check(src, count=128, package=None):
         compare("block-malformed", invalid, x, ref.unpack(x, 256), got)
         invalid += got is None
     return dict(verified_version=version, seed=SEED, valid=count, same_encoding=identical,
-                different_encoding=count-identical, malformed=invalid,
+                different_encoding=count-identical, different_seeds=differences,
+                distinct_payloads=len(distinct), malformed=invalid, wrong_size_rejected=count,
+                undersized_rejected=undersized, truncated_rejected=truncated,
+                truncated_accepted=count-truncated, other_malformed_accepted=len(bad)-invalid,
+                expected_rejections=count+undersized+truncated+invalid,
                 decode_checks=count+extra+len(bad), mismatches=0)
 
 

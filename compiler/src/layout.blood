@@ -9,14 +9,14 @@ namespace port
 //
 //   port layout TREE.json OUT.blood
 //
-// `struct _capture_file { ... wtap *wth; }` with `typedef struct _capture_file capture_file` gives
-// `c2gen.at_of.capture_file_wth`, and `size_capture_file`. A member that is a record itself has its own place;
+// `struct Point { int x, y; }` gives `c2gen.at_of.Point_x`, `Point_y` and `size_Point`.
+// A member that is a record itself has its own place;
 // add the two. The comment has the C type, which says which of `c.u8 … c.f64` reads it.
 
 fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let src = std.sys.Fs.read(args[1])?
     let t = Tree.read(move src) catch { BadTree { at } => { std.sys.Stdio.eprintln("bad JSON at $at"); return 1u8 } }
-    let g = G.new(move t, "window", "window.c", Map.new<str, Native>())
+    let g = G.new(move t, "layout", args[1], Map.new<str, Native>())
     for n in g.children(1u32) { g.collect(n) }
     let o = std.bytes.Bytes.new()
     o.push_str("$NOTICE\n/// Places of the members of C's records, their sizes, and the values of its enums.\nnamespace c2gen.at_of\n")
@@ -33,6 +33,11 @@ fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
             let ty = g.y.rec_of.lookup(x.id) ?? T_BAD
             if ty != T_BAD { g.name_record(g.t.text(x.name), ty, mut o, mut seen) }
         }
+    }
+    if !g.troubles.is_empty() || !g.y.odd.is_empty() {
+        for why in g.troubles { std.sys.Stdio.eprintln(why) }
+        for why in g.y.odd { std.sys.Stdio.eprintln(why) }
+        return 1u8
     }
     std.sys.Fs.write(args[2], o.into_vec())?
     0u8
@@ -90,7 +95,9 @@ fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen: Set<str>) {
         if name.starts_with("_") || seen.contains(name) { continue }
         seen.insert(name.clone())
         if first { first = false; o.push_str("\n/// enum ${g.t.text(x.name)}\n") }
-        let v = g.enums.lookup(c.id) ?? 0i64
-        o.push_str("pub const $name: ${if v < 0i64 { "i32" } else { "u32" }} = $v\n")
+        let v = g.enums.lookup(c.id) ?? { g.trouble(k, "missing enumeration value $name"); continue }
+        let ty = g.type_of(k)
+        let value = g.lit(v, ty).s
+        o.push_str("pub const $name: ${g.y.blood(ty)} = $value\n")
     }
 }

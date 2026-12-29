@@ -1,10 +1,8 @@
 """Defined-behaviour native comparisons using the production builder and Blood-only harness."""
 import json
-from pathlib import Path
 import struct
-import tempfile
-from build import Builder, output_for, exclusive
-from common import BUILD, ROOT, STATE, Problem, run, save_json
+from build import Builder, output_for, exclusive, scratch_export
+from common import BUILD, ROOT, Problem, run, save_json
 from harness import Driver, compare
 from inputs import Recipe, require
 
@@ -57,9 +55,7 @@ def public(builder, native=True):
                 units=[dict(path=path, name=f"c{i}", isolate=True) for i, path in files.items()],
                 runtime=["core", "text", "capture", "math", "control"],
                 exports=[f"unit_c{n}_main" for n in eligible])
-    (STATE / "exports").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=STATE / "exports", prefix="public ") as tmp:
-        root = Path(tmp)
+    with scratch_export("public") as root:
         recipe = temporary_recipe(root, "ctest", spec)
         src = recipe.stage(root / "pristine", translated=False)
         pkg = build_cases(builder, recipe, root.name + "/package")
@@ -113,9 +109,7 @@ def generated(builder, indices=None):
     import shutil
     indices = list(range(2048) if indices is None else indices)
     require(indices and min(indices) >= 0 and len(set(indices)) == len(indices), "expected unique nonnegative program IDs")
-    (STATE / "exports").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=STATE / "exports", prefix="generated ") as tmp:
-        root = Path(tmp)
+    with scratch_export("generated") as root:
         src = root / "ctestgen/src"
         shutil.copytree(ROOT / "tests/generate", src)
         labels, bodies = make_units(src, indices)
@@ -188,5 +182,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Replay generated program IDs, or all 2,048 by default.")
     parser.add_argument("ids", type=int, nargs="*")
     ids = parser.parse_args().ids
-    with exclusive():
-        print(json.dumps(generated(Builder(), ids or None), indent=2))
+    try:
+        with exclusive():
+            print(json.dumps(generated(Builder(), ids or None), indent=2))
+    except (OSError, Problem, ValueError) as error:
+        parser.exit(1, f"conformance: {error}\n")

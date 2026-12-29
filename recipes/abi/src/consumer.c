@@ -43,3 +43,25 @@ int scope_bytes(unsigned n) {
     { unsigned char b[n]; b[n-1] = 7; x += b[n-1]; }
     return x;
 }
+
+enum __attribute__((packed)) Tiny { LOW = 1, HIGH = 255 };
+enum __attribute__((packed)) Small { MINUS = -300, PLUS = 127 };
+enum Wide { BIG = 0x100000000ULL, BIGGER };
+enum Mix { BELOW = -1, ABOVE = 0xffffffffU };
+enum Fixed : unsigned short { FLAG = 33 };
+struct Enums { enum Tiny a; enum Small b; enum Wide c; enum Mix d; enum Fixed e; };
+_Static_assert(sizeof(struct Enums) == 32 && sizeof(enum Tiny) == 1 && sizeof(enum Small) == 2, "packed enum");
+_Static_assert(sizeof(enum Wide) == 8 && sizeof(enum Mix) == 8 && sizeof(enum Fixed) == 2, "wide enum");
+int enum_layout(void) {
+    struct Enums t = { HIGH, MINUS, BIGGER, BELOW, FLAG };
+    if (sizeof t != 32 || sizeof t.a != 1 || sizeof t.b != 2) return 1;
+    if (sizeof t.c != 8 || sizeof t.d != 8 || sizeof t.e != 2) return 2;
+    if (t.a != 255 || t.b != -300 || t.c != 4294967297ULL || t.d != -1 || t.e != 33) return 3;
+    t.d = ABOVE;
+    return t.d != 4294967295LL;
+}
+
+struct Cell;
+extern struct Cell *first_cell(void);
+extern int cell_value(struct Cell *);
+int opaque_cell(void) { return cell_value(first_cell()); }

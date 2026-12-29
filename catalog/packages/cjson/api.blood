@@ -96,9 +96,11 @@ priv fn put(mut c: cjson.mem.Cx, bytes: [u8]) -> u32 fails { Error } {
 }
 
 priv fn copy_text(mut c: cjson.mem.Cx, p: u32) -> str fails { Error } {
-    if p == 0 || p.to_u64() >= c.brk { fail .Runtime }
-    let n = c.strlen(p).to_u64()
-    if p.to_u64()+n >= c.brk { fail .Runtime }
+    if c.fault || p == 0 || p.to_u64() >= c.brk { fail .Runtime }
+    let limit = std.num.min(c.brk - p.to_u64(), MAX_BYTES + 1)
+    let n = c.strnlen(p, limit.to_u32()).to_u64()
+    if n > MAX_BYTES { fail .TooLarge }
+    if c.fault || n >= limit { fail .Runtime }
     std.text.from_utf8_slice(c.m[p.to_u64()..p.to_u64()+n]) catch { _ => { fail .Invalid } }
 }
 
@@ -113,7 +115,9 @@ priv fn parse_tree(mut c: cjson.mem.Cx, text: str) -> Value
     let input = put(mut c, text)?
     defer c.free(input)
     let root = c.cJSON_ParseWithLengthOpts(input, text.len().to_u32()+1, 0, 1)?
+    if c.fault { fail .Runtime }
     if root == 0 { fail .Invalid }
+    if root.to_u64() + 40 > c.brk { fail .Runtime }
     defer destroy(mut c, root)
     let left = MAX_NODES
     read_node(mut c, root, mut left, 0)?
@@ -144,8 +148,10 @@ priv fn read_node(mut c: cjson.mem.Cx, p: u32, mut left: u32, depth: u32) -> Val
             let entries = Vec.new<(str, Value)>()
             let child = c.u32(p+8)
             while child != 0 {
+                // Validate the entire child before reading its key or sibling.
+                let item = read_node(mut c, child, mut left, depth+1)?
                 let key = copy_text(mut c, c.u32(child+32))?
-                entries.push((key, read_node(mut c, child, mut left, depth+1)?))
+                entries.push((key, move item))
                 child = c.u32(child)
             }
             .Object(entries)
@@ -214,8 +220,25 @@ priv fn serialize(mut c: cjson.mem.Cx, v: Value) -> str
     defer destroy(mut c, p)
     let out = c.cJSON_PrintUnformatted(p)?
     if out == 0 { fail .NoMemory }
+    if out.to_u64() >= c.brk { fail .Runtime }
     defer c.free(out)
-    if c.fault { fail .Runtime }
-    if c.strlen(out).to_u64() > MAX_BYTES { fail .TooLarge }
     copy_text(mut c, out)?
+}
+
+test "guest text and object traversal stop at the live heap boundary" {
+    let vm = machine()
+    let node = vm.calloc(1, 40)
+    assert node != 0
+    defer vm.free(node)
+    let end = vm.brk
+    vm.brk = node.to_u64() + 40
+    vm.set_u8(node+39, 97)
+    assert (try copy_text(mut vm, node+39)) is .Err(.Runtime)
+    assert (try copy_text(mut vm, 0xffffffff)) is .Err(.Runtime)
+    vm.set_u32(node+12, 64)
+    vm.set_u32(node+8, 0xffffffff)
+    let left = MAX_NODES
+    assert (try read_node(mut vm, node, mut left, 0)) is .Err(.Runtime)
+    vm.brk = end
+    assert !vm.fault
 }

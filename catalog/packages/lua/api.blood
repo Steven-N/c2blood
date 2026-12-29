@@ -47,10 +47,13 @@ pub fn State.close(mut state: State) fails { Error } {
     if state.handle == 0 { return }
     let handle = state.handle
     state.handle = 0
+    state.suspended = false
     defer state.vm.m = []
+    defer state.vm.leave(lua.mem.STACK_LO)
     if state.vm.fault { fail .Runtime }
     provide { lua.code.call.All } {
         state.vm.lua_close(handle) catch { _ => { fail .Runtime } }
+        if state.vm.fault || state.vm.sp != lua.mem.STACK_LO { fail .Runtime }
     }
 }
 
@@ -77,18 +80,22 @@ pub fn State.resume(mut state: State, input: i64) -> Step fails { Error } {
 pub fn State.cancel(mut state: State) fails { Error } {
     state.check()?
     if !state.suspended { return }
+    defer state.vm.leave(lua.mem.STACK_LO)
     provide { lua.code.call.All } {
         state.vm.embed_cancel(state.handle) catch { _ => { fail .Runtime } }
     }
     state.suspended = false
+    state.check()?
 }
 
 /// Full GC, returning Lua's live allocation count in whole KiB.
 pub fn State.collect(mut state: State) -> u32 fails { Error } {
     state.check()?
+    defer state.vm.leave(lua.mem.STACK_LO)
     provide { lua.code.call.All } {
         let _ = state.vm.embed_collect(state.handle) catch { _ => { fail .Runtime } }
         let n = state.vm.embed_kib(state.handle) catch { _ => { fail .Runtime } }
+        state.check()?
         if n < 0 { fail .Runtime }
         n.to_u32()
     }
@@ -96,12 +103,16 @@ pub fn State.collect(mut state: State) -> u32 fails { Error } {
 
 priv fn State.run(mut state: State, text: str, thread: bool, input: i64) -> Value fails { Error } {
     if text.len() > MAX_SCRIPT { fail .TooLarge }
+    let sp = state.vm.sp
+    defer state.vm.leave(sp)
     provide { lua.code.call.All } {
         try {
             let code = invoke(mut state.vm, state.handle, text, thread, state.suspended, input)?
             state.suspended = code == 1
             state.check()?
-            result(mut state.vm, state.handle, code)?
+            let value = result(mut state.vm, state.handle, code)?
+            state.check()?
+            value
         } catch {
             lua.mem.Thrown { .. } => { state.vm.fault = true; fail .Runtime }
             // If copying a yielded value fails, let the next evaluation start clean.
@@ -130,6 +141,7 @@ priv fn result(mut c: lua.mem.Cx, handle: u32, code: i32) -> Value
         if len == 0 { fail .NoMemory }
         defer c.free(len)
         let p = c.embed_string(handle, len)?
+        if c.fault || c.sp != lua.mem.STACK_LO { fail .Runtime }
         let n = c.u32(len).to_u64()
         if n > MAX_STRING { fail .TooLarge }
         if p == 0 || p.to_u64()+n > c.brk { fail .Runtime }
