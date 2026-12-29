@@ -7,5 +7,6 @@ Goal: an MIT-licensed, tested standalone C-to-Blood compiler, five reusable upst
 ## Current state
 
 - **v0.1.0-rc.1 (`f71ad7c`):** All six milestones passed and rehearsed offline (`dist/c2blood-0.1.0-rc.1.tar.gz`).
-- **v0.1.0-rc.2:** Relicensed `c2blood` to MIT ([LICENSE](LICENSE), `notices/MIT.txt`, automatic `notices/BSD-3-Clause-UCB.txt` for `sort`/`scan`); inlined private C constants, static global addresses, and static callback slots (`1,336` → `540` catalog `const`s); wired generalized C ABI layout constant generation (`"layouts"` in `recipe.json` -> `<ns>.code.layout`) and eliminated hardcoded struct sizes, field offsets, and enum constants across `lz4`, `qoi`, `cjson`, and `atlas` wrappers; added layout ABI test (8 ABI tests) and negative layout CLI checks (83 negative checks); added Linux `ldd`/`/usr/bin/time -v`/typed `renameat2` paths in driver tools (untested on Linux). Full CI and build profile refreshed.
-- **Blockers:** None. Linux host testing remains unexecuted on this macOS host.
+- **v0.1.0-rc.2 (`8a099b4`):** Relicensed to MIT, inlined private constants, added C ABI layout generation, passed full rehearsal, pushed to `origin`.
+- **External adoption & CI:** Added `c2blood init`, external recipe paths (with sibling `sources.lock.json`), `--dest PATH` builds with cross-filesystem atomic swap, complete Linux tool portability (`tools/harness.py`, `tools/common.py`, `tools/standalone.py`, `tools/conformance.py`, `tools/negative.py`, `tools/rehearse.py`), and `.github/workflows/ci.yml` (`macos-15` + `ubuntu-latest` with SHA-256-pinned Blood 0.0.24). Passed `91` negative checks, `14+7` release self-tests, and `./ci full`.
+- **Blockers:** None.

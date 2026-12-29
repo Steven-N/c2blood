@@ -1,10 +1,8 @@
 """Consumer-only workspace creation and pin trials."""
 from pathlib import Path
-import re
 import shutil
-import sys
 import tempfile
-from common import BUILD, PACKAGES, ROOT, Problem, checked, hashes, run
+from common import BUILD, PACKAGES, ROOT, Problem, checked, hashes, linked_libraries, run
 from inputs import Recipe, require
 from build import Builder, output_for, fingerprint, reject_links
 
@@ -55,26 +53,6 @@ def consumer(example, packages):
         finally:
             if db.is_dir():
                 shutil.rmtree(db)
-
-
-def linked_libraries(binary):
-    """Verify the consumer binary links only standard host runtime libraries."""
-    if sys.platform == "darwin":
-        libs = [s.strip().split(" (")[0] for s in run(["otool", "-L", binary]).decode().splitlines()[1:]]
-        require(libs == ["/usr/lib/libSystem.B.dylib"], f"unexpected consumer linkage {libs}")
-        return libs
-    if sys.platform.startswith("linux"):
-        libs = []
-        allowed = re.compile(r"^(?:libc|libm|libpthread|libdl|librt|libgcc_s|ld-linux-[^/]+|linux-vdso)\.so(?:\.[0-9]+)*$")
-        for line in run(["ldd", binary]).decode().splitlines():
-            s = line.strip()
-            if not s or "statically linked" in s:
-                continue
-            name = s.split()[0].rsplit("/", 1)[-1]
-            require(allowed.match(name), f"unexpected consumer linkage {s}")
-            libs.append(name)
-        return libs
-    raise Problem(f"linkage inspection unsupported on {sys.platform}")
 
 
 def wrappers(pkg):

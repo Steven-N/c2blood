@@ -2,19 +2,26 @@
 import ctypes as ct
 import re
 import shutil
+import sys
 import tempfile
 import struct
 from pathlib import Path
-from common import BUILD, PACKAGES, ROOT, Problem, run
+from common import BUILD, PACKAGES, ROOT, Problem, linked_libraries, run
 
 
 def native(name, files, flags=()):
-    # dyld reuses a loaded image by path even if a new release replaces
+    # dyld/dlopen reuses a loaded image by path even if a new release replaces
     # the file during a version trial. Every oracle gets its own identity.
     with tempfile.TemporaryDirectory(dir=BUILD, prefix=f"native-{name}-") as temp:
-        path = Path(temp) / f"{name}.dylib"
-        run(["clang", "-std=c11", "-O3", "-fPIC", "-dynamiclib", *flags,
-             *files, "-o", path])
+        if sys.platform == "darwin":
+            path = Path(temp) / f"{name}.dylib"
+            link_flags = ["-dynamiclib"]
+        elif sys.platform.startswith("linux"):
+            path = Path(temp) / f"lib{name}.so"
+            link_flags = ["-shared", "-lm"]
+        else:
+            raise Problem(f"native oracle build unsupported on {sys.platform}")
+        run(["clang", "-std=c11", "-O3", "-fPIC", *flags, *files, *link_flags, "-o", path])
         return ct.CDLL(str(path))
 
 
@@ -64,9 +71,7 @@ class Driver:
             shutil.copy(version, work / "library")
         self.binary = work / "probe"
         run(["blood", "build", "verify.main", "--opt", "3", "-o", self.binary], cwd=work)
-        deps = run(["otool", "-L", self.binary]).decode().splitlines()[1:]
-        if not deps or any(not s.strip().startswith("/usr/lib/libSystem.") for s in deps):
-            raise Problem(f"unexpected consumer linkage {deps}")
+        linked_libraries(self.binary)
         self.name = name
 
     def __call__(self, records):

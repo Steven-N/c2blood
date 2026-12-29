@@ -1,6 +1,20 @@
 # Adding a library
 
-Work from an unpacked c2blood source release. The examples below run from its root. The project-local CLI sets up the compiler environment and keeps caches and build products in `.local/`. Use reviewed sources. Clang, the translated code and native test libraries all process your inputs with your privileges.
+Work from a `c2blood` checkout or unpacked source release. The CLI locates the compiler from its own path and keeps caches and build products in `<c2blood>/.local/`. Use reviewed sources. Clang, the translated code and native test libraries all process your inputs with your privileges.
+
+## Start in an external Blood workspace
+
+From your own Blood workspace directory, scaffold a working recipe and package wrapper:
+
+~~~sh
+/path/to/c2blood/c2blood init mylib
+/path/to/c2blood/c2blood analyze ./ports/mylib
+/path/to/c2blood/c2blood build ./ports/mylib --dest ./packages/mylib
+/path/to/c2blood/c2blood test ./ports/mylib --dest ./packages/mylib
+/path/to/c2blood/c2blood verify ./ports/mylib --dest ./packages/mylib
+~~~
+
+Use `--recipe DIR` and `--dest DIR` with `init` to choose custom locations. External recipes may place their own `sources.lock.json` beside `recipe.json` for pinned upstream tarballs; `fetch ./ports/mylib` verifies and stages those archives under `<c2blood>/.local/inputs/`. Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`.
 
 ## Learn the complete loop with one small recipe
 

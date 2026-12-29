@@ -21,7 +21,7 @@ All measurements and verifications were executed on a single host configuration;
 | Milestone | Status | Key evidence |
 | --- | --- | --- |
 | **M1 — LZ4 block proof** | **Passed** | Unmodified LZ4 1.10.0 block codec behind owned Blood API; isolated consumer `blocks` links only `/usr/lib/libSystem.B.dylib`; 2,400 valid + 7,203 rejection differential cases, 0 mismatches. |
-| **M2 — Reusable tool** | **Passed** | Blood translator + in-memory `caps: []` runtime + Python driver (`c2blood`); deterministic builds verified across fresh directories; declarative `"layouts"` target ABI emission (`<ns>.code.layout`); 83 strict CLI negative checks + post-failure/patch/wildcard checks; simultaneous multi-package use proven. |
+| **M2 — Reusable tool** | **Passed** | Blood translator + in-memory `caps: []` runtime + Python driver (`c2blood`); deterministic builds verified across fresh directories; `c2blood init`, external recipes (with optional sibling `sources.lock.json`), and `--dest PATH` external workspace builds; declarative `"layouts"` target ABI emission (`<ns>.code.layout`); 91 strict CLI negative checks + external-init/post-failure/patch/wildcard checks; simultaneous multi-package use proven. |
 | **M3 — New library (QOI)** | **Passed** | Pinned QOI (`ffb2d2c`) with `QOI_IMPLEMENTATION=1`, `QOI_NO_STDIO=1`, `-std=c99`, zero patches; ~1 min from recipe to round-trip; 2,200 valid + 1,650 malformed + 550 truncated cases, 0 mismatches; combined `image` consumer (QOI + LZ4). |
 | **M4 — Evidence & repeatability** | **Passed** | 20 standalone C fixtures (1 excluded); LZ4 1.10.0→1.9.4 and cJSON 1.7.19→1.7.18 update trials with unchanged wrappers; paired native/Blood benchmarks; clean-room offline README rehearsal in an unrelated directory with spaces. |
 | **M5 — Breadth & composition** | **Passed** | Five independent upstream libraries (`lz4` blocks+frames, `qoi`, `cjson`, `lua`, `atlas`); four composed simultaneously in `job` (wrong callback layer rejected at compile time); fifth port (`stb_rect_pack` 1.02) completed from frozen `four-ports` (`b056412`) in 2m07s with zero patches and zero tool changes. |
@@ -40,9 +40,9 @@ Run all commands from the unpacked repository root. `fetch` is the only command 
 | `./c2blood build answer lz4 qoi cjson lua atlas` | Regenerate and type-check all six catalog packages | Deterministic `image_sha256` and `tree_sha256`; atomic `generated/` swap |
 | `./c2blood verify answer lz4 qoi cjson lua atlas` | Confirm installed `generated/` trees match fresh generation | Exit 0; byte-identical across fresh output trees |
 | `./ci smoke` | Quick offline verification of compiler, ABI, catalog, consumers | Writes `.local/smoke.json`; exit 0 |
-| `./ci full` | Full offline verification (adds conformance, 83 negative checks, full differential corpora, stress, both upgrades) | Writes `.local/full.json` matching [evidence/full.json](evidence/full.json); exit 0 |
+| `./ci full` | Full offline verification (adds conformance, 91 negative checks, full differential corpora, stress, both upgrades) | Writes `.local/full.json` matching [evidence/full.json](evidence/full.json); exit 0 |
 | `./ci conformance` | Compiler unit tests, ABI, 20 standalone, 201 public C, 2,048 generated C | Writes `.local/conformance.json`; exit 0 |
-| `./ci negative` | 83 strict CLI failure checks + recovery/patch/wildcard checks | Writes `.local/negative.json`; exit 0 |
+| `./ci negative` | 91 strict CLI failure checks + external init/dest, recovery, patch, and wildcard checks | Writes `.local/negative.json`; exit 0 |
 | `./ci stress` | 3-trial memory & recovery check at 128 / 4,096 / 16,384 cycles | Writes `.local/stress.json`; exit 0 |
 | `./c2blood update lz4 lz4-1.9.4 --full` | Isolated upgrade/downgrade trial on LZ4 1.9.4 | 0 patches, wrappers unchanged, 3-way version `1.9.4`, 0 mismatches |
 | `./c2blood update cjson cjson-1.7.18 --full` | Isolated upgrade/downgrade trial on cJSON 1.7.18 | 0 patches, wrappers unchanged, 3-way version `1.7.18`, 0 mismatches |
@@ -50,7 +50,7 @@ Run all commands from the unpacked repository root. `fetch` is the only command 
 | `./c2blood bench job` | Four-package composed job phase timings & RSS | Matches [evidence/job-rc.json](evidence/job-rc.json) |
 | `./c2blood bench build` | Warm and single-unit-edit Lua 21-unit regeneration timing | Matches [evidence/build-rc.json](evidence/build-rc.json) |
 | `python3 -B tools/conformance.py 3 17 29 33 126` | Replay specific generated C programs by ID | Exit 0 (both throwing and non-throwing signatures exercised) |
-| `python3 -B tools/release.py --self-test` | Verify archive scanner and atomic publication logic | `PASS 12 archive scanner and 7 publication checks` |
+| `python3 -B tools/release.py --self-test` | Verify archive scanner and atomic publication logic | `PASS 14 archive scanner and 7 publication checks` |
 | `python3 -B tools/release.py --rehearse` | Build reproducible release archive and run full offline clean-room rehearsal | Writes `dist/c2blood-0.1.0-rc.2.tar.gz`, `dist/verification.json`, `dist/SHA256SUMS`; exit 0 |
 
 ## Verification ledger
@@ -68,8 +68,8 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 | Standalone C fixtures (`recipes/standalone`) | 20 | 0 | 1 | Compared against both `-O1 -fsanitize=undefined` and `-O3` native Clang; `except` skipped (requires app-specific exception macros) |
 | Public `c-testsuite` (`ctests-5c727565...`) | 201 | 0 | 19 | Compared to published expected output + zero exit + sanitized native; all 19 exclusions classified in [evidence/full.json](evidence/full.json) and [tools/conformance.py](tools/conformance.py) |
 | Generated defined-behavior C corpus (`tools/programs.py`) | 2,048 | 0 | 0 | 32 families × 64 unique programs × 3 input salts = 6,144 comparisons (seed `12759296`); native `-O1` UBSan and `-O3` agree on every case |
-| Strict CLI failure checks (`tools/negative.py`) | 83 | 0 | 0 | Includes `unsafe-layouts` and `missing-layout`, plus post-failure preservation, isolated patch staging, and nested wildcard tests |
-| Archive scanner & atomic publication (`tools/release.py --self-test`) | 19 | 0 | 0 | 12 synthetic bad-input rejections + 7 staged publication/corruption/retention tests |
+| Strict CLI failure checks (`tools/negative.py`) | 91 | 0 | 0 | Includes external `init`/`--dest` guards (`external-no-dest`, `dest-*`, `init-existing`), `unsafe-layouts`, `missing-layout`, plus external init round-trip, post-failure preservation, isolated patch staging, and nested wildcard tests |
+| Archive scanner & atomic publication (`tools/release.py --self-test`) | 21 | 0 | 0 | 14 synthetic bad-input rejections (allowing `.github/workflows/*.yml`, rejecting hidden/private paths) + 7 staged publication/corruption/retention tests |
 
 ### Library-level native differential corpus
 
@@ -91,9 +91,9 @@ Machine-readable results for the full suite are archived in [evidence/full.json]
 Three independent process trials each execute 128, 4,096, and 16,384 interleaved create/call/failure/recovery/close cycles across all five packages (`atlas`, `cjson`, `lua`, `qoi`, `lz4`), asserting 0 mismatches and a maximum RSS delta of 2 MiB between 4,096 and 16,384 cycles. In [evidence/full.json](evidence/full.json):
 
 - 128 cycles: median peak RSS `4,145,152` bytes (3.95 MiB)
-- 4,096 cycles: median peak RSS `7,700,480` bytes (7.34 MiB)
-- 16,384 cycles: median peak RSS `7,831,552` bytes (7.47 MiB)
-- Delta (4,096 → 16,384 cycles): `+131,072` bytes (+128 KiB; well below the 2 MiB limit)
+- 4,096 cycles: median peak RSS `7,684,096` bytes (7.33 MiB)
+- 16,384 cycles: median peak RSS `7,766,016` bytes (7.41 MiB)
+- Delta (4,096 → 16,384 cycles): `+81,920` bytes (+80 KiB; well below the 2 MiB limit)
 
 ## Catalog effort, footprint, and upstream changes
 

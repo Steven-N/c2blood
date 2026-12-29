@@ -3,8 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,23 +21,61 @@ class Problem(Exception):
     pass
 
 
-def checked(base, name):
-    """Resolve an existing or future child without following symlinks."""
+def checked_in(base, name):
+    """Resolve a relative child inside base without traversal or following symlinks."""
     path = Path(name)
-    if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in str(name):
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in str(name) or "\0" in str(name):
         raise Problem(f"unsafe path {name!r}")
+    base = Path(base)
+    if base.is_symlink():
+        raise Problem(f"unsafe symlink at {base}")
+    child = base
+    for part in path.parts:
+        child /= part
+        if child.is_symlink():
+            raise Problem(f"unsafe symlink at {child}")
+    return child
+
+
+def checked(base, name):
+    """Resolve an existing or future child under ROOT without following symlinks."""
     try:
         parent = Path(base).relative_to(ROOT)
     except ValueError as e:
         raise Problem(f"unsafe project directory {base}") from e
     if ".." in parent.parts:
         raise Problem(f"unsafe project directory {base}")
-    child = ROOT
-    for part in parent.parts + path.parts:
-        child /= part
-        if child.is_symlink():
-            raise Problem(f"unsafe symlink at {child}")
-    return child
+    # Verify no symlink on the path from ROOT to base, then resolve name beneath base.
+    cur = ROOT
+    for part in parent.parts:
+        cur /= part
+        if cur.is_symlink():
+            raise Problem(f"unsafe symlink at {cur}")
+    return checked_in(cur, name)
+
+
+def linked_libraries(binary):
+    """Verify a compiled Blood binary links only standard host runtime libraries."""
+    if sys.platform == "darwin":
+        libs = [s.strip().split(" (")[0] for s in run(["otool", "-L", binary]).decode().splitlines()[1:]]
+        if libs != ["/usr/lib/libSystem.B.dylib"]:
+            raise Problem(f"unexpected consumer linkage {libs}")
+        return libs
+    if sys.platform.startswith("linux"):
+        libs = []
+        allowed = re.compile(
+            r"^(?:libc|libm|libpthread|libdl|librt|libgcc_s|libunwind|ld-linux-[^/]+|ld-musl-[^/]+|linux-vdso)\.so(?:\.[0-9]+)*$"
+        )
+        for line in run(["ldd", binary]).decode().splitlines():
+            s = line.strip()
+            if not s or "statically linked" in s:
+                continue
+            name = s.split()[0].rsplit("/", 1)[-1]
+            if not allowed.match(name):
+                raise Problem(f"unexpected consumer linkage {s}")
+            libs.append(name)
+        return libs
+    raise Problem(f"linkage inspection unsupported on {sys.platform}")
 
 
 def setup():
@@ -55,7 +95,8 @@ def setup():
                XDG_DATA_HOME=str(STATE / "data"), BLOOD_OFFLINE="1",
                BLOOD_TOOLCHAIN="local",
                CLANG_MODULE_CACHE_PATH=str(CACHE / "clang"),
-               PYTHONDONTWRITEBYTECODE="1", LC_ALL="en_US.UTF-8",
+               PYTHONDONTWRITEBYTECODE="1",
+               LC_ALL="en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
                PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
     return env, {"blood": str(Path(blood).absolute()), "clang": str(Path(clang).absolute())}
 

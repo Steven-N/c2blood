@@ -1,6 +1,7 @@
 """Defined-behaviour native comparisons using the production builder and Blood-only harness."""
 import json
 import struct
+import sys
 from build import Builder, output_for, exclusive, scratch_export
 from common import BUILD, ROOT, Problem, run, save_json
 from harness import Driver, compare
@@ -93,9 +94,10 @@ pub fn execute(n: u32) -> Vec<u8> fails { ctest.mem.Thrown } {
             raise Problem(f"{len(mismatches)} public mismatches (id, exit + stdout, published stdout) {mismatches[:10]}")
         if not native:
             return dict(expected_only=len(eligible))
+        libm = ["-lm"] if sys.platform.startswith("linux") else []
         for n, want in zip(eligible, expected):
             binary = root / "reference"
-            run([*SANITIZED, src / files[n], "-o", binary], cwd=root)
+            run([*SANITIZED, src / files[n], *libm, "-o", binary], cwd=root)
             actual = run([binary], cwd=root, timeout=10)
             compare("public-native", n, files[n], want, actual)
     return dict(pin=PIN, total=220, passed=len(eligible), failed=0, excluded=EXCLUDED,

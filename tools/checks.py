@@ -14,6 +14,8 @@ def check(recipe, package=None, full=False):
     run(["blood", "check"], cwd=package)
     tests = run(["blood", "test", "."], cwd=package, env={"BLOOD_NO_VERDICT_CACHE": "1"}).decode().strip()
     result = dict(package=recipe.package, blood_tests=tests)
+    if recipe.external:
+        return dict(result, oracle="not configured")
     script = checked(ROOT, "tools/check_" + recipe.package + ".py")
     if not script.exists():
         return dict(result, oracle="not configured")

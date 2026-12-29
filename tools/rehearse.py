@@ -3,6 +3,7 @@ import json
 import shlex
 import shutil
 import subprocess
+import sys
 from time import perf_counter
 
 from build import fingerprint
@@ -29,7 +30,7 @@ def exercise(root, manifest):
         start = perf_counter()
         cmd = [str(root / program), *args]
         if program.endswith(".py"):
-            cmd = ["/usr/bin/python3", "-B", *cmd]
+            cmd = [sys.executable, "-B", *cmd]
         result = subprocess.run(cmd, cwd=other, env=child_env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         output = result.stdout.decode()

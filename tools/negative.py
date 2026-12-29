@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from common import BUILD, ENV, ROOT, TOOLS, Problem, hashes, run, save_json
@@ -141,7 +142,7 @@ def check():
         source.write_text(text)
         bad("missing-clang", "missing tool", override={"C2BLOOD_CLANG": str(p / "no-tool")})
         bad("missing-blood", "missing tool", override={"C2BLOOD_BLOOD": str(p / "no-tool")})
-        bad("failed-clang", "exited 1", override={"C2BLOOD_CLANG": "/usr/bin/false"})
+        bad("failed-clang", "exited 1", override={"C2BLOOD_CLANG": shutil.which("false") or "/usr/bin/false"})
         (p / ".local/inputs/lz4-1.10.0.tar.gz").write_bytes(b"damaged")
         bad("bad-pin", "SHA-256 mismatch", ("build", "lz4"))
         lock = p / "sources.lock.json"
@@ -214,7 +215,7 @@ def check():
         off_limits.mkdir()
         exports.symlink_to(off_limits, target_is_directory=True)
         bad("export-root-symlink", "unsafe symlink", ("build", "answer", "--out", "here"))
-        attempt = subprocess.run(["/usr/bin/python3", "-B", p / "tools/conformance.py", "3"],
+        attempt = subprocess.run([sys.executable, "-B", p / "tools/conformance.py", "3"],
                                  cwd=BUILD, env=env, capture_output=True, text=True, timeout=30)
         require(attempt.returncode > 0 and "unsafe symlink" in attempt.stderr and
                 "Traceback" not in attempt.stderr and not any(off_limits.iterdir()),
@@ -222,11 +223,39 @@ def check():
         passes.append("replay-export-symlink")
         exports.unlink()
         parked.rename(exports)
+        # Exercise external workspace scaffolding (init), --dest builds, and external safety checks.
+        ext = p / ".local/tmp/ext workspace"
+        ext.mkdir(parents=True)
+        run([cli, "init", "greet"], cwd=ext, env=env)
+        run([cli, "analyze", "./ports/greet"], cwd=ext, env=env)
+        ext_b1 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        run([cli, "verify", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env)
+        ext_t = json.loads(run([cli, "test", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        require("passed=1 failed=0" in ext_t["blood_tests"], f"external init test failed: {ext_t}")
+        ext_b2 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        require(ext_b1["tree_sha256"] == ext_b2["tree_sha256"], "external rebuild was nondeterministic")
+        (ext / "stray").mkdir()
+        (ext / "stray/note.txt").write_text("keep")
+        (ext / "linkdest").symlink_to(ext / "packages/greet", target_is_directory=True)
+        for name, cmd, needle in [
+                ("external-no-dest", ("build", "./ports/greet"), "requires --dest"),
+                ("dest-and-out", ("build", "./ports/greet", "--dest", "./packages/greet", "--out", "x"), "cannot combine"),
+                ("dest-repo-internal", ("build", "./ports/greet", "--dest", str(p / "compiler/bad")), "c2blood repository"),
+                ("dest-generated", ("build", "./ports/greet", "--dest", "./packages/greet/generated/bad"), "inside generated"),
+                ("dest-nested-pkg", ("build", "./ports/greet", "--dest", "./packages/greet/sub"), "inside a package"),
+                ("dest-non-package", ("build", "./ports/greet", "--dest", "./stray"), "non-package destination"),
+                ("dest-symlink", ("build", "./ports/greet", "--dest", "./linkdest"), "unsafe symlink"),
+                ("init-existing", ("init", "greet"), "non-package destination")]:
+            attempt = subprocess.run([cli, *cmd], cwd=ext, env=env, capture_output=True, text=True, timeout=60)
+            require(attempt.returncode > 0 and needle in attempt.stderr and "Traceback" not in attempt.stderr,
+                    f"{name}: expected {needle!r}, got {attempt.returncode}: {attempt.stderr[:500]}")
+            passes.append(name)
         # A fake Clang announces actual translation and then blocks on its input.
         # Kill only the child process group we just created.
+        sleep_bin = shutil.which("sleep") or "/bin/sleep"
         stop = p / "pause"
         stop.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo test; exit; fi\n'
-                        'echo ready > "$HOME/marker"\nexec /bin/sleep 45\n')
+                        f'echo ready > "$HOME/marker"\nexec {sleep_bin} 45\n')
         stop.chmod(0o700)
         child = subprocess.Popen([cli, "build", "answer"], cwd=BUILD, start_new_session=True,
                                  env=dict(env, C2BLOOD_CLANG=str(stop)), stdout=subprocess.PIPE,
@@ -246,7 +275,8 @@ def check():
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         require(hashes(pkg) == good, "regeneration changed a wrapper or an unrelated file")
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
-                "isolated_patch_test": "passed", "nested_wildcard_test": "passed"}
+                "isolated_patch_test": "passed", "nested_wildcard_test": "passed",
+                "external_init_test": "passed"}
 
 
 if __name__ == "__main__":

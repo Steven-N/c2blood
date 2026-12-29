@@ -5,12 +5,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
-from common import INPUTS, ROOT, Problem, checked, run, sha
+from common import INPUTS, ROOT, Problem, checked, checked_in, run, sha
 
 LOCK = ROOT / "sources.lock.json"
+SYSTEM_LINKS = {"/tmp", "/var", "/etc"} if sys.platform == "darwin" else set()
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 NAME = r"[a-z][a-z0-9_]*"
 SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
@@ -40,10 +42,36 @@ def obj(path):
         raise Problem(f"{path}: invalid JSON: {e}") from e
 
 
-def pins():
-    result = obj(checked(ROOT, LOCK.name))
-    require(isinstance(result, dict) and result, "sources.lock.json must be a nonempty object")
+def pins(lock_file=None):
+    target = lock_file or checked(ROOT, LOCK.name)
+    result = obj(target)
+    require(isinstance(result, dict) and result, f"{target.name} must be a nonempty object")
     return result
+
+
+def external_path(raw):
+    """Resolve an external user-supplied path without traversing symlinks."""
+    require(isinstance(raw, str) and raw and "\0" not in raw and "\\" not in raw,
+            f"unsafe path {raw!r}")
+    p = Path(raw)
+    if p.is_absolute():
+        cur = Path(p.anchor)
+        parts = p.parts[1:]
+    else:
+        cur = Path.cwd().resolve()
+        parts = p.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if str(cur) not in SYSTEM_LINKS and cur.is_symlink():
+                raise Problem(f"unsafe symlink at {cur}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if str(cur) not in SYSTEM_LINKS and cur.is_symlink():
+            raise Problem(f"unsafe symlink at {cur}")
+    return cur.resolve()
 
 
 def fields(node, keys, label):
@@ -90,12 +118,13 @@ def options(group):
 
 class Source:
     """A locked tar archive. Fetch and verification are independent of compilation."""
-    def __init__(self, source):
+    def __init__(self, source, *, lock_file=None):
         self.source = source
+        self.lock_file = lock_file
         self.lock = None
         if self.source is not None:
             ident(self.source, SOURCE)
-            self.lock = pins().get(self.source)
+            self.lock = pins(lock_file).get(self.source)
             require(self.lock, f"unknown source pin {self.source}")
             fields(self.lock, "url root sha256 verification", self.source)
             ident(self.lock.get("root"), SOURCE)
@@ -133,18 +162,35 @@ class Source:
 
 
 class Recipe(Source):
-    def __init__(self, key, source=None, *, recipes=ROOT / "recipes"):
-        self.path = checked(recipes, ident(key, NAME))
-        self.file = checked(self.path, "recipe.json")
-        require(self.file.is_file(), f"unknown recipe {key} (expected recipes/{key}/recipe.json)")
+    def __init__(self, key, source=None, *, recipes=ROOT / "recipes", path=None):
+        self.external = path is not None
+        if path is not None:
+            target = Path(path)
+            if target.is_dir():
+                self.path = target
+                self.file = checked_in(self.path, "recipe.json")
+            else:
+                require(target.suffix == ".json", f"expected recipe directory or .json file: {target}")
+                self.path = target.parent
+                self.file = checked_in(self.path, target.name)
+            require(self.file.is_file(), f"missing recipe manifest {self.file}")
+            local_lock = self.path / "sources.lock.json"
+            lock_file = checked_in(self.path, "sources.lock.json") if local_lock.exists() else None
+            label = str(self.file)
+        else:
+            self.path = checked(recipes, ident(key, NAME))
+            self.file = checked(self.path, "recipe.json")
+            require(self.file.is_file(), f"unknown recipe {key} (expected recipes/{key}/recipe.json)")
+            lock_file = None
+            label = key
         m = self.data = obj(self.file)
         fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support layouts", key)
+               "patches notices extra support layouts", label)
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
         if "source" in m:
             ident(m["source"], SOURCE)
-        super().__init__(source if source is not None else m.get("source"))
+        super().__init__(source if source is not None else m.get("source"), lock_file=lock_file)
         for file in array(m, "files", True):
             relative(file, glob=True)
         for k in ("notices", "extra", "support", "patches", "layouts"):
@@ -192,12 +238,12 @@ class Recipe(Source):
                         continue
                     total += member.size
                     require(member.isfile() and total <= 64 * 1024 * 1024, f"unsafe archive member {name}")
-                    f = checked(dest, relative(name))
+                    f = checked_in(dest, relative(name))
                     f.parent.mkdir(parents=True, exist_ok=True)
                     with f.open("xb") as out, tf.extractfile(member) as inp:
                         shutil.copyfileobj(inp, out)
         else:
-            src = checked(self.path, "src")
+            src = checked_in(self.path, "src")
             for f in sorted(src.rglob("*")):
                 require(not f.is_symlink(), f"unsafe symlink at {f}")
                 if f.is_dir():
@@ -208,15 +254,15 @@ class Recipe(Source):
         require(seen == set(pats), f"missing source files {sorted(set(pats)-seen)}")
         if translated:
             for name in self.data.get("extra", []):
-                self.copy(checked(self.path, "src"), name, dest)
+                self.copy(checked_in(self.path, "src"), name, dest)
             for patch in self.data.get("patches", []):
-                edits = obj(checked(self.path, patch))
+                edits = obj(checked_in(self.path, patch))
                 require(isinstance(edits, list) and edits, f"empty patch {patch}")
                 for edit in edits:
                     fields(edit, "file before after reason", "patch")
                     require(all(isinstance(edit.get(key), str) for key in ("file", "before", "after", "reason")),
                             f"{patch}: file, before, after and reason must be strings")
-                    f = checked(dest, relative(edit["file"]))
+                    f = checked_in(dest, relative(edit["file"]))
                     before = edit["before"].encode()
                     after = edit["after"].encode()
                     raw = f.read_bytes()
@@ -228,8 +274,15 @@ class Recipe(Source):
 
     @staticmethod
     def copy(src, name, dest):
-        f = checked(src, relative(name))
-        out = checked(dest, name)
+        f = checked_in(src, relative(name))
+        out = checked_in(dest, name)
         require(f.is_file() and not out.exists(), f"missing or conflicting input {name}")
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(f, out)
+
+
+def load_recipe(spec, source=None):
+    """Load either a catalog recipe name or an external recipe path."""
+    if "/" in spec or spec.endswith(".json") or spec in (".", ".."):
+        return Recipe(spec, source, path=external_path(spec))
+    return Recipe(spec, source)

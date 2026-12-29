@@ -23,7 +23,7 @@ AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "recip
          "runtime", "tests", "tools"}
 TOP = {"c2blood", "ci", "LICENSE", "README.md", "REPORT.md", "STATUS.md", "PROVENANCE.md",
        "sources.lock.json", ".gitignore"}
-TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py"}
+TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml"}
 FIXTURE = "tests/fixtures/independent.lz4"
 FIXTURE_SHA = "18ea71b94828c6e4a873ac048fcfbac9993116ba7039345cca330d2ae372e06f"
 FORBIDDEN = re.compile(
@@ -44,9 +44,13 @@ def member_path(entry):
             and path.as_posix() == entry.name.rstrip("/"), f"unsafe archive path or type {entry.name!r}")
     relative = PurePosixPath(*path.parts[1:])
     if relative.parts:
-        require(relative.parts[0] in AREAS or relative.as_posix() in TOP,
+        is_workflow = (len(relative.parts) == 3 and relative.parts[0] == ".github" and
+                       relative.parts[1] == "workflows" and relative.parts[2].endswith(".yml") and
+                       not relative.parts[2].startswith("."))
+        is_workflow_dir = (entry.isdir() and relative.parts in ((".github",), (".github", "workflows")))
+        require(relative.parts[0] in AREAS or relative.as_posix() in TOP or is_workflow or is_workflow_dir,
                 f"unexpected top-level path {entry.name}")
-        require(relative.as_posix() == ".gitignore" or
+        require(relative.as_posix() == ".gitignore" or is_workflow or is_workflow_dir or
                 all(not p.startswith(".") and p != "__pycache__" and not p.endswith(".dSYM")
                     for p in relative.parts), f"private path in archive {entry.name}")
     if not entry.isdir():
@@ -105,11 +109,16 @@ def inspect(archive, dest=None):
 def self_test():
     """Exercise refusals using synthetic paths, without opening those locations."""
     cases = 0
+    wf = tarfile.TarInfo(NAME + "/.github/workflows/ci.yml")
+    wf.type = tarfile.REGTYPE
+    require(member_path(wf).as_posix() == ".github/workflows/ci.yml", "workflow path was rejected")
     for path, kind in (("../escape", tarfile.REGTYPE), ("/outside", tarfile.REGTYPE),
                        (NAME + "/recipes/../../x", tarfile.REGTYPE),
                        (NAME + "/catalog/link", tarfile.SYMTYPE),
                        (NAME + "/catalog/hard", tarfile.LNKTYPE),
                        (NAME + "/tools/.local/root", tarfile.REGTYPE),
+                       (NAME + "/.github/secret.txt", tarfile.REGTYPE),
+                       (NAME + "/.hidden/x", tarfile.REGTYPE),
                        (NAME + "/compiler/__pycache__/obj", tarfile.REGTYPE)):
         entry = tarfile.TarInfo(path)
         entry.type = kind

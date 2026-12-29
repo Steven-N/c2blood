@@ -1,4 +1,4 @@
-"""Measure identical buffers in separate native and Blood executables on macOS."""
+"""Measure identical buffers in separate native and Blood executables on macOS and Linux."""
 import json
 import random
 import re
