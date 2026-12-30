@@ -128,20 +128,20 @@ The frozen `v1.0` contract is summarized below and documented in full in [docs/c
 
 ## End-to-end porting examples
 
-Real C libraries do not all look the same, so the flags you pass to `c2blood import` depend on how the upstream project is packaged and whether it touches the operating system. Four complete, runnable walkthroughs are shown below—each starting from `git clone` of a real upstream repository and ending with a passing `c2blood test`—because together they cover the four situations you will actually run into:
+Real C libraries do not all look the same, so the flags you pass to `c2blood import` depend on how the upstream project is packaged and whether it touches the operating system. Four complete command sequences are shown below—each starting from `git clone` of a real upstream repository—because together they cover the four situations you will actually run into:
 
 | # | Library | Why this variation is included | Permissions |
 | --- | --- | --- | --- |
-| 1 | **QOI** (single-header image codec) | Header-only library with no `.c` files and no build system; shows pointing `c2blood import` directly at a `.h` file with `-D` macros so `c2blood` generates the implementation unit, struct layout constants, license notice, and `recipe.json` automatically. | `caps: []` |
-| 2 | **cJSON** (`Makefile` JSON library) | Shows `c2blood import --run "make ..."` recording an existing `Makefile` build automatically, why upstream optimization/PIC flags need `--allow-unverified`, and automatic detection of pure runtime modules (`math`, `scan`). | `caps: []` |
-| 3 | **zlib** (multi-file `./configure` library) | Shows a 15-file C library whose `./configure` script generates a header (`zconf.h`) before `make` runs, and using `--exclude` to drop optional file-I/O source files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
-| 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and shows opting into real filesystem permissions with `--runtime os_fs` (which writes `caps: [.Fs]` into `package.blood`) and `needs { std.sys.Fs }` in your Blood wrapper. | `caps: [.Fs]` |
+| 1 | **QOI** (single-header image codec) | Header-only library with no `.c` files and no build system; points `c2blood import` directly at a `.h` file with `-D` macros so `c2blood` generates the `.c` stub, struct layouts, license notice, and `recipe.json` automatically. | `caps: []` |
+| 2 | **cJSON** (`Makefile` JSON library) | Uses `c2blood import --run "make ..."` to record an existing `Makefile` build automatically, passes `--allow-unverified` for upstream optimization/PIC flags, and auto-enables pure runtime modules (`math`, `scan`). | `caps: []` |
+| 3 | **zlib** (multi-file `./configure` library) | Captures a 15-file C library whose `./configure` script generates `zconf.h` before `make`, and uses `--exclude` to drop optional file-I/O files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
+| 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and opts into real filesystem permissions with `--runtime os_fs`, which writes `caps: [.Fs]` into `package.blood`. | `caps: [.Fs]` |
 
-In all four examples, `c2blood` generates the recipe, `package.blood`, and translated code automatically; the only file you write is `packages/<name>/api.blood` (the Blood wrapper exposing the functions you want your app to call, plus a test). Run `c2blood scaffold ./ports/<name> --dest ./packages/<name>` if you want a generated starting template for `api.blood`. All four examples can be run one after another in the same empty directory without colliding.
+All four can be run one after another in the same empty directory without colliding. After `c2blood build`, the translated C package lives in `packages/<name>/`. Run `c2blood scaffold` to generate a starter wrapper (`api.scaffold.blood`) if you want to expose a clean Blood API in `packages/<name>/api.blood` (see [catalog/packages](catalog/packages) for complete working examples such as [catalog/packages/qoi/api.blood](catalog/packages/qoi/api.blood) and [catalog/packages/cjson/api.blood](catalog/packages/cjson/api.blood)).
 
 ### 1. Single-header C library with no build system (QOI)
 
-Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as a single `.h` file with no `.c` files and no `Makefile`. Because all of the C code inside `qoi.h` is guarded behind `#ifdef QOI_IMPLEMENTATION`, you point `c2blood import` directly at `qoi.h` and pass `-D QOI_IMPLEMENTATION` (plus `-D QOI_NO_STDIO` to leave out optional file I/O). `c2blood` generates the `.c` stub, copies `LICENSE`, extracts C struct field offsets, writes `recipe.json`, and creates `packages/qoi/package.blood` with `caps: []`:
+Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as a single `.h` file with no `.c` files and no `Makefile`. Point `c2blood import` directly at `qoi.h` with the macro that enables its implementation (`-D QOI_IMPLEMENTATION`, plus `-D QOI_NO_STDIO` to leave out optional file I/O):
 
 ```sh
 git clone --depth 1 https://github.com/phoboslab/qoi.git upstream/qoi
@@ -154,89 +154,15 @@ c2blood import ./upstream/qoi/qoi.h \
   --dest ./packages/qoi
 
 c2blood build ./ports/qoi --dest ./packages/qoi
+c2blood scaffold ./ports/qoi --dest ./packages/qoi
+c2blood verify ./ports/qoi --dest ./packages/qoi
 ```
 
 *(For a plain folder of `.c` files with no build system, pass the folder directly: `c2blood import ./upstream/mylib --name mylib --dest ./packages/mylib`.)*
 
-Write the Blood wrapper and test in `packages/qoi/api.blood`:
-
-```blood
-namespace qoi
-
-@derive(Copy, Eq)
-pub enum Error { InvalidInput, NoMemory, Runtime }
-
-pub fn encode_rgb(width: u32, height: u32, pixels: [u8]) -> Vec<u8> fails { Error } {
-    if pixels.len() != width.to_u64() * height.to_u64() * 3u64 { fail .InvalidInput }
-    provide { qoi.code.call.All } {
-        let vm = machine()
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(src) = qoi.mem.alloc_bytes(mut vm, pixels) else { fail .NoMemory }
-        defer vm.free(src)
-        let .Some(desc) = qoi.mem.alloc_zeroed(mut vm, 1u32, qoi.code.layout.size_qoi_desc) else { fail .NoMemory }
-        defer vm.free(desc)
-        let .Some(len_ptr) = qoi.mem.alloc_zeroed(mut vm, 1u32, 4u32) else { fail .NoMemory }
-        defer vm.free(len_ptr)
-
-        vm.set_u32(desc + qoi.code.layout.qoi_desc_width, width)
-        vm.set_u32(desc + qoi.code.layout.qoi_desc_height, height)
-        vm.set_u8(desc + qoi.code.layout.qoi_desc_channels, 3u8)
-        vm.set_u8(desc + qoi.code.layout.qoi_desc_colorspace, 0u8)
-
-        let out = vm.qoi_encode(src, desc, len_ptr) catch { qoi.mem.Thrown { .. } => { fail .Runtime } }
-        if out == 0u32 { fail .Runtime }
-        defer vm.free(out)
-
-        let n = vm.u32(len_ptr).to_u64()
-        let .Some(bytes) = qoi.mem.read_bytes(vm, out, n, 16777216u64) else { fail .Runtime }
-        bytes
-    }
-}
-
-pub fn decode_rgb(encoded: [u8]) -> Vec<u8> fails { Error } {
-    provide { qoi.code.call.All } {
-        let vm = machine()
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(src) = qoi.mem.alloc_bytes(mut vm, encoded) else { fail .NoMemory }
-        defer vm.free(src)
-        let .Some(desc) = qoi.mem.alloc_zeroed(mut vm, 1u32, qoi.code.layout.size_qoi_desc) else { fail .NoMemory }
-        defer vm.free(desc)
-
-        let out = vm.qoi_decode(src, encoded.len().to_i32(), desc, 3i32) catch { qoi.mem.Thrown { .. } => { fail .Runtime } }
-        if out == 0u32 { fail .Runtime }
-        defer vm.free(out)
-
-        let w = vm.u32(desc + qoi.code.layout.qoi_desc_width).to_u64()
-        let h = vm.u32(desc + qoi.code.layout.qoi_desc_height).to_u64()
-        let .Some(bytes) = qoi.mem.read_bytes(vm, out, w * h * 3u64, 16777216u64) else { fail .Runtime }
-        bytes
-    }
-}
-
-test "qoi roundtrip" {
-    let pixels: Vec<u8> = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8]
-    let encoded = encode_rgb(2u32, 2u32, pixels.view_of())?
-    assert encoded.view_of()[0u64..4u64] == b"qoif"
-    assert decode_rgb(encoded.view_of())? == pixels
-}
-```
-
-Verify that `generated/` is fresh and run the Blood test:
-
-```sh
-c2blood test ./ports/qoi --dest ./packages/qoi
-```
-
 ### 2. `Makefile` C library with automatic build recording and runtime discovery (cJSON)
 
-When an upstream repository already has a `Makefile`, pass `--run "make ..."` to `c2blood import`. `c2blood` runs the build, watches which `.c` files and flags go into `libcjson.a`, and generates `ports/cjson/recipe.json` automatically. Two common real-world details happen here:
-
-- Upstream `Makefile`s routinely pass flags like `-fPIC` or `-fstack-protector-strong` that alter C preprocessor macros. Strict import rejects those by default so nothing changes silently; pass `--allow-unverified` to accept them.
-- `cJSON` calls `fabs`, `isnan`, `isinf`, and `sscanf`, which live in optional pure runtime modules. `c2blood import` detects them automatically and enables `"math"` and `"scan"` in `recipe.json` while keeping `caps: []` (zero OS permissions).
+When an upstream repository already has a `Makefile`, pass `--run "make ..."` so `c2blood` runs the build and records which `.c` files and flags go into `libcjson.a`. Upstream `Makefile`s often pass flags like `-fPIC` or `-fstack-protector-strong`, which strict import flags unless you pass `--allow-unverified`. Missing pure runtime modules (`math` and `scan`) are detected and enabled automatically while keeping `caps: []`:
 
 ```sh
 git clone --depth 1 https://github.com/DaveGamble/cJSON.git upstream/cjson
@@ -250,52 +176,13 @@ c2blood import ./upstream/cjson \
   --dest ./packages/cjson
 
 c2blood build ./ports/cjson --dest ./packages/cjson
-```
-
-Write `packages/cjson/api.blood`:
-
-```blood
-namespace cjson
-
-@derive(Copy, Eq)
-pub enum Error { InvalidJson, NoMemory, Runtime }
-
-pub fn minify(input: str) -> str fails { Error } {
-    provide { cjson.code.call.All } {
-        let vm = machine()
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(src) = cjson.mem.alloc_str(mut vm, input) else { fail .NoMemory }
-        defer vm.free(src)
-
-        let node = vm.cJSON_Parse(src) catch { cjson.mem.Thrown { .. } => { fail .Runtime } }
-        if node == 0u32 { fail .InvalidJson }
-        defer { vm.cJSON_Delete(node) catch { cjson.mem.Thrown { .. } => {} } }
-
-        let printed = vm.cJSON_PrintUnformatted(node) catch { cjson.mem.Thrown { .. } => { fail .Runtime } }
-        if printed == 0u32 { fail .NoMemory }
-        defer vm.free(printed)
-
-        let .Some(out) = cjson.mem.read_cstr(vm, printed, 1048576u64) else { fail .Runtime }
-        out
-    }
-}
-
-test "cjson parses and minifies JSON" {
-    assert minify("{ \"name\": \"blood\", \"items\": [ 1, 2, 3 ] }")? == "{\"name\":\"blood\",\"items\":[1,2,3]}"
-}
-```
-
-Run verification and tests:
-
-```sh
-c2blood test ./ports/cjson --dest ./packages/cjson
+c2blood scaffold ./ports/cjson --dest ./packages/cjson
+c2blood verify ./ports/cjson --dest ./packages/cjson
 ```
 
 ### 3. Multi-file `./configure` library with a generated header, kept zero-permission (zlib)
 
-Larger C libraries run `./configure` (or CMake/Meson) to generate platform headers before compiling many `.c` files into one static library. Here, `zlib`'s `./configure --static` generates `zconf.h`, and `make libz.a` compiles 15 `.c` files. Four of those files (`gz*.c`) are an optional `.gz` file-I/O wrapper; passing `--exclude "gz*.c"` drops them during import so the remaining 11 compression files build as a strictly zero-permission (`caps: []`) package:
+Larger C libraries run `./configure` (or CMake/Meson) to generate platform headers before compiling many `.c` files into one static library. Here, `./configure --static` generates `zconf.h` and `make libz.a` compiles 15 `.c` files; `--exclude "gz*.c"` drops the 4 optional file-I/O files so in-memory compression stays zero-permission (`caps: []`):
 
 ```sh
 git clone --depth 1 https://github.com/madler/zlib.git upstream/zlib
@@ -310,85 +197,15 @@ c2blood import ./upstream/zlib \
   --dest ./packages/zlib
 
 c2blood build ./ports/zlib --dest ./packages/zlib
+c2blood scaffold ./ports/zlib --dest ./packages/zlib
+c2blood verify ./ports/zlib --dest ./packages/zlib
 ```
 
-Write `packages/zlib/api.blood`:
-
-```blood
-namespace zlib
-
-@derive(Copy, Eq)
-pub enum Error { CompressFailed, DecompressFailed, NoMemory, Runtime }
-
-pub fn compress(input: [u8]) -> Vec<u8> fails { Error } {
-    provide { zlib.code.call.All } {
-        let vm = machine()
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let bound = vm.compressBound(input.len().to_u32())
-        let .Some(src) = zlib.mem.alloc_bytes(mut vm, input) else { fail .NoMemory }
-        defer vm.free(src)
-        let .Some(dst) = zlib.mem.alloc_zeroed(mut vm, 1u32, bound) else { fail .NoMemory }
-        defer vm.free(dst)
-        let .Some(len_ptr) = zlib.mem.alloc_zeroed(mut vm, 1u32, 4u32) else { fail .NoMemory }
-        defer vm.free(len_ptr)
-        vm.set_u32(len_ptr, bound)
-
-        let rc = vm.compress2(dst, len_ptr, src, input.len().to_u32(), 6i32) catch {
-            zlib.mem.Thrown { .. } => { fail .Runtime }
-        }
-        if rc != 0i32 { fail .CompressFailed }
-
-        let out_len = vm.u32(len_ptr).to_u64()
-        let .Some(bytes) = zlib.mem.read_bytes(vm, dst, out_len, bound.to_u64()) else { fail .Runtime }
-        bytes
-    }
-}
-
-pub fn decompress(input: [u8], expected_len: u64) -> Vec<u8> fails { Error } {
-    provide { zlib.code.call.All } {
-        let vm = machine()
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(src) = zlib.mem.alloc_bytes(mut vm, input) else { fail .NoMemory }
-        defer vm.free(src)
-        let cap = if expected_len == 0u64 { 1u32 } else { expected_len.to_u32() }
-        let .Some(dst) = zlib.mem.alloc_zeroed(mut vm, 1u32, cap) else { fail .NoMemory }
-        defer vm.free(dst)
-        let .Some(len_ptr) = zlib.mem.alloc_zeroed(mut vm, 1u32, 4u32) else { fail .NoMemory }
-        defer vm.free(len_ptr)
-        vm.set_u32(len_ptr, expected_len.to_u32())
-
-        let rc = vm.uncompress(dst, len_ptr, src, input.len().to_u32()) catch {
-            zlib.mem.Thrown { .. } => { fail .Runtime }
-        }
-        if rc != 0i32 { fail .DecompressFailed }
-
-        let out_len = vm.u32(len_ptr).to_u64()
-        let .Some(bytes) = zlib.mem.read_bytes(vm, dst, out_len, expected_len) else { fail .Runtime }
-        bytes
-    }
-}
-
-test "zlib roundtrip in pure Blood" {
-    let msg = b"hello pure blood zlib hello pure blood zlib hello pure blood zlib"
-    let zipped = compress(msg)?
-    assert zipped.len() < msg.len()
-    assert decompress(zipped.view_of(), msg.len())?.view_of() == msg
-}
-```
-
-```sh
-c2blood test ./ports/zlib --dest ./packages/zlib
-```
-
-*Using CMake or Meson instead of `./configure`?* Pass the build command to `--run` the same way: `c2blood import ./upstream/foo --name foo --run "cmake -S . -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build" --target libfoo.a --dest ./packages/foo`. Any headers generated inside `build/` are isolated automatically. If you already have a `compile_commands.json` file, pass it directly: `c2blood import build/compile_commands.json --name foo --dest ./packages/foo`.
+*Using CMake or Meson instead of `./configure`?* Pass the build command to `--run` the same way: `c2blood import ./upstream/foo --name foo --run "cmake -S . -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build" --target libfoo.a --dest ./packages/foo`. If you already have a `compile_commands.json` file, pass it directly: `c2blood import build/compile_commands.json --name foo --dest ./packages/foo`.
 
 ### 4. Opting into real OS permissions for disk I/O (zlib `.gz` files)
 
-Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you *do* want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`). `c2blood import` writes the matching `caps: [.Fs]` into `packages/zlib_fs/package.blood`, and Blood requires your wrapper functions to declare `needs { std.sys.Fs }`.
+Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`), which writes `caps: [.Fs]` into `packages/zlib_fs/package.blood`.
 
 Using the already-configured `upstream/zlib` checkout from Example 3—this time keeping all 15 files including `gz*.c` and passing `--runtime os_fs` and `-D NO_STRERROR`:
 
@@ -404,84 +221,8 @@ c2blood import ./upstream/zlib \
   --dest ./packages/zlib_fs
 
 c2blood build ./ports/zlib_fs --dest ./packages/zlib_fs
-```
-
-Write `packages/zlib_fs/api.blood` to write and read real `.gz` files on disk:
-
-```blood
-namespace zlib_fs
-
-@derive(Copy, Eq)
-pub enum Error { OpenFailed, IoFailed, NoMemory, Runtime }
-
-pub fn write_gzip(path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
-    provide { zlib_fs.code.call.All } {
-        let vm = machine()
-        defer { vm.finalize() catch { zlib_fs.mem.Thrown { .. } => {} } }
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(p_path) = zlib_fs.mem.alloc_str(mut vm, path) else { fail .NoMemory }
-        defer vm.free(p_path)
-        let .Some(p_mode) = zlib_fs.mem.alloc_str(mut vm, "wb") else { fail .NoMemory }
-        defer vm.free(p_mode)
-        let .Some(p_data) = zlib_fs.mem.alloc_bytes(mut vm, data) else { fail .NoMemory }
-        defer vm.free(p_data)
-
-        let gz = vm.gzopen(p_path, p_mode) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        if gz == 0u32 { fail .OpenFailed }
-
-        let written = vm.gzwrite(gz, p_data, data.len().to_u32()) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        let rc = vm.gzclose(gz) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        if written.to_u64() != data.len() || rc != 0i32 { fail .IoFailed }
-    }
-}
-
-pub fn read_gzip(path: str, max_bytes: u32) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    provide { zlib_fs.code.call.All } {
-        let vm = machine()
-        defer { vm.finalize() catch { zlib_fs.mem.Thrown { .. } => {} } }
-        let sp = vm.sp
-        defer vm.leave(sp)
-
-        let .Some(p_path) = zlib_fs.mem.alloc_str(mut vm, path) else { fail .NoMemory }
-        defer vm.free(p_path)
-        let .Some(p_mode) = zlib_fs.mem.alloc_str(mut vm, "rb") else { fail .NoMemory }
-        defer vm.free(p_mode)
-        let .Some(buf) = zlib_fs.mem.alloc_zeroed(mut vm, 1u32, max_bytes) else { fail .NoMemory }
-        defer vm.free(buf)
-
-        let gz = vm.gzopen(p_path, p_mode) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        if gz == 0u32 { fail .OpenFailed }
-
-        let n = vm.gzread(gz, buf, max_bytes) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        let rc = vm.gzclose(gz) catch { zlib_fs.mem.Thrown { .. } => { fail .Runtime } }
-        if n < 0i32 || rc != 0i32 { fail .IoFailed }
-
-        let .Some(bytes) = zlib_fs.mem.read_bytes(vm, buf, n.to_u64(), max_bytes.to_u64()) else { fail .Runtime }
-        bytes
-    }
-}
-
-test "zlib_fs writes and reads real .gz files on disk" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "c2blood_zlib_gz_")?
-        defer dir.close_quiet()
-        let path = dir.join("sample.gz")?
-
-        let msg = b"written to disk by translated zlib!"
-        write_gzip(path, msg)?
-
-        let raw = std.sys.Fs.read(path)?
-        assert raw.len() > 2u64 && raw.view_of()[0u64] == 0x1fu8 && raw.view_of()[1u64] == 0x8bu8
-
-        assert read_gzip(path, 1024u32)?.view_of() == msg
-    }
-}
-```
-
-```sh
-c2blood test ./ports/zlib_fs --dest ./packages/zlib_fs
+c2blood scaffold ./ports/zlib_fs --dest ./packages/zlib_fs
+c2blood verify ./ports/zlib_fs --dest ./packages/zlib_fs
 ```
 
 Any downstream Blood package that imports `zlib_fs` must explicitly grant `.Fs` in its `Dep { name: "zlib_fs", ..., caps: [.Fs] }` entry—otherwise Blood refuses to compile the caller.
