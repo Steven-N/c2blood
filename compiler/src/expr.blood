@@ -20,6 +20,8 @@ pub enum Place {
     VlaElem { vla_base: str, bound: str, idx: str, elem_size: u32, off: u32, bit: u32, width: u32, is_bits: bool, ty: u32 }
     /// Direct subscript into a non-escaping native Blood `[T; N]` local array with proven in-bounds `idx` (`u64`).
     ArrElem { name: str, idx: str, off: u32, is_word: bool, ty: u32 }
+    /// Direct subscript into a non-escaping `static const` table emitted as a native immutable Blood `const`.
+    RoElem { const_name: str, elem_bt: str, count: u32, ro_off: u32, elem_size: u32, idx: str, idx_safe: bool, ty: u32 }
 }
 
 priv fn vla_elem_addr(vla_base: str, idx_expr: str, elem_size: u32, off: u32) -> E {
@@ -55,6 +57,10 @@ fn G.place_addr(mut g: G, p: Place) -> E {
         .Mem { base, rank, off, .. } => address(base, rank, off)
         .Bits { base, rank, off, .. } => address(base, rank, off)
         .VlaElem { vla_base, idx, elem_size, off, .. } => vla_elem_addr(vla_base, idx, elem_size, off)
+        .RoElem { ro_off, elem_size, idx, .. } => {
+            let scaled = if elem_size == 1u32 { "($idx).to_u32()" } else { "($idx).to_u32() * ${elem_size}u32" }
+            address("S + $scaled", 3u8, ro_off)
+        }
     }
 }
 
@@ -181,6 +187,21 @@ fn G.load(mut g: G, p: Place) -> E {
             let bits = if off == 0u32 { "$name[$idx]" } else { "($name[$idx] >> ${off * 8u32})" }
             atom("$bits.to_${g.y.blood(ty)}()", ty)
         }
+        .RoElem { const_name, elem_bt, count, ro_off, elem_size, idx, idx_safe, ty } => {
+            if g.y.blood(ty) != elem_bt {
+                let scaled = if elem_size == 1u32 { "($idx).to_u32()" } else { "($idx).to_u32() * ${elem_size}u32" }
+                let fb_addr = if ro_off == 0u32 { "S + $scaled" } else { "S + ${ro_off}u32 + $scaled" }
+                return atom(g.emit_load(g.y.blood(ty), fb_addr), ty)
+            }
+            if idx_safe {
+                return atom("$const_name[$idx]", ty)
+            }
+            let vi = g.fresh()
+            let scaled = if elem_size == 1u32 { "$vi.to_u32()" } else { "$vi.to_u32() * ${elem_size}u32" }
+            let fb_addr = if ro_off == 0u32 { "S + $scaled" } else { "S + ${ro_off}u32 + $scaled" }
+            let fb = g.emit_load(g.y.blood(ty), fb_addr)
+            atom("{ let $vi: u64 = $idx; if $vi < ${count}u64 { $const_name[$vi] } else { $fb } }", ty)
+        }
     }
 }
 
@@ -276,6 +297,11 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
             let shifted = if off == 0u32 { "$slot.to_u32()" } else { "($slot.to_u32() << ${off * 8u32})" }
             "let $slot: ${g.y.blood(ty)} = ${v.s}\x07let $iv: u64 = $idx\x07$name[$iv] = ($name[$iv] & $mask) | $shifted"
         }
+        .RoElem { ro_off, elem_size, idx, ty, .. } => {
+            let scaled = if elem_size == 1u32 { "($idx).to_u32()" } else { "($idx).to_u32() * ${elem_size}u32" }
+            let addr = if ro_off == 0u32 { "S + $scaled" } else { "S + ${ro_off}u32 + $scaled" }
+            g.emit_store(g.y.blood(ty), addr, v.s)
+        }
     }
 }
 
@@ -313,12 +339,18 @@ fn G.once(mut g: G, p: Place) -> (str, Place) {
                 return ("let $v: u64 = $idx\x07", .ArrElem { name: name.clone(), idx: v, off, is_word, ty })
             }
         }
+        .RoElem { const_name, elem_bt, count, ro_off, elem_size, idx, idx_safe, ty } => {
+            if acts(idx) {
+                let v = g.fresh()
+                return ("let $v: u64 = $idx\x07", .RoElem { const_name: const_name.clone(), elem_bt: elem_bt.clone(), count, ro_off, elem_size, idx: v, idx_safe, ty })
+            }
+        }
         _ => {}
     }
     ("", p.as_type(p.type_of()))
 }
 
-fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty, .VlaElem { ty, .. } => ty, .ArrElem { ty, .. } => ty } }
+fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty, .VlaElem { ty, .. } => ty, .ArrElem { ty, .. } => ty, .RoElem { ty, .. } => ty } }
 
 /// Whether the way to a place leads through memory, so that a call can change it.
 fn Place.moves(p: Place) -> bool {
@@ -327,7 +359,7 @@ fn Place.moves(p: Place) -> bool {
         .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
         .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
         .VlaElem { .. } => true
-        .ArrElem { idx, .. } => idx.contains("c.") || idx.contains("rt.m_") || idx.contains("c2m_") || idx.contains("c2r_") || idx.contains("?") || idx.contains("\x03")
+        .ArrElem { idx, .. } | .RoElem { idx, .. } => idx.contains("c.") || idx.contains("rt.m_") || idx.contains("c2m_") || idx.contains("c2r_") || idx.contains("?") || idx.contains("\x03")
     }
 }
 
@@ -406,6 +438,27 @@ pub fn G.place(mut g: G, n: u32) -> Place {
                             idx: ie.s, elem_size, off: 0u32, bit: 0u32, width: 0u32, is_bits: false, ty
                         }
                     }
+                    if tx.to_kind == .Var && !g.locals.contains(tx.to) && g.constant(i).is_none() {
+                        if g.expr_max_bound(i, Map.new<u64, u64>(), Map.new<u64, u64>()) is .Some(ub) {
+                            let gk = g.global(tx)
+                            let rk = g.resolve_local_var_alias(gk)
+                            if g.ensure_native_ro_table(tx.to, rk, ub) is .Some(tbl) && g.y.blood(ty) == tbl.elem_bt {
+                                let iv = g.value(i)
+                                let iq = g.y.at(iv.ty)
+                                let idx_s = if iq.shape == .Int && iq.signed {
+                                    let i64e = g.convert(iv, T_I64)
+                                    if i64e.lit { "(${i64e.s}i64).to_u64()" } else { "${i64e.within(0u8)}.to_u64()" }
+                                } else {
+                                    let u64e = g.convert(iv, T_U64)
+                                    if u64e.lit { "${u64e.s}u64" } else { u64e.s.clone() }
+                                }
+                                return .RoElem {
+                                    const_name: tbl.const_name, elem_bt: tbl.elem_bt, count: tbl.count, ro_off: tbl.ro_off,
+                                    elem_size: tbl.elem_size, idx: idx_s, idx_safe: true, ty: tbl.elem_ty
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let size = g.y.size(g.t, ty)
@@ -464,6 +517,9 @@ fn Place.as_type(p: Place, ty: u32) -> Place {
         }
         .ArrElem { name, idx, off, is_word, .. } => .ArrElem {
             name: name.clone(), idx: idx.clone(), off, is_word, ty
+        }
+        .RoElem { const_name, elem_bt, count, ro_off, elem_size, idx, idx_safe, .. } => .RoElem {
+            const_name: const_name.clone(), elem_bt: elem_bt.clone(), count, ro_off, elem_size, idx: idx.clone(), idx_safe, ty
         }
     }
 }

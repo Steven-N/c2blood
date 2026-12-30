@@ -1488,3 +1488,70 @@ test "E3.1 promotes proven non-escaping fixed local arrays to native [T; N] and 
     assert !b2.contains("[i32; 8]") && b2.contains("let fp =")
     assert !b3.contains("[i32; 8]") && b3.contains("let fp =")
 }
+
+test "native static const RO table promotion and escape guard" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    // static const unsigned char lut[4] = {10, 20, 30, 40};
+    json.push("{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"lut\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"storageClass\":\"static\",\"init\":\"c\",\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"inner\":[")
+    json.push("{\"id\":\"0x12\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x13\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"10\"}]},")
+    json.push("{\"id\":\"0x14\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x15\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"20\"}]},")
+    json.push("{\"id\":\"0x16\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x17\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"30\"}]},")
+    json.push("{\"id\":\"0x18\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x19\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"40\"}]}]}]},")
+    // static const unsigned char esc[4] = {1, 2, 3, 4}; (address escapes)
+    json.push("{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"esc\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"storageClass\":\"static\",\"init\":\"c\",\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"inner\":[")
+    json.push("{\"id\":\"0x22\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x23\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]},")
+    json.push("{\"id\":\"0x24\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x25\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"2\"}]},")
+    json.push("{\"id\":\"0x26\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x27\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"3\"}]},")
+    json.push("{\"id\":\"0x28\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[{\"id\":\"0x29\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"4\"}]}]}]},")
+    // int read_safe(int k) { return lut[k & 3]; }
+    json.push("{\"id\":\"0x30\",\"kind\":\"FunctionDecl\",\"name\":\"read_safe\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x31\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x32\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x33\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x34\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    json.push("{\"id\":\"0x35\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x36\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"const unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x37\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"const unsigned char *\"},\"inner\":[{\"id\":\"0x38\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"lut\",\"type\":{\"qualType\":\"const unsigned char[4]\"}}}]},")
+    json.push("{\"id\":\"0x39\",\"kind\":\"BinaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x3a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x3b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x31\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x3c\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"3\"}]}]}]}]}]}]}]},")
+    // int read_dyn(int k) { return lut[k]; }
+    json.push("{\"id\":\"0x40\",\"kind\":\"FunctionDecl\",\"name\":\"read_dyn\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x41\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x42\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x43\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x44\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    json.push("{\"id\":\"0x45\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x46\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"const unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x47\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"const unsigned char *\"},\"inner\":[{\"id\":\"0x48\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"lut\",\"type\":{\"qualType\":\"const unsigned char[4]\"}}}]},")
+    json.push("{\"id\":\"0x49\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x4a\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x41\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}]}]}]},")
+    // const unsigned char *escape_it(void) { return esc; }
+    json.push("{\"id\":\"0x50\",\"kind\":\"FunctionDecl\",\"name\":\"escape_it\",\"type\":{\"qualType\":\"const unsigned char *(void)\"},\"inner\":[")
+    json.push("{\"id\":\"0x51\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x52\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x53\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"const unsigned char *\"},\"inner\":[{\"id\":\"0x54\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"referencedDecl\":{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"esc\",\"type\":{\"qualType\":\"const unsigned char[4]\"}}}]}]}]}]},")
+    // int read_esc(int k) { return esc[k & 3]; }
+    json.push("{\"id\":\"0x60\",\"kind\":\"FunctionDecl\",\"name\":\"read_esc\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x61\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x62\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x63\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x64\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"IntegralCast\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    json.push("{\"id\":\"0x65\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x66\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"const unsigned char\"},\"inner\":[")
+    json.push("{\"id\":\"0x67\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"const unsigned char *\"},\"inner\":[{\"id\":\"0x68\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const unsigned char[4]\"},\"referencedDecl\":{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"esc\",\"type\":{\"qualType\":\"const unsigned char[4]\"}}}]},")
+    json.push("{\"id\":\"0x69\",\"kind\":\"BinaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x6a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x6b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x61\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x6c\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"3\"}]}]}]}]}]}]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.code.contains("const C2_RO_0: [u8; 4] = [10u8, 20u8, 30u8, 40u8]")
+    assert !done.code.contains("const C2_RO_1:")
+    let s1 = done.code.find("fn c2m_read_safe(") catch { NotFound => { done.code.find("pub fn read_safe(") catch { NotFound => { assert false; return } } } }
+    let s2 = done.code.find("fn c2m_read_dyn(") catch { NotFound => { done.code.find("pub fn read_dyn(") catch { NotFound => { assert false; return } } } }
+    let s3 = done.code.find("fn c2m_escape_it(") catch { NotFound => { done.code.find("pub fn escape_it(") catch { NotFound => { assert false; return } } } }
+    let s4 = done.code.find("fn c2m_read_esc(") catch { NotFound => { done.code.find("pub fn read_esc(") catch { NotFound => { assert false; return } } } }
+    let b_safe = done.code[s1..s2]
+    let b_dyn = done.code[s2..s3]
+    let b_esc = done.code[s4..done.code.len()]
+    assert b_safe.contains("C2_RO_0[") && !b_safe.contains("if _")
+    // Unproven index stays branchless on guest memory `S + ...` (no dynamic fallback branch bloat)
+    assert !b_dyn.contains("C2_RO_") && b_dyn.contains("S + ")
+    assert !b_esc.contains("C2_RO_")
+}

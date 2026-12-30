@@ -320,7 +320,7 @@ priv fn G.extract_ctor_dtor_priority(mut g: G, attr_node: u32, owner: str) -> u3
 }
 
 /// Resolves TU-local `static` variable alias chains without bypassing non-static or weak aliases.
-priv fn G.resolve_local_var_alias(mut g: G, k: u32) -> u32 {
+pub fn G.resolve_local_var_alias(mut g: G, k: u32) -> u32 {
     let cur = k
     let seen = Set.new<u32>()
     for _ in 0u32..16u32 {
@@ -3687,6 +3687,188 @@ priv fn G.compute_fn_ptr_targets(mut g: G, reach: Reach) {
     }
 }
 
+priv fn G.mark_ro_escaped(mut g: G, x: Node) {
+    let _ = g.escaped_ro_ids.insert(x.to)
+    if g.global_of.lookup(x.to) is .Some(gk) {
+        let _ = g.escaped_ro_globals.insert(gk)
+        let rk = g.resolve_local_var_alias(gk)
+        let _ = g.escaped_ro_globals.insert(rk)
+    }
+}
+
+priv fn G.is_direct_var_array_decay(g: G, n: u32) -> bool {
+    let ab = g.bare(n)
+    let ax = g.t.at(ab)
+    if ax.kind != .Implicit || g.t.raw(ax.val) != b"ArrayToPointerDecay" { return false }
+    let tx = g.t.at(g.bare(ax.child))
+    tx.kind == .Ref && tx.to_kind == .Var
+}
+
+priv fn G.scan_ro_escapes(mut g: G, n: u32, in_addr: bool) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .SizeOf || x.kind == .OffsetOf { return }
+    if x.kind == .Paren || (x.kind == .Unary && g.t.raw(x.val) == b"__extension__") {
+        g.scan_ro_escapes(x.child, in_addr)
+        return
+    }
+    if x.kind == .Generic {
+        g.scan_ro_escapes(g.chosen(n), in_addr)
+        return
+    }
+    if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if op == b"&" || op == b"++" || op == b"--" {
+            g.scan_ro_escapes(x.child, true)
+            return
+        }
+    }
+    if x.kind == .Assign {
+        let lhs = x.child
+        let rhs = g.t.at(lhs).next
+        g.scan_ro_escapes(lhs, true)
+        g.scan_ro_escapes(rhs, false)
+        return
+    }
+    if x.kind == .Index {
+        let a = x.child
+        let i = g.t.at(a).next
+        if !in_addr {
+            if g.is_direct_var_array_decay(a) {
+                g.scan_ro_escapes(i, false)
+                return
+            }
+            if g.is_direct_var_array_decay(i) {
+                g.scan_ro_escapes(a, false)
+                return
+            }
+        }
+        g.scan_ro_escapes(a, in_addr)
+        g.scan_ro_escapes(i, false)
+        return
+    }
+    if x.kind == .Ref && x.to_kind == .Var {
+        g.mark_ro_escaped(x)
+        return
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.scan_ro_escapes(c, false)
+        c = g.t.at(c).next
+    }
+}
+
+/// Scans reachable declarations to find every variable whose address escapes beyond direct
+/// non-mutating subscripting (`tbl[i]`). Non-escaping `static const` numeric arrays may then
+/// be promoted to native immutable Blood `const` tables (E3.2).
+priv fn G.compute_ro_table_escapes(mut g: G, reach: Reach) {
+    g.escaped_ro_ids = Set.new<u64>()
+    g.escaped_ro_globals = Set.new<u32>()
+    for dn in reach.decls.items_view() {
+        g.scan_ro_escapes(dn, false)
+    }
+}
+
+/// Promotes a TU-local non-escaping `static const` numeric/bool array to a native Blood `const`
+/// table when the access index is statically proven in-bounds (`idx_ub < count`) and the table
+/// lives in `g.ro` with zero overlapping relocations and bounded size.
+pub fn G.ensure_native_ro_table(mut g: G, decl_id: u64, rk: u32, idx_ub: u64) -> Option<NativeRoTable> {
+    if g.native_ro_tables.get_cloned(rk) is .Some(existing) {
+        return if idx_ub < existing.count.to_u64() { .Some(existing) } else { .None }
+    }
+    if g.escaped_ro_ids.contains(decl_id) || g.escaped_ro_globals.contains(rk) { return .None }
+    if rk.to_u64() >= g.globals.len() { return .None }
+    let gv = g.globals[rk.to_u64()]
+    if !gv.is_static || !gv.is_const || !gv.defined || gv.is_weak ||
+        !gv.alias_target.is_empty() || g.static_aliased_vars.contains(rk) {
+        return .None
+    }
+    if g.y.is_volatile(gv.ty) { return .None }
+    let q = g.y.at(gv.ty)
+    if q.shape != .Arr { return .None }
+    let elem_ty = q.of
+    if g.y.is_volatile(elem_ty) { return .None }
+    let eq = g.y.at(elem_ty)
+    if eq.shape != .Int && eq.shape != .Bool { return .None }
+    let elem_size = eq.size
+    if elem_size != 1u32 && elem_size != 2u32 && elem_size != 4u32 && elem_size != 8u32 { return .None }
+    let count = if q.count > 0u32 {
+        q.count
+    } else if gv.init != 0u32 {
+        g.y.at(g.type_of(gv.init)).count
+    } else {
+        0u32
+    }
+    let max_count = if elem_size == 1u32 { 1024u32 } else { 512u32 }
+    if count < 2u32 || count > max_count || idx_ub >= count.to_u64() { return .None }
+    g.use_global(rk)
+    let gv2 = g.globals[rk.to_u64()]
+    if !gv2.placed || !gv2.ro { return .None }
+    let total_bytes = count.to_u64() * elem_size.to_u64()
+    let start_u64 = gv2.off.to_u64()
+    if start_u64 + total_bytes > g.ro.len() { return .None }
+    let start_u32 = gv2.off
+    let end_u32 = start_u32 + total_bytes.to_u32()
+    for r in g.relocs {
+        if r.ro && r.off < end_u32 && r.off + 4u32 > start_u32 { return .None }
+    }
+    let tbl = NativeRoTable {
+        const_name: "C2_RO_${g.native_ro_order.len()}",
+        elem_ty,
+        elem_bt: g.y.blood(elem_ty),
+        elem_size,
+        count,
+        ro_off: start_u32
+    }
+    g.native_ro_tables.insert(rk, tbl.clone())
+    g.native_ro_order.push(rk)
+    .Some(tbl)
+}
+
+priv fn format_ro_elem(ro: Vec<u8>, off: u32, elem_size: u32, elem_bt: str) -> str {
+    let u = 0u64
+    for b in 0u32..elem_size {
+        u = u | (ro[(off + b).to_u64()].to_u64() << (b * 8u32).to_u64())
+    }
+    match elem_bt {
+        "bool" => if u != 0u64 { "true" } else { "false" }
+        "u8" => "${u.to_u8()}u8"
+        "u16" => "${u.to_u16()}u16"
+        "u32" => "${u.to_u32()}u32"
+        "u64" => "${u}u64"
+        "i8" => {
+            let v = u.to_i8()
+            if v == -128i8 { "(-127i8 - 1i8)" } else { "${v}i8" }
+        }
+        "i16" => {
+            let v = u.to_i16()
+            if v == -32768i16 { "(-32767i16 - 1i16)" } else { "${v}i16" }
+        }
+        "i32" => {
+            let v = u.to_i32()
+            if v == -2147483648i32 { "(-2147483647i32 - 1i32)" } else { "${v}i32" }
+        }
+        _ => {
+            if u == 0x8000000000000000u64 { "(-9223372036854775807i64 - 1i64)" } else { "${u.to_i64()}i64" }
+        }
+    }
+}
+
+priv fn G.emit_native_ro_tables(g: G, mut o: std.bytes.Bytes) {
+    for rk in g.native_ro_order {
+        let .Some(tbl) = g.native_ro_tables.get_view(rk) else { continue }
+        o.push_str("const ${tbl.const_name}: [${tbl.elem_bt}; ${tbl.count}] = [")
+        for idx in 0u32..tbl.count {
+            if idx > 0u32 {
+                if idx % 16u32 == 0u32 { o.push_str(",\n    ") } else { o.push_str(", ") }
+            }
+            let off = tbl.ro_off + idx * tbl.elem_size
+            o.push_str(format_ro_elem(g.ro, off, tbl.elem_size, tbl.elem_bt))
+        }
+        o.push_str("]\n")
+    }
+}
+
 priv fn G.prepare_fn_local_targets(mut g: G, fn_idx: u32, body: u32) {
     let (lmap, _) = g.solve_local_fn_map(fn_idx, body, g.fn_ret_targets, true)
     g.local_fn_targets = move lmap
@@ -4940,6 +5122,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     g.compute_ipa_sra(reach)
     g.compute_slice_modes(reach)
     g.compute_fn_ptr_targets(reach)
+    g.compute_ro_table_escapes(reach)
     // extern functions first (or named roots when `C2BLOOD_ROOTS` is set), and whatever they lead to
     for i in 0u64..g.funcs.len() {
         if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
@@ -5051,6 +5234,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     if !spdx.is_empty() { o.push_str("// SPDX-License-Identifier: $spdx\n") }
     if !g.notes.is_empty() { for l in note_lines(g.notes[0].text) { o.push_str(if l.is_empty() { "//\n" } else { "//   $l\n" }) } }
     o.push_str("\nnamespace c2gen.${g.unit}\n\nconst S: u32 = c2gen.at.${g.unit}_ro\nconst D: u32 = c2gen.at.${g.unit}_rw\n")
+    g.emit_native_ro_tables(mut o)
     o.push_str("\n")
     for i in 0u64..g.globals.len() {
         if !g.globals[i].placed || g.globals[i].is_static { continue }
@@ -5654,7 +5838,7 @@ priv fn G.node_mutates_id(g: G, n: u32, id: u64) -> bool {
 }
 
 /// Proves a conservative non-negative upper bound `0 <= val <= ub` for integer expression `n`.
-priv fn G.expr_max_bound(
+pub fn G.expr_max_bound(
     mut g: G,
     n: u32,
     var_max: Map<u64, u64>,
