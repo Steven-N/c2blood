@@ -16,6 +16,7 @@ SYSTEM_LINKS = {"/tmp", "/var", "/etc"} if sys.platform == "darwin" else set()
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 NAME = r"[a-z][a-z0-9_]*"
 SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+DEFINE_VALUE = r'[a-zA-Z0-9_()+ .*/"-]*'
 FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-std=gnu17", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
@@ -27,7 +28,25 @@ RECIPE_V1_KEYS = frozenset({
     "oracle", "single_threaded_atomics", "compact_memory", "prune_unexported",
     "step_budget", "debug_safety",
 })
-RECIPE_V2_KEYS = RECIPE_V1_KEYS | frozenset({"alloc_canary", "alloc_quarantine"})
+RECIPE_V2_KEYS = RECIPE_V1_KEYS | frozenset({
+    "alloc_canary", "alloc_quarantine",
+    "stack_size", "macro_ops", "include_paths", "forced_includes",
+    "public_headers", "generated", "macro_recovery", "auto_layouts",
+})
+UNIT_V1_KEYS = "name path flags includes defines isolate"
+UNIT_V2_KEYS = "name path flags includes defines isolate include_paths forced_includes macro_ops"
+
+INCLUDE_PATH_KINDS = frozenset({"i", "system", "quote", "idirafter"})
+FORCED_INCLUDE_KINDS = frozenset({"include", "imacros"})
+GENERATED_KINDS = frozenset({"source", "header", "macro_constants"})
+MACRO_RECOVERY_MODES = frozenset({"off", "explicit"})
+
+STACK_SIZE_MIN = 65536
+STACK_SIZE_MAX = 67108864
+STACK_SIZE_ALIGN = 4096
+STACK_SIZE_DEFAULT = 8388608
+GENERATED_FILE_MAX_BYTES = 16 * 1024 * 1024
+GENERATED_TOTAL_MAX_BYTES = 256 * 1024 * 1024
 
 # Exact Blood 0.0.26 10 package capability tokens (docs/production-spec.md §3.3).
 PACKAGE_CAPS = (
@@ -347,20 +366,120 @@ def array(node, key, mandatory=False):
     return v
 
 
+def parse_include_paths(group):
+    entries = []
+    for item in array(group, "include_paths"):
+        fields(item, "path kind", "include_paths")
+        path = relative(item.get("path"))
+        kind = item.get("kind")
+        require(isinstance(kind, str) and kind in INCLUDE_PATH_KINDS,
+                f"E_RECIPE: invalid include_paths kind {kind!r}")
+        entries.append({"path": path, "kind": kind})
+    return entries
+
+
+def parse_forced_includes(group):
+    entries = []
+    for item in array(group, "forced_includes"):
+        fields(item, "path kind", "forced_includes")
+        path = relative(item.get("path"))
+        kind = item.get("kind")
+        require(isinstance(kind, str) and kind in FORCED_INCLUDE_KINDS,
+                f"E_RECIPE: invalid forced_includes kind {kind!r}")
+        entries.append({"path": path, "kind": kind})
+    return entries
+
+
+def parse_macro_ops(group):
+    require(not ("defines" in group and "macro_ops" in group),
+            "E_RECIPE: cannot specify both defines and macro_ops on the same object")
+    ops = []
+    if "macro_ops" in group:
+        for item in array(group, "macro_ops"):
+            require(isinstance(item, dict), "E_RECIPE: expected object for macro_ops entry")
+            op = item.get("op")
+            if op == "define":
+                fields(item, "op name value", "macro_ops")
+                name = ident(item.get("name"))
+                require("value" in item, f"E_RECIPE: macro_ops define {name} missing value")
+                val = item["value"]
+                require(type(val) in (int, str) and re.fullmatch(DEFINE_VALUE, str(val)),
+                        f"E_RECIPE: invalid value for define {name}")
+                ops.append({"op": "define", "name": name, "value": str(val)})
+            elif op == "undefine":
+                fields(item, "op name", "macro_ops")
+                name = ident(item.get("name"))
+                ops.append({"op": "undefine", "name": name})
+            else:
+                raise Problem(f"E_RECIPE: invalid macro_ops op {op!r} (expected 'define' or 'undefine')")
+        return ops
+    defs = group.get("defines", {})
+    require(isinstance(defs, dict), "E_RECIPE: defines must be an object")
+    for k, v in sorted(defs.items()):
+        ident(k)
+        require(type(v) in (int, str) and re.fullmatch(DEFINE_VALUE, str(v)),
+                f"E_RECIPE: invalid value for define {k}")
+        ops.append({"op": "define", "name": k, "value": str(v)})
+    return ops
+
+
+def parse_generated(node):
+    entries = []
+    seen = set()
+    for item in array(node, "generated"):
+        fields(item, "path origin root kind sha256", "generated")
+        path = relative(item.get("path"))
+        require(path.startswith("src/__generated/") and len(path.split("/")) >= 3,
+                f"E_RECIPE: generated path must lie strictly under src/__generated/: {path!r}")
+        require(path not in seen, f"E_RECIPE: duplicate generated path {path!r}")
+        seen.add(path)
+        origin = item.get("origin")
+        require(isinstance(origin, str) and bool(origin.strip()) and "\0" not in origin,
+                "E_RECIPE: generated.origin must be a nonempty string")
+        root = item.get("root")
+        require(isinstance(root, str) and bool(root.strip()) and "\0" not in root,
+                "E_RECIPE: generated.root must be a nonempty string")
+        kind = item.get("kind")
+        require(isinstance(kind, str) and kind in GENERATED_KINDS,
+                f"E_RECIPE: invalid generated kind {kind!r}")
+        digest = item.get("sha256")
+        require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest),
+                f"E_RECIPE: invalid generated sha256 for {path!r}")
+        entries.append({
+            "path": path,
+            "origin": origin,
+            "root": root,
+            "kind": kind,
+            "sha256": digest,
+        })
+    return entries
+
+
 def options(group):
     flags = array(group, "flags")
     for flag in flags:
         require(isinstance(flag, str) and flag in FLAGS, f"unsupported compiler flag {flag!r}")
     inc = ["-I" + relative(p) for p in array(group, "includes")]
-    defs = group.get("defines", {})
-    require(isinstance(defs, dict), "defines must be an object")
+    for entry in parse_include_paths(group):
+        kind, path = entry["kind"], entry["path"]
+        if kind == "i":
+            inc.append("-I" + path)
+        elif kind == "system":
+            inc.extend(["-isystem", path])
+        elif kind == "quote":
+            inc.extend(["-iquote", path])
+        elif kind == "idirafter":
+            inc.extend(["-idirafter", path])
+    forced = []
+    for entry in parse_forced_includes(group):
+        forced.extend(["-" + entry["kind"], entry["path"]])
     values = []
-    for k, v in sorted(defs.items()):
-        ident(k)
-        require(type(v) in (int, str) and re.fullmatch(r'[a-zA-Z0-9_()+ .*/"-]*', str(v)),
-                f"invalid value for define {k}")
-        values.append(f"-D{k}={v}")
-    return flags + inc + values
+    for entry in parse_macro_ops(group):
+        if entry["op"] == "define":
+            values.append(f"-D{entry['name']}={entry['value']}")
+        else:
+            values.append(f"-U{entry['name']}")
+    return flags + inc + forced + values
 
 
 class Source:
@@ -456,6 +575,20 @@ class Recipe(Source):
         raw_quarantine = m.get("alloc_quarantine", 0)
         require(type(raw_quarantine) is int and 0 <= raw_quarantine <= 4096,
                 "E_RECIPE: alloc_quarantine must be an integer in 0..=4096")
+        raw_stack = m.get("stack_size", STACK_SIZE_DEFAULT)
+        require(
+            type(raw_stack) is int
+            and STACK_SIZE_MIN <= raw_stack <= STACK_SIZE_MAX
+            and raw_stack % STACK_SIZE_ALIGN == 0,
+            "E_RECIPE: stack_size must be a 4096-aligned integer in 65536..=67108864",
+        )
+        raw_recovery = m.get("macro_recovery", "off")
+        require(
+            isinstance(raw_recovery, str) and raw_recovery in MACRO_RECOVERY_MODES,
+            "E_RECIPE: macro_recovery must be 'off' or 'explicit'",
+        )
+        require(type(m.get("auto_layouts", False)) is bool,
+                "E_RECIPE: auto_layouts must be boolean")
         self.single_threaded_atomics = m.get("single_threaded_atomics", False)
         self.compact_memory = m.get("compact_memory", False)
         self.prune_unexported = m.get("prune_unexported", False)
@@ -463,6 +596,14 @@ class Recipe(Source):
         self.debug_safety = m.get("debug_safety", False)
         self.alloc_canary = m.get("alloc_canary", False)
         self.alloc_quarantine = raw_quarantine
+        self.stack_size = raw_stack
+        self.macro_recovery = raw_recovery
+        self.auto_layouts = m.get("auto_layouts", False)
+        self.public_headers = [relative(p) for p in array(m, "public_headers")]
+        self.generated = parse_generated(m)
+        self.include_paths = parse_include_paths(m)
+        self.forced_includes = parse_forced_includes(m)
+        self.macro_ops = parse_macro_ops(m)
         self.oracle = None
         if "oracle" in m:
             raw_oracle = m["oracle"]
@@ -485,14 +626,16 @@ class Recipe(Source):
                 relative(file)
         self.units = []
         names = set()
+        unit_keys = UNIT_V2_KEYS if self.schema == 2 else UNIT_V1_KEYS
+        common_opts = options(m)
         for unit in array(m, "units", True):
-            fields(unit, "name path flags includes defines isolate", "unit")
+            fields(unit, unit_keys, "unit")
             path = relative(unit.get("path"))
             name = ident(unit.get("name", Path(path).stem), IDENT)
             require(type(unit.get("isolate", False)) is bool, "E_RECIPE: isolate must be boolean")
             require(name.lower() not in names, f"E_RECIPE: duplicate unit {name}")
             names.add(name.lower())
-            self.units.append(("unit_" + name, path, options(m) + options(unit),
+            self.units.append(("unit_" + name, path, common_opts + options(unit),
                                unit.get("isolate", False)))
         for symbol in array(m, "exports", True):
             ident(symbol)
@@ -537,6 +680,33 @@ class Recipe(Source):
                 if wanted(name):
                     self.copy(src, name, dest)
         require(seen == set(pats), f"missing source files {sorted(set(pats)-seen)}")
+        # Preserve original unmodified src/__generated/ files for both native
+        # (translated=False) and translated (translated=True) staging (§6.3).
+        gen_total = 0
+        for gen in self.generated:
+            gen_src = checked_in(self.path, gen["path"])
+            require(gen_src.is_file() and not gen_src.is_symlink(),
+                    f"E_GENERATED_FILE: missing generated file {gen['path']}")
+            size = gen_src.stat().st_size
+            gen_total += size
+            require(size <= GENERATED_FILE_MAX_BYTES and gen_total <= GENERATED_TOTAL_MAX_BYTES,
+                    f"E_GENERATED_FILE: generated file size budget exceeded at {gen['path']}")
+            require(sha(gen_src) == gen["sha256"],
+                    f"E_GENERATED_FILE: SHA-256 mismatch for {gen['path']}")
+            rel_in_src = gen["path"][len("src/"):]
+            out = checked_in(dest, rel_in_src)
+            if out.exists():
+                require(out.is_file() and sha(out) == gen["sha256"],
+                        f"E_GENERATED_FILE: conflicting staged file at {rel_in_src}")
+            else:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(gen_src, out)
+        if self.macro_recovery == "explicit":
+            require(
+                any(g["path"] == "src/__generated/macros.json" and g["kind"] == "macro_constants"
+                    for g in self.generated),
+                "E_GENERATED_FILE: macro_recovery 'explicit' requires src/__generated/macros.json in generated",
+            )
         if translated:
             for name in self.data.get("extra", []):
                 self.copy(checked_in(self.path, "src"), name, dest)

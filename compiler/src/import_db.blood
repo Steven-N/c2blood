@@ -4,29 +4,202 @@
 namespace port
 
 // ============================================================================
-// Compilation database importer (`c2blood import <compile_commands.json>`)
+// Strict Importer v2: compile_commands.json & capture-session ingestion,
+// @response tokenization, strict flag policy, generated-file isolation,
+// multi-context ABI verification, and opt-in Clang-ICE macro recovery (§6.1-§6.4)
 // ============================================================================
 
-priv struct RawDbEntry {
+pub const RSP_MAX_FILE_BYTES: u64 = 1_048_576u64
+pub const RSP_MAX_TOTAL_BYTES: u64 = 4_194_304u64
+pub const RSP_MAX_DEPTH: u64 = 8u64
+pub const RSP_MAX_TOKENS: u64 = 4096u64
+
+pub const MACRO_MAX_NAMES: u64 = 64u64
+pub const MACRO_MAX_CONTEXTS: u64 = 32u64
+pub const MACRO_CTX_TIMEOUT_SEC: u64 = 30u64
+pub const MACRO_TOTAL_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const MACRO_MAX_AST_BYTES: u64 = 67_108_864u64
+
+pub struct ImportRequest {
+    pub db_path: Option<str>
+    pub capture_dir: Option<str>
+    pub name: str
+    pub root: Option<str>
+    pub recipe: Option<str>
+    pub dest: Option<str>
+    pub exports: Option<str>
+    pub target: Option<str>
+    pub variant: str = "strict"
+    pub generated_root: Option<str>
+    pub allow_unverified: bool = false
+    pub macro_recovery: str = "off"
+    pub recover_macros: Vec<str> = []
+    pub force: bool = false
+    pub quiet: bool = false
+}
+
+priv struct RawIncludeDir {
+    kind: str
+    raw_path: str
+    resolved_path: str
+}
+
+priv struct RawForcedInclude {
+    kind: str
+    raw_path: str
+}
+
+pub struct ClassifiedFlags {
+    pub flags: Vec<str>
+    pub macro_ops: Vec<MacroOpSpec>
+    pub accepted_flags: Vec<str>
+    pub replaced_flags: Vec<str>
+    pub dropped_flags: Vec<str>
+    pub unverified_flags: Vec<str>
+    raw_includes: Vec<RawIncludeDir>
+    raw_forced_includes: Vec<RawForcedInclude>
+}
+
+priv struct RawTuAction {
     dir: str
     file: str
     args: Vec<str>
+    dep_paths: Vec<str>
+    seq: u64
 }
 
 priv struct ImportedUnit {
     rel_path: str
     abs_path: str
+    is_generated: bool
     name: str
     explicit_name: bool
+    dir: str
     flags: Vec<str>
-    includes: Vec<str>
-    defines: Map<str, str>
+    include_paths: Vec<IncludePathSpec>
+    forced_includes: Vec<ForcedIncludeSpec>
+    macro_ops: Vec<MacroOpSpec>
+    raw_includes: Vec<RawIncludeDir>
+    dep_paths: Vec<str>
+    variant_key: str
+    merged_duplicates: u64
+    ambiguous: bool
+    observed_variants: Vec<str>
 }
 
-priv struct SkippedEntry {
-    file: str
-    reason: str
+priv struct CapturedSnapshot {
+    token: str
+    path: str
+    sha256: str
 }
+
+priv struct CapturedDepfile {
+    path: str
+    sha256: str
+}
+
+priv struct CapturedAction {
+    seq: u64
+    tool: str
+    argv: Vec<str>
+    cwd: str
+    kind: str
+    outputs: Vec<str>
+    sources: Vec<str>
+    link_inputs: Vec<str>
+    archive_members: Vec<str>
+    depfile: Option<CapturedDepfile>
+    snapshots: Vec<CapturedSnapshot>
+    exit_code: Option<i64>
+    exit_signal: Option<i64>
+    error: Option<str>
+    error_detail: Option<str>
+    expanded_args: Vec<str>
+}
+
+priv struct ArchiveMemberRef {
+    path: str
+    producer_idx: Option<u64>
+}
+
+priv struct CaptureTarget {
+    out_path: str
+    kind: str
+    action_idx: u64
+    compile_indices: Vec<u64>
+    involved_indices: Vec<u64>
+    direct_sources: Vec<str>
+    ambiguous_archive: bool
+    consumed_by_link: bool
+}
+
+priv struct CaptureIngestion {
+    actions: Vec<RawTuAction>
+    session_cwd: str
+    selected_target: Option<str>
+    unverified_reasons: Vec<str>
+}
+
+priv struct AbiMismatch {
+    context_id: str
+    header: str
+    macro_name: str
+    found: str
+    expected: i64
+}
+
+priv struct AbiContextReport {
+    context_id: str
+    source_dir: str
+    units: Vec<str>
+    headers_probed: Vec<str>
+    status: str
+}
+
+priv struct AbiVerificationReport {
+    contexts_probed: u64
+    contexts: Vec<AbiContextReport>
+    mismatches: Vec<AbiMismatch>
+    passed: bool
+}
+
+pub struct RecoveredMacro {
+    pub name: str
+    pub blood_name: str
+    pub c_type: str
+    pub blood_type: str
+    pub signed: bool
+    pub width: i64
+    pub value: str
+    pub literal: str
+    pub origin: str
+}
+
+pub struct MacroRecoveryOutcome {
+    pub mode: str
+    pub contexts_probed: u64
+    pub macros: Vec<RecoveredMacro>
+    pub json_text: Option<str>
+    pub sha256: Option<str>
+}
+
+priv struct MacroDefInfo {
+    is_func: bool
+    body: str
+}
+
+priv struct GenCaptureState {
+    roots: Vec<(str, str)>
+    entries: Vec<GeneratedFileSpec>
+    by_src: Map<str, str>
+    by_dest: Map<str, str>
+    total_bytes: u64
+    stage_src: str
+}
+
+// ============================================================================
+// Shell command tokenizer (compile_commands.json `command` strings)
+// ============================================================================
 
 /// Tokenizes a POSIX-style compilation database `command` string into argv tokens.
 pub fn tokenize_shell_command(cmd: str) -> Vec<str> {
@@ -103,54 +276,350 @@ pub fn tokenize_shell_command(cmd: str) -> Vec<str> {
     out
 }
 
-priv fn import_valid_define_val(s: str) -> bool {
-    for i in 0u64..s.len() {
+// ============================================================================
+// Exact §6.1 `@response` file tokenizer & recursive expander
+// (byte-for-byte parity with `tools/wrappers/c2blood-cc`)
+// ============================================================================
+
+priv fn is_rsp_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+/// Tokenizes a `@response` file matching `tools/wrappers/c2blood-cc` byte-for-byte:
+/// ASCII whitespace delimiters (`" \t\n\r\x0b\x0c"`), literal `'...'`, `\`-escaped `"..."`
+/// and unquoted bytes, NO shell/env/glob expansion, `<= 4096` tokens -> `E_RESPONSE_FILE`.
+pub fn tokenize_response_file(text: str) -> Vec<str> fails { CliError } {
+    let tokens: Vec<str> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_rsp_ws(text.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let buf = std.bytes.Bytes.new()
+        while i < n && !is_rsp_ws(text.byte(i)) {
+            let ch = text.byte(i)
+            if ch == '\'' {
+                i += 1u64
+                let start = i
+                while i < n && text.byte(i) != '\'' {
+                    i += 1u64
+                }
+                if i >= n {
+                    fail CliError { msg: "E_RESPONSE_FILE: unterminated single quote in response file" }
+                }
+                buf.push_str_range(text, start, i - start)
+                i += 1u64
+            } else if ch == '"' {
+                i += 1u64
+                while i < n && text.byte(i) != '"' {
+                    if text.byte(i) == '\\' {
+                        i += 1u64
+                        if i >= n {
+                            fail CliError { msg: "E_RESPONSE_FILE: trailing backslash in double-quoted response token" }
+                        }
+                        buf.push_byte(text.byte(i))
+                        i += 1u64
+                    } else {
+                        buf.push_byte(text.byte(i))
+                        i += 1u64
+                    }
+                }
+                if i >= n {
+                    fail CliError { msg: "E_RESPONSE_FILE: unterminated double quote in response file" }
+                }
+                i += 1u64
+            } else if ch == '\\' {
+                i += 1u64
+                if i >= n {
+                    fail CliError { msg: "E_RESPONSE_FILE: trailing backslash in response file" }
+                }
+                buf.push_byte(text.byte(i))
+                i += 1u64
+            } else {
+                buf.push_byte(ch)
+                i += 1u64
+            }
+        }
+        tokens.push(buf.into_str_lossy())
+        if tokens.len() > RSP_MAX_TOKENS {
+            fail CliError { msg: "E_RESPONSE_FILE: response file token limit exceeded (> 4096)" }
+        }
+    }
+    tokens
+}
+
+priv fn within_root_strict(root: str, target: str) -> bool {
+    match relative_under(root, target) {
+        .Some(parts) => !parts.is_empty()
+        .None => false
+    }
+}
+
+priv fn resolve_rsp_under_root(raw_path: str, cwd: str, allowed_root: str) -> Option<(str, u64)> needs { std.sys.Fs } fails { CliError } {
+    let cwd_real = resolve_db_dir(cwd)
+    let cur = ""
+    let rel_parts: Vec<str> = []
+    if raw_path.starts_with("/") {
+        let parts = split_segments(raw_path)
+        let matched = false
+        let match_idx = 0u64
+        let prefix = "/"
+        for idx in 0u64..parts.len() {
+            let part = parts[idx]
+            if part == ".." { return .None }
+            prefix = path_join(prefix, part)
+            let pref_real = std.sys.Fs.resolve(prefix) catch { std.sys.IoError { .. } => prefix.clone() }
+            if pref_real == allowed_root {
+                if is_symlink(prefix) {
+                    fail CliError { msg: "E_RESPONSE_FILE: symlink root alias forbidden: $raw_path" }
+                }
+                matched = true
+                match_idx = idx
+                break
+            }
+        }
+        if !matched { return .None }
+        cur = allowed_root.clone()
+        for k in (match_idx + 1u64)..parts.len() {
+            rel_parts.push(parts[k].clone())
+        }
+    } else {
+        if !(within_root_strict(allowed_root, cwd_real) || cwd_real == allowed_root) {
+            return .None
+        }
+        cur = cwd_real
+        for part in raw_path.split("/") {
+            rel_parts.push(part.clone())
+        }
+    }
+
+    for part in rel_parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            let parent = path_parent(cur)
+            if !(within_root_strict(allowed_root, parent) || parent == allowed_root) {
+                return .None
+            }
+            cur = parent
+            continue
+        }
+        cur = path_join(cur, part)
+        if is_symlink(cur) {
+            fail CliError { msg: "E_RESPONSE_FILE: symlink traversal in response file path: $raw_path" }
+        }
+    }
+
+    if !within_root_strict(allowed_root, cur) {
+        return .None
+    }
+    let st = std.sys.Fs.lstat(cur) catch {
+        std.sys.IoError { .. } => {
+            fail CliError { msg: "E_RESPONSE_FILE: missing response file: $raw_path" }
+        }
+    }
+    if st.kind != .File {
+        fail CliError { msg: "E_RESPONSE_FILE: non-regular response file: $raw_path" }
+    }
+    .Some((cur, st.len))
+}
+
+/// Resolves `@file` strictly within one of `allowed_roots`, forbidding NUL bytes,
+/// symlink traversal, directory escape, and non-regular files (`E_RESPONSE_FILE`).
+pub fn resolve_rsp_path_in_roots(raw_path: str, cwd: str, allowed_roots: Vec<str>) -> (str, u64) needs { std.sys.Fs } fails { CliError } {
+    require(!raw_path.is_empty() && !raw_path.contains("\0"),
+            "E_RESPONSE_FILE: invalid or NUL response file path")?
+    let norm_roots: Vec<str> = []
+    let seen = Set.new<str>()
+    for r in allowed_roots {
+        let rr = resolve_db_dir(r)
+        if !rr.is_empty() && seen.insert(rr.clone()) {
+            norm_roots.push(rr)
+        }
+    }
+    for root in norm_roots {
+        if resolve_rsp_under_root(raw_path, cwd, root)? is .Some(found) {
+            return found
+        }
+    }
+    fail CliError { msg: "E_RESPONSE_FILE: response file escapes allowed roots: $raw_path" }
+}
+
+priv fn bytes_contain_nul(data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        if data[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn expand_rsp_disk_visit(
+    items: Vec<str>,
+    cwd: str,
+    allowed_roots: Vec<str>,
+    depth: u64,
+    active: Set<str>,
+    mut expanded: Vec<str>,
+    mut total_bytes: u64
+) needs { std.sys.Fs } fails { CliError } {
+    for tok in items {
+        if tok.len() > 1u64 && tok.byte(0u64) == '@' {
+            require(depth + 1u64 <= RSP_MAX_DEPTH,
+                    "E_RESPONSE_FILE: response file recursion depth exceeded (> 8)")?
+            let raw_p = tok[1u64..tok.len()].clone()
+            let (abs_path, size) = resolve_rsp_path_in_roots(raw_p, cwd, allowed_roots)?
+            require(!active.contains(abs_path), "E_RESPONSE_FILE: cyclic response file: $abs_path")?
+            require(size <= RSP_MAX_FILE_BYTES, "E_RESPONSE_FILE: response file exceeds 1 MiB: $abs_path")?
+            require(total_bytes + size <= RSP_MAX_TOTAL_BYTES,
+                    "E_RESPONSE_FILE: total response file size exceeds 4 MiB")?
+            let data = std.sys.Fs.read(abs_path) catch {
+                std.sys.IoError { .. } => {
+                    fail CliError { msg: "E_RESPONSE_FILE: cannot read response file: $abs_path" }
+                }
+            }
+            require(data.len() <= RSP_MAX_FILE_BYTES,
+                    "E_RESPONSE_FILE: response file exceeds 1 MiB: $abs_path")?
+            total_bytes += data.len()
+            require(total_bytes <= RSP_MAX_TOTAL_BYTES,
+                    "E_RESPONSE_FILE: total response file size exceeds 4 MiB")?
+            require(!bytes_contain_nul(data.view_of()),
+                    "E_RESPONSE_FILE: NUL byte in response file: $abs_path")?
+            let text = std.text.from_utf8_slice(data.view_of()) catch {
+                std.Malformed { .. } => {
+                    fail CliError { msg: "E_RESPONSE_FILE: non-UTF-8 response file: $abs_path" }
+                }
+            }
+            let sub_tokens = tokenize_response_file(text)?
+            require(expanded.len() + sub_tokens.len() <= RSP_MAX_TOKENS,
+                    "E_RESPONSE_FILE: total expanded token count exceeds 4096")?
+            let next_active = active.clone()
+            next_active.insert(abs_path)
+            expand_rsp_disk_visit(sub_tokens, cwd, allowed_roots, depth + 1u64, next_active, mut expanded, mut total_bytes)?
+        } else {
+            require(expanded.len() < RSP_MAX_TOKENS,
+                    "E_RESPONSE_FILE: total expanded token count exceeds 4096")?
+            expanded.push(tok.clone())
+        }
+    }
+}
+
+/// Recursively expands `@file` tokens from disk within `allowed_roots` obeying all §6.1 limits.
+pub fn expand_response_args_disk(
+    raw_args: Vec<str>,
+    cwd: str,
+    allowed_roots: Vec<str>
+) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let expanded: Vec<str> = []
+    let total_bytes = 0u64
+    let active = Set.new<str>()
+    expand_rsp_disk_visit(raw_args, cwd, allowed_roots, 0u64, active, mut expanded, mut total_bytes)?
+    expanded
+}
+
+priv fn expand_rsp_captured_visit(
+    items: Vec<str>,
+    snap_by_tok: Map<str, (str, str, u64)>,
+    depth: u64,
+    active: Set<str>,
+    mut expanded: Vec<str>,
+    mut total_bytes: u64
+) fails { CliError } {
+    for tok in items {
+        if tok.len() > 1u64 && tok.byte(0u64) == '@' {
+            require(depth + 1u64 <= RSP_MAX_DEPTH,
+                    "E_RESPONSE_FILE: response file recursion depth exceeded (> 8)")?
+            let .Some((abs_path, text, blen)) = snap_by_tok.get_cloned(tok) else {
+                fail CliError { msg: "E_RESPONSE_FILE: unverified or missing response snapshot for '$tok'" }
+            }
+            require(!active.contains(abs_path), "E_RESPONSE_FILE: cyclic response file: $abs_path")?
+            require(blen <= RSP_MAX_FILE_BYTES, "E_RESPONSE_FILE: response file exceeds 1 MiB: $abs_path")?
+            total_bytes += blen
+            require(total_bytes <= RSP_MAX_TOTAL_BYTES,
+                    "E_RESPONSE_FILE: total response file size exceeds 4 MiB")?
+            let sub_tokens = tokenize_response_file(text)?
+            require(expanded.len() + sub_tokens.len() <= RSP_MAX_TOKENS,
+                    "E_RESPONSE_FILE: total expanded token count exceeds 4096")?
+            let next_active = active.clone()
+            next_active.insert(abs_path)
+            expand_rsp_captured_visit(sub_tokens, snap_by_tok, depth + 1u64, next_active, mut expanded, mut total_bytes)?
+        } else {
+            require(expanded.len() < RSP_MAX_TOKENS,
+                    "E_RESPONSE_FILE: total expanded token count exceeds 4096")?
+            expanded.push(tok.clone())
+        }
+    }
+}
+
+priv fn expand_response_args_captured(
+    raw_args: Vec<str>,
+    capture_dir: str,
+    snapshots: Vec<CapturedSnapshot>
+) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let resp_dir = checked_in(capture_dir, "response")?
+    let snap_by_tok = Map.new<str, (str, str, u64)>()
+    for snap in snapshots {
+        require(is_valid_sha256_hex(snap.sha256),
+                "E_RESPONSE_FILE: invalid response snapshot sha256 '${snap.sha256}'")?
+        let snap_path = checked_in(resp_dir, snap.sha256)?
+        require(is_file_nofollow(snap_path),
+                "E_RESPONSE_FILE: missing response snapshot ${snap.sha256} for ${snap.token}")?
+        let st = std.sys.Fs.lstat(snap_path) catch {
+            std.sys.IoError { .. } => {
+                fail CliError { msg: "E_RESPONSE_FILE: cannot stat response snapshot ${snap.sha256}" }
+            }
+        }
+        require(st.len <= RSP_MAX_FILE_BYTES,
+                "E_RESPONSE_FILE: response snapshot ${snap.sha256} exceeds 1 MiB")?
+        let data = std.sys.Fs.read(snap_path) catch {
+            std.sys.IoError { .. } => {
+                fail CliError { msg: "E_RESPONSE_FILE: cannot read response snapshot ${snap.sha256}" }
+            }
+        }
+        let actual_sha = sha256_bytes(data.view_of())
+        require(actual_sha == snap.sha256,
+                "E_RESPONSE_FILE: response snapshot SHA-256 mismatch for ${snap.token} (expected ${snap.sha256}, got $actual_sha)")?
+        require(!bytes_contain_nul(data.view_of()),
+                "E_RESPONSE_FILE: NUL byte in response snapshot ${snap.sha256}")?
+        let text = std.text.from_utf8_slice(data.view_of()) catch {
+            std.Malformed { .. } => {
+                fail CliError { msg: "E_RESPONSE_FILE: non-UTF-8 response snapshot ${snap.sha256}" }
+            }
+        }
+        if snap_by_tok.get_cloned(snap.token) is .Some((_, prev_text, _)) {
+            require(prev_text == text,
+                    "E_RESPONSE_FILE: conflicting response snapshots for token '${snap.token}'")?
+        }
+        snap_by_tok.insert(snap.token.clone(), (snap.path.clone(), text, data.len()))
+    }
+    let expanded: Vec<str> = []
+    let total_bytes = 0u64
+    let active = Set.new<str>()
+    expand_rsp_captured_visit(raw_args, snap_by_tok, 0u64, active, mut expanded, mut total_bytes)?
+    expanded
+}
+
+// ============================================================================
+// Path resolution, host system deny list, and helpers
+// ============================================================================
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
         let b = s.byte(i)
-        let ok = std.text.is_ascii_alnum(b) ||
-            b == '_' || b == '(' || b == ')' || b == '+' || b == ' ' || b == '.' ||
-            b == '*' || b == '/' || b == '"' || b == '-'
-        if !ok { return false }
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
     }
     true
 }
 
-priv fn parse_plain_i64(s: str) -> Option<i64> {
-    if s.is_empty() { return .None }
-    let neg = false
-    let start = 0u64
-    if s.byte(0u64) == '-' {
-        neg = true
-        start = 1u64
+priv fn is_denied_host_path(p: str) -> bool {
+    if p == "/usr" || p == "/include" || p == "/lib" || p == "/lib64" ||
+        p == "/System" || p == "/Library" || p == "/Applications" {
+        return true
     }
-    if start >= s.len() { return .None }
-    if s.len() - start > 1u64 && s.byte(start) == '0' { return .None }
-    for i in start..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
-    }
-    let mag = std.num.parse_u64(s[start..s.len()]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => { return .None }
-    }
-    if neg {
-        if mag > 9223372036854775807u64 { return .None }
-        .Some(0i64 - mag.to_i64())
-    } else {
-        if mag > 9223372036854775807u64 { return .None }
-        .Some(mag.to_i64())
-    }
-}
-
-priv fn define_json_value(val: str) -> std.json.Value {
-    match parse_plain_i64(val) {
-        .Some(n) => std.json.Value.from_i64(n)
-        .None => std.json.Value.Str { value: val.clone() }
-    }
-}
-
-priv fn is_system_include(p: str) -> bool {
-    if p == "/usr" || p == "/include" || p == "/lib" { return true }
     p.starts_with("/usr/") ||
         p.starts_with("/System/") ||
         p.starts_with("/Library/") ||
+        p.starts_with("/Applications/") ||
         p.contains(".sdk/") ||
         p.contains(".app/Contents/") ||
         p.starts_with("/opt/homebrew/") ||
@@ -161,32 +630,38 @@ priv fn is_system_include(p: str) -> bool {
         p.starts_with("/nix/store/")
 }
 
-priv fn is_cpp_ext(ext: str) -> bool {
-    if ext == ".C" { return true }
-    let lo = std.text.ascii_lower_str(ext)
-    lo == ".cc" || lo == ".cpp" || lo == ".cxx" || lo == ".c++" || lo == ".cp" || lo == ".mm" || lo == ".m"
-}
-
-priv fn takes_separate_arg(flag: str) -> bool {
-    match flag {
-        "-o" | "-MF" | "-MT" | "-MQ" | "-x" | "-target" | "--target" | "-arch" |
-        "-isysroot" | "--sysroot" | "-include" | "-imacros" | "-idirafter" |
-        "-iprefix" | "-iwithprefix" | "-iwithprefixbefore" | "-B" | "-L" | "-l" |
-        "-param" | "--param" | "-Xclang" | "-mllvm" | "-dumpbase" | "-aux-info" |
-        "-dependency-file" | "-serialize-diagnostics" | "-framework" | "-F" |
-        "-iframework" | "-gcc-toolchain" | "-resource-dir" => true
-        _ => false
-    }
-}
-
 priv fn resolve_db_dir(dir: str) -> str needs { std.sys.Fs } {
     if dir.is_empty() { return "/" }
     let norm = std.path.normalize(dir)
     if path_exists_nofollow(norm) {
         std.sys.Fs.resolve(norm) catch { std.sys.IoError { .. } => norm }
     } else {
-        norm
+        resolve_longest_ancestor(norm)
     }
+}
+
+priv fn resolve_longest_ancestor(norm: str) -> str needs { std.sys.Fs } {
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    while cur != "/" && !cur.is_empty() {
+        if path_exists_nofollow(cur) {
+            let resolved_base = std.sys.Fs.resolve(cur) catch { std.sys.IoError { .. } => cur.clone() }
+            let out = resolved_base
+            let k = tail.len()
+            while k > 0u64 {
+                k -= 1u64
+                out = path_join(out, tail[k])
+            }
+            return std.path.normalize(out)
+        }
+        let nm = path_name(cur)
+        if nm.is_empty() { break }
+        tail.push(nm)
+        let par = path_parent(cur)
+        if par == cur { break }
+        cur = par
+    }
+    norm.clone()
 }
 
 priv fn resolve_db_path(dir: str, raw: str) -> str needs { std.sys.Fs } {
@@ -199,7 +674,7 @@ priv fn resolve_db_path(dir: str, raw: str) -> str needs { std.sys.Fs } {
     if path_exists_nofollow(combined) {
         std.sys.Fs.resolve(combined) catch { std.sys.IoError { .. } => combined }
     } else {
-        combined
+        resolve_longest_ancestor(combined)
     }
 }
 
@@ -248,27 +723,27 @@ priv fn sanitize_unit_name(raw: str) -> str {
 priv fn validate_recipe_out_dir(ws: Workspace, raw: str) -> str needs { std.sys.Fs } fails { CliError } {
     let dest = external_path(raw)?
     for seg in raw.split("/") {
-        require(!std.text.eq_ignore_ascii_case(seg, "generated"), "unsafe path inside generated output")?
+        require(!std.text.eq_ignore_ascii_case(seg, "generated"), "E_UNSAFE_PATH: unsafe path inside generated output")?
     }
     if ws.root is .Some(r) {
         if relative_under(r, dest) is .Some(parts) {
             let ok = parts.len() >= 3u64 && parts[0] == ".local" && (parts[1] == "exports" || parts[1] == "tmp")
-            require(ok, "refusing to target c2blood repository path $dest")?
+            require(ok, "E_UNSAFE_PATH: refusing to target c2blood repository path $dest")?
         }
     } else if relative_under(ws.state, dest) is .Some(parts) {
         let ok = parts.len() >= 2u64 && (parts[0] == "exports" || parts[0] == "tmp")
-        require(ok, "refusing to target c2blood state path $dest")?
+        require(ok, "E_UNSAFE_PATH: refusing to target c2blood state path $dest")?
     }
     if path_exists_nofollow(dest) {
-        require(is_dir_nofollow(dest), "invalid recipe directory $dest")?
-        require(!is_symlink(dest), "unsafe symlink at $dest")?
+        require(is_dir_nofollow(dest), "E_UNSAFE_PATH: invalid recipe directory $dest")?
+        require(!is_symlink(dest), "E_UNSAFE_PATH: unsafe symlink at $dest")?
     }
     dest
 }
 
-priv fn add_note_unique(mut notes: Vec<str>, mut seen: Set<str>, msg: str) {
+priv fn add_unique_str(mut list: Vec<str>, mut seen: Set<str>, msg: str) {
     if seen.insert(msg.clone()) {
-        notes.push(msg.clone())
+        list.push(msg.clone())
     }
 }
 
@@ -277,15 +752,1198 @@ priv fn parse_exports_flag(raw: str) -> Vec<str> fails { CliError } {
     let seen = Set.new<str>()
     for part in raw.split(",") {
         let sym = part.trim()
-        require(!sym.is_empty(), "invalid empty symbol in --exports")?
+        require(!sym.is_empty(), "E_USAGE: invalid empty symbol in --exports")?
         let valid = check_ident_str(sym, "ident")?
         if seen.insert(valid.clone()) {
             out.push(valid)
         }
     }
-    require(!out.is_empty(), "--exports must specify at least one C symbol")?
+    require(!out.is_empty(), "E_USAGE: --exports must specify at least one C symbol")?
     out
 }
+
+/// Validates and parses `--macro-recovery` + `--recover` CLI arguments.
+pub fn parse_macro_recovery_cli(
+    mode_opt: Option<str>,
+    recover_raw: Vec<str>
+) -> (str, Vec<str>) fails { CliError } {
+    let mode = mode_opt ?? "off"
+    require(mode == "off" || mode == "explicit",
+            "E_USAGE: --macro-recovery must be 'off' or 'explicit', got '$mode'")?
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in recover_raw {
+        for part in raw.split(",") {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                fail CliError { msg: "E_MACRO_NAME: empty macro name in --recover" }
+            }
+            require(is_valid_ident(trimmed),
+                    "E_MACRO_NAME: invalid C macro identifier '$trimmed'")?
+            if seen.insert(trimmed.clone()) {
+                names.push(trimmed)
+            }
+        }
+    }
+    if mode == "off" {
+        require(names.is_empty(),
+                "E_USAGE: --recover requires --macro-recovery explicit")?
+        return ("off", [])
+    }
+    require(!names.is_empty(),
+            "E_USAGE: --macro-recovery explicit requires --recover NAME[,NAME...]")?
+    require(names.len() <= MACRO_MAX_NAMES,
+            "E_MACRO_BUDGET: requested ${names.len()} macros exceeds limit $MACRO_MAX_NAMES")?
+    ("explicit", names)
+}
+
+// ============================================================================
+// §6.2 Strict Flag Policy & Non-C Language Classification
+// ============================================================================
+
+priv fn is_valid_macro_val_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn is_non_c_lang_name(lang: str) -> bool {
+    !(lang == "c" || lang == "none")
+}
+
+priv fn is_c_source_ext(ext: str) -> bool {
+    ext == ".c"
+}
+
+priv fn is_unsound_flag(f: str) -> bool {
+    if f == "-funsigned-char" || f == "-fsigned-char" ||
+        f == "-fno-signed-char" || f == "-fno-unsigned-char" ||
+        f == "-fshort-enums" || f == "-fno-short-enums" ||
+        f == "-fpack-struct" || f.starts_with("-fpack-struct=") ||
+        f == "-fms-extensions" || f == "-fms-compatibility" || f == "-fplan9-extensions" ||
+        f == "-fshort-wchar" || f == "-fno-short-wchar" ||
+        f == "-funsigned-bitfields" || f == "-fsigned-bitfields" ||
+        f == "-fno-signed-bitfields" || f == "-fno-unsigned-bitfields" ||
+        f == "-pthread" || f == "-pthreads" ||
+        f == "-Ofast" || f == "-ffast-math" || f == "-funsafe-math-optimizations" ||
+        f == "-fopenmp" || f.starts_with("-fopenmp=") ||
+        f.starts_with("-Wa,") || f == "-Wa" {
+        return true
+    }
+    false
+}
+
+priv fn is_preproc_driver_flag(f: str) -> Option<str> {
+    if f == "-O" || f == "-O0" || f == "-O1" || f == "-O2" || f == "-O3" ||
+        f == "-Os" || f == "-Oz" || f == "-Og" {
+        return .Some("__OPTIMIZE__")
+    }
+    if f == "-ffreestanding" || f == "-fhosted" {
+        return .Some("__STDC_HOSTED__")
+    }
+    if f == "-fPIC" || f == "-fpic" || f == "-fno-PIC" || f == "-fno-pic" {
+        return .Some("__PIC__")
+    }
+    if f == "-fPIE" || f == "-fpie" || f == "-fno-PIE" || f == "-fno-pie" {
+        return .Some("__PIE__")
+    }
+    if f == "-fstack-protector" || f == "-fstack-protector-strong" ||
+        f == "-fstack-protector-all" || f == "-fstack-protector-explicit" ||
+        f == "-fno-stack-protector" {
+        return .Some("__SSP__")
+    }
+    .None
+}
+
+priv fn is_profile_fixed_solo(f: str) -> bool {
+    f == "-m32" || f == "-m64" ||
+        f.starts_with("-march=") || f.starts_with("-mcpu=") || f.starts_with("-mtune=") ||
+        f.starts_with("--target=") || f.starts_with("-target=") ||
+        f.starts_with("--sysroot=") || f.starts_with("-isysroot")
+}
+
+priv fn is_pure_debug_flag(f: str) -> bool {
+    f == "-g" || f == "-g0" || f == "-g1" || f == "-g2" || f == "-g3" ||
+        f == "-ggdb" || f.starts_with("-ggdb") ||
+        f.starts_with("-gdwarf") || f == "-glldb" ||
+        f == "-gline-tables-only" || f == "-gcolumn-info" ||
+        f.starts_with("-gno-") || f == "-gstrict-dwarf" || f == "-gsplit-dwarf"
+}
+
+priv fn is_pure_diag_ui_flag(f: str) -> bool {
+    f == "-fcolor-diagnostics" || f == "-fno-color-diagnostics" ||
+        f == "-fdiagnostics-color" || f.starts_with("-fdiagnostics-color=") ||
+        f == "-fdiagnostics-show-option" || f == "-fno-diagnostics-show-option" ||
+        f.starts_with("-fdiagnostics-format=")
+}
+
+priv fn is_verified_warning_flag(f: str) -> bool {
+    if f == "-w" || f == "-W" || f == "-pedantic" || f == "-pedantic-errors" {
+        return true
+    }
+    if !f.starts_with("-W") { return false }
+    // Never classify pass-through flags (`-Wp,`, `-Wa,`, `-Wl,`) as warnings!
+    if f.starts_with("-Wp,") || f.starts_with("-Wa,") || f.starts_with("-Wl,") ||
+        f == "-Wp" || f == "-Wa" || f == "-Wl" {
+        return false
+    }
+    if f.len() < 3u64 { return false }
+    for i in 2u64..f.len() {
+        let b = f.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '=' || b == '+'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_define_op(spec: str) -> MacroOpSpec fails { CliError } {
+    require(!spec.is_empty(), "E_UNSUPPORTED_FLAG: empty -D macro specification")?
+    let eq = spec.find("=") catch { NotFound => spec.len() }
+    let name = spec[0u64..eq].clone()
+    require(is_valid_ident(name), "E_UNSUPPORTED_FLAG: invalid macro identifier in -D$spec")?
+    let val_opt: Option<str> = if eq < spec.len() {
+        let v = spec[eq + 1u64..spec.len()].clone()
+        require(is_valid_macro_val_ascii(v), "E_UNSUPPORTED_FLAG: unsupported control bytes in -D$spec")?
+        .Some(v)
+    } else {
+        .None
+    }
+    MacroOpSpec { op: "define", name, value: val_opt }
+}
+
+priv fn parse_undef_op(name: str) -> MacroOpSpec fails { CliError } {
+    require(is_valid_ident(name), "E_UNSUPPORTED_FLAG: invalid macro identifier in -U$name")?
+    MacroOpSpec { op: "undefine", name: name.clone(), value: .None }
+}
+
+priv fn classify_preproc_tokens(
+    toks: Vec<str>,
+    entry_dir: str,
+    mut out: ClassifiedFlags
+) needs { std.sys.Fs } fails { CliError } {
+    let i = 0u64
+    let n = toks.len()
+    while i < n {
+        let tok = toks[i]
+        if tok == "-D" && i + 1u64 < n {
+            out.macro_ops.push(parse_define_op(toks[i + 1u64])?)
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-D") && tok.len() > 2u64 {
+            out.macro_ops.push(parse_define_op(tok[2u64..tok.len()])?)
+            i += 1u64
+            continue
+        }
+        if tok == "-U" && i + 1u64 < n {
+            out.macro_ops.push(parse_undef_op(toks[i + 1u64])?)
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-U") && tok.len() > 2u64 {
+            out.macro_ops.push(parse_undef_op(tok[2u64..tok.len()].clone())?)
+            i += 1u64
+            continue
+        }
+        if (tok == "-I" || tok == "-isystem" || tok == "-iquote" || tok == "-idirafter") && i + 1u64 < n {
+            let kind = if tok == "-I" { "i" } else if tok == "-isystem" { "system" } else if tok == "-iquote" { "quote" } else { "idirafter" }
+            let raw_p = toks[i + 1u64].clone()
+            let res_p = resolve_db_path(entry_dir, raw_p)
+            if is_denied_host_path(res_p) {
+                out.replaced_flags.push("$tok $raw_p")
+            } else {
+                out.raw_includes.push(RawIncludeDir { kind, raw_path: raw_p, resolved_path: res_p })
+            }
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-I") && tok.len() > 2u64 {
+            let raw_p = tok[2u64..tok.len()].clone()
+            let res_p = resolve_db_path(entry_dir, raw_p)
+            if is_denied_host_path(res_p) {
+                out.replaced_flags.push(tok.clone())
+            } else {
+                out.raw_includes.push(RawIncludeDir { kind: "i", raw_path: raw_p, resolved_path: res_p })
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-isystem") && tok.len() > 8u64 {
+            let raw_p = tok[8u64..tok.len()].clone()
+            let res_p = resolve_db_path(entry_dir, raw_p)
+            if is_denied_host_path(res_p) {
+                out.replaced_flags.push(tok.clone())
+            } else {
+                out.raw_includes.push(RawIncludeDir { kind: "system", raw_path: raw_p, resolved_path: res_p })
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-iquote") && tok.len() > 7u64 {
+            let raw_p = tok[7u64..tok.len()].clone()
+            let res_p = resolve_db_path(entry_dir, raw_p)
+            out.raw_includes.push(RawIncludeDir { kind: "quote", raw_path: raw_p, resolved_path: res_p })
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-idirafter") && tok.len() > 10u64 {
+            let raw_p = tok[10u64..tok.len()].clone()
+            let res_p = resolve_db_path(entry_dir, raw_p)
+            if is_denied_host_path(res_p) {
+                out.replaced_flags.push(tok.clone())
+            } else {
+                out.raw_includes.push(RawIncludeDir { kind: "idirafter", raw_path: raw_p, resolved_path: res_p })
+            }
+            i += 1u64
+            continue
+        }
+        if (tok == "-include" || tok == "-imacros") && i + 1u64 < n {
+            let kind = if tok == "-imacros" { "imacros" } else { "include" }
+            out.raw_forced_includes.push(RawForcedInclude { kind, raw_path: toks[i + 1u64].clone() })
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-include") && tok.len() > 8u64 {
+            out.raw_forced_includes.push(RawForcedInclude { kind: "include", raw_path: tok[8u64..tok.len()].clone() })
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-imacros") && tok.len() > 8u64 {
+            out.raw_forced_includes.push(RawForcedInclude { kind: "imacros", raw_path: tok[8u64..tok.len()].clone() })
+            i += 1u64
+            continue
+        }
+        if tok == "-MD" || tok == "-MMD" || tok == "-MF" || tok == "-MT" || tok == "-MQ" {
+            if i + 1u64 < n && (tok == "-MF" || tok == "-MT" || tok == "-MQ" ||
+                ((tok == "-MD" || tok == "-MMD") && !toks[i + 1u64].starts_with("-"))) {
+                out.dropped_flags.push("-Wp,$tok,${toks[i + 1u64]}")
+                i += 2u64
+            } else {
+                out.dropped_flags.push("-Wp,$tok")
+                i += 1u64
+            }
+            continue
+        }
+        if tok == "-M" || tok == "-MM" || tok == "-MP" || tok == "-MG" || tok == "-MV" {
+            out.dropped_flags.push("-Wp,$tok")
+            i += 1u64
+            continue
+        }
+        fail CliError { msg: "E_UNSUPPORTED_FLAG: unsupported preprocessor option '$tok' inside -Wp/-Xpreprocessor" }
+    }
+}
+
+/// Strictly classifies every compiler flag per §6.2 without deduplicating semantic flags,
+/// forced includes, include paths, or macro operations.
+pub fn classify_compiler_flags(
+    expanded_args: Vec<str>,
+    entry_dir: str,
+    file_path: str,
+    allow_unverified: bool
+) -> ClassifiedFlags needs { std.sys.Fs } fails { CliError } {
+    let out = ClassifiedFlags {
+        flags: [],
+        macro_ops: [],
+        accepted_flags: [],
+        replaced_flags: [],
+        dropped_flags: [],
+        unverified_flags: [],
+        raw_includes: [],
+        raw_forced_includes: []
+    }
+    let active_lang: Option<str> = .None
+    let saw_source_lang: Option<str> = .None
+    let canon_file = resolve_db_path(entry_dir, file_path)
+    let after_dd = false
+
+    let i = 0u64
+    let n = expanded_args.len()
+    while i < n {
+        let tok = expanded_args[i]
+        if after_dd {
+            let rp = resolve_db_path(entry_dir, tok)
+            if rp == canon_file { saw_source_lang = active_lang.clone() }
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+
+        // 1. Parse `-Wp,...` and `-Xpreprocessor` BEFORE warning `-W*` classification!
+        if tok.starts_with("-Wp,") {
+            let wp_rest = tok[4u64..tok.len()].clone()
+            let sub: Vec<str> = []
+            for p in wp_rest.split(",") {
+                sub.push(p.clone())
+            }
+            classify_preproc_tokens(sub, entry_dir, mut out)?
+            i += 1u64
+            continue
+        }
+        if tok == "-Xpreprocessor" {
+            require(i + 1u64 < n, "E_UNSUPPORTED_FLAG: missing argument after -Xpreprocessor")?
+            let first = expanded_args[i + 1u64].clone()
+            let needs_second = first == "-D" || first == "-U" || first == "-I" ||
+                first == "-isystem" || first == "-iquote" || first == "-idirafter" ||
+                first == "-include" || first == "-imacros" ||
+                first == "-MF" || first == "-MT" || first == "-MQ"
+            if needs_second && i + 3u64 < n && expanded_args[i + 2u64] == "-Xpreprocessor" {
+                classify_preproc_tokens([first, expanded_args[i + 3u64].clone()], entry_dir, mut out)?
+                i += 4u64
+            } else if needs_second && i + 2u64 < n {
+                classify_preproc_tokens([first, expanded_args[i + 2u64].clone()], entry_dir, mut out)?
+                i += 3u64
+            } else {
+                classify_preproc_tokens([first], entry_dir, mut out)?
+                i += 2u64
+            }
+            continue
+        }
+
+        // 2. Language selector `-x`
+        if tok == "-x" && i + 1u64 < n {
+            let lang = expanded_args[i + 1u64].clone()
+            if is_non_c_lang_name(lang) {
+                fail CliError { msg: "E_UNSUPPORTED_LANGUAGE: unsupported language '-x $lang' for $file_path (c2blood translates C only)" }
+            }
+            active_lang = if lang == "none" { .None } else { .Some(lang.clone()) }
+            out.dropped_flags.push("-x $lang")
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-x") && tok.len() > 2u64 {
+            let lang = tok[2u64..tok.len()].clone()
+            if is_non_c_lang_name(lang) {
+                fail CliError { msg: "E_UNSUPPORTED_LANGUAGE: unsupported language '-x$lang' for $file_path (c2blood translates C only)" }
+            }
+            active_lang = if lang == "none" { .None } else { .Some(lang.clone()) }
+            out.dropped_flags.push(tok.clone())
+            i += 1u64
+            continue
+        }
+
+        // 3. Direct preprocessor includes, forced includes, and macro ops (exact order, zero dedup!)
+        if (tok == "-I" || tok == "-isystem" || tok == "-iquote" || tok == "-idirafter") && i + 1u64 < n {
+            classify_preproc_tokens([tok.clone(), expanded_args[i + 1u64].clone()], entry_dir, mut out)?
+            i += 2u64
+            continue
+        }
+        if (tok.starts_with("-I") && tok.len() > 2u64) ||
+            (tok.starts_with("-isystem") && tok.len() > 8u64) ||
+            (tok.starts_with("-iquote") && tok.len() > 7u64) ||
+            (tok.starts_with("-idirafter") && tok.len() > 10u64) {
+            classify_preproc_tokens([tok.clone()], entry_dir, mut out)?
+            i += 1u64
+            continue
+        }
+        if (tok == "-include" || tok == "-imacros") && i + 1u64 < n {
+            classify_preproc_tokens([tok.clone(), expanded_args[i + 1u64].clone()], entry_dir, mut out)?
+            i += 2u64
+            continue
+        }
+        if (tok.starts_with("-include") && tok.len() > 8u64 && !tok.starts_with("-include-pch")) ||
+            (tok.starts_with("-imacros") && tok.len() > 8u64) {
+            classify_preproc_tokens([tok.clone()], entry_dir, mut out)?
+            i += 1u64
+            continue
+        }
+        if (tok == "-D" || tok == "-U") && i + 1u64 < n {
+            classify_preproc_tokens([tok.clone(), expanded_args[i + 1u64].clone()], entry_dir, mut out)?
+            i += 2u64
+            continue
+        }
+        if (tok.starts_with("-D") && tok.len() > 2u64) ||
+            (tok.starts_with("-U") && tok.len() > 2u64) {
+            classify_preproc_tokens([tok.clone()], entry_dir, mut out)?
+            i += 1u64
+            continue
+        }
+
+        // 4. Profile-fixed flags (replaced by TargetProfile, recorded in replaced_flags)
+        if (tok == "-target" || tok == "--target" || tok == "-arch" ||
+            tok == "-isysroot" || tok == "--sysroot") && i + 1u64 < n {
+            out.replaced_flags.push("$tok ${expanded_args[i + 1u64]}")
+            i += 2u64
+            continue
+        }
+        if (tok == "-iframework" || tok == "-F") && i + 1u64 < n {
+            let res_p = resolve_db_path(entry_dir, expanded_args[i + 1u64])
+            if is_denied_host_path(res_p) {
+                out.replaced_flags.push("$tok ${expanded_args[i + 1u64]}")
+                i += 2u64
+                continue
+            }
+            fail CliError { msg: "E_UNSUPPORTED_FLAG: unsupported compiler flag '$tok ${expanded_args[i + 1u64]}'" }
+        }
+        if is_profile_fixed_solo(tok) {
+            out.replaced_flags.push(tok.clone())
+            i += 1u64
+            continue
+        }
+
+        // 5. Recipe-allowed flags (preserved in EXACT order — NEVER deduplicated!)
+        let norm_flag = if tok.starts_with("--std=") {
+            "-std=${tok[6u64..tok.len()]}"
+        } else {
+            tok.clone()
+        }
+        if is_allowed_flag(norm_flag) {
+            out.flags.push(norm_flag.clone())
+            out.accepted_flags.push(norm_flag)
+            i += 1u64
+            continue
+        }
+
+        // 6. Unsound flags — ALWAYS fail closed with E_UNSUPPORTED_FLAG!
+        if is_unsound_flag(tok) {
+            fail CliError { msg: "E_UNSUPPORTED_FLAG: unsound compiler flag '$tok' violates target ABI profile '$TARGET_PROFILE_ID'" }
+        }
+
+        // 7. Preprocessor-affecting driver flags (-O*, -ffreestanding, -fPIC/-fPIE, -fstack-protector*)
+        if is_preproc_driver_flag(tok) is .Some(macro_hint) {
+            if allow_unverified {
+                out.unverified_flags.push(tok.clone())
+                i += 1u64
+                continue
+            }
+            fail CliError { msg: "E_UNSUPPORTED_FLAG: preprocessor-affecting driver flag '$tok' alters predefined macro $macro_hint (remove it or pass --allow-unverified to record an unverified import)" }
+        }
+
+        // 8. Purely non-semantic driver flags -> dropped_flags
+        if (tok == "-o" || tok == "--output" || tok == "-MF" || tok == "-MT" || tok == "-MQ" ||
+            tok == "-MJ" || tok == "-dependency-file" || tok == "-serialize-diagnostics" ||
+            tok == "-L" || tok == "-l" || tok == "-Xlinker" || tok == "-rpath" ||
+            tok == "-install_name" || tok == "-compatibility_version" || tok == "-current_version" ||
+            tok == "-framework" || tok == "-u" || tok == "-e" || tok == "-z" || tok == "-B") && i + 1u64 < n {
+            out.dropped_flags.push("$tok ${expanded_args[i + 1u64]}")
+            i += 2u64
+            continue
+        }
+        if tok == "-c" || tok == "-S" || tok == "-E" || tok == "-pipe" ||
+            tok == "-M" || tok == "-MM" || tok == "-MD" || tok == "-MMD" ||
+            tok == "-MP" || tok == "-MG" || tok == "-MV" ||
+            tok == "-shared" || tok == "-static" || tok == "-rdynamic" || tok == "-s" ||
+            tok.starts_with("-o") && tok.len() > 2u64 ||
+            tok.starts_with("--output=") ||
+            tok.starts_with("-MF") && tok.len() > 3u64 ||
+            tok.starts_with("-MT") && tok.len() > 3u64 ||
+            tok.starts_with("-MQ") && tok.len() > 3u64 ||
+            tok.starts_with("-Wl,") ||
+            (tok.starts_with("-L") && tok.len() > 2u64) ||
+            (tok.starts_with("-l") && tok.len() > 2u64) ||
+            (tok.starts_with("-B") && tok.len() > 2u64) ||
+            is_pure_debug_flag(tok) ||
+            is_pure_diag_ui_flag(tok) ||
+            is_verified_warning_flag(tok) {
+            out.dropped_flags.push(tok.clone())
+            i += 1u64
+            continue
+        }
+
+        // 9. Positional operand (source file / link input) vs unrecognized flag
+        if tok.starts_with("-") && tok != "-" {
+            fail CliError { msg: "E_UNSUPPORTED_FLAG: unrecognized semantic compiler flag '$tok'" }
+        }
+        let rp = resolve_db_path(entry_dir, tok)
+        if rp == canon_file { saw_source_lang = active_lang.clone() }
+        i += 1u64
+    }
+
+    // Reject non-C source file extension unless explicitly overridden with `-x c`.
+    let eff_lang: Option<str> = match saw_source_lang {
+        .Some(l) => .Some(l)
+        .None => active_lang
+    }
+    match eff_lang {
+        .Some(l) if l == "c" => {}
+        .Some(l) => {
+            fail CliError { msg: "E_UNSUPPORTED_LANGUAGE: unsupported language '$l' for $file_path" }
+        }
+        .None => {
+            let ext = path_ext(file_path)
+            if !is_c_source_ext(ext) {
+                fail CliError { msg: "E_UNSUPPORTED_LANGUAGE: non-C source file '$file_path' (c2blood translates C only)" }
+            }
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// §6.1 Capture Session Ingestion & Compile/Archive/Link Target Graph
+// ============================================================================
+
+priv fn json_str_array(node: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_get(node, key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items.get(i) is .Str { value: s } {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_capture_action(
+    capture_dir: str,
+    action_path: str,
+    expected_session_id: str
+) -> CapturedAction needs { std.sys.Fs } fails { CliError } {
+    let obj = read_json_file(action_path)?
+    require(obj is .Object { .. }, "E_RECIPE: capture action $action_path must be a JSON object")?
+    let schema_ok = match json_get(obj, "schema") {
+        .Some(v) => v.as_i64() == .Some(1i64)
+        .None => false
+    }
+    require(schema_ok, "E_SCHEMA: unsupported capture action schema in $action_path")?
+    let .Some(.Str { value: sid }) = json_get(obj, "session_id") else {
+        fail CliError { msg: "E_RECIPE: missing session_id in $action_path" }
+    }
+    require(sid == expected_session_id,
+            "E_RECIPE: capture action $action_path belongs to different session '$sid'")?
+    let seq = match json_get(obj, "seq") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) if n >= 0i64 => n.to_u64()
+            _ => { fail CliError { msg: "E_RECIPE: invalid seq in $action_path" } }
+        }
+        .None => { fail CliError { msg: "E_RECIPE: missing seq in $action_path" } }
+    }
+    let .Some(.Str { value: tool }) = json_get(obj, "tool") else {
+        fail CliError { msg: "E_RECIPE: missing tool in $action_path" }
+    }
+    let .Some(.Str { value: cwd_raw }) = json_get(obj, "cwd") else {
+        fail CliError { msg: "E_RECIPE: missing cwd in $action_path" }
+    }
+    let cwd = resolve_db_dir(cwd_raw)
+    let .Some(.Str { value: kind }) = json_get(obj, "kind") else {
+        fail CliError { msg: "E_RECIPE: missing kind in $action_path" }
+    }
+    let argv = json_str_array(obj, "argv")
+
+    let outputs: Vec<str> = []
+    for o in json_str_array(obj, "outputs") {
+        outputs.push(if o == "-" { "-" } else { resolve_db_path(cwd, o) })
+    }
+    let sources: Vec<str> = []
+    for s in json_str_array(obj, "sources") {
+        sources.push(if s == "-" { "-" } else { resolve_db_path(cwd, s) })
+    }
+    let link_inputs: Vec<str> = []
+    for li in json_str_array(obj, "link_inputs") {
+        link_inputs.push(resolve_db_path(cwd, li))
+    }
+    let archive_members: Vec<str> = []
+    for am in json_str_array(obj, "archive_members") {
+        archive_members.push(resolve_db_path(cwd, am))
+    }
+
+    let depfile: Option<CapturedDepfile> = match json_get(obj, "depfile") {
+        .Some(dv) if dv is .Object { .. } => {
+            let .Some(.Str { value: dp }) = json_get(dv, "path") else {
+                fail CliError { msg: "E_RECIPE: invalid depfile.path in $action_path" }
+            }
+            let .Some(.Str { value: ds }) = json_get(dv, "sha256") else {
+                fail CliError { msg: "E_RECIPE: invalid depfile.sha256 in $action_path" }
+            }
+            .Some(CapturedDepfile { path: dp, sha256: ds })
+        }
+        _ => .None
+    }
+
+    let snapshots: Vec<CapturedSnapshot> = []
+    if json_get(obj, "response_snapshots") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items.get(i)
+            let .Some(.Str { value: stok }) = json_get(sv, "token") else {
+                fail CliError { msg: "E_RESPONSE_FILE: malformed response_snapshots[$i].token in $action_path" }
+            }
+            let .Some(.Str { value: spath }) = json_get(sv, "path") else {
+                fail CliError { msg: "E_RESPONSE_FILE: malformed response_snapshots[$i].path in $action_path" }
+            }
+            let .Some(.Str { value: ssha }) = json_get(sv, "sha256") else {
+                fail CliError { msg: "E_RESPONSE_FILE: malformed response_snapshots[$i].sha256 in $action_path" }
+            }
+            snapshots.push(CapturedSnapshot { token: stok, path: spath, sha256: ssha })
+        }
+    }
+
+    let exit_code: Option<i64> = .None
+    let exit_signal: Option<i64> = .None
+    if json_get(obj, "exit") is .Some(ev) {
+        if json_get(ev, "code") is .Some(cv) { exit_code = cv.as_i64() }
+        if json_get(ev, "signal") is .Some(sv) { exit_signal = sv.as_i64() }
+    }
+
+    let error: Option<str> = match json_get(obj, "error") {
+        .Some(.Str { value: s }) => .Some(s)
+        _ => .None
+    }
+    let error_detail: Option<str> = match json_get(obj, "error_detail") {
+        .Some(.Str { value: s }) => .Some(s)
+        _ => .None
+    }
+
+    // Fail closed immediately on any captured E_RESPONSE_FILE error!
+    if error is .Some(ecode) && ecode == "E_RESPONSE_FILE" {
+        let det = error_detail ?? "invalid response file during capture"
+        fail CliError { msg: "E_RESPONSE_FILE: capture action seq $seq failed response-file validation: $det" }
+    }
+
+    // Verify all response_snapshots SHA-256 against `<capture_dir>/response/<sha256>` and expand argv[1..].
+    let raw_args: Vec<str> = []
+    for k in 1u64..argv.len() { raw_args.push(argv[k].clone()) }
+    let expanded_args = expand_response_args_captured(raw_args, capture_dir, snapshots)?
+
+    CapturedAction {
+        seq, tool, argv, cwd, kind, outputs, sources, link_inputs, archive_members,
+        depfile, snapshots, exit_code, exit_signal, error, error_detail, expanded_args
+    }
+}
+
+priv fn action_succeeded(a: CapturedAction) -> bool {
+    a.exit_code == .Some(0i64) && a.exit_signal.is_none() && a.error.is_none()
+}
+
+priv fn target_matches_name(out_path: str, want: str) -> bool {
+    if out_path == want { return true }
+    if out_path.ends_with("/$want") { return true }
+    let base = path_name(out_path)
+    if base == want { return true }
+    let stem = path_stem(out_path)
+    if stem == want { return true }
+    if base == "lib$want.a" || base == "lib$want.so" || base == "lib$want.dylib" { return true }
+    false
+}
+
+priv fn resolve_link_lib_flags(
+    expanded_args: Vec<str>,
+    cwd: str,
+    known_archives: Map<str, u64>
+) -> Vec<str> needs { std.sys.Fs } {
+    let lib_dirs: Vec<str> = []
+    let lib_names: Vec<str> = []
+    let i = 0u64
+    let n = expanded_args.len()
+    while i < n {
+        let tok = expanded_args[i]
+        if tok == "-L" && i + 1u64 < n {
+            lib_dirs.push(resolve_db_path(cwd, expanded_args[i + 1u64]))
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-L") && tok.len() > 2u64 {
+            lib_dirs.push(resolve_db_path(cwd, tok[2u64..tok.len()].clone()))
+            i += 1u64
+            continue
+        }
+        if tok == "-l" && i + 1u64 < n {
+            lib_names.push(expanded_args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("-l") && tok.len() > 2u64 {
+            lib_names.push(tok[2u64..tok.len()].clone())
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    let matched: Vec<str> = []
+    for lname in lib_names {
+        for ld in lib_dirs {
+            let cand = resolve_db_path(ld, "lib$lname.a")
+            if known_archives.contains(cand) {
+                matched.push(cand)
+                break
+            }
+        }
+    }
+    matched
+}
+
+priv fn read_verified_capture_depfile(capture_dir: str, dep: CapturedDepfile, cwd: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    require(is_valid_sha256_hex(dep.sha256), "E_SOURCE: invalid depfile sha256 '${dep.sha256}'")?
+    let full = checked_in(capture_dir, dep.path)?
+    require(is_file_nofollow(full), "E_SOURCE: missing capture depfile ${dep.path}")?
+    let data = std.sys.Fs.read(full) catch { e => { fail io_err(e, "cannot read capture depfile ${dep.path}") } }
+    let actual_sha = sha256_bytes(data.view_of())
+    require(actual_sha == dep.sha256,
+            "E_SOURCE: capture depfile ${dep.path} SHA-256 mismatch (expected ${dep.sha256}, got $actual_sha)")?
+    let text = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed { .. } => { fail CliError { msg: "E_SOURCE: invalid UTF-8 in capture depfile ${dep.path}" } }
+    }
+    let .Some(raw_deps) = parse_depfile(text) else {
+        fail CliError { msg: "E_SOURCE: malformed capture depfile ${dep.path}" }
+    }
+    let out: Vec<str> = []
+    for d in raw_deps {
+        out.push(resolve_db_path(cwd, d))
+    }
+    out
+}
+
+priv fn ingest_capture_session(
+    capture_dir: str,
+    target_opt: Option<str>,
+    variant_mode: str,
+    allow_unverified: bool
+) -> CaptureIngestion needs { std.sys.Fs } fails { CliError } {
+    let session_file = checked_in(capture_dir, "session.json")?
+    require(is_file_nofollow(session_file), "E_SOURCE: missing session.json in capture directory $capture_dir")?
+    let sess = read_json_file(session_file)?
+    require(sess is .Object { .. }, "E_RECIPE: session.json must be a JSON object")?
+    let s_schema_ok = match json_get(sess, "schema") {
+        .Some(v) => v.as_i64() == .Some(1i64)
+        .None => false
+    }
+    require(s_schema_ok, "E_SCHEMA: unsupported capture session.json schema")?
+    let .Some(.Str { value: session_id }) = json_get(sess, "session_id") else {
+        fail CliError { msg: "E_RECIPE: missing session_id in session.json" }
+    }
+    require(!session_id.is_empty(), "E_RECIPE: empty session_id in session.json")?
+    let session_cwd = match json_get(sess, "cwd") {
+        .Some(.Str { value: s }) if !s.is_empty() => resolve_db_dir(s)
+        _ => resolve_db_dir(capture_dir)
+    }
+
+    let actions_dir = checked_in(capture_dir, "actions")?
+    require(is_dir_nofollow(actions_dir), "E_SOURCE: missing actions/ directory in $capture_dir")?
+    let entries = std.sys.Fs.list(actions_dir) catch { e => { fail io_err(e, "cannot list capture actions") } }
+    let filenames: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") { filenames.push(e.name.clone()) }
+    }
+    filenames.sort()
+    require(!filenames.is_empty(), "E_SOURCE: no captured actions found in $actions_dir")?
+
+    let actions: Vec<CapturedAction> = []
+    for fname in filenames {
+        let apath = checked_in(actions_dir, fname)?
+        actions.push(parse_capture_action(capture_dir, apath, session_id)?)
+    }
+    actions.sort_by { a, b =>
+        if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+
+    // Trace compile -> archive -> link dependency graph chronologically.
+    let latest_obj_producer = Map.new<str, u64>()
+    let archive_members_map = Map.new<str, Vec<ArchiveMemberRef>>()
+    let archive_actions_map = Map.new<str, Vec<u64>>()
+    let latest_archive_target = Map.new<str, u64>()
+    let targets: Vec<CaptureTarget> = []
+    let compile_action_indices: Vec<u64> = []
+    let unverified_reasons: Vec<str> = []
+
+    for idx in 0u64..actions.len() {
+        let a = actions[idx]
+        if a.tool == "cc" && a.kind == "compile" {
+            compile_action_indices.push(idx)
+            for out_p in a.outputs {
+                latest_obj_producer.insert(out_p.clone(), idx)
+            }
+        } else if a.tool == "ar" && a.kind == "archive" {
+            if a.outputs.is_empty() { continue }
+            let arch_path = a.outputs[0].clone()
+            let cur_members = archive_members_map.get_cloned(arch_path) ?? []
+            let ambig = a.archive_members.is_empty()
+            for mem in a.archive_members {
+                let prod = latest_obj_producer.lookup(mem)
+                if prod.is_none() { ambig = true }
+                // Update existing member slot or append new member.
+                let updated = for mi in 0u64..cur_members.len() {
+                    if cur_members[mi].path == mem {
+                        cur_members[mi] = ArchiveMemberRef { path: mem.clone(), producer_idx: prod }
+                        break true
+                    }
+                } else { false }
+                if !updated {
+                    cur_members.push(ArchiveMemberRef { path: mem.clone(), producer_idx: prod })
+                }
+            }
+            archive_members_map.insert(arch_path.clone(), cur_members.clone())
+            let arch_acts = archive_actions_map.get_cloned(arch_path) ?? []
+            arch_acts.push(idx)
+            archive_actions_map.insert(arch_path.clone(), arch_acts.clone())
+
+            let comp_ids: Vec<u64> = []
+            let seen_c = Set.new<u64>()
+            let inv_ids: Vec<u64> = []
+            let seen_inv = Set.new<u64>()
+            for aid in arch_acts {
+                if seen_inv.insert(aid) { inv_ids.push(aid) }
+            }
+            for mr in cur_members {
+                if mr.producer_idx is .Some(pi) {
+                    if seen_c.insert(pi) { comp_ids.push(pi) }
+                    if seen_inv.insert(pi) { inv_ids.push(pi) }
+                } else {
+                    ambig = true
+                }
+            }
+            let tid = targets.len()
+            targets.push(CaptureTarget {
+                out_path: arch_path.clone(),
+                kind: "archive",
+                action_idx: idx,
+                compile_indices: comp_ids,
+                involved_indices: inv_ids,
+                direct_sources: [],
+                ambiguous_archive: ambig,
+                consumed_by_link: false
+            })
+            latest_archive_target.insert(arch_path, tid)
+        } else if a.tool == "cc" && (a.kind == "link" || a.kind == "compile_and_link") {
+            let out_path = if a.outputs.is_empty() {
+                path_join(a.cwd, "a.out")
+            } else {
+                a.outputs[0].clone()
+            }
+            let comp_ids: Vec<u64> = []
+            let seen_c = Set.new<u64>()
+            let inv_ids: Vec<u64> = [idx]
+            let seen_inv = Set.new<u64>()
+            seen_inv.insert(idx)
+            let ambig = false
+
+            let all_inputs = a.link_inputs.clone()
+            for lib_arch in resolve_link_lib_flags(a.expanded_args, a.cwd, latest_archive_target) {
+                if !all_inputs.contains(lib_arch) { all_inputs.push(lib_arch.clone()) }
+            }
+            for li in all_inputs {
+                if latest_archive_target.lookup(li) is .Some(atid) {
+                    targets[atid].consumed_by_link = true
+                    if targets[atid].ambiguous_archive { ambig = true }
+                    for ci in targets[atid].compile_indices {
+                        if seen_c.insert(ci) { comp_ids.push(ci) }
+                    }
+                    for ii in targets[atid].involved_indices {
+                        if seen_inv.insert(ii) { inv_ids.push(ii) }
+                    }
+                } else if latest_obj_producer.lookup(li) is .Some(pi) {
+                    if seen_c.insert(pi) { comp_ids.push(pi) }
+                    if seen_inv.insert(pi) { inv_ids.push(pi) }
+                }
+            }
+            let direct_srcs: Vec<str> = []
+            if a.kind == "compile_and_link" {
+                for s in a.sources {
+                    if s != "-" { direct_srcs.push(s.clone()) }
+                }
+            }
+            targets.push(CaptureTarget {
+                out_path,
+                kind: a.kind.clone(),
+                action_idx: idx,
+                compile_indices: comp_ids,
+                involved_indices: inv_ids,
+                direct_sources: direct_srcs,
+                ambiguous_archive: ambig,
+                consumed_by_link: false
+            })
+        }
+    }
+
+    // Keep latest target per unique output path for deterministic final target resolution.
+    let latest_by_out = Map.new<str, u64>()
+    for tid in 0u64..targets.len() {
+        latest_by_out.insert(targets[tid].out_path.clone(), tid)
+    }
+    let unique_tids: Vec<u64> = []
+    for k in latest_by_out.keys_view() {
+        if latest_by_out.lookup(k) is .Some(tid) {
+            unique_tids.push(tid)
+        }
+    }
+    unique_tids.sort()
+
+    let selected_compile_ids: Vec<u64> = []
+    let selected_involved_ids: Vec<u64> = []
+    let selected_target_name: Option<str> = .None
+    let direct_cl_idx: Option<u64> = .None
+
+    match target_opt {
+        .Some(want_t) => {
+            let matches: Vec<u64> = []
+            for tid in unique_tids {
+                if target_matches_name(targets[tid].out_path, want_t) {
+                    matches.push(tid)
+                }
+            }
+            if matches.is_empty() {
+                let avail: Vec<str> = []
+                for tid in unique_tids { avail.push(path_name(targets[tid].out_path)) }
+                avail.sort()
+                fail CliError { msg: "E_SOURCE: target '$want_t' not found in capture session (available targets: ${std.text.join(avail, ", ")})" }
+            }
+            if matches.len() > 1u64 {
+                let names: Vec<str> = []
+                for tid in matches { names.push(targets[tid].out_path.clone()) }
+                names.sort()
+                fail CliError { msg: "E_AMBIGUOUS_VARIANT: target '$want_t' matched multiple capture outputs: ${std.text.join(names, ", ")}" }
+            }
+            let chosen = targets[matches[0]]
+            selected_target_name = .Some(chosen.out_path.clone())
+            selected_compile_ids = chosen.compile_indices.clone()
+            selected_involved_ids = chosen.involved_indices.clone()
+            if !chosen.direct_sources.is_empty() { direct_cl_idx = .Some(chosen.action_idx) }
+            if chosen.ambiguous_archive {
+                if variant_mode == "first" || allow_unverified {
+                    unverified_reasons.push("ambiguous archive membership while tracing target ${chosen.out_path}")
+                } else {
+                    fail CliError { msg: "E_AMBIGUOUS_VARIANT: ambiguous archive membership while tracing target ${chosen.out_path} (pass --variant first or --allow-unverified for an unverified import)" }
+                }
+            }
+        }
+        .None => {
+            let final_tids: Vec<u64> = []
+            for tid in unique_tids {
+                if !targets[tid].consumed_by_link {
+                    final_tids.push(tid)
+                }
+            }
+            if final_tids.len() == 1u64 {
+                let chosen = targets[final_tids[0]]
+                selected_target_name = .Some(chosen.out_path.clone())
+                selected_compile_ids = chosen.compile_indices.clone()
+                selected_involved_ids = chosen.involved_indices.clone()
+                if !chosen.direct_sources.is_empty() { direct_cl_idx = .Some(chosen.action_idx) }
+                if chosen.ambiguous_archive {
+                    if variant_mode == "first" || allow_unverified {
+                        unverified_reasons.push("ambiguous archive membership while tracing target ${chosen.out_path}")
+                    } else {
+                        fail CliError { msg: "E_AMBIGUOUS_VARIANT: ambiguous archive membership while tracing target ${chosen.out_path} (pass --variant first or --allow-unverified for an unverified import)" }
+                    }
+                }
+            } else if final_tids.len() > 1u64 {
+                let names: Vec<str> = []
+                for tid in final_tids { names.push(path_name(targets[tid].out_path)) }
+                names.sort()
+                if variant_mode == "first" {
+                    unverified_reasons.push("multiple final targets in capture session (${std.text.join(names, ", ")}) resolved via --variant first")
+                    selected_compile_ids = compile_action_indices.clone()
+                    selected_involved_ids = compile_action_indices.clone()
+                } else {
+                    fail CliError { msg: "E_AMBIGUOUS_VARIANT: multiple final targets found in capture session (${std.text.join(names, ", ")}); pass --target <NAME>" }
+                }
+            } else {
+                // Compile-only session: no link or archive actions recorded.
+                unverified_reasons.push("capture session has no final link or archive target; target graph unverified")
+                selected_compile_ids = compile_action_indices.clone()
+                selected_involved_ids = compile_action_indices.clone()
+            }
+        }
+    }
+
+    // Check exit status of EVERY selected action -> fail closed on non-zero exit or signal!
+    let selected_set = Set.new<u64>()
+    for idx in selected_involved_ids {
+        selected_set.insert(idx)
+        let a = actions[idx]
+        if !action_succeeded(a) {
+            let detail = match a.exit_code {
+                .Some(c) => "exit code $c"
+                .None => match a.exit_signal {
+                    .Some(s) => "signal $s"
+                    .None => "unknown failure"
+                }
+            }
+            fail CliError { msg: "E_FRONTEND: selected capture action seq ${a.seq} (${a.tool} ${a.kind}) failed with $detail" }
+        }
+    }
+    for idx in 0u64..actions.len() {
+        if !selected_set.contains(idx) && !action_succeeded(actions[idx]) {
+            unverified_reasons.push("capture session incomplete: unselected action seq ${actions[idx].seq} exited non-zero")
+        }
+    }
+
+    let raw_tus: Vec<RawTuAction> = []
+    for cidx in selected_compile_ids {
+        let a = actions[cidx]
+        let deps: Vec<str> = match a.depfile {
+            .Some(df) => read_verified_capture_depfile(capture_dir, df, a.cwd)?
+            .None => []
+        }
+        for src in a.sources {
+            if src == "-" { continue }
+            raw_tus.push(RawTuAction {
+                dir: a.cwd.clone(),
+                file: src.clone(),
+                args: a.expanded_args.clone(),
+                dep_paths: deps.clone(),
+                seq: a.seq
+            })
+        }
+    }
+    if direct_cl_idx is .Some(cl_idx) {
+        let a = actions[cl_idx]
+        let deps: Vec<str> = match a.depfile {
+            .Some(df) => read_verified_capture_depfile(capture_dir, df, a.cwd)?
+            .None => []
+        }
+        for src in a.sources {
+            if src == "-" { continue }
+            raw_tus.push(RawTuAction {
+                dir: a.cwd.clone(),
+                file: src.clone(),
+                args: a.expanded_args.clone(),
+                dep_paths: deps.clone(),
+                seq: a.seq
+            })
+        }
+    }
+
+    require(!raw_tus.is_empty(), "E_SOURCE: no translation units found for selected capture target")?
+    CaptureIngestion {
+        actions: raw_tus,
+        session_cwd,
+        selected_target: selected_target_name,
+        unverified_reasons
+    }
+}
+
+// ============================================================================
+// §6.1 Variant Key & §6.3 Generated-File Isolation
+// ============================================================================
+
+/// Computes canonical §6.1 `variant_key` = SHA-256 of sorted-keys compact JSON over
+/// `(dir, source, ordered flags, ordered include_paths, ordered forced_includes, ordered macro_ops, target_profile)`.
+pub fn compute_variant_key(
+    dir: str,
+    source: str,
+    flags: Vec<str>,
+    include_paths: Vec<IncludePathSpec>,
+    forced_includes: Vec<ForcedIncludeSpec>,
+    macro_ops: Vec<MacroOpSpec>
+) -> str {
+    let inc_items: Vec<std.json.Value> = []
+    for inc in include_paths {
+        inc_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: inc.kind.clone() }),
+            ("path", std.json.Value.Str { value: inc.path.clone() })
+        ]))
+    }
+    let fi_items: Vec<std.json.Value> = []
+    for fi in forced_includes {
+        fi_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: fi.kind.clone() }),
+            ("path", std.json.Value.Str { value: fi.path.clone() })
+        ]))
+    }
+    let mac_items: Vec<std.json.Value> = []
+    for m in macro_ops {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("op", std.json.Value.Str { value: m.op.clone() }),
+            ("name", std.json.Value.Str { value: m.name.clone() })
+        ]
+        if m.value is .Some(v) {
+            fields.push(("value", std.json.Value.Str { value: v.clone() }))
+        }
+        mac_items.push(json_obj(fields))
+    }
+    let payload = json_obj([
+        ("dir", std.json.Value.Str { value: dir.clone() }),
+        ("source", std.json.Value.Str { value: source.clone() }),
+        ("flags", json_str_list(flags)),
+        ("include_paths", json_arr(inc_items)),
+        ("forced_includes", json_arr(fi_items)),
+        ("macro_ops", json_arr(mac_items)),
+        ("target_profile", std.json.Value.Str { value: TARGET_PROFILE_ID })
+    ])
+    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
+}
+
+priv fn find_gen_root_for(roots: Vec<(str, str)>, target_abs: str) -> Option<(str, str, Vec<str>)> {
+    let best_len = 0u64
+    let best: Option<(str, str, Vec<str>)> = .None
+    for (rabs, rlabel) in roots {
+        if relative_under(rabs, target_abs) is .Some(parts) {
+            if rabs.len() >= best_len {
+                best_len = rabs.len()
+                best = .Some((rabs.clone(), rlabel.clone(), parts))
+            }
+        }
+    }
+    best
+}
+
+/// Captures one generated file from `gen_root` into `<stage_src>/__generated/<rel>`,
+/// enforcing no symlink escape (`E_UNSAFE_PATH`), host system-path deny list (`E_UNSAFE_PATH`),
+/// size caps `<= 16 MiB`/file and `<= 256 MiB` total (`E_GENERATED_FILE`), and exact SHA-256.
+priv fn capture_generated_file(
+    mut state: GenCaptureState,
+    src_abs: str,
+    kind: str
+) -> Option<str> needs { std.sys.Fs } fails { CliError } {
+    if state.by_src.get_cloned(src_abs) is .Some(existing) {
+        return .Some(existing)
+    }
+    if is_denied_host_path(src_abs) {
+        fail CliError { msg: "E_UNSAFE_PATH: refusing to capture host system path as generated file: $src_abs" }
+    }
+    let .Some((root_abs, root_label, parts)) = find_gen_root_for(state.roots, src_abs) else {
+        return .None
+    }
+    if parts.is_empty() { return .None }
+    let rel_under_root = std.text.join(parts, "/")
+    // Strict no-symlink walk from root_abs down to src_abs!
+    let verified_src = checked_in(root_abs, rel_under_root) catch {
+        CliError { msg } => { fail CliError { msg: "E_UNSAFE_PATH: generated file escape or symlink: $msg" } }
+    }
+    let st = std.sys.Fs.lstat(verified_src) catch {
+        std.sys.IoError { .. } => {
+            fail CliError { msg: "E_GENERATED_FILE: missing generated file $verified_src" }
+        }
+    }
+    require(st.kind == .File, "E_UNSAFE_PATH: generated path is not a regular file: $verified_src")?
+    require(st.len <= GENERATED_FILE_MAX_BYTES,
+            "E_GENERATED_FILE: generated file $rel_under_root exceeds 16 MiB limit (${st.len} bytes)")?
+    state.total_bytes += st.len
+    require(state.total_bytes <= GENERATED_TOTAL_MAX_BYTES,
+            "E_GENERATED_FILE: total generated files exceed 256 MiB limit (${state.total_bytes} bytes)")?
+
+    let safe_rel = relative_path(rel_under_root, false) catch {
+        CliError { .. } => {
+            fail CliError { msg: "E_UNSAFE_PATH: unsafe generated file path '$rel_under_root'" }
+        }
+    }
+    let dest_rel = "__generated/$safe_rel"
+    let actual_sha = sha256_file(verified_src)?
+    if state.by_dest.get_view(dest_rel) is .Some(prev_sha) {
+        require(prev_sha == actual_sha,
+                "E_GENERATED_FILE: conflicting generated files map to '$dest_rel'")?
+        state.by_src.insert(src_abs.clone(), dest_rel.clone())
+        return .Some(dest_rel)
+    }
+
+    let dest_full = checked_in(state.stage_src, dest_rel)?
+    std.sys.Fs.make_dir_all(path_parent(dest_full)) catch {
+        e => { fail io_err(e, "cannot create __generated parent dir") }
+    }
+    let _ = std.sys.Fs.copy_file(verified_src, dest_full) catch {
+        e => { fail io_err(e, "cannot copy generated file $rel_under_root") }
+    }
+    state.by_src.insert(src_abs.clone(), dest_rel.clone())
+    state.by_dest.insert(dest_rel.clone(), actual_sha.clone())
+    state.entries.push(GeneratedFileSpec {
+        path: dest_rel.clone(),
+        origin: safe_rel,
+        root: root_label,
+        kind: kind.clone(),
+        sha256: actual_sha
+    })
+    .Some(dest_rel)
+}
+
+// ============================================================================
+// Header Discovery & `files` Pattern Builder
+// ============================================================================
 
 priv fn is_skipped_walk_dir(name: str) -> bool {
     name.starts_with(".") ||
@@ -330,35 +1988,55 @@ priv fn discover_headers_walk(
     }
 }
 
-/// Scans `#include "..."` directives in an imported C file to catch local `.inc`/`.def`/`.h` includes.
-priv fn collect_local_includes(
-    c_abs: str,
-    c_rel: str,
-    src_root: str,
-    inc_dirs: Vec<str>,
-    mut out: Set<str>
-) needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(c_abs) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => { return }
-    }
-    let c_dir_rel = if c_rel.contains("/") { path_parent(c_rel) } else { "" }
+priv fn parse_include_directives(text: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
     for line in text.lines() {
         let t = line.trim()
         if !t.starts_with("#") { continue }
         let rest = t[1u64..t.len()].trim()
         if !rest.starts_with("include") { continue }
         let after = rest[7u64..rest.len()].trim()
-        if after.len() < 3u64 || after.byte(0u64) != '"' { continue }
+        if after.len() < 3u64 { continue }
+        let open = after.byte(0u64)
+        let (is_angle, close): (bool, u8) = if open == '"' { (false, '"') }
+            else if open == '<' { (true, '>') }
+            else { continue }
         let end_idx = 1u64
-        while end_idx < after.len() && after.byte(end_idx) != '"' { end_idx += 1u64 }
+        while end_idx < after.len() && after.byte(end_idx) != close { end_idx += 1u64 }
         if end_idx >= after.len() || end_idx <= 1u64 { continue }
-        let inc = after[1u64..end_idx].clone()
+        out.push((is_angle, after[1u64..end_idx].clone()))
+    }
+    out
+}
+
+priv fn scan_file_includes_for_staging(
+    file_abs: str,
+    src_root: str,
+    raw_inc_dirs: Vec<str>,
+    mut gen_state: GenCaptureState,
+    mut src_headers: Set<str>,
+    mut discovered_abs: Vec<str>
+) needs { std.sys.Fs } fails { CliError } {
+    let text = std.sys.Fs.read_text(file_abs) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return }
+    }
+    let file_dir = path_parent(file_abs)
+    for (is_angle, inc) in parse_include_directives(text) {
         let bases: Vec<str> = []
-        if !c_dir_rel.is_empty() { bases.push(path_join(src_root, c_dir_rel)) }
-        bases.push(src_root.clone())
-        for d in inc_dirs { bases.push(path_join(src_root, d)) }
+        if !is_angle { bases.push(file_dir.clone()) }
+        for d in raw_inc_dirs { bases.push(d.clone()) }
+        if !is_angle { bases.push(src_root.clone()) }
         for b in bases {
             let cand = std.path.normalize(path_join(b, inc))
+            if is_denied_host_path(cand) { continue }
+            if !path_exists_nofollow(cand) { continue }
+            // Check generated roots FIRST so generated files inside build subdirs isolate under __generated/!
+            if find_gen_root_for(gen_state.roots, cand).is_some() {
+                if capture_generated_file(mut gen_state, cand, "header")?.is_some() {
+                    discovered_abs.push(cand)
+                }
+                break
+            }
             if is_file_nofollow(cand) {
                 if relative_under(src_root, cand) is .Some(parts) && !parts.is_empty() {
                     let rel = std.text.join(parts, "/")
@@ -366,7 +2044,10 @@ priv fn collect_local_includes(
                         let _ = relative_path(rel, false)?
                         true
                     } catch { CliError { .. } => false }
-                    if ok { out.insert(rel) }
+                    if ok {
+                        src_headers.insert(rel)
+                        discovered_abs.push(cand)
+                    }
                 }
                 break
             }
@@ -379,7 +2060,6 @@ pub fn build_files_patterns(unit_paths: Vec<str>, header_paths: Vec<str>) -> Vec
     let out: Vec<str> = []
     let seen = Set.new<str>()
 
-    // Group `.h` headers by parent directory so directories with 3+ headers use `dir/*.h`.
     let dir_headers = Map.new<str, Vec<str>>()
     let other_includes: Vec<str> = []
     for h in header_paths {
@@ -430,183 +2110,1293 @@ priv fn add_parent_chain(rel: str, mut keep_dirs: Set<str>) {
     }
 }
 
-priv fn extract_unit_options(
-    entry: RawDbEntry,
-    src_root: str,
-    mut notes: Vec<str>,
-    mut note_seen: Set<str>
-) -> (Vec<str>, Vec<str>, Map<str, str>) needs { std.sys.Fs } {
-    let flags: Vec<str> = []
-    let flag_seen = Set.new<str>()
-    let includes: Vec<str> = []
-    let inc_seen = Set.new<str>()
-    let defines = Map.new<str, str>()
+// ============================================================================
+// §6.2 Target Profile Self-Probe & Multi-Context ABI `_Static_assert` Verifier
+// (ZERO post-include `#undef` overrides!)
+// ============================================================================
 
-    let i = 1u64
-    let n = entry.args.len()
+/// Canonical §2.1 `macro_expectations` table for `wasm32-ilp32-ld64-v1`.
+pub fn macro_expectations_list() -> Vec<(str, i64)> {
+    [
+        ("SIZEOF_CHAR", 1i64),
+        ("SIZEOF_SHORT", 2i64),
+        ("SIZEOF_INT", 4i64),
+        ("SIZEOF_LONG", 4i64),
+        ("SIZEOF_LONG_LONG", 8i64),
+        ("SIZEOF_FLOAT", 4i64),
+        ("SIZEOF_DOUBLE", 8i64),
+        ("SIZEOF_LONG_DOUBLE", 8i64),
+        ("SIZEOF_POINTER", 4i64),
+        ("SIZEOF_VOID_P", 4i64),
+        ("SIZEOF_VOIDP", 4i64),
+        ("SIZEOF_SIZE_T", 4i64),
+        ("SIZEOF_PTRDIFF_T", 4i64),
+        ("SIZEOF_WCHAR_T", 4i64),
+        ("SIZEOF_WINT_T", 4i64),
+        ("HAVE_INT128", 0i64),
+        ("HAVE___INT128", 0i64),
+        ("HAVE_GCC_INT128", 0i64),
+        ("HAVE_MMAP", 0i64),
+        ("HAVE_MREMAP", 0i64),
+        ("HAVE_SYS_MMAN_H", 0i64),
+        ("HAVE_FORK", 0i64),
+        ("HAVE_VFORK", 0i64),
+        ("WORDS_BIGENDIAN", 0i64),
+        ("HAVE_LONG_DOUBLE", 1i64)
+    ]
+}
+
+priv fn run_clang_raw(
+    ws: Workspace,
+    argv: Vec<str>,
+    cwd: str,
+    timeout_sec: u64,
+    stdout_file: Option<str>
+) -> (bool, bool, str, str) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let cmd = build_command(ws, argv, cwd, [], timeout_sec, stdout_file)?
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return (false, true, "", "timed out") }
+        e => { fail io_err(e, "cannot execute clang") }
+    }
+    if out.timed_out { return (false, true, "", "timed out") }
+    let ok = out.status is .Code { code: 0u8 }
+    (ok, false, out.stdout, out.stderr)
+}
+
+/// Verifies Clang against `wasm32-ilp32-ld64-v1` via read-only `_Static_assert`s (`E_TARGET_PROFILE`).
+pub fn run_target_profile_self_probe(ws: Workspace, probe_work: str) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let probe_src = path_join(probe_work, "self_probe_src")
+    std.sys.Fs.make_dir_all(probe_src) catch { e => { fail io_err(e, "cannot create target probe dir") } }
+    stage_includes(ws, path_join(probe_src, "__c2include"))?
+
+    let code = std.bytes.Bytes.new()
+    code.push_str("#include <stddef.h>\n#include <stdint.h>\n#include <wchar.h>\n#include <float.h>\n")
+    code.push_str("enum __c2_tp_enum { __c2_tp_e0 = 0 };\n")
+    code.push_str("_Static_assert(sizeof(_Bool) == 1, \"bool\");\n")
+    code.push_str("_Static_assert(sizeof(char) == 1, \"char\");\n")
+    code.push_str("_Static_assert(sizeof(short) == 2, \"short\");\n")
+    code.push_str("_Static_assert(sizeof(int) == 4, \"int\");\n")
+    code.push_str("_Static_assert(sizeof(long) == 4, \"long\");\n")
+    code.push_str("_Static_assert(sizeof(long long) == 8, \"long long\");\n")
+    code.push_str("_Static_assert(sizeof(void *) == 4, \"pointer\");\n")
+    code.push_str("_Static_assert(sizeof(size_t) == 4, \"size_t\");\n")
+    code.push_str("_Static_assert(sizeof(ptrdiff_t) == 4, \"ptrdiff_t\");\n")
+    code.push_str("_Static_assert(sizeof(wchar_t) == 4, \"wchar_t\");\n")
+    code.push_str("_Static_assert(sizeof(wint_t) == 4, \"wint_t\");\n")
+    code.push_str("_Static_assert(sizeof(enum __c2_tp_enum) == 4, \"enum\");\n")
+    code.push_str("_Static_assert(sizeof(float) == 4, \"float\");\n")
+    code.push_str("_Static_assert(sizeof(double) == 8, \"double\");\n")
+    code.push_str("_Static_assert(sizeof(long double) == 8, \"long double\");\n")
+    code.push_str("_Static_assert(_Alignof(long double) == 8, \"align long double\");\n")
+    code.push_str("_Static_assert(LDBL_MANT_DIG == 53, \"ldbl mant_dig\");\n")
+    code.push_str("_Static_assert(_Generic(LDBL_MAX, long double: 1, double: 2) == 1, \"ldbl distinct\");\n")
+    code.push_str("_Static_assert(((char)-1) < 0, \"plain char signed\");\n")
+    code.push_str("#if defined(__SIZEOF_INT128__)\n#error \"__SIZEOF_INT128__ must not be defined\"\n#endif\n")
+    code.push_str("#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error \"target must be little-endian\"\n#endif\n")
+    write_scratch_text(path_join(probe_src, "__c2_self_probe.c"), code.into_str_lossy()) catch {
+        e => { fail io_err(e, "cannot write target self-probe") }
+    }
+    let overlay = frontend_write_vfs_overlay(probe_src, probe_work)?
+    let ast_out = path_join(probe_work, "self_probe.ast.json")
+    let argv = frontend_phase_argv(.AstDump, FeatureSet.default(), [], .Some(overlay), .None, "__c2_self_probe.c")
+    let (ok, timed_out, _, err_s) = run_clang_raw(ws, argv, probe_src, 30u64, .Some(ast_out))?
+    if timed_out {
+        fail CliError { msg: "E_TARGET_PROFILE: target profile self-probe timed out" }
+    }
+    if !ok {
+        fail CliError { msg: "E_TARGET_PROFILE: target profile '$TARGET_PROFILE_ID' self-probe failed: ${err_s.trim()}" }
+    }
+}
+
+priv fn parse_dM_output(text: str) -> Map<str, MacroDefInfo> {
+    let defs = Map.new<str, MacroDefInfo>()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if !line.starts_with("#define ") { continue }
+        let rest = line[8u64..line.len()]
+        let i = 0u64
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '_') { break }
+            i += 1u64
+        }
+        if i == 0u64 { continue }
+        let name = rest[0u64..i].clone()
+        if i < rest.len() && rest.byte(i) == '(' {
+            // Function-like macro: skip parameter list `(...)` to capture body for transitive scans.
+            let close = rest.find_from(")", i) catch { NotFound => rest.len() }
+            let body = if close + 1u64 < rest.len() {
+                rest[close + 1u64..rest.len()].trim()
+            } else { "" }
+            defs.insert(name, MacroDefInfo { is_func: true, body })
+        } else {
+            let body = if i < rest.len() { rest[i..rest.len()].trim() } else { "" }
+            defs.insert(name, MacroDefInfo { is_func: false, body })
+        }
+    }
+    defs
+}
+
+priv fn unit_source_dir(rel_path: str) -> str {
+    if rel_path.contains("/") { path_parent(rel_path) } else { "" }
+}
+
+priv fn context_key_for(
+    flags: Vec<str>,
+    include_paths: Vec<IncludePathSpec>,
+    forced_includes: Vec<ForcedIncludeSpec>,
+    macro_ops: Vec<MacroOpSpec>,
+    source_dir: str
+) -> str {
+    let inc_items: Vec<std.json.Value> = []
+    for inc in include_paths {
+        inc_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: inc.kind.clone() }),
+            ("path", std.json.Value.Str { value: inc.path.clone() })
+        ]))
+    }
+    let fi_items: Vec<std.json.Value> = []
+    for fi in forced_includes {
+        fi_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: fi.kind.clone() }),
+            ("path", std.json.Value.Str { value: fi.path.clone() })
+        ]))
+    }
+    let mac_items: Vec<std.json.Value> = []
+    for m in macro_ops {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("op", std.json.Value.Str { value: m.op.clone() }),
+            ("name", std.json.Value.Str { value: m.name.clone() })
+        ]
+        if m.value is .Some(v) {
+            fields.push(("value", std.json.Value.Str { value: v.clone() }))
+        }
+        mac_items.push(json_obj(fields))
+    }
+    let payload = json_obj([
+        ("flags", json_str_list(flags)),
+        ("include_paths", json_arr(inc_items)),
+        ("forced_includes", json_arr(fi_items)),
+        ("macro_ops", json_arr(mac_items)),
+        ("source_dir", std.json.Value.Str { value: source_dir.clone() })
+    ])
+    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))[0u64..16u64].clone()
+}
+
+priv fn resolve_staged_header(
+    probe_src: str,
+    source_dir: str,
+    inc_paths: Vec<IncludePathSpec>,
+    is_angle: bool,
+    spell: str
+) -> Option<str> needs { std.sys.Fs } {
+    if spell.starts_with("/") || spell.contains("..") { return .None }
+    let candidates: Vec<str> = []
+    if !is_angle {
+        if !source_dir.is_empty() {
+            candidates.push(std.path.normalize("$source_dir/$spell"))
+        } else {
+            candidates.push(std.path.normalize(spell))
+        }
+    }
+    for inc in inc_paths {
+        if inc.kind == "quote" && is_angle { continue }
+        candidates.push(std.path.normalize("${inc.path}/$spell"))
+    }
+    for cand in candidates {
+        if cand.starts_with("__c2include/") || cand.starts_with("..") { continue }
+        let full = path_join(probe_src, cand)
+        if is_file_nofollow(full) { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+priv fn text_mentions_any_expectation(text: str, exp_names: Vec<str>) -> bool {
+    for name in exp_names {
+        if text.contains(name) { return true }
+    }
+    false
+}
+
+priv fn header_tree_mentions_expectation(
+    probe_src: str,
+    start_rel: str,
+    source_dir: str,
+    inc_paths: Vec<IncludePathSpec>,
+    exp_names: Vec<str>
+) -> bool needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    let queue: Vec<str> = [start_rel.clone()]
+    let qi = 0u64
+    while qi < queue.len() && qi < 256u64 {
+        let rel = queue[qi].clone()
+        qi += 1u64
+        if !seen.insert(rel.clone()) { continue }
+        let text = std.sys.Fs.read_text(path_join(probe_src, rel)) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+        }
+        if text_mentions_any_expectation(text, exp_names) { return true }
+        let hdir = unit_source_dir(rel)
+        for (is_angle, spell) in parse_include_directives(text) {
+            if resolve_staged_header(probe_src, hdir, inc_paths, is_angle, spell) is .Some(next_rel) {
+                if !seen.contains(next_rel) { queue.push(next_rel) }
+            }
+            if hdir != source_dir {
+                if resolve_staged_header(probe_src, source_dir, inc_paths, is_angle, spell) is .Some(next_rel) {
+                    if !seen.contains(next_rel) { queue.push(next_rel) }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv struct AbiContextGroup {
+    context_id: str
+    source_dir: str
+    flags: Vec<str>
+    include_paths: Vec<IncludePathSpec>
+    forced_includes: Vec<ForcedIncludeSpec>
+    macro_ops: Vec<MacroOpSpec>
+    unit_paths: Vec<str>
+}
+
+priv struct AbiProbeReq {
+    probe_src: str
+    probe_work: str
+    ctx_id: str
+    source_dir: str
+    header_label: str
+    include_line: str
+    probe_idx: u64
+}
+
+priv fn remove_temp_probe_file(path: str) needs { std.sys.Fs } fails { CliError } {
+    if is_file_nofollow(path) {
+        std.sys.Fs.remove(path) catch { e => { fail io_err(e, "cannot remove temporary probe file") } }
+    }
+}
+
+priv fn probe_abi_unit_header(
+    ws: Workspace,
+    req: AbiProbeReq,
+    argv_opts: Vec<str>,
+    expectations: Vec<(str, i64)>,
+    mut mismatches: Vec<AbiMismatch>
+) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let probe_rel = if req.source_dir.is_empty() {
+        "__c2_abi_probe_${req.probe_idx}.c"
+    } else {
+        "${req.source_dir}/__c2_abi_probe_${req.probe_idx}.c"
+    }
+    let probe_full = path_join(req.probe_src, probe_rel)
+    std.sys.Fs.make_dir_all(path_parent(probe_full)) catch { e => { fail io_err(e, "cannot create abi probe dir") } }
+
+    // Step 1: PreprocessMacros (-E -dM) to discover defined expectation macros & exact bodies.
+    write_scratch_text(probe_full, "${req.include_line}\n") catch { e => { fail io_err(e, "cannot write abi -dM probe") } }
+    let overlay = frontend_write_vfs_overlay(req.probe_src, req.probe_work)?
+    let dm_argv = frontend_phase_argv(.PreprocessMacros, FeatureSet.default(), argv_opts, .Some(overlay.clone()), .None, probe_rel)
+    let (dm_ok, dm_to, dm_stdout, _) = run_clang_raw(ws, dm_argv, req.probe_src, 30u64, .None)?
+    if dm_to {
+        remove_temp_probe_file(probe_full)?
+        fail CliError { msg: "E_TIMEOUT: ABI verification macro probe timed out for context ${req.ctx_id} (${req.header_label})" }
+    }
+    if !dm_ok {
+        remove_temp_probe_file(probe_full)?
+        return
+    }
+    let defs = parse_dM_output(dm_stdout)
+
+    // Step 2: Emit read-only `_Static_assert` checks for every defined §2.1 expectation macro (ZERO `#undef`!).
+    let sa_buf = std.bytes.Bytes.new()
+    sa_buf.push_str(req.include_line)
+    sa_buf.push_str("\n")
+    let checked_macros: Vec<(str, str, i64)> = []
+    for (mname, want) in expectations {
+        let .Some(info) = defs.get_view(mname) else { continue }
+        if info.is_func { continue }
+        if info.body.is_empty() {
+            // Empty `#define HAVE_FORK` is truthy under `#ifdef`!
+            if want == 0i64 || mname.starts_with("SIZEOF_") {
+                mismatches.push(AbiMismatch {
+                    context_id: req.ctx_id.clone(),
+                    header: req.header_label.clone(),
+                    macro_name: mname.clone(),
+                    found: "<defined empty>",
+                    expected: want
+                })
+            }
+            continue
+        }
+        checked_macros.push((mname.clone(), info.body.clone(), want))
+        sa_buf.push_str("#ifdef $mname\n")
+        sa_buf.push_str("_Static_assert(($mname) == ${want}LL, \"c2blood_abi:$mname:expected=$want\");\n")
+        sa_buf.push_str("#endif\n")
+    }
+
+    if !checked_macros.is_empty() {
+        write_scratch_text(probe_full, sa_buf.into_str_lossy()) catch {
+            e => { fail io_err(e, "cannot write abi _Static_assert probe") }
+        }
+        let sa_ast = path_join(req.probe_work, "abi_probe_${req.probe_idx}.ast.json")
+        let sa_argv = frontend_phase_argv(.AstDump, FeatureSet.default(), argv_opts, .Some(overlay), .None, probe_rel)
+        let (sa_ok, sa_to, _, sa_err) = run_clang_raw(ws, sa_argv, req.probe_src, 30u64, .Some(sa_ast.clone()))?
+        remove_temp_probe_file(sa_ast)?
+        if sa_to {
+            remove_temp_probe_file(probe_full)?
+            fail CliError { msg: "E_TIMEOUT: ABI _Static_assert probe timed out for context ${req.ctx_id} (${req.header_label})" }
+        }
+        if !sa_ok {
+            let matched_any = false
+            for (mname, found_body, want) in checked_macros {
+                let tag = "c2blood_abi:$mname:expected=$want"
+                if sa_err.contains(tag) {
+                    matched_any = true
+                    mismatches.push(AbiMismatch {
+                        context_id: req.ctx_id.clone(),
+                        header: req.header_label.clone(),
+                        macro_name: mname.clone(),
+                        found: found_body.clone(),
+                        expected: want
+                    })
+                }
+            }
+            if !matched_any {
+                // Evaluate individual expressions if a single header failed to parse standalone due to ordering.
+                for (mname, found_body, want) in checked_macros {
+                    if parse_signed_i64_strict(found_body) is .Some(nval) && nval != want {
+                        mismatches.push(AbiMismatch {
+                            context_id: req.ctx_id.clone(),
+                            header: req.header_label.clone(),
+                            macro_name: mname.clone(),
+                            found: found_body.clone(),
+                            expected: want
+                        })
+                    }
+                }
+            }
+        }
+    }
+    remove_temp_probe_file(probe_full)?
+}
+
+priv fn parse_signed_i64_strict(s: str) -> Option<i64> {
+    let t = s.trim()
+    while t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+        t = t[1u64..t.len() - 1u64].trim()
+    }
+    if t.is_empty() { return .None }
+    let neg = false
+    let start = 0u64
+    if t.byte(0u64) == '-' { neg = true; start = 1u64 }
+    let end = t.len()
+    while end > start {
+        let ch = t.byte(end - 1u64)
+        if ch == 'u' || ch == 'U' || ch == 'l' || ch == 'L' { end -= 1u64 } else { break }
+    }
+    if start >= end { return .None }
+    let body = t[start..end]
+    for i in 0u64..body.len() {
+        if !std.text.is_ascii_digit(body.byte(i)) { return .None }
+    }
+    let mag = std.num.parse_u64(body) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if neg {
+        if mag > 9223372036854775807u64 { return .None }
+        .Some(0i64 - mag.to_i64())
+    } else {
+        if mag > 9223372036854775807u64 { return .None }
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn verify_abi_multi_context(
+    ws: Workspace,
+    stage_src: str,
+    probe_work: str,
+    units: Vec<ImportedUnit>,
+    allow_unverified: bool
+) -> AbiVerificationReport needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    // 1. Target profile self-probe ALWAYS runs first (E_TARGET_PROFILE).
+    run_target_profile_self_probe(ws, probe_work)?
+
+    // 2. Copy staged sources into an isolated probe tree so `<recipe>/src` stays spotless.
+    let probe_src = path_join(probe_work, "abi_src")
+    copy_tree(stage_src, probe_src)?
+    stage_includes(ws, path_join(probe_src, "__c2include"))?
+
+    // 3. Group units by distinct preprocessing context:
+    //    (ordered flags, ordered include_paths, ordered forced_includes, ordered macro_ops, source_dir).
+    let groups: Vec<AbiContextGroup> = []
+    let group_idx = Map.new<str, u64>()
+    for u in units {
+        let sdir = unit_source_dir(u.rel_path)
+        let cid = context_key_for(u.flags, u.include_paths, u.forced_includes, u.macro_ops, sdir)
+        if group_idx.lookup(cid) is .Some(gi) {
+            groups[gi].unit_paths.push(u.rel_path.clone())
+        } else {
+            let gi = groups.len()
+            group_idx.insert(cid.clone(), gi)
+            groups.push(AbiContextGroup {
+                context_id: cid,
+                source_dir: sdir,
+                flags: u.flags.clone(),
+                include_paths: u.include_paths.clone(),
+                forced_includes: u.forced_includes.clone(),
+                macro_ops: u.macro_ops.clone(),
+                unit_paths: [u.rel_path.clone()]
+            })
+        }
+    }
+
+    let expectations = macro_expectations_list()
+    let exp_names: Vec<str> = []
+    for (en, _) in expectations { exp_names.push(en.clone()) }
+
+    let ctx_reports: Vec<AbiContextReport> = []
+    let all_mismatches: Vec<AbiMismatch> = []
+    let probe_counter = 0u64
+
+    // 4. Independently probe EVERY distinct preprocessing context!
+    for g in groups {
+        let opts = ParsedOptions {
+            flags: g.flags.clone(),
+            include_paths: g.include_paths.clone(),
+            forced_includes: g.forced_includes.clone(),
+            macro_ops: g.macro_ops.clone()
+        }
+        let argv_opts = parsed_options_to_argv(opts)
+        let ctx_mismatches: Vec<AbiMismatch> = []
+        let headers_probed: Vec<str> = []
+        let seen_probe_hdrs = Set.new<str>()
+
+        // Always probe command-line macro_ops & forced_includes in this context if present.
+        if !g.macro_ops.is_empty() || !g.forced_includes.is_empty() {
+            let lbl = if g.forced_includes.is_empty() { "<command-line>" } else { g.forced_includes[0].path.clone() }
+            probe_abi_unit_header(ws, AbiProbeReq {
+                probe_src: probe_src.clone(),
+                probe_work: probe_work.clone(),
+                ctx_id: g.context_id.clone(),
+                source_dir: g.source_dir.clone(),
+                header_label: lbl,
+                include_line: "",
+                probe_idx: probe_counter
+            }, argv_opts, expectations, mut ctx_mismatches)?
+            probe_counter += 1u64
+        }
+
+        // Collect every distinct included header referenced by units in this context (plus local config.h).
+        let candidate_includes: Vec<(bool, str, str)> = []
+        let seen_cand = Set.new<str>()
+        for up in g.unit_paths {
+            let utext = std.sys.Fs.read_text(path_join(probe_src, up)) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+            }
+            for (is_angle, spell) in parse_include_directives(utext) {
+                if resolve_staged_header(probe_src, g.source_dir, g.include_paths, is_angle, spell) is .Some(resolved_rel) {
+                    if seen_cand.insert(resolved_rel.clone()) {
+                        candidate_includes.push((is_angle, spell.clone(), resolved_rel))
+                    }
+                }
+            }
+        }
+        // Also check `config.h` visible via source-relative or include_paths in this context.
+        if resolve_staged_header(probe_src, g.source_dir, g.include_paths, false, "config.h") is .Some(cfg_rel) {
+            if seen_cand.insert(cfg_rel.clone()) {
+                candidate_includes.push((false, "config.h", cfg_rel))
+            }
+        }
+
+        for (is_angle, spell, resolved_rel) in candidate_includes {
+            if !header_tree_mentions_expectation(probe_src, resolved_rel, g.source_dir, g.include_paths, exp_names) {
+                continue
+            }
+            if !seen_probe_hdrs.insert(resolved_rel.clone()) { continue }
+            headers_probed.push(resolved_rel.clone())
+            let inc_line = if is_angle { "#include <$spell>" } else { "#include \"$spell\"" }
+            probe_abi_unit_header(ws, AbiProbeReq {
+                probe_src: probe_src.clone(),
+                probe_work: probe_work.clone(),
+                ctx_id: g.context_id.clone(),
+                source_dir: g.source_dir.clone(),
+                header_label: resolved_rel.clone(),
+                include_line: inc_line,
+                probe_idx: probe_counter
+            }, argv_opts, expectations, mut ctx_mismatches)?
+            probe_counter += 1u64
+        }
+
+        let status = if ctx_mismatches.is_empty() { "passed" } else { "mismatch" }
+        ctx_reports.push(AbiContextReport {
+            context_id: g.context_id.clone(),
+            source_dir: g.source_dir.clone(),
+            units: g.unit_paths.clone(),
+            headers_probed,
+            status
+        })
+        for m in ctx_mismatches { all_mismatches.push(m.clone()) }
+    }
+
+    if !all_mismatches.is_empty() && !allow_unverified {
+        let first = all_mismatches[0]
+        fail CliError {
+            msg: "E_ABI_MISMATCH: header '${first.header}' in context ${first.context_id} defines ${first.macro_name}=${first.found}, expected ${first.expected} for target profile '$TARGET_PROFILE_ID' (regenerate config for ILP32/wasm32 or pass --allow-unverified)"
+        }
+    }
+
+    AbiVerificationReport {
+        contexts_probed: groups.len(),
+        contexts: ctx_reports,
+        mismatches: all_mismatches.clone(),
+        passed: all_mismatches.is_empty()
+    }
+}
+
+// ============================================================================
+// §6.4 Opt-In Clang-ICE Integer Macro Recovery
+// ============================================================================
+
+priv fn is_forbidden_builtin_macro(ident: str) -> bool {
+    ident == "__COUNTER__" || ident == "__LINE__" || ident == "__FILE__" ||
+        ident == "__DATE__" || ident == "__TIME__"
+}
+
+/// Scans C preprocessor tokens in a macro body (skipping string/char literals) and returns
+/// all identifier tokens plus any `##`-pasted identifier pairs.
+priv fn scan_macro_body_idents(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw_toks: Vec<str> = []
+    let i = 0u64
+    let n = body.len()
     while i < n {
-        let tok = entry.args[i]
-        if tok == "-I" || tok == "-isystem" || tok == "-iquote" {
-            if i + 1u64 < n {
-                record_include(entry.dir, entry.args[i + 1u64], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
-                i += 2u64
-                continue
+        let b = body.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n && body.byte(i) != q {
+                if body.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
             }
-            i += 1u64
+            if i < n { i += 1u64 }
+            raw_toks.push("\"\"")
             continue
         }
-        if tok.starts_with("-I") && tok.len() > 2u64 {
-            record_include(entry.dir, tok[2u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
-            i += 1u64
+        if b == '/' && i + 1u64 < n && body.byte(i + 1u64) == '/' {
+            break
+        }
+        if b == '/' && i + 1u64 < n && body.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(body.byte(i) == '*' && body.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 }
             continue
         }
-        if tok.starts_with("-isystem") && tok.len() > 8u64 {
-            record_include(entry.dir, tok[8u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
-            i += 1u64
-            continue
-        }
-        if tok.starts_with("-iquote") && tok.len() > 7u64 {
-            record_include(entry.dir, tok[7u64..tok.len()], src_root, mut includes, mut inc_seen, mut notes, mut note_seen)
-            i += 1u64
-            continue
-        }
-        if tok == "-D" {
-            if i + 1u64 < n {
-                record_define(entry.args[i + 1u64], mut defines, mut notes, mut note_seen)
-                i += 2u64
-                continue
-            }
-            i += 1u64
-            continue
-        }
-        if tok.starts_with("-D") && tok.len() > 2u64 {
-            record_define(tok[2u64..tok.len()], mut defines, mut notes, mut note_seen)
-            i += 1u64
-            continue
-        }
-        if tok == "-U" {
-            if i + 1u64 < n {
-                let _ = defines.remove(entry.args[i + 1u64])
-                i += 2u64
-                continue
-            }
-            i += 1u64
-            continue
-        }
-        if tok.starts_with("-U") && tok.len() > 2u64 {
-            let _ = defines.remove(tok[2u64..tok.len()])
-            i += 1u64
-            continue
-        }
-        if takes_separate_arg(tok) {
+        if b == '#' && i + 1u64 < n && body.byte(i + 1u64) == '#' {
+            raw_toks.push("##")
             i += 2u64
             continue
         }
-        let norm_flag = if tok.starts_with("--std=") {
-            "-std=${tok[6u64..tok.len()]}"
-        } else {
-            tok.clone()
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            let start = i
+            i += 1u64
+            while i < n && (std.text.is_ascii_alnum(body.byte(i)) || body.byte(i) == '_') { i += 1u64 }
+            let id = body[start..i].clone()
+            out.push(id.clone())
+            raw_toks.push(id)
+            continue
         }
-        if is_allowed_flag(norm_flag) {
-            if flag_seen.insert(norm_flag.clone()) {
-                flags.push(norm_flag)
-            }
-        } else if norm_flag == "-funsigned-char" || norm_flag == "-fsigned-char" {
-            add_note_unique(mut notes, mut note_seen,
-                "compiler flag '$norm_flag' was present in compile_commands.json but is not yet in recipe.blood allowlist")
+        if !is_rsp_ws(b) {
+            raw_toks.push(body[i..i + 1u64].clone())
         }
         i += 1u64
     }
-    (flags, includes, defines)
-}
-
-priv fn record_include(
-    entry_dir: str,
-    raw_dir: str,
-    src_root: str,
-    mut includes: Vec<str>,
-    mut inc_seen: Set<str>,
-    mut notes: Vec<str>,
-    mut note_seen: Set<str>
-) needs { std.sys.Fs } {
-    if raw_dir.is_empty() { return }
-    let resolved = resolve_db_path(entry_dir, raw_dir)
-    if is_system_include(resolved) {
-        add_note_unique(mut notes, mut note_seen, "skipped system include $resolved")
-        return
-    }
-    let .Some(parts) = relative_under(src_root, resolved) else {
-        add_note_unique(mut notes, mut note_seen, "skipped out-of-tree include $resolved")
-        return
-    }
-    if parts.is_empty() {
-        // c2blood relative_path forbids "."; top-level headers are resolved relative to root units.
-        return
-    }
-    let rel = std.text.join(parts, "/")
-    let ok = try {
-        let _ = relative_path(rel, false)?
-        true
-    } catch { CliError { .. } => false }
-    if !ok {
-        add_note_unique(mut notes, mut note_seen, "skipped unsafe include path $rel")
-        return
-    }
-    if inc_seen.insert(rel.clone()) {
-        includes.push(rel)
-    }
-}
-
-priv fn is_host_os_define(key: str) -> bool {
-    match key {
-        "OS_MACOSX" | "OS_FREEBSD" | "OS_OPENBSD" | "OS_NETBSD" | "OS_WIN" |
-        "WIN32" | "_WIN32" | "_WIN64" | "__APPLE__" | "__MACH__" => true
-        _ => false
-    }
-}
-
-priv fn record_define(
-    spec: str,
-    mut defines: Map<str, str>,
-    mut notes: Vec<str>,
-    mut note_seen: Set<str>
-) {
-    if spec.is_empty() { return }
-    let eq = spec.find("=") catch { NotFound => spec.len() }
-    let key = spec[0u64..eq].clone()
-    let val = if eq < spec.len() { spec[eq + 1u64..spec.len()].clone() } else { "1" }
-    if !is_valid_ident(key) {
-        add_note_unique(mut notes, mut note_seen, "skipped non-identifier define -D$spec")
-        return
-    }
-    if !import_valid_define_val(val) {
-        add_note_unique(mut notes, mut note_seen, "skipped define with unsupported characters: -D$key=$val")
-        return
-    }
-    if is_host_os_define(key) {
-        add_note_unique(mut notes, mut note_seen,
-            "host-OS define '-D$key' was imported from compile_commands.json; remove it from recipe.json if it triggers missing host headers under c2blood's synthetic 32-bit target")
-    }
-    defines.insert(key, val)
-}
-
-priv fn defines_to_json(defs: Map<str, str>) -> std.json.Value {
-    let keys = defs.keys()
-    keys.sort()
-    let pairs: Vec<(str, std.json.Value)> = []
-    for k in keys {
-        if defs.get_view(k) is .Some(v) {
-            pairs.push((k.clone(), define_json_value(v.to_owned())))
+    // Also detect direct `a ## b` pasted tokens that form a forbidden builtin.
+    for k in 1u64..raw_toks.len() {
+        if raw_toks[k] == "##" && k + 1u64 < raw_toks.len() {
+            let pasted = "${raw_toks[k - 1u64]}${raw_toks[k + 1u64]}"
+            if is_valid_ident(pasted) { out.push(pasted) }
         }
     }
-    json_obj(pairs)
+    out
 }
 
-priv fn make_unit_json(
+/// Traces transitive macro expansions in `-E -dM` definitions and returns the first
+/// forbidden context-dependent builtin (`__COUNTER__`, `__LINE__`, `__FILE__`, `__DATE__`, `__TIME__`) found.
+pub fn find_nondeterministic_builtin(root_macro: str, defs: Map<str, MacroDefInfo>) -> Option<str> {
+    if is_forbidden_builtin_macro(root_macro) { return .Some(root_macro.clone()) }
+    let visited = Set.new<str>()
+    let queue: Vec<str> = [root_macro.clone()]
+    let qi = 0u64
+    while qi < queue.len() && qi < 4096u64 {
+        let cur = queue[qi].clone()
+        qi += 1u64
+        if !visited.insert(cur.clone()) { continue }
+        let .Some(info) = defs.get_cloned(cur) else { continue }
+        for ident in scan_macro_body_idents(info.body) {
+            if is_forbidden_builtin_macro(ident) {
+                return .Some(ident.clone())
+            }
+            if defs.contains(ident) && !visited.contains(ident) {
+                queue.push(ident.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_const_expr_val(t: Tree, node_id: u32, depth: u32) -> Option<str> {
+    if node_id == 0u32 || depth > 16u32 { return .None }
+    let n = t.at(node_id)
+    if n.kind == .Const && n.val.len > 0u32 {
+        return .Some(t.text(n.val))
+    }
+    let ch = n.child
+    while ch != 0u32 {
+        if find_const_expr_val(t, ch, depth + 1u32) is .Some(v) {
+            return .Some(v)
+        }
+        ch = t.at(ch).next
+    }
+    .None
+}
+
+priv fn extract_enum_const_values_from_ast(ast_path: str) -> Map<str, str> needs { std.sys.Fs } fails { CliError } {
+    let st = std.sys.Fs.lstat(ast_path) catch { e => { fail io_err(e, "cannot stat macro probe AST") } }
+    require(st.len <= MACRO_MAX_AST_BYTES,
+            "E_MACRO_BUDGET: macro probe AST size ${st.len} bytes exceeds 64 MiB limit")?
+    let raw = std.sys.Fs.read(ast_path) catch { e => { fail io_err(e, "cannot read macro probe AST") } }
+    let t = Tree.read(move raw) catch {
+        BadTree { at } => { fail CliError { msg: "E_FRONTEND: malformed Clang macro probe AST at byte $at" } }
+    }
+    let out = Map.new<str, str>()
+    for i in 1u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.kind != .EnumConst { continue }
+        let ename = t.text(n.name)
+        if !ename.starts_with("__c2_mr_") { continue }
+        if find_const_expr_val(t, n.child, 0u32) is .Some(val_s) {
+            out.insert(ename.clone(), val_s)
+        }
+    }
+    out
+}
+
+priv fn macro_type_tag_info(tag: str) -> Option<(str, str, bool, i64)> {
+    match tag {
+        "1" => .Some(("int", "i32", true, 32i64))
+        "2" => .Some(("unsigned int", "u32", false, 32i64))
+        "3" => .Some(("long", "i32", true, 32i64))
+        "4" => .Some(("unsigned long", "u32", false, 32i64))
+        "5" => .Some(("long long", "i64", true, 64i64))
+        "6" => .Some(("unsigned long long", "u64", false, 64i64))
+        _ => .None
+    }
+}
+
+priv fn find_macro_origin(
+    probe_src: str,
+    unit_rel: str,
+    source_dir: str,
+    inc_paths: Vec<IncludePathSpec>,
+    forced_includes: Vec<ForcedIncludeSpec>,
+    macro_ops: Vec<MacroOpSpec>,
+    macro_name: str
+) -> str needs { std.sys.Fs } {
+    // Check headers included by the unit and forced includes first for `#define <macro_name>`.
+    let candidates: Vec<str> = []
+    let seen = Set.new<str>()
+    for fi in forced_includes {
+        if seen.insert(fi.path.clone()) { candidates.push(fi.path.clone()) }
+    }
+    let utext_opt: Option<str> = try std.sys.Fs.read_text(path_join(probe_src, unit_rel))
+    if utext_opt is .Some(utext) {
+        for (is_angle, spell) in parse_include_directives(utext) {
+            if resolve_staged_header(probe_src, source_dir, inc_paths, is_angle, spell) is .Some(hrel) {
+                if seen.insert(hrel.clone()) { candidates.push(hrel) }
+            }
+        }
+    }
+    if seen.insert(unit_rel.clone()) { candidates.push(unit_rel.clone()) }
+    let pat_space = "define $macro_name "
+    let pat_tab = "define $macro_name\t"
+    for cand in candidates {
+        let txt = std.sys.Fs.read_text(path_join(probe_src, cand)) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+        }
+        for line in txt.lines() {
+            let t = line.trim()
+            if !t.starts_with("#") { continue }
+            let rest = t[1u64..t.len()].trim()
+            if rest.starts_with(pat_space) || rest.starts_with(pat_tab) {
+                return cand.clone()
+            }
+        }
+    }
+    for op in macro_ops {
+        if op.op == "define" && op.name == macro_name { return "command-line" }
+    }
+    unit_rel.clone()
+}
+
+priv struct MacroProbeContext {
+    context_id: str
+    source_dir: str
+    unit_path: str
+    flags: Vec<str>
+    include_paths: Vec<IncludePathSpec>
+    forced_includes: Vec<ForcedIncludeSpec>
+    macro_ops: Vec<MacroOpSpec>
+}
+
+priv struct ProbedMacroVal {
+    c_type: str
+    blood_type: str
+    signed: bool
+    width: i64
+    value: str
+    origin: str
+}
+
+priv fn build_generic_probe_tail(names: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("\n/* c2blood macro recovery Phase 1: _Generic type check */\n")
+    buf.push_str("enum __c2_mr_types_enum {\n")
+    for i in 0u64..names.len() {
+        let m = names[i]
+        buf.push_str("    __c2_mr_ty_$i = _Generic(($m), int: 1, unsigned int: 2, long: 3, unsigned long: 4, long long: 5, unsigned long long: 6, default: 0)")
+        if i + 1u64 < names.len() { buf.push_str(",\n") } else { buf.push_str("\n") }
+    }
+    buf.push_str("};\n")
+    buf.into_str_lossy()
+}
+
+priv fn build_ice_probe_tail(names: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("\n/* c2blood macro recovery Phase 2: strict C11 ICE value extraction */\n")
+    buf.push_str("#pragma clang diagnostic push\n")
+    buf.push_str("#pragma clang diagnostic error \"-Wgnu-folding-constant\"\n")
+    for i in 0u64..names.len() {
+        let m = names[i]
+        buf.push_str("enum __c2_mr_ev_$i { __c2_mr_val_$i = ($m) };\n")
+        buf.push_str("_Static_assert((($m) & 0) == 0, \"c2blood_macro_ice:$m\");\n")
+    }
+    buf.push_str("#pragma clang diagnostic pop\n")
+    buf.into_str_lossy()
+}
+
+priv fn check_macro_total_budget(start_ns: u64) fails { CliError } {
+    let elapsed = std.perf.now_ns() - start_ns
+    require(elapsed <= MACRO_TOTAL_TIMEOUT_NS,
+            "E_MACRO_BUDGET: macro recovery exceeded 120s total time budget")?
+}
+
+priv fn probe_macros_in_context(
+    ws: Workspace,
+    probe_src: str,
+    probe_work: str,
+    ctx: MacroProbeContext,
+    ctx_idx: u64,
+    macro_names: Vec<str>,
+    start_ns: u64
+) -> Map<str, ProbedMacroVal> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    check_macro_total_budget(start_ns)?
+    let argv_opts = parsed_options_to_argv(ParsedOptions {
+        flags: ctx.flags.clone(),
+        include_paths: ctx.include_paths.clone(),
+        forced_includes: ctx.forced_includes.clone(),
+        macro_ops: ctx.macro_ops.clone()
+    })
+    let unit_text = std.sys.Fs.read_text(path_join(probe_src, ctx.unit_path)) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            fail CliError { msg: "E_SOURCE: cannot read staged unit ${ctx.unit_path} for macro recovery" }
+        }
+    }
+
+    let probe_rel = if ctx.source_dir.is_empty() {
+        "__c2_macro_probe_$ctx_idx.c"
+    } else {
+        "${ctx.source_dir}/__c2_macro_probe_$ctx_idx.c"
+    }
+    let probe_full = path_join(probe_src, probe_rel)
+    std.sys.Fs.make_dir_all(path_parent(probe_full)) catch { e => { fail io_err(e, "cannot create macro probe dir") } }
+    defer { let _ = try std.sys.Fs.remove(probe_full) }
+
+    // Step 1: `-E -dM` via unified FrontendPhase.PreprocessMacros -> definedness, function-like check,
+    // and transitive context-dependent builtin exclusion!
+    write_scratch_text(probe_full, "$unit_text\n") catch { e => { fail io_err(e, "cannot write macro -dM probe") } }
+    let overlay = frontend_write_vfs_overlay(probe_src, probe_work)?
+    let dm_argv = frontend_phase_argv(.PreprocessMacros, FeatureSet.default(), argv_opts, .Some(overlay.clone()), .None, probe_rel)
+    let (dm_ok, dm_to, dm_stdout, dm_err) = run_clang_raw(ws, dm_argv, probe_src, MACRO_CTX_TIMEOUT_SEC, .None)?
+    if dm_to {
+        fail CliError { msg: "E_MACRO_BUDGET: macro -dM probe exceeded ${MACRO_CTX_TIMEOUT_SEC}s in context ${ctx.context_id}" }
+    }
+    require(dm_ok, "E_FRONTEND: macro -dM probe failed in context ${ctx.context_id}: ${dm_err.trim()}")?
+    let defs = parse_dM_output(dm_stdout)
+
+    for m in macro_names {
+        let .Some(info) = defs.get_view(m) else {
+            fail CliError { msg: "E_MACRO_UNDEFINED: macro '$m' is not defined in context ${ctx.context_id} (${ctx.unit_path})" }
+        }
+        if info.is_func {
+            fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro '$m' is a function-like macro in context ${ctx.context_id}" }
+        }
+        if info.body.is_empty() {
+            fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro '$m' has an empty replacement list in context ${ctx.context_id}" }
+        }
+        if find_nondeterministic_builtin(m, defs) is .Some(builtin) {
+            fail CliError { msg: "E_MACRO_NONDETERMINISTIC: macro '$m' depends on context-dependent builtin '$builtin' in context ${ctx.context_id}" }
+        }
+    }
+
+    // Step 2: Phase 1 `_Generic` type check (restricted strictly to int / unsigned int / long / unsigned long / long long / unsigned long long).
+    check_macro_total_budget(start_ns)?
+    let p1_ast = path_join(probe_work, "mr_p1_$ctx_idx.ast.json")
+    defer { let _ = try std.sys.Fs.remove(p1_ast) }
+    write_scratch_text(probe_full, "$unit_text\n${build_generic_probe_tail(macro_names)}") catch {
+        e => { fail io_err(e, "cannot write macro Phase 1 probe") }
+    }
+    let p1_argv = frontend_phase_argv(.AstDump, FeatureSet.default(), argv_opts, .Some(overlay.clone()), .None, probe_rel)
+    let (p1_ok, p1_to, _, _) = run_clang_raw(ws, p1_argv, probe_src, MACRO_CTX_TIMEOUT_SEC, .Some(p1_ast.clone()))?
+    if p1_to {
+        fail CliError { msg: "E_MACRO_BUDGET: macro type probe exceeded ${MACRO_CTX_TIMEOUT_SEC}s in context ${ctx.context_id}" }
+    }
+    if !p1_ok {
+        // Isolate exact failing macro for a clear E_MACRO_NOT_CONSTANT diagnostic.
+        for m in macro_names {
+            check_macro_total_budget(start_ns)?
+            write_scratch_text(probe_full, "$unit_text\n${build_generic_probe_tail([m.clone()])}") catch {
+                e => { fail io_err(e, "cannot write single macro Phase 1 probe") }
+            }
+            let (sok, sto, _, serr) = run_clang_raw(ws, p1_argv, probe_src, MACRO_CTX_TIMEOUT_SEC, .Some(p1_ast.clone()))?
+            if sto { fail CliError { msg: "E_MACRO_BUDGET: macro type probe exceeded ${MACRO_CTX_TIMEOUT_SEC}s" } }
+            if !sok {
+                fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro '$m' is not a valid C constant expression in context ${ctx.context_id}: ${serr.trim()}" }
+            }
+        }
+        fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro type probe failed in context ${ctx.context_id}" }
+    }
+    let ty_map = extract_enum_const_values_from_ast(p1_ast)?
+    let resolved_types: Vec<(str, str, bool, i64)> = []
+    for i in 0u64..macro_names.len() {
+        let m = macro_names[i]
+        let tag = ty_map.get_cloned("__c2_mr_ty_$i") ?? "0"
+        let .Some(tinfo) = macro_type_tag_info(tag) else {
+            fail CliError { msg: "E_MACRO_UNSUPPORTED_TYPE: macro '$m' does not have a supported integer type (int, unsigned int, long, unsigned long, long long, unsigned long long) in context ${ctx.context_id}" }
+        }
+        resolved_types.push(tinfo)
+    }
+
+    // Step 3: Phase 2 strict C11 ICE value extraction via Clang `enum` + `_Static_assert`.
+    check_macro_total_budget(start_ns)?
+    let p2_ast = path_join(probe_work, "mr_p2_$ctx_idx.ast.json")
+    defer { let _ = try std.sys.Fs.remove(p2_ast) }
+    write_scratch_text(probe_full, "$unit_text\n${build_ice_probe_tail(macro_names)}") catch {
+        e => { fail io_err(e, "cannot write macro Phase 2 ICE probe") }
+    }
+    let p2_argv = frontend_phase_argv(.AstDump, FeatureSet.default(), argv_opts, .Some(overlay.clone()), .None, probe_rel)
+    let (p2_ok, p2_to, _, _) = run_clang_raw(ws, p2_argv, probe_src, MACRO_CTX_TIMEOUT_SEC, .Some(p2_ast.clone()))?
+    if p2_to {
+        fail CliError { msg: "E_MACRO_BUDGET: macro ICE probe exceeded ${MACRO_CTX_TIMEOUT_SEC}s in context ${ctx.context_id}" }
+    }
+    if !p2_ok {
+        for m in macro_names {
+            check_macro_total_budget(start_ns)?
+            write_scratch_text(probe_full, "$unit_text\n${build_ice_probe_tail([m.clone()])}") catch {
+                e => { fail io_err(e, "cannot write single macro Phase 2 probe") }
+            }
+            let (sok, sto, _, serr) = run_clang_raw(ws, p2_argv, probe_src, MACRO_CTX_TIMEOUT_SEC, .Some(p2_ast.clone()))?
+            if sto { fail CliError { msg: "E_MACRO_BUDGET: macro ICE probe exceeded ${MACRO_CTX_TIMEOUT_SEC}s" } }
+            if !sok {
+                fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro '$m' is not an integer constant expression in context ${ctx.context_id}: ${serr.trim()}" }
+            }
+        }
+        fail CliError { msg: "E_MACRO_NOT_CONSTANT: macro ICE probe failed in context ${ctx.context_id}" }
+    }
+    let val_map = extract_enum_const_values_from_ast(p2_ast)?
+
+    let result = Map.new<str, ProbedMacroVal>()
+    for i in 0u64..macro_names.len() {
+        let m = macro_names[i]
+        let (c_type, blood_type, signed, width) = resolved_types[i]
+        let .Some(val_s) = val_map.get_cloned("__c2_mr_val_$i") else {
+            fail CliError { msg: "E_MACRO_NOT_CONSTANT: Clang AST did not emit constant value for macro '$m'" }
+        }
+        require(validate_macro_int_value(val_s, blood_type),
+                "E_MACRO_UNSUPPORTED_TYPE: macro '$m' value '$val_s' out of range for $blood_type")?
+        let origin = find_macro_origin(
+            probe_src, ctx.unit_path, ctx.source_dir,
+            ctx.include_paths, ctx.forced_includes, ctx.macro_ops, m
+        )
+        result.insert(m.clone(), ProbedMacroVal {
+            c_type: c_type.clone(), blood_type: blood_type.clone(), signed, width, value: val_s, origin
+        })
+    }
+    result
+}
+
+priv fn render_macros_json(macros: Vec<RecoveredMacro>) -> str {
+    let items: Vec<std.json.Value> = []
+    for m in macros {
+        items.push(json_obj([
+            ("name", std.json.Value.Str { value: m.name.clone() }),
+            ("blood_name", std.json.Value.Str { value: m.blood_name.clone() }),
+            ("c_type", std.json.Value.Str { value: m.c_type.clone() }),
+            ("blood_type", std.json.Value.Str { value: m.blood_type.clone() }),
+            ("signed", std.json.Value.Bool { value: m.signed }),
+            ("width", std.json.Value.from_i64(m.width)),
+            ("value", std.json.Value.Str { value: m.value.clone() }),
+            ("literal", std.json.Value.Str { value: m.literal.clone() }),
+            ("origin", std.json.Value.Str { value: m.origin.clone() })
+        ]))
+    }
+    json_encode_pretty(json_obj([
+        ("schema", std.json.Value.from_i64(1i64)),
+        ("target_profile", std.json.Value.Str { value: TARGET_PROFILE_ID }),
+        ("macros", json_arr(items))
+    ]))
+}
+
+priv fn run_macro_recovery(
+    ws: Workspace,
+    stage_src: str,
+    probe_work: str,
+    contexts: Vec<MacroProbeContext>,
+    macro_names: Vec<str>
+) -> MacroRecoveryOutcome needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    require(macro_names.len() <= MACRO_MAX_NAMES,
+            "E_MACRO_BUDGET: requested ${macro_names.len()} macros exceeds limit $MACRO_MAX_NAMES")?
+    for m in macro_names {
+        require(is_valid_ident(m), "E_MACRO_NAME: invalid C macro identifier '$m'")?
+    }
+    require(!contexts.is_empty(), "E_SOURCE: no translation unit contexts available for macro recovery")?
+    require(contexts.len() <= MACRO_MAX_CONTEXTS,
+            "E_MACRO_BUDGET: ${contexts.len()} distinct TU contexts exceed limit $MACRO_MAX_CONTEXTS")?
+
+    let start_ns = std.perf.now_ns()
+    let probe_src = path_join(probe_work, "macro_src")
+    copy_tree(stage_src, probe_src)?
+    stage_includes(ws, path_join(probe_src, "__c2include"))?
+
+    let baseline: Option<Map<str, ProbedMacroVal>> = .None
+    let baseline_ctx = ""
+
+    for idx in 0u64..contexts.len() {
+        let ctx = contexts[idx]
+        let cur = probe_macros_in_context(ws, probe_src, probe_work, ctx, idx, macro_names, start_ns)?
+        match baseline {
+            .None => {
+                baseline = .Some(cur)
+                baseline_ctx = ctx.context_id.clone()
+            }
+            .Some(base_map) => {
+                for m in macro_names {
+                    let .Some(bv) = base_map.get_view(m) else { continue }
+                    let .Some(cv) = cur.get_view(m) else {
+                        fail CliError { msg: "E_MACRO_UNDEFINED: macro '$m' missing in context ${ctx.context_id}" }
+                    }
+                    let same = bv.c_type == cv.c_type && bv.blood_type == cv.blood_type &&
+                        bv.signed == cv.signed && bv.width == cv.width && bv.value == cv.value
+                    require(same,
+                            "E_MACRO_INCONSISTENT: macro '$m' differs across contexts ($baseline_ctx: ${bv.c_type} = ${bv.value} vs ${ctx.context_id}: ${cv.c_type} = ${cv.value})")?
+                }
+            }
+        }
+    }
+
+    let .Some(final_map) = baseline else {
+        fail CliError { msg: "E_INTERNAL: macro recovery produced no baseline" }
+    }
+    let used_blood_names = Set.new<str>()
+    let recovered: Vec<RecoveredMacro> = []
+    for m in macro_names {
+        let .Some(pv) = final_map.get_cloned(m) else { continue }
+        let bname = sanitize_macro_blood_name(m, mut used_blood_names)
+        let lit = "${pv.value}${pv.blood_type}"
+        recovered.push(RecoveredMacro {
+            name: m.clone(),
+            blood_name: bname,
+            c_type: pv.c_type,
+            blood_type: pv.blood_type,
+            signed: pv.signed,
+            width: pv.width,
+            value: pv.value,
+            literal: lit,
+            origin: pv.origin
+        })
+    }
+
+    let json_text = render_macros_json(recovered)
+    // Self-verify roundtrip against `render_code_macros_blood` before freezing.
+    let _ = render_code_macros_blood(json_text, "__generated/macros.json")?
+    let sha = sha256_bytes(std.bytes.of_str(json_text))
+    MacroRecoveryOutcome {
+        mode: "explicit",
+        contexts_probed: contexts.len(),
+        macros: recovered,
+        json_text: .Some(json_text),
+        sha256: .Some(sha)
+    }
+}
+
+/// Builds deduplicated TU contexts for macro recovery. Two units with identical
+/// `(flags, include_paths, forced_includes, macro_ops, source_dir)` AND identical
+/// `#include` directives and macro lines deduplicate to one context; units that include
+/// different headers or define different local macros remain separate contexts so
+/// `E_MACRO_INCONSISTENT` is always detected!
+priv fn build_macro_contexts_from_units(
+    stage_src: str,
+    units: Vec<(str, Vec<str>, Vec<IncludePathSpec>, Vec<ForcedIncludeSpec>, Vec<MacroOpSpec>)>
+) -> Vec<MacroProbeContext> needs { std.sys.Fs } {
+    let contexts: Vec<MacroProbeContext> = []
+    let seen = Set.new<str>()
+    for (rel_path, flags, include_paths, forced_includes, macro_ops) in units {
+        let sdir = unit_source_dir(rel_path)
+        let base_cid = context_key_for(flags, include_paths, forced_includes, macro_ops, sdir)
+        let pp_sig = std.bytes.Bytes.new()
+        let utext_opt: Option<str> = try std.sys.Fs.read_text(path_join(stage_src, rel_path))
+        if utext_opt is .Some(utext) {
+            for line in utext.lines() {
+                let t = line.trim()
+                if t.starts_with("#") {
+                    pp_sig.push_str(t)
+                    pp_sig.push_byte('\n')
+                }
+            }
+        }
+        let pp_hash = sha256_bytes(pp_sig.view_of())[0u64..12u64].clone()
+        let full_key = "${base_cid}_$pp_hash"
+        if seen.insert(full_key.clone()) {
+            contexts.push(MacroProbeContext {
+                context_id: full_key,
+                source_dir: sdir,
+                unit_path: rel_path.clone(),
+                flags: flags.clone(),
+                include_paths: include_paths.clone(),
+                forced_includes: forced_includes.clone(),
+                macro_ops: macro_ops.clone()
+            })
+        }
+    }
+    contexts
+}
+
+/// Runs opt-in §6.4 Clang-ICE integer macro recovery on an existing recipe (for `c2blood scaffold --macro-recovery explicit --recover ...`),
+/// freezing `<recipe>/src/__generated/macros.json` and updating `recipe.json` cleanly to `schema: 2`.
+pub fn recover_recipe_macros_for_scaffold(
+    ws: Workspace,
+    recipe: Recipe,
+    macro_names: Vec<str>
+) -> MacroRecoveryOutcome needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let work = make_temp_dir(ws.build, "scaffold-macros-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+    let stage_src = recipe.stage(path_join(work, "src"), true)?
+    let unit_rows: Vec<(str, Vec<str>, Vec<IncludePathSpec>, Vec<ForcedIncludeSpec>, Vec<MacroOpSpec>)> = []
+    for u in recipe.units {
+        unit_rows.push((u.path.clone(), u.raw_flags.clone(), u.include_paths.clone(), u.forced_includes.clone(), u.macro_ops.clone()))
+    }
+    let contexts = build_macro_contexts_from_units(stage_src, unit_rows)
+    let outcome = run_macro_recovery(ws, stage_src, work, contexts, macro_names)?
+
+    let .Some(json_text) = outcome.json_text else {
+        fail CliError { msg: "E_INTERNAL: missing macros.json text" }
+    }
+    let .Some(msha_v) = outcome.sha256 else {
+        fail CliError { msg: "E_INTERNAL: missing macros.json sha256" }
+    }
+    let msha = msha_v.clone()
+
+    // Write `<recipe>/src/__generated/macros.json` atomically.
+    let src_dir = checked_in(recipe.path, "src")?
+    let gen_dir = path_join(src_dir, "__generated")
+    std.sys.Fs.make_dir_all(gen_dir) catch { e => { fail io_err(e, "cannot create src/__generated") } }
+    let macros_path = checked_in(src_dir, "__generated/macros.json")?
+    std.sys.Fs.write_atomic(macros_path, std.bytes.of_str(json_text)) catch {
+        e => { fail io_err(e, "cannot write src/__generated/macros.json") }
+    }
+
+    // Update `recipe.json` to schema: 2, macro_recovery: "explicit", and exact `generated` entry.
+    let cur_obj = read_json_file(recipe.file)?
+    let .Object { keys, values } = cur_obj else {
+        fail CliError { msg: "E_RECIPE: recipe.json must be an object" }
+    }
+    let new_fields: Vec<(str, std.json.Value)> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let new_gen_entry = json_obj([
+        ("path", std.json.Value.Str { value: "__generated/macros.json" }),
+        ("origin", std.json.Value.Str { value: "macro_recovery" }),
+        ("root", std.json.Value.Str { value: "macro_recovery" }),
+        ("kind", std.json.Value.Str { value: "macro_constants" }),
+        ("sha256", std.json.Value.Str { value: msha })
+    ])
+    let kept_gen: Vec<std.json.Value> = []
+    for i in 0u64..n {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "schema" || k == "macro_recovery" { continue }
+        if k == "generated" {
+            if v is .List { items } {
+                for gi in 0u64..items.len() {
+                    let gv = items.get(gi)
+                    if json_get(gv, "path") != .Some(std.json.Value.Str { value: "__generated/macros.json" }) {
+                        kept_gen.push(gv.clone())
+                    }
+                }
+            }
+            continue
+        }
+        new_fields.push((k.clone(), v.clone()))
+    }
+    kept_gen.push(new_gen_entry)
+    new_fields.push(("schema", std.json.Value.from_i64(2i64)))
+    new_fields.push(("macro_recovery", std.json.Value.Str { value: "explicit" }))
+    new_fields.push(("generated", json_arr(kept_gen)))
+    save_json(recipe.file, json_obj(new_fields))?
+    outcome
+}
+
+// ============================================================================
+// Order-Preserving Longest-Common-Prefix Lifting & Schema-2 Recipe Serialization
+// ============================================================================
+
+priv fn lcp_str_len(lists: Vec<Vec<str>>) -> u64 {
+    if lists.is_empty() { return 0u64 }
+    let lim = lists[0].len()
+    for i in 1u64..lists.len() {
+        if lists[i].len() < lim { lim = lists[i].len() }
+    }
+    let k = 0u64
+    while k < lim {
+        let want = lists[0][k]
+        let ok = for i in 1u64..lists.len() {
+            if lists[i][k] != want { break false }
+        } else { true }
+        if !ok { break }
+        k += 1u64
+    }
+    k
+}
+
+priv fn inc_eq(a: IncludePathSpec, b: IncludePathSpec) -> bool {
+    a.kind == b.kind && a.path == b.path
+}
+
+priv fn fi_eq(a: ForcedIncludeSpec, b: ForcedIncludeSpec) -> bool {
+    a.kind == b.kind && a.path == b.path
+}
+
+priv fn mac_eq(a: MacroOpSpec, b: MacroOpSpec) -> bool {
+    a.op == b.op && a.name == b.name && a.value == b.value
+}
+
+priv fn lcp_inc_len(lists: Vec<Vec<IncludePathSpec>>) -> u64 {
+    if lists.is_empty() { return 0u64 }
+    let lim = lists[0].len()
+    for i in 1u64..lists.len() {
+        if lists[i].len() < lim { lim = lists[i].len() }
+    }
+    let k = 0u64
+    while k < lim {
+        let want = lists[0][k]
+        let ok = for i in 1u64..lists.len() {
+            if !inc_eq(lists[i][k], want) { break false }
+        } else { true }
+        if !ok { break }
+        k += 1u64
+    }
+    k
+}
+
+priv fn lcp_fi_len(lists: Vec<Vec<ForcedIncludeSpec>>) -> u64 {
+    if lists.is_empty() { return 0u64 }
+    let lim = lists[0].len()
+    for i in 1u64..lists.len() {
+        if lists[i].len() < lim { lim = lists[i].len() }
+    }
+    let k = 0u64
+    while k < lim {
+        let want = lists[0][k]
+        let ok = for i in 1u64..lists.len() {
+            if !fi_eq(lists[i][k], want) { break false }
+        } else { true }
+        if !ok { break }
+        k += 1u64
+    }
+    k
+}
+
+priv fn lcp_mac_len(lists: Vec<Vec<MacroOpSpec>>) -> u64 {
+    if lists.is_empty() { return 0u64 }
+    let lim = lists[0].len()
+    for i in 1u64..lists.len() {
+        if lists[i].len() < lim { lim = lists[i].len() }
+    }
+    let k = 0u64
+    while k < lim {
+        let want = lists[0][k]
+        let ok = for i in 1u64..lists.len() {
+            if !mac_eq(lists[i][k], want) { break false }
+        } else { true }
+        if !ok { break }
+        k += 1u64
+    }
+    k
+}
+
+priv fn include_paths_to_json(incs: Vec<IncludePathSpec>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for inc in incs {
+        items.push(json_obj([
+            ("path", std.json.Value.Str { value: inc.path.clone() }),
+            ("kind", std.json.Value.Str { value: inc.kind.clone() })
+        ]))
+    }
+    json_arr(items)
+}
+
+priv fn forced_includes_to_json(fis: Vec<ForcedIncludeSpec>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for fi in fis {
+        items.push(json_obj([
+            ("path", std.json.Value.Str { value: fi.path.clone() }),
+            ("kind", std.json.Value.Str { value: fi.kind.clone() })
+        ]))
+    }
+    json_arr(items)
+}
+
+priv fn macro_ops_to_json(ops: Vec<MacroOpSpec>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for m in ops {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("op", std.json.Value.Str { value: m.op.clone() }),
+            ("name", std.json.Value.Str { value: m.name.clone() })
+        ]
+        if m.value is .Some(v) {
+            fields.push(("value", std.json.Value.Str { value: v.clone() }))
+        }
+        items.push(json_obj(fields))
+    }
+    json_arr(items)
+}
+
+priv fn generated_specs_to_json(entries: Vec<GeneratedFileSpec>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for g in entries {
+        items.push(json_obj([
+            ("path", std.json.Value.Str { value: g.path.clone() }),
+            ("origin", std.json.Value.Str { value: g.origin.clone() }),
+            ("root", std.json.Value.Str { value: g.root.clone() }),
+            ("kind", std.json.Value.Str { value: g.kind.clone() }),
+            ("sha256", std.json.Value.Str { value: g.sha256.clone() })
+        ]))
+    }
+    json_arr(items)
+}
+
+priv fn make_unit_schema2_json(
     u: ImportedUnit,
-    common_flags: Set<str>,
-    common_includes: Set<str>,
-    common_defines: Map<str, str>
+    common_flag_n: u64,
+    common_inc_n: u64,
+    common_fi_n: u64,
+    common_mac_n: u64
 ) -> std.json.Value {
     let fields: Vec<(str, std.json.Value)> = []
     if u.explicit_name {
@@ -614,236 +3404,488 @@ priv fn make_unit_json(
     }
     fields.push(("path", std.json.Value.Str { value: u.rel_path.clone() }))
 
-    let extra_flags: Vec<str> = []
-    for f in u.flags {
-        if !common_flags.contains(f) { extra_flags.push(f.clone()) }
-    }
-    if !extra_flags.is_empty() {
-        fields.push(("flags", json_str_list(extra_flags)))
-    }
+    let rem_flags: Vec<str> = []
+    for k in common_flag_n..u.flags.len() { rem_flags.push(u.flags[k].clone()) }
+    if !rem_flags.is_empty() { fields.push(("flags", json_str_list(rem_flags))) }
 
-    let extra_incs: Vec<str> = []
-    for inc in u.includes {
-        if !common_includes.contains(inc) { extra_incs.push(inc.clone()) }
-    }
-    if !extra_incs.is_empty() {
-        fields.push(("includes", json_str_list(extra_incs)))
-    }
+    let rem_incs: Vec<IncludePathSpec> = []
+    for k in common_inc_n..u.include_paths.len() { rem_incs.push(u.include_paths[k].clone()) }
+    if !rem_incs.is_empty() { fields.push(("include_paths", include_paths_to_json(rem_incs))) }
 
-    let extra_defs = Map.new<str, str>()
-    for k in u.defines.keys_view() {
-        let .Some(v) = u.defines.get_view(k) else { continue }
-        let is_common = match common_defines.get_view(k) {
-            .Some(cv) => cv == v
-            .None => false
-        }
-        if !is_common {
-            extra_defs.insert(k.clone(), v.to_owned())
-        }
-    }
-    if extra_defs.len() > 0u64 {
-        fields.push(("defines", defines_to_json(extra_defs)))
-    }
+    let rem_fis: Vec<ForcedIncludeSpec> = []
+    for k in common_fi_n..u.forced_includes.len() { rem_fis.push(u.forced_includes[k].clone()) }
+    if !rem_fis.is_empty() { fields.push(("forced_includes", forced_includes_to_json(rem_fis))) }
+
+    let rem_macs: Vec<MacroOpSpec> = []
+    for k in common_mac_n..u.macro_ops.len() { rem_macs.push(u.macro_ops[k].clone()) }
+    if !rem_macs.is_empty() { fields.push(("macro_ops", macro_ops_to_json(rem_macs))) }
+
     json_obj(fields)
 }
 
-/// Imports a Clang/CMake/Meson/Bear `compile_commands.json` into a c2blood `recipe.json`.
-pub fn import_compile_commands(
+// ============================================================================
+// Main Importer v2 Entry Point
+// ============================================================================
+
+priv fn resolve_forced_include_abs(
+    raw_fi: str,
+    entry_dir: str,
+    file_abs: str,
+    raw_includes: Vec<RawIncludeDir>,
+    src_root: str
+) -> Option<str> needs { std.sys.Fs } {
+    if raw_fi.starts_with("/") {
+        let p = resolve_db_path(entry_dir, raw_fi)
+        if path_exists_nofollow(p) { return .Some(p) }
+        return .None
+    }
+    let bases: Vec<str> = [entry_dir.clone(), path_parent(file_abs)]
+    for ri in raw_includes { bases.push(ri.resolved_path.clone()) }
+    bases.push(src_root.clone())
+    for b in bases {
+        let cand = std.path.normalize(path_join(b, raw_fi))
+        if path_exists_nofollow(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn infer_source_root(
+    raw_actions: Vec<RawTuAction>,
+    explicit_gen_root: Option<str>
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let parent_dirs: Vec<str> = []
+    let all_parent_dirs: Vec<str> = []
+    for a in raw_actions {
+        let pd = path_parent(a.file)
+        all_parent_dirs.push(pd.clone())
+        let in_gen = match explicit_gen_root {
+            .Some(gr) => relative_under(gr, a.file).is_some()
+            .None => false
+        }
+        if !in_gen { parent_dirs.push(pd) }
+    }
+    let chosen_dirs = if !parent_dirs.is_empty() { parent_dirs } else { all_parent_dirs }
+    let .Some(inferred) = common_ancestor_dir(chosen_dirs) else {
+        fail CliError { msg: "E_SOURCE: cannot infer source root (pass --root DIR)" }
+    }
+    require(inferred != "/", "E_SOURCE: cannot infer a common source root across unrelated paths (pass --root DIR)")?
+    // If all C files live under `<proj>/src` while `-I` points to sibling `<proj>/include`,
+    // widen inferred root by one parent level (without pulling in explicit_gen_root if sibling).
+    let parent = path_parent(inferred)
+    if split_segments(parent).len() >= 2u64 && !is_denied_host_path(parent) {
+        let has_sibling_inc = for a in raw_actions {
+            let hit = false
+            let i = 0u64
+            let n = a.args.len()
+            while i < n {
+                let tok = a.args[i]
+                let inc_raw: Option<str> = if (tok == "-I" || tok == "-isystem" || tok == "-iquote" || tok == "-idirafter" || tok == "-include" || tok == "-imacros") && i + 1u64 < n {
+                    i += 2u64
+                    .Some(a.args[i - 1u64].clone())
+                } else if tok.starts_with("-I") && tok.len() > 2u64 {
+                    i += 1u64
+                    .Some(tok[2u64..tok.len()].clone())
+                } else if tok.starts_with("-isystem") && tok.len() > 8u64 {
+                    i += 1u64
+                    .Some(tok[8u64..tok.len()].clone())
+                } else if tok.starts_with("-iquote") && tok.len() > 7u64 {
+                    i += 1u64
+                    .Some(tok[7u64..tok.len()].clone())
+                } else {
+                    i += 1u64
+                    .None
+                }
+                if inc_raw is .Some(rinc) {
+                    let res = resolve_db_path(a.dir, rinc)
+                    let is_gen = match explicit_gen_root {
+                        .Some(gr) => relative_under(gr, res).is_some()
+                        .None => false
+                    }
+                    if !is_gen && !is_denied_host_path(res) &&
+                        relative_under(inferred, res).is_none() && relative_under(parent, res).is_some() {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if hit { break true }
+        } else { false }
+        if has_sibling_inc { return parent }
+    }
+    inferred
+}
+
+/// Imports either a `compile_commands.json` file or a `c2blood-cc`/`c2blood-ar` capture
+/// session directory into a verified `schema: 2` c2blood `recipe.json` and emits a
+/// reproducible JSON translation report (§6.1–§6.4).
+pub fn import_project(
     ws: Workspace,
-    db_path: str,
-    name: str,
-    root_opt: Option<str>,
-    recipe_opt: Option<str>,
-    dest_opt: Option<str>,
-    exports_opt: Option<str>,
-    force: bool
-) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    let pkg = check_ident_str(name, "name")?
-    let db_file = external_path(db_path)?
-    require(is_file_nofollow(db_file), "compile database not found: $db_file")?
+    req: ImportRequest
+) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let pkg = check_ident_str(req.name, "name")?
+    require(req.variant == "strict" || req.variant == "first",
+            "E_USAGE: --variant must be 'strict' or 'first', got '${req.variant}'")?
+    require(req.macro_recovery == "off" || req.macro_recovery == "explicit",
+            "E_USAGE: --macro-recovery must be 'off' or 'explicit', got '${req.macro_recovery}'")?
+    if req.macro_recovery == "explicit" {
+        require(!req.recover_macros.is_empty(),
+                "E_USAGE: --macro-recovery explicit requires --recover NAME[,NAME...]")?
+    } else {
+        require(req.recover_macros.is_empty(),
+                "E_USAGE: --recover requires --macro-recovery explicit")?
+    }
 
-    let recipe_dir = validate_recipe_out_dir(ws, recipe_opt ?? "ports/$pkg")?
+    // Resolve input source: capture directory vs compile_commands.json.
+    require(!(req.db_path.is_some() && req.capture_dir.is_some()),
+            "E_USAGE: cannot specify both a positional DB path and --capture DIR")?
+    let source_mode = ""
+    let input_path = ""
+    if req.capture_dir is .Some(cdir) {
+        let resolved = external_path(cdir)?
+        require(is_dir_nofollow(resolved), "E_SOURCE: capture directory not found: $resolved")?
+        require(is_file_nofollow(path_join(resolved, "session.json")),
+                "E_SOURCE: missing session.json in capture directory $resolved")?
+        source_mode = "capture"
+        input_path = resolved
+    } else if req.db_path is .Some(dbp) {
+        let resolved = external_path(dbp)?
+        if is_dir_nofollow(resolved) && is_file_nofollow(path_join(resolved, "session.json")) {
+            source_mode = "capture"
+            input_path = resolved
+        } else if is_file_nofollow(resolved) {
+            source_mode = "compile_commands"
+            input_path = resolved
+        } else {
+            fail CliError { msg: "E_SOURCE: compile database or capture directory not found: $resolved" }
+        }
+    } else {
+        fail CliError { msg: "E_USAGE: import requires a compile_commands.json path or --capture DIR" }
+    }
+
+    let recipe_dir = validate_recipe_out_dir(ws, req.recipe ?? "ports/$pkg")?
     let recipe_file = checked_in(recipe_dir, "recipe.json")?
-    require(force || !path_exists_nofollow(recipe_file),
-            "refusing to overwrite existing $recipe_file (pass --force to replace)")?
+    require(req.force || !path_exists_nofollow(recipe_file),
+            "E_IO: refusing to overwrite existing $recipe_file (pass --force to replace)")?
 
-    let dest_dir_opt: Option<str> = match dest_opt {
+    let dest_dir_opt: Option<str> = match req.dest {
         .Some(d) => {
             let dd = external_dest(ws, d, true)?
             require(recipe_dir != dd && relative_under(recipe_dir, dd).is_none() && relative_under(dd, recipe_dir).is_none(),
-                    "recipe and package destination must be disjoint directories")?
+                    "E_UNSAFE_PATH: recipe and package destination must be disjoint directories")?
             .Some(dd)
+        }
+        .None => .None
+    }
+
+    // Validate explicit `--generated-root` if supplied (no symlink, not inside host system paths).
+    let explicit_gen_root: Option<str> = match req.generated_root {
+        .Some(gr) => {
+            let resolved = external_path(gr)?
+            require(!is_symlink(resolved), "E_UNSAFE_PATH: unsafe symlink at --generated-root $resolved")?
+            require(is_dir_nofollow(resolved), "E_SOURCE: --generated-root is not a directory: $resolved")?
+            require(!is_denied_host_path(resolved),
+                    "E_UNSAFE_PATH: refusing host system directory as --generated-root: $resolved")?
+            .Some(resolved)
         }
         .None => .None
     }
 
     let exports_list: Vec<str> = []
     let exports_placeholder = false
-    match exports_opt {
-        .Some(raw_exp) => {
-            exports_list = parse_exports_flag(raw_exp)?
-        }
+    match req.exports {
+        .Some(raw_exp) => { exports_list = parse_exports_flag(raw_exp)? }
         .None => {
             exports_list = ["TODO_SET_EXPORTS"]
             exports_placeholder = true
         }
     }
 
-    let parsed = read_json_file(db_file)?
-    let .List { items } = parsed else {
-        fail CliError { msg: "$db_file: compile_commands.json must be a JSON array" }
-    }
-
-    let raw_c_entries: Vec<RawDbEntry> = []
-    let c_parent_dirs: Vec<str> = []
-    let skipped: Vec<SkippedEntry> = []
+    let unverified_reasons: Vec<str> = []
+    let unverified_seen = Set.new<str>()
     let notes: Vec<str> = []
     let note_seen = Set.new<str>()
+    let selected_target_opt: Option<str> = .None
+    let raw_actions: Vec<RawTuAction> = []
+    let build_dirs: Vec<str> = []
+    let build_dir_seen = Set.new<str>()
 
-    for idx in 0u64..items.len() {
-        let item = items.get(idx)
-        let dir_s = match json_get(item, "directory") {
-            .Some(.Str { value: s }) if !s.is_empty() => s
-            _ => {
-                skipped.push(SkippedEntry { file: "<entry #$idx>", reason: "missing directory field" })
-                continue
-            }
+    // 1. Ingest actions from either capture directory or compile_commands.json.
+    if source_mode == "capture" {
+        let cap = ingest_capture_session(input_path, req.target, req.variant, req.allow_unverified)?
+        raw_actions = cap.actions
+        selected_target_opt = cap.selected_target
+        if !cap.session_cwd.is_empty() && build_dir_seen.insert(cap.session_cwd.clone()) {
+            build_dirs.push(cap.session_cwd)
         }
-        let file_s = match json_get(item, "file") {
-            .Some(.Str { value: s }) if !s.is_empty() => s
-            _ => {
-                skipped.push(SkippedEntry { file: "<entry #$idx>", reason: "missing file field" })
-                continue
-            }
+        for ur in cap.unverified_reasons {
+            add_unique_str(mut unverified_reasons, mut unverified_seen, ur)
         }
-        let args: Vec<str> = []
-        if json_get(item, "arguments") is .Some(.List { items: a_items }) {
-            for ai in 0u64..a_items.len() {
-                if a_items.get(ai) is .Str { value: tok } {
-                    args.push(tok.clone())
+    } else {
+        require(req.target.is_none(),
+                "E_USAGE: --target is only supported when importing a capture session directory")?
+        let parsed = read_json_file(input_path)?
+        let .List { items } = parsed else {
+            fail CliError { msg: "E_RECIPE: $input_path: compile_commands.json must be a JSON array" }
+        }
+        let db_parent = resolve_db_dir(path_parent(input_path))
+        if build_dir_seen.insert(db_parent.clone()) { build_dirs.push(db_parent.clone()) }
+
+        for idx in 0u64..items.len() {
+            let item = items.get(idx)
+            let .Some(.Str { value: dir_raw }) = json_get(item, "directory") else {
+                fail CliError { msg: "E_RECIPE: $input_path[$idx]: missing directory field" }
+            }
+            require(!dir_raw.is_empty(), "E_RECIPE: $input_path[$idx]: empty directory field")?
+            let dir_s = resolve_db_dir(dir_raw)
+            if build_dir_seen.insert(dir_s.clone()) { build_dirs.push(dir_s.clone()) }
+
+            let .Some(.Str { value: file_s }) = json_get(item, "file") else {
+                fail CliError { msg: "E_RECIPE: $input_path[$idx]: missing file field" }
+            }
+            require(!file_s.is_empty(), "E_RECIPE: $input_path[$idx]: empty file field")?
+
+            let raw_argv: Vec<str> = []
+            if json_get(item, "arguments") is .Some(.List { items: a_items }) {
+                for ai in 0u64..a_items.len() {
+                    if a_items.get(ai) is .Str { value: tok } {
+                        raw_argv.push(tok.clone())
+                    }
                 }
-            }
-        } else if json_get(item, "command") is .Some(.Str { value: cmd_s }) {
-            args = tokenize_shell_command(cmd_s)
-        } else {
-            std.sys.Stdio.eprintln("warning: skipping $file_s (missing arguments/command)")
-            skipped.push(SkippedEntry { file: file_s, reason: "missing arguments or command" })
-            continue
-        }
-
-        let ext = path_ext(file_s)
-        if ext != ".c" {
-            if is_cpp_ext(ext) {
-                std.sys.Stdio.eprintln("warning: skipping C++ source $file_s (c2blood translates C only)")
-                skipped.push(SkippedEntry { file: file_s, reason: "C++ source file" })
+            } else if json_get(item, "command") is .Some(.Str { value: cmd_s }) {
+                raw_argv = tokenize_shell_command(cmd_s)
             } else {
-                std.sys.Stdio.eprintln("warning: skipping non-C source $file_s")
-                skipped.push(SkippedEntry { file: file_s, reason: "non-C source file" })
+                fail CliError { msg: "E_RECIPE: $input_path[$idx]: missing arguments or command for $file_s" }
             }
-            continue
-        }
+            let raw_args: Vec<str> = []
+            for k in 1u64..raw_argv.len() { raw_args.push(raw_argv[k].clone()) }
 
-        let abs_file = resolve_db_path(dir_s, file_s)
-        c_parent_dirs.push(path_parent(abs_file))
-        raw_c_entries.push(RawDbEntry { dir: dir_s, file: abs_file, args })
+            // Expand `@response` tokens strictly inside allowed roots.
+            let rsp_roots: Vec<str> = [dir_s.clone(), db_parent.clone()]
+            if req.root is .Some(rr) { rsp_roots.push(external_path(rr)?) }
+            if explicit_gen_root is .Some(gr) { rsp_roots.push(gr.clone()) }
+            let expanded_args = expand_response_args_disk(raw_args, dir_s, rsp_roots)?
+
+            let abs_file = resolve_db_path(dir_s, file_s)
+            raw_actions.push(RawTuAction {
+                dir: dir_s,
+                file: abs_file,
+                args: expanded_args,
+                dep_paths: [],
+                seq: idx + 1u64
+            })
+        }
+        require(!raw_actions.is_empty(), "E_SOURCE: no translation units found in $input_path")?
     }
 
-    require(!raw_c_entries.is_empty(), "no C (.c) translation units found in $db_file")?
-
-    let src_root = match root_opt {
+    // 2. Determine source root and generated file roots.
+    let src_root = match req.root {
         .Some(r) => {
             let resolved = external_path(r)?
-            require(is_dir_nofollow(resolved), "source root is not a directory: $resolved")?
+            require(is_dir_nofollow(resolved), "E_SOURCE: source root is not a directory: $resolved")?
             resolved
         }
-        .None => {
-            let .Some(inferred) = common_ancestor_dir(c_parent_dirs) else {
-                fail CliError { msg: "cannot infer source root (pass --root DIR)" }
-            }
-            require(inferred != "/", "cannot infer a common source root across unrelated paths (pass --root DIR)")?
-            // If all C files live under e.g. `<proj>/src` while `-I` points to a sibling `<proj>/include`,
-            // widen the inferred root by one parent level to include both.
-            let parent = path_parent(inferred)
-            if split_segments(parent).len() >= 2u64 && !is_system_include(parent) {
-                let has_sibling_inc = for entry in raw_c_entries {
-                    let hit = false
-                    let i = 1u64
-                    let n = entry.args.len()
-                    while i < n {
-                        let tok = entry.args[i]
-                        let inc_raw: Option<str> = if (tok == "-I" || tok == "-isystem" || tok == "-iquote") && i + 1u64 < n {
-                            i += 2u64
-                            .Some(entry.args[i - 1u64].clone())
-                        } else if tok.starts_with("-I") && tok.len() > 2u64 {
-                            i += 1u64
-                            .Some(tok[2u64..tok.len()].clone())
-                        } else if tok.starts_with("-isystem") && tok.len() > 8u64 {
-                            i += 1u64
-                            .Some(tok[8u64..tok.len()].clone())
-                        } else if tok.starts_with("-iquote") && tok.len() > 7u64 {
-                            i += 1u64
-                            .Some(tok[7u64..tok.len()].clone())
-                        } else {
-                            i += 1u64
-                            .None
-                        }
-                        if inc_raw is .Some(rinc) {
-                            let res = resolve_db_path(entry.dir, rinc)
-                            if !is_system_include(res) && relative_under(inferred, res).is_none() && relative_under(parent, res).is_some() {
-                                hit = true
-                                break
-                            }
-                        }
-                    }
-                    if hit { break true }
-                } else { false }
-                if has_sibling_inc { parent } else { inferred }
-            } else {
-                inferred
+        .None => infer_source_root(raw_actions, explicit_gen_root)?
+    }
+
+    let gen_roots: Vec<(str, str)> = []
+    let gen_root_seen = Set.new<str>()
+    if explicit_gen_root is .Some(gr) {
+        if gr != src_root && gen_root_seen.insert(gr.clone()) {
+            gen_roots.push((gr, "generated_root"))
+        }
+    } else {
+        for bd in build_dirs {
+            // Treat build directories distinct from src_root (and not an ancestor of src_root!) as generated roots.
+            if bd != src_root && relative_under(bd, src_root).is_none() &&
+                !is_denied_host_path(bd) && is_dir_nofollow(bd) && !is_symlink(bd) {
+                if gen_root_seen.insert(bd.clone()) {
+                    gen_roots.push((bd.clone(), "build_root"))
+                }
             }
         }
     }
 
-    let units: Vec<ImportedUnit> = []
-    let seen_rel_paths = Set.new<str>()
-    let seen_unit_names = Set.new<str>()
-    let keep_dirs = Set.new<str>()
+    // Stage into a clean temporary work directory first so failed validations leave `<recipe_dir>` untouched!
+    let work = make_temp_dir(ws.build, "import-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let stage_src = path_join(work, "stage_src")
+    std.sys.Fs.make_dir_all(stage_src) catch { e => { fail io_err(e, "cannot create import staging dir") } }
 
-    for entry in raw_c_entries {
-        let .Some(parts) = relative_under(src_root, entry.file) else {
-            std.sys.Stdio.eprintln("note: skipping ${entry.file} (outside source root $src_root)")
-            skipped.push(SkippedEntry { file: entry.file.clone(), reason: "outside source root" })
-            continue
+    let gen_state = GenCaptureState {
+        roots: gen_roots,
+        entries: [],
+        by_src: Map.new<str, str>(),
+        by_dest: Map.new<str, str>(),
+        total_bytes: 0u64,
+        stage_src: stage_src.clone()
+    }
+
+    // 3. Classify flags strictly, isolate generated sources/forced-includes, compute variant keys, and disambiguate variants.
+    let accepted_flags: Vec<str> = []
+    let accepted_seen = Set.new<str>()
+    let replaced_flags: Vec<str> = []
+    let replaced_seen = Set.new<str>()
+    let dropped_flags: Vec<str> = []
+    let dropped_seen = Set.new<str>()
+    let unverified_flags: Vec<str> = []
+    let unverified_flag_seen = Set.new<str>()
+
+    let by_rel = Map.new<str, u64>()
+    let units: Vec<ImportedUnit> = []
+    let keep_dirs = Set.new<str>()
+    let src_headers = Set.new<str>()
+
+    for act in raw_actions {
+        let cf = classify_compiler_flags(act.args, act.dir, act.file, req.allow_unverified)?
+        for f in cf.accepted_flags { add_unique_str(mut accepted_flags, mut accepted_seen, f) }
+        for f in cf.replaced_flags { add_unique_str(mut replaced_flags, mut replaced_seen, f) }
+        for f in cf.dropped_flags { add_unique_str(mut dropped_flags, mut dropped_seen, f) }
+        for f in cf.unverified_flags {
+            add_unique_str(mut unverified_flags, mut unverified_flag_seen, f)
+            add_unique_str(mut unverified_reasons, mut unverified_seen,
+                "unverified preprocessor-affecting flag '$f' accepted via --allow-unverified")
         }
-        if parts.is_empty() { continue }
-        let rel = std.text.join(parts, "/")
-        let safe_rel = try {
-            relative_path(rel, false)?
-        } catch {
-            CliError { .. } => {
-                std.sys.Stdio.eprintln("warning: skipping $rel (unsafe path characters for c2blood)")
-                skipped.push(SkippedEntry { file: rel, reason: "unsafe path characters" })
-                continue
+
+        // Resolve source path: check generated roots FIRST, then src_root.
+        let is_gen_src = false
+        let safe_rel = ""
+        if find_gen_root_for(gen_state.roots, act.file).is_some() {
+            let .Some(grel) = capture_generated_file(mut gen_state, act.file, "source")? else {
+                fail CliError { msg: "E_GENERATED_FILE: failed to capture generated source ${act.file}" }
+            }
+            safe_rel = grel
+            is_gen_src = true
+        } else {
+            let .Some(parts) = relative_under(src_root, act.file) else {
+                fail CliError { msg: "E_UNSAFE_PATH: source file ${act.file} is outside source root $src_root (pass --root or --generated-root)" }
+            }
+            require(!parts.is_empty(), "E_UNSAFE_PATH: invalid source file path ${act.file}")?
+            let rel = std.text.join(parts, "/")
+            safe_rel = relative_path(rel, false) catch {
+                CliError { .. } => {
+                    fail CliError { msg: "E_UNSAFE_PATH: unsafe source file path '$rel'" }
+                }
             }
         }
-        if !seen_rel_paths.insert(safe_rel.clone()) {
-            skipped.push(SkippedEntry { file: safe_rel, reason: "duplicate compilation entry" })
+
+        // Map ordered include_paths (no dedup, preserving kind and order!).
+        let u_inc_paths: Vec<IncludePathSpec> = []
+        let raw_inc_abs: Vec<str> = []
+        for ri in cf.raw_includes {
+            raw_inc_abs.push(ri.resolved_path.clone())
+            if find_gen_root_for(gen_state.roots, ri.resolved_path) is .Some((_, _, gparts)) {
+                let ginc = if gparts.is_empty() {
+                    "__generated"
+                } else {
+                    "__generated/${std.text.join(gparts, "/")}"
+                }
+                let ok_g = relative_path(ginc, false)?
+                u_inc_paths.push(IncludePathSpec { kind: ri.kind.clone(), path: ok_g })
+            } else if relative_under(src_root, ri.resolved_path) is .Some(parts) {
+                if !parts.is_empty() {
+                    let rel = relative_path(std.text.join(parts, "/"), false)?
+                    u_inc_paths.push(IncludePathSpec { kind: ri.kind.clone(), path: rel.clone() })
+                    add_parent_chain(rel, mut keep_dirs)
+                }
+            } else {
+                add_unique_str(mut notes, mut note_seen, "skipped out-of-tree include directory ${ri.resolved_path}")
+            }
+        }
+
+        // Map ordered forced_includes (NEVER deduplicated!).
+        let u_forced: Vec<ForcedIncludeSpec> = []
+        for rfi in cf.raw_forced_includes {
+            let .Some(fi_abs) = resolve_forced_include_abs(rfi.raw_path, act.dir, act.file, cf.raw_includes, src_root) else {
+                fail CliError { msg: "E_SOURCE: forced include '${rfi.raw_path}' not found for ${act.file}" }
+            }
+            if is_denied_host_path(fi_abs) {
+                fail CliError { msg: "E_UNSAFE_PATH: refusing host system forced include '$fi_abs'" }
+            }
+            if find_gen_root_for(gen_state.roots, fi_abs).is_some() {
+                let .Some(grel) = capture_generated_file(mut gen_state, fi_abs, "header")? else {
+                    fail CliError { msg: "E_GENERATED_FILE: failed to capture generated forced include ${rfi.raw_path}" }
+                }
+                u_forced.push(ForcedIncludeSpec { kind: rfi.kind.clone(), path: grel })
+            } else if relative_under(src_root, fi_abs) is .Some(parts) && !parts.is_empty() {
+                let rel = relative_path(std.text.join(parts, "/"), false)?
+                u_forced.push(ForcedIncludeSpec { kind: rfi.kind.clone(), path: rel.clone() })
+                src_headers.insert(rel)
+            } else {
+                fail CliError { msg: "E_UNSAFE_PATH: forced include '$fi_abs' is outside source root $src_root and generated roots" }
+            }
+        }
+
+        // Compute canonical §6.1 variant_key!
+        let vkey = compute_variant_key(act.dir, safe_rel, cf.flags, u_inc_paths, u_forced, cf.macro_ops)
+
+        if by_rel.lookup(safe_rel) is .Some(uidx) {
+            if units[uidx].variant_key == vkey {
+                // Exact duplicate -> merge cleanly!
+                units[uidx].merged_duplicates += 1u64
+                for dp in act.dep_paths {
+                    if !units[uidx].dep_paths.contains(dp) { units[uidx].dep_paths.push(dp.clone()) }
+                }
+            } else {
+                // Distinct variant for the same translation unit!
+                if !units[uidx].observed_variants.contains(vkey) {
+                    units[uidx].observed_variants.push(vkey.clone())
+                }
+                if req.variant == "first" {
+                    units[uidx].ambiguous = true
+                    add_unique_str(mut unverified_reasons, mut unverified_seen,
+                        "ambiguous variant for '$safe_rel' resolved via --variant first")
+                } else {
+                    fail CliError {
+                        msg: "E_AMBIGUOUS_VARIANT: translation unit '$safe_rel' has conflicting build variants (${units[uidx].variant_key[0u64..12u64]} vs ${vkey[0u64..12u64]}); select a specific --target or pass --variant first"
+                    }
+                }
+            }
             continue
         }
 
-        let (uflags, uincs, udefs) = extract_unit_options(entry, src_root, mut notes, mut note_seen)
+        if safe_rel.contains("/") && !is_gen_src {
+            add_parent_chain(path_parent(safe_rel), mut keep_dirs)
+        }
+        let uidx = units.len()
+        by_rel.insert(safe_rel.clone(), uidx)
+        units.push(ImportedUnit {
+            rel_path: safe_rel,
+            abs_path: act.file.clone(),
+            is_generated: is_gen_src,
+            name: "",
+            explicit_name: false,
+            dir: act.dir.clone(),
+            flags: cf.flags,
+            include_paths: u_inc_paths,
+            forced_includes: u_forced,
+            macro_ops: cf.macro_ops,
+            raw_includes: cf.raw_includes,
+            dep_paths: act.dep_paths.clone(),
+            variant_key: vkey.clone(),
+            merged_duplicates: 0u64,
+            ambiguous: false,
+            observed_variants: [vkey]
+        })
+    }
 
-        // Ensure valid, unique (case-insensitive) unit identifier.
+    require(!units.is_empty(), "E_SOURCE: no C translation units imported")?
+
+    // Sort units deterministically by relative path and assign unique valid unit identifiers.
+    units.sort_by { a, b =>
+        if a.rel_path < b.rel_path { .Less } else if a.rel_path > b.rel_path { .Greater } else { .Equal }
+    }
+    let seen_unit_names = Set.new<str>()
+    for idx in 0u64..units.len() {
+        let safe_rel = units[idx].rel_path.clone()
         let default_stem = path_stem(safe_rel)
         let default_ok = is_valid_ident(default_stem) && !seen_unit_names.contains(std.text.ascii_lower_str(default_stem))
-        let uname = ""
-        let explicit_name = false
         if default_ok {
-            uname = default_stem
+            units[idx].name = default_stem
+            units[idx].explicit_name = false
         } else {
-            explicit_name = true
+            units[idx].explicit_name = true
             let base = if is_valid_ident(default_stem) {
-                let no_ext = if safe_rel.ends_with(".c") { safe_rel[0u64..safe_rel.len() - 2u64] } else { safe_rel }
+                let no_ext = if safe_rel.ends_with(".c") { safe_rel[0u64..safe_rel.len() - 2u64].clone() } else { safe_rel.clone() }
                 sanitize_unit_name(no_ext)
             } else {
                 sanitize_unit_name(default_stem)
@@ -854,177 +3896,257 @@ pub fn import_compile_commands(
                 cand = "${base}_$suffix"
                 suffix += 1u64
             }
-            uname = cand
+            units[idx].name = cand
         }
-        seen_unit_names.insert(std.text.ascii_lower_str(uname))
-
-        if safe_rel.contains("/") { add_parent_chain(path_parent(safe_rel), mut keep_dirs) }
-        for inc in uincs { add_parent_chain(inc, mut keep_dirs) }
-
-        units.push(ImportedUnit {
-            rel_path: safe_rel,
-            abs_path: entry.file.clone(),
-            name: uname,
-            explicit_name,
-            flags: uflags,
-            includes: uincs,
-            defines: udefs
-        })
+        seen_unit_names.insert(std.text.ascii_lower_str(units[idx].name))
     }
 
-    require(!units.is_empty(), "no C (.c) translation units found inside source root $src_root")?
-
-    // Sort units deterministically by relative path.
-    units.sort_by { a, b =>
-        if a.rel_path < b.rel_path { .Less } else if a.rel_path > b.rel_path { .Greater } else { .Equal }
-    }
-
-    // Lift flags, includes, and defines shared by ALL units into top-level recipe fields.
-    let common_flags_vec: Vec<str> = []
-    let common_flags_set = Set.new<str>()
-    for f in units[0].flags {
-        let in_all = for i in 1u64..units.len() {
-            if !units[i].flags.contains(f) { break false }
-        } else { true }
-        if in_all && common_flags_set.insert(f.clone()) {
-            common_flags_vec.push(f.clone())
-        }
-    }
-
-    let common_incs_vec: Vec<str> = []
-    let common_incs_set = Set.new<str>()
-    for inc in units[0].includes {
-        let in_all = for i in 1u64..units.len() {
-            if !units[i].includes.contains(inc) { break false }
-        } else { true }
-        if in_all && common_incs_set.insert(inc.clone()) {
-            common_incs_vec.push(inc.clone())
-        }
-    }
-
-    let common_defs = Map.new<str, str>()
-    let first_def_keys = units[0].defines.keys()
-    first_def_keys.sort()
-    for k in first_def_keys {
-        let .Some(val) = units[0].defines.get_view(k) else { continue }
-        let in_all = for i in 1u64..units.len() {
-            match units[i].defines.get_view(k) {
-                .Some(v2) if v2 == val => {}
-                _ => { break false }
-            }
-        } else { true }
-        if in_all {
-            common_defs.insert(k.clone(), val.to_owned())
-        }
-    }
-
-    // Discover headers under src_root and any local `#include "..."` files referenced by units.
-    let header_set = Set.new<str>()
+    // 4. Discover source headers & capture all referenced generated headers (from depfiles + include scan).
     let skip_walk: Vec<str> = [recipe_dir.clone()]
     if dest_dir_opt is .Some(dd) { skip_walk.push(dd.clone()) }
+    for (gr, _) in gen_state.roots { skip_walk.push(gr.clone()) }
     if is_dir_nofollow(src_root) {
-        discover_headers_walk(src_root, "", skip_walk, keep_dirs, mut header_set)
+        discover_headers_walk(src_root, "", skip_walk, keep_dirs, mut src_headers)
     }
-    let unit_rel_set = Set.new<str>()
-    let all_inc_dirs: Vec<str> = []
-    let all_inc_seen = Set.new<str>()
+
+    let all_raw_inc_dirs: Vec<str> = []
+    let all_raw_inc_seen = Set.new<str>()
+    let scan_queue: Vec<str> = []
+    let scanned_abs = Set.new<str>()
+
     for u in units {
-        unit_rel_set.insert(u.rel_path.clone())
-        for inc in u.includes {
-            if all_inc_seen.insert(inc.clone()) { all_inc_dirs.push(inc.clone()) }
-        }
-    }
-    for u in units {
-        if is_file_nofollow(u.abs_path) {
-            collect_local_includes(u.abs_path, u.rel_path, src_root, u.includes, mut header_set)
-        }
-    }
-    // Also scan discovered headers transitively so `.h` -> `.inc`/`.def` local includes are staged.
-    let scanned_hdrs = Set.new<str>()
-    let queue_hdrs: Vec<str> = []
-    for h in header_set.items_view() { queue_hdrs.push(h.clone()) }
-    let qh = 0u64
-    while qh < queue_hdrs.len() && qh < 4096u64 {
-        let hrel = queue_hdrs[qh].clone()
-        qh += 1u64
-        if !scanned_hdrs.insert(hrel.clone()) { continue }
-        let habs = path_join(src_root, hrel)
-        if !is_file_nofollow(habs) { continue }
-        let found_local = Set.new<str>()
-        collect_local_includes(habs, hrel, src_root, all_inc_dirs, mut found_local)
-        for nh in found_local.items_view() {
-            if header_set.insert(nh.clone()) && !scanned_hdrs.contains(nh) {
-                queue_hdrs.push(nh.clone())
+        for ri in u.raw_includes {
+            if all_raw_inc_seen.insert(ri.resolved_path.clone()) {
+                all_raw_inc_dirs.push(ri.resolved_path.clone())
             }
         }
+        // Process capture depfile prerequisites (guaranteed exact Clang dependency set!).
+        for dep_abs in u.dep_paths {
+            if dep_abs == u.abs_path || is_denied_host_path(dep_abs) { continue }
+            if !path_exists_nofollow(dep_abs) { continue }
+            if find_gen_root_for(gen_state.roots, dep_abs).is_some() {
+                if capture_generated_file(mut gen_state, dep_abs.clone(), "header")?.is_some() {
+                    scan_queue.push(dep_abs.clone())
+                }
+            } else if is_file_nofollow(dep_abs) {
+                if relative_under(src_root, dep_abs) is .Some(parts) && !parts.is_empty() {
+                    let rel = std.text.join(parts, "/")
+                    let ok = try { let _ = relative_path(rel, false)?; true } catch { CliError { .. } => false }
+                    if ok {
+                        src_headers.insert(rel)
+                        scan_queue.push(dep_abs.clone())
+                    }
+                }
+            }
+        }
+        if path_exists_nofollow(u.abs_path) {
+            scan_queue.push(u.abs_path.clone())
+        }
+    }
+    for h in src_headers.items_view() {
+        let habs = path_join(src_root, h)
+        if is_file_nofollow(habs) { scan_queue.push(habs) }
+    }
+    let qi = 0u64
+    while qi < scan_queue.len() && qi < 8192u64 {
+        let cur_abs = scan_queue[qi].clone()
+        qi += 1u64
+        if !scanned_abs.insert(cur_abs.clone()) { continue }
+        let found: Vec<str> = []
+        scan_file_includes_for_staging(cur_abs, src_root, all_raw_inc_dirs, mut gen_state, mut src_headers, mut found)?
+        for nf in found {
+            if !scanned_abs.contains(nf) { scan_queue.push(nf.clone()) }
+        }
+    }
+
+    // Filter out any `__generated/...` include_paths whose staged directory doesn't exist (no files captured under it).
+    for idx in 0u64..units.len() {
+        let kept_incs: Vec<IncludePathSpec> = []
+        for inc in units[idx].include_paths {
+            if inc.path == "__generated" || inc.path.starts_with("__generated/") {
+                if is_dir_nofollow(path_join(stage_src, inc.path)) {
+                    kept_incs.push(inc.clone())
+                }
+            } else {
+                kept_incs.push(inc.clone())
+            }
+        }
+        units[idx].include_paths = kept_incs
+    }
+
+    // Stage non-generated unit `.c` files and discovered source headers into `stage_src`.
+    let unit_rel_set = Set.new<str>()
+    let normal_unit_paths: Vec<str> = []
+    let all_unit_paths: Vec<str> = []
+    for u in units {
+        unit_rel_set.insert(u.rel_path.clone())
+        all_unit_paths.push(u.rel_path.clone())
+        if !u.is_generated { normal_unit_paths.push(u.rel_path.clone()) }
     }
     let headers: Vec<str> = []
-    for h in header_set.items_view() {
-        if !unit_rel_set.contains(h) { headers.push(h.clone()) }
+    for h in src_headers.items_view() {
+        if !unit_rel_set.contains(h) && !h.starts_with("__generated/") {
+            headers.push(h.clone())
+        }
     }
     headers.sort()
 
-    let unit_paths: Vec<str> = []
-    for u in units { unit_paths.push(u.rel_path.clone()) }
-    let files_patterns = build_files_patterns(unit_paths, headers)
-
-    // Stage matched `.c` and header files into `<recipe>/src/` when src_root differs.
-    std.sys.Fs.make_dir_all(recipe_dir) catch { e => { fail io_err(e, "cannot create recipe directory") } }
-    let stage_src = path_join(recipe_dir, "src")
-    let stage_src_resolved = if path_exists_nofollow(stage_src) {
-        std.sys.Fs.resolve(stage_src) catch { std.sys.IoError { .. } => stage_src.clone() }
-    } else {
-        stage_src.clone()
+    let staged_count = gen_state.entries.len()
+    let to_copy_normal: Vec<str> = []
+    for p in normal_unit_paths { to_copy_normal.push(p.clone()) }
+    for h in headers { to_copy_normal.push(h.clone()) }
+    for rel in to_copy_normal {
+        let src_f = checked_in(src_root, rel)?
+        require(is_file_nofollow(src_f), "E_SOURCE: missing source file $rel under $src_root")?
+        let dst_f = checked_in(stage_src, rel)?
+        std.sys.Fs.make_dir_all(path_parent(dst_f)) catch { e => { fail io_err(e, "cannot create staged parent dir") } }
+        let _ = std.sys.Fs.copy_file(src_f, dst_f) catch { e => { fail io_err(e, "cannot stage source file $rel") } }
+        staged_count += 1u64
     }
-    let staged_count = 0u64
-    if stage_src_resolved != src_root {
-        std.sys.Fs.make_dir_all(stage_src) catch { e => { fail io_err(e, "cannot create recipe src directory") } }
-        let to_copy: Vec<str> = []
-        for u in units { to_copy.push(u.rel_path.clone()) }
-        for h in headers { to_copy.push(h.clone()) }
-        for rel in to_copy {
-            let src_f = path_join(src_root, rel)
-            if !is_file_nofollow(src_f) {
-                add_note_unique(mut notes, mut note_seen, "source file not found on disk (skipped staging): $rel")
-                continue
+
+    // 5. Multi-context ABI `_Static_assert` verification (self-probe + every distinct context!).
+    let abi_report = verify_abi_multi_context(ws, stage_src, work, units, req.allow_unverified)?
+    if !abi_report.passed {
+        add_unique_str(mut unverified_reasons, mut unverified_seen,
+            "ABI verification detected ${abi_report.mismatches.len()} mismatch(es), bypassed via --allow-unverified")
+    }
+
+    // 6. Opt-in Clang-ICE integer macro recovery (§6.4, default "off" = zero probing!).
+    let macro_outcome = if req.macro_recovery == "explicit" {
+        let unit_rows: Vec<(str, Vec<str>, Vec<IncludePathSpec>, Vec<ForcedIncludeSpec>, Vec<MacroOpSpec>)> = []
+        for u in units {
+            unit_rows.push((u.rel_path.clone(), u.flags.clone(), u.include_paths.clone(), u.forced_includes.clone(), u.macro_ops.clone()))
+        }
+        let mctxs = build_macro_contexts_from_units(stage_src, unit_rows)
+        let mo = run_macro_recovery(ws, stage_src, work, mctxs, req.recover_macros)?
+        if mo.json_text is .Some(jtxt) && mo.sha256 is .Some(msha) {
+            let mpath = checked_in(stage_src, "__generated/macros.json")?
+            std.sys.Fs.make_dir_all(path_parent(mpath)) catch { e => { fail io_err(e, "cannot create __generated dir") } }
+            std.sys.Fs.write_atomic(mpath, std.bytes.of_str(jtxt)) catch {
+                e => { fail io_err(e, "cannot write __generated/macros.json") }
             }
-            let dst_f = checked_in(stage_src, rel)?
-            std.sys.Fs.make_dir_all(path_parent(dst_f)) catch { e => { fail io_err(e, "cannot create staged parent dir") } }
-            let _ = std.sys.Fs.copy_file(src_f, dst_f) catch { e => { fail io_err(e, "cannot stage source file $rel") } }
+            gen_state.entries.push(GeneratedFileSpec {
+                path: "__generated/macros.json",
+                origin: "macro_recovery",
+                root: "macro_recovery",
+                kind: "macro_constants",
+                sha256: msha.clone()
+            })
             staged_count += 1u64
+        }
+        mo
+    } else {
+        MacroRecoveryOutcome {
+            mode: "off",
+            contexts_probed: 0u64,
+            macros: [],
+            json_text: .None,
+            sha256: .None
         }
     }
 
-    // Build and write `recipe.json`.
+    // Sort generated entries deterministically by path.
+    gen_state.entries.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+
+    // 7. Compute lossless longest-common-prefix lifting (preserving exact order & zero deduplication!).
+    let all_flags: Vec<Vec<str>> = []
+    let all_incs: Vec<Vec<IncludePathSpec>> = []
+    let all_fis: Vec<Vec<ForcedIncludeSpec>> = []
+    let all_macs: Vec<Vec<MacroOpSpec>> = []
+    for u in units {
+        all_flags.push(u.flags.clone())
+        all_incs.push(u.include_paths.clone())
+        all_fis.push(u.forced_includes.clone())
+        all_macs.push(u.macro_ops.clone())
+    }
+    let lcp_f = lcp_str_len(all_flags)
+    let lcp_i = lcp_inc_len(all_incs)
+    let lcp_fi = lcp_fi_len(all_fis)
+    let lcp_m = lcp_mac_len(all_macs)
+
+    let common_flags: Vec<str> = []
+    for k in 0u64..lcp_f { common_flags.push(units[0].flags[k].clone()) }
+    let common_incs: Vec<IncludePathSpec> = []
+    for k in 0u64..lcp_i { common_incs.push(units[0].include_paths[k].clone()) }
+    let common_fis: Vec<ForcedIncludeSpec> = []
+    for k in 0u64..lcp_fi { common_fis.push(units[0].forced_includes[k].clone()) }
+    let common_macs: Vec<MacroOpSpec> = []
+    for k in 0u64..lcp_m { common_macs.push(units[0].macro_ops[k].clone()) }
+
+    let files_patterns = if !normal_unit_paths.is_empty() || !headers.is_empty() {
+        build_files_patterns(normal_unit_paths, headers)
+    } else {
+        build_files_patterns(all_unit_paths, [])
+    }
+
     let unit_json_items: Vec<std.json.Value> = []
     for u in units {
-        unit_json_items.push(make_unit_json(u, common_flags_set, common_incs_set, common_defs))
+        unit_json_items.push(make_unit_schema2_json(u, lcp_f, lcp_i, lcp_fi, lcp_m))
     }
+
+    let runtime_mods: Vec<str> = ["core", "text"]
+    let plan = resolve_runtime_plan(runtime_mods)?
+
     let recipe_fields: Vec<(str, std.json.Value)> = [
+        ("schema", std.json.Value.from_i64(2i64)),
         ("package", std.json.Value.Str { value: pkg.clone() }),
         ("namespace", std.json.Value.Str { value: pkg.clone() }),
         ("files", json_str_list(files_patterns)),
         ("units", json_arr(unit_json_items)),
         ("exports", json_str_list(exports_list)),
-        ("runtime", json_str_list(["core", "text"]))
+        ("runtime", json_str_list(plan.modules))
     ]
-    if !common_flags_vec.is_empty() {
-        recipe_fields.push(("flags", json_str_list(common_flags_vec)))
+    if !common_flags.is_empty() {
+        recipe_fields.push(("flags", json_str_list(common_flags)))
     }
-    if !common_incs_vec.is_empty() {
-        recipe_fields.push(("includes", json_str_list(common_incs_vec)))
+    if !common_incs.is_empty() {
+        recipe_fields.push(("include_paths", include_paths_to_json(common_incs)))
     }
-    if common_defs.len() > 0u64 {
-        recipe_fields.push(("defines", defines_to_json(common_defs)))
+    if !common_fis.is_empty() {
+        recipe_fields.push(("forced_includes", forced_includes_to_json(common_fis)))
     }
+    if !common_macs.is_empty() {
+        recipe_fields.push(("macro_ops", macro_ops_to_json(common_macs)))
+    }
+    if !gen_state.entries.is_empty() {
+        recipe_fields.push(("generated", generated_specs_to_json(gen_state.entries)))
+    }
+    if req.macro_recovery == "explicit" {
+        recipe_fields.push(("macro_recovery", std.json.Value.Str { value: "explicit" }))
+    }
+
+    // 8. Publish staged `<recipe_dir>/src` and write `<recipe_dir>/recipe.json` (`schema: 2`).
+    std.sys.Fs.make_dir_all(recipe_dir) catch { e => { fail io_err(e, "cannot create recipe directory") } }
+    let final_src = path_join(recipe_dir, "src")
+    let final_src_resolved = if path_exists_nofollow(final_src) {
+        std.sys.Fs.resolve(final_src) catch { std.sys.IoError { .. } => final_src.clone() }
+    } else {
+        final_src.clone()
+    }
+    if final_src_resolved != src_root {
+        if path_exists_nofollow(final_src) && req.force {
+            std.sys.Fs.remove_tree(final_src) catch { e => { fail io_err(e, "cannot replace recipe src dir") } }
+        }
+        copy_tree(stage_src, final_src)?
+    } else if !gen_state.entries.is_empty() {
+        // Still copy `__generated/` when importing in-place into `<recipe_dir>/src`.
+        let stage_gen = path_join(stage_src, "__generated")
+        if is_dir_nofollow(stage_gen) {
+            copy_tree(stage_gen, path_join(final_src, "__generated"))?
+        }
+    }
+
     save_json(recipe_file, json_obj(recipe_fields))?
 
-    // Initialize `<dest>/package.blood` if `--dest` was given and does not already have one.
+    // Initialize `<dest>/package.blood` if `--dest` was given and does not already exist.
     if dest_dir_opt is .Some(dd) {
         std.sys.Fs.make_dir_all(dd) catch { e => { fail io_err(e, "cannot create destination directory") } }
         let pkg_manifest = checked_in(dd, "package.blood")?
         if !path_exists_nofollow(pkg_manifest) {
-            let pkg_blood = "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+            let caps_s = std.text.join(plan.caps, ", ")
+            let pkg_blood = "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    caps: [$caps_s]\n}\n"
             std.sys.Fs.write_atomic(pkg_manifest, std.bytes.of_str(pkg_blood)) catch {
                 e => { fail io_err(e, "cannot write package.blood") }
             }
@@ -1032,19 +4154,96 @@ pub fn import_compile_commands(
     }
 
     if exports_placeholder {
-        add_note_unique(mut notes, mut note_seen,
+        add_unique_str(mut notes, mut note_seen,
             "--exports not provided; placeholder 'TODO_SET_EXPORTS' written to recipe.json (run 'c2blood analyze $recipe_dir --suggest' to list candidate exports)")
     }
-    for note in notes {
-        std.sys.Stdio.eprintln("note: $note")
+    // Suppress ALL stderr notes when `--json` (`req.quiet`) is active!
+    if !req.quiet {
+        for note in notes {
+            std.sys.Stdio.eprintln("note: $note")
+        }
     }
 
-    let skipped_json: Vec<std.json.Value> = []
-    for sk in skipped {
-        skipped_json.push(json_obj([
-            ("file", std.json.Value.Str { value: sk.file.clone() }),
-            ("reason", std.json.Value.Str { value: sk.reason.clone() })
+    // 9. Construct complete reproducible JSON translation report (§6.1–§6.4).
+    let trusted_import = unverified_reasons.is_empty()
+    let variants_json: Vec<std.json.Value> = []
+    for u in units {
+        variants_json.push(json_obj([
+            ("unit", std.json.Value.Str { value: u.rel_path.clone() }),
+            ("name", std.json.Value.Str { value: u.name.clone() }),
+            ("variant_key", std.json.Value.Str { value: u.variant_key.clone() }),
+            ("merged_duplicates", std.json.Value.from_i64(u.merged_duplicates.to_i64())),
+            ("ambiguous", std.json.Value.Bool { value: u.ambiguous }),
+            ("observed_variants", json_str_list(u.observed_variants))
         ]))
+    }
+
+    let abi_ctxs_json: Vec<std.json.Value> = []
+    for c in abi_report.contexts {
+        abi_ctxs_json.push(json_obj([
+            ("context_id", std.json.Value.Str { value: c.context_id.clone() }),
+            ("source_dir", std.json.Value.Str { value: c.source_dir.clone() }),
+            ("units", json_str_list(c.units)),
+            ("headers_probed", json_str_list(c.headers_probed)),
+            ("status", std.json.Value.Str { value: c.status.clone() })
+        ]))
+    }
+    let abi_mm_json: Vec<std.json.Value> = []
+    for mm in abi_report.mismatches {
+        abi_mm_json.push(json_obj([
+            ("context_id", std.json.Value.Str { value: mm.context_id.clone() }),
+            ("header", std.json.Value.Str { value: mm.header.clone() }),
+            ("macro", std.json.Value.Str { value: mm.macro_name.clone() }),
+            ("found", std.json.Value.Str { value: mm.found.clone() }),
+            ("expected", std.json.Value.from_i64(mm.expected))
+        ]))
+    }
+    let abi_json = json_obj([
+        ("target_self_probe", std.json.Value.Str { value: "passed" }),
+        ("contexts_probed", std.json.Value.from_i64(abi_report.contexts_probed.to_i64())),
+        ("contexts", json_arr(abi_ctxs_json)),
+        ("mismatches", json_arr(abi_mm_json)),
+        ("passed", std.json.Value.Bool { value: abi_report.passed })
+    ])
+
+    let mr_items: Vec<std.json.Value> = []
+    for rm in macro_outcome.macros {
+        mr_items.push(json_obj([
+            ("name", std.json.Value.Str { value: rm.name.clone() }),
+            ("blood_name", std.json.Value.Str { value: rm.blood_name.clone() }),
+            ("c_type", std.json.Value.Str { value: rm.c_type.clone() }),
+            ("blood_type", std.json.Value.Str { value: rm.blood_type.clone() }),
+            ("signed", std.json.Value.Bool { value: rm.signed }),
+            ("width", std.json.Value.from_i64(rm.width)),
+            ("value", std.json.Value.Str { value: rm.value.clone() }),
+            ("literal", std.json.Value.Str { value: rm.literal.clone() }),
+            ("origin", std.json.Value.Str { value: rm.origin.clone() })
+        ]))
+    }
+    let mr_file_json = if macro_outcome.mode == "explicit" {
+        std.json.Value.Str { value: "__generated/macros.json" }
+    } else {
+        std.json.Value.Null
+    }
+    let mr_sha_json = match macro_outcome.sha256 {
+        .Some(s) => std.json.Value.Str { value: s }
+        .None => std.json.Value.Null
+    }
+    let macro_recovery_json = json_obj([
+        ("mode", std.json.Value.Str { value: macro_outcome.mode }),
+        ("contexts_probed", std.json.Value.from_i64(macro_outcome.contexts_probed.to_i64())),
+        ("recovered", json_arr(mr_items)),
+        ("file", mr_file_json),
+        ("sha256", mr_sha_json)
+    ])
+
+    let dest_json = match dest_dir_opt {
+        .Some(d) => std.json.Value.Str { value: d.clone() }
+        .None => std.json.Value.Null
+    }
+    let sel_target_json = match selected_target_opt {
+        .Some(t) => std.json.Value.Str { value: t }
+        .None => std.json.Value.Null
     }
     let dest_hint = dest_dir_opt ?? "packages/$pkg"
     let next_steps: Vec<str> = [
@@ -1052,25 +4251,37 @@ pub fn import_compile_commands(
         "c2blood scaffold $recipe_dir --dest $dest_hint",
         "c2blood build $recipe_dir --dest $dest_hint"
     ]
-    let dest_json = match dest_dir_opt {
-        .Some(d) => std.json.Value.Str { value: d }
-        .None => std.json.Value.Null
-    }
+    let tp_fp = target_profile_fp(FeatureSet.default())
+
     json_obj([
+        ("schema_version", std.json.Value.from_i64(1i64)),
+        ("source_mode", std.json.Value.Str { value: source_mode }),
+        ("selected_target", sel_target_json),
         ("package", std.json.Value.Str { value: pkg }),
         ("recipe", std.json.Value.Str { value: recipe_dir }),
         ("recipe_file", std.json.Value.Str { value: recipe_file }),
         ("source_root", std.json.Value.Str { value: src_root }),
         ("dest", dest_json),
-        ("staged_files", std.json.Value.from_i64(staged_count.to_i64())),
-        ("units", json_str_list(unit_paths)),
+        ("trusted_import", std.json.Value.Bool { value: trusted_import }),
+        ("unverified", std.json.Value.Bool { value: !trusted_import }),
+        ("unverified_reasons", json_str_list(unverified_reasons)),
+        ("target_profile", std.json.Value.Str { value: TARGET_PROFILE_ID }),
+        ("target_profile_fp", std.json.Value.Str { value: tp_fp }),
+        ("units", json_str_list(all_unit_paths)),
         ("headers", json_str_list(headers)),
-        ("common_includes", json_str_list(common_incs_vec)),
-        ("common_defines", defines_to_json(common_defs)),
-        ("common_flags", json_str_list(common_flags_vec)),
+        ("staged_files", std.json.Value.from_i64(staged_count.to_i64())),
+        ("accepted_flags", json_str_list(accepted_flags)),
+        ("replaced_flags", json_str_list(replaced_flags)),
+        ("dropped_flags", json_str_list(dropped_flags)),
+        ("unverified_flags", json_str_list(unverified_flags)),
+        ("variants", json_arr(variants_json)),
+        ("generated_files", generated_specs_to_json(gen_state.entries)),
+        ("abi_verification", abi_json),
+        ("macro_recovery", macro_recovery_json),
+        ("runtime_modules", json_str_list(plan.modules)),
+        ("package_caps", json_str_list(plan.caps)),
         ("exports", json_str_list(exports_list)),
         ("exports_placeholder", std.json.Value.Bool { value: exports_placeholder }),
-        ("skipped", json_arr(skipped_json)),
         ("notes", json_str_list(notes)),
         ("next_steps", json_str_list(next_steps))
     ])
@@ -1104,16 +4315,4 @@ test "build_files_patterns groups multi-header dirs cleanly" {
     assert pats.contains("src/a.c")
     assert pats.contains("src/b.c")
     assert !pats.contains("include/a.h")
-}
-
-test "record_define warns on host-OS platform defines imported from compile_commands" {
-    let defs = Map.new<str, str>()
-    let notes: Vec<str> = []
-    let seen = Set.new<str>()
-    record_define("OS_MACOSX", mut defs, mut notes, mut seen)
-    record_define("BROTLI_HAVE_LOG2=1", mut defs, mut notes, mut seen)
-    assert defs.get_view("OS_MACOSX") == .Some("1")
-    assert defs.get_view("BROTLI_HAVE_LOG2") == .Some("1")
-    assert notes.len() == 1u64
-    assert notes[0].contains("OS_MACOSX")
 }

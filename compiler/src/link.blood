@@ -85,6 +85,7 @@ pub struct Linker {
     /// Functions that run before `main`: the unit and the constructor key.
     starts: Vec<(u64, str)>
     image: Vec<u8>
+    pub data_lo: u32
     ro_lo: u32
     ro_hi: u32
     /// Candidate non-throwing function keys (`NAME` or `unit:NAME`) to their callees.
@@ -94,20 +95,97 @@ pub struct Linker {
     pinned_failing: Set<str>
 }
 
-pub fn Linker.new() -> Linker {
+pub fn Linker.new(data_lo: u32 = DEFAULT_LINK_DATA_LO) -> Linker {
     Linker {
         units: [], vars: Map.new<str, Var>(), fns: Map.new<str, FnDef>(), owner: Map.new<str, str>(),
         want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
         sites: Map.new<str, str>(), types: Map.new<str, Vec<(str, str)>>(), signatures: Map.new<str, str>(),
         double: [], type_errors: [], starts: [], image: [],
-        ro_lo: DATA, ro_hi: DATA,
+        data_lo, ro_lo: data_lo, ro_hi: data_lo,
         ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>(),
     }
 }
 
 priv const PER_SLOT: u32 = 16384u32
 priv const FN_BASE: u32 = 0xf0000000u32
-priv const DATA: u32 = 0x810000u32
+pub const DEFAULT_LINK_DATA_LO: u32 = 0x810000u32
+pub const MIN_LINK_DATA_LO: u32 = 0x20000u32
+pub const MAX_LINK_DATA_LO: u32 = 0x4010000u32
+
+/// Parses and validates a `--data-lo` address (`0x20000..=0x4010000`, 4096-aligned,
+/// decimal or `0x` hexadecimal).
+pub fn parse_data_lo_value(raw: str) -> Option<u32> {
+    if raw.is_empty() { return .None }
+    let v: u64 = 0u64
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        let hex = raw[2u64..raw.len()]
+        if hex.is_empty() || hex.len() > 8u64 { return .None }
+        for i in 0u64..hex.len() {
+            let b = hex.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                else { return .None }
+            v = (v << 4u64) | d
+            if v > MAX_LINK_DATA_LO.to_u64() { return .None }
+        }
+    } else {
+        let .Some(u) = parse_strict_u32(raw) else { return .None }
+        v = u.to_u64()
+    }
+    if v < MIN_LINK_DATA_LO.to_u64() || v > MAX_LINK_DATA_LO.to_u64() { return .None }
+    if (v & 4095u64) != 0u64 { return .None }
+    .Some(v.to_u32())
+}
+
+/// Parses `c2blood link DIR UNITS [PACKAGE] [--data-lo <u32>]` arguments.
+pub fn parse_link_cli_args(args: Vec<str>) -> (Vec<str>, u32) fails { LinkError } {
+    let pos: Vec<str> = []
+    let data_lo = DEFAULT_LINK_DATA_LO
+    let seen_data_lo = false
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data-lo" {
+            if seen_data_lo {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --data-lo option" }
+            }
+            if i + 1u64 >= args.len() {
+                fail LinkError { code: "E_USAGE", msg: "--data-lo requires a 4096-aligned u32 in 0x20000..=0x4010000" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = parse_data_lo_value(raw) else {
+                fail LinkError { code: "E_USAGE", msg: "invalid --data-lo '$raw' (expected 4096-aligned u32 in 0x20000..=0x4010000)" }
+            }
+            data_lo = v
+            seen_data_lo = true
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--data-lo=") {
+            if seen_data_lo {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --data-lo option" }
+            }
+            let raw = a[10u64..a.len()]
+            let .Some(v) = parse_data_lo_value(raw) else {
+                fail LinkError { code: "E_USAGE", msg: "invalid --data-lo '$raw' (expected 4096-aligned u32 in 0x20000..=0x4010000)" }
+            }
+            data_lo = v
+            seen_data_lo = true
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            fail LinkError { code: "E_USAGE", msg: "unknown link option '$a'" }
+        }
+        pos.push(a.clone())
+        i += 1u64
+    }
+    if pos.len() < 2u64 || pos.len() > 3u64 {
+        fail LinkError { code: "E_USAGE", msg: "usage: c2blood link DIR UNITS [PACKAGE] [--data-lo ADDR]" }
+    }
+    (pos, data_lo)
+}
 
 /// Parses a comma-separated list of service paths (e.g. `C2BLOOD_NEEDS="std.sys.Fs, std.sys.Clock"`).
 pub fn parse_needs(raw: str) -> Vec<str> {
@@ -149,11 +227,16 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
 }
 
 pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    // port link DIR UNITS [PACKAGE]: DIR has the parts of each unit, UNITS lists their names.
+    // port link DIR UNITS [PACKAGE] [--data-lo ADDR]: DIR has the parts of each unit, UNITS lists their names.
     // Validate ALL inputs strictly BEFORE creating `linked/` or writing any output file.
-    let dir = args[1].clone()
+    let (pos, data_lo) = parse_link_cli_args(args) catch {
+        LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
+    }
+    let dir = pos[0].clone()
+    let units_arg = pos[1].clone()
+    let deliver_pkg: Option<str> = if pos.len() > 2u64 { .Some(pos[2].clone()) } else { .None }
     let linked_dir = "$dir/linked"
-    let list = std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?)
+    let list = std.text.from_utf8_lossy(std.sys.Fs.read(units_arg)?)
     let natives = read_natives(rt_dir)?
     let native_vars = read_native_vars_checked(rt_dir) catch {
         LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
@@ -165,7 +248,7 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         let trimmed = name.trim()
         if !trimmed.is_empty() { requested_units.push(trimmed) }
     }
-    let k = Linker.new()
+    let k = Linker.new(data_lo)
     let parsed_units: Vec<ParsedLink> = []
     for name in requested_units {
         let link_path = "$dir/$name.link"
@@ -328,10 +411,10 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         write_scratch("$linked_dir/$cname", b.view_of())?
     }
     std.sys.Stdio.eprintln("${k.units.len()} units, ${k.fns.len()} shared functions, ${k.take_fn.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
-    if args.len() > 3u64 {
+    if deliver_pkg is .Some(pkg_dir) {
         let names: Vec<str> = []
         for u in k.units { names.push(u.name.clone()) }
-        deliver(dir, args[3], names, natives, non_throwing)?
+        deliver(dir, pkg_dir, names, natives, non_throwing)?
     }
     0u8
 }
@@ -1550,22 +1633,23 @@ fn Linker.take(mut k: Linker, name: str) {
 const MAX_STATIC: u64 = 67108864u64
 
 fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
-    let at = DATA
+    let base = k.data_lo
+    let at = base
     let total_ro: u64 = 0u64
     let slot = (k.take_fn.len() + 16383u64) / 16384u64
     for i in 0u64..k.units.len() {
-        let used = (at - DATA).to_u64() + k.units[i].ro_len.to_u64()
+        let used = (at - base).to_u64() + k.units[i].ro_len.to_u64()
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
         k.units[i].ro = at
         total_ro += k.units[i].ro_len.to_u64()
         at = round_up(at + k.units[i].ro_len, 16u32)
     }
     let rw_base = round_up(at, 4096u32)
-    k.ro_lo = DATA
-    k.ro_hi = if total_ro == 0u64 { DATA } else { rw_base }
+    k.ro_lo = base
+    k.ro_hi = if total_ro == 0u64 { base } else { rw_base }
     at = rw_base
     for i in 0u64..k.units.len() {
-        let used = (at - DATA).to_u64() + k.units[i].rw_len.to_u64()
+        let used = (at - base).to_u64() + k.units[i].rw_len.to_u64()
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
         k.units[i].rw = at
         at = round_up(at + k.units[i].rw_len, 16u32)
@@ -1574,12 +1658,12 @@ fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
         k.units[i].slot = if count == 0u64 { 0u32 } else { slot.to_u32() }
         slot += count
     }
-    k.image = Vec.filled<u8>((at - DATA).to_u64(), 0u8)
+    k.image = Vec.filled<u8>((at - base).to_u64(), 0u8)
     true
 }
 
 fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
-    let o = (at - DATA).to_u64()
+    let o = (at - k.data_lo).to_u64()
     for i in 0u64..data.len() { k.image[o + i] = data[i] }
 }
 
@@ -1617,7 +1701,7 @@ fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native
             }
             _ => { say("E_LINK_RELOC: unknown relocation kind ${rel.kind}"); return false }
         }
-        let p = (at - DATA).to_u64()
+        let p = (at - k.data_lo).to_u64()
         for i in 0u64..4u64 { k.image[p + i] = ((v >> (i * 8u64).to_u32()) & 255u32).to_u8() }
     }
     true

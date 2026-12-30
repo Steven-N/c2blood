@@ -403,10 +403,38 @@ pub fn recipe_v1_keys() -> Vec<str> {
     ]
 }
 
+pub const STACK_LO_ADDR: u32 = 0x10000u32
+pub const DEFAULT_STACK_SIZE: u32 = 8388608u32
+pub const MIN_STACK_SIZE: u32 = 65536u32
+pub const MAX_STACK_SIZE: u32 = 67108864u32
+pub const DEFAULT_DATA_LO: u32 = 0x810000u32
+pub const GENERATED_FILE_MAX_BYTES: u64 = 16_777_216u64
+pub const GENERATED_TOTAL_MAX_BYTES: u64 = 268_435_456u64
+
 pub fn recipe_v2_keys() -> Vec<str> {
     let out = recipe_v1_keys()
     out.push("alloc_canary")
     out.push("alloc_quarantine")
+    out.push("stack_size")
+    out.push("macro_ops")
+    out.push("include_paths")
+    out.push("forced_includes")
+    out.push("public_headers")
+    out.push("generated")
+    out.push("macro_recovery")
+    out.push("auto_layouts")
+    out
+}
+
+pub fn recipe_unit_v1_keys() -> Vec<str> {
+    ["name", "path", "flags", "includes", "defines", "isolate"]
+}
+
+pub fn recipe_unit_v2_keys() -> Vec<str> {
+    let out = recipe_unit_v1_keys()
+    out.push("include_paths")
+    out.push("forced_includes")
+    out.push("macro_ops")
     out
 }
 
@@ -463,19 +491,132 @@ priv fn is_valid_define_val(s: str) -> bool {
     true
 }
 
-pub fn parse_options(group: std.json.Value) -> Vec<str> fails { CliError } {
+priv fn is_valid_macro_op_val(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+pub struct ParsedOptions {
+    pub flags: Vec<str>
+    pub include_paths: Vec<IncludePathSpec>
+    pub forced_includes: Vec<ForcedIncludeSpec>
+    pub macro_ops: Vec<MacroOpSpec>
+}
+
+pub fn ParsedOptions.empty() -> ParsedOptions {
+    ParsedOptions { flags: [], include_paths: [], forced_includes: [], macro_ops: [] }
+}
+
+pub fn merge_parsed_options(common: ParsedOptions, unit: ParsedOptions) -> ParsedOptions {
+    let flags: Vec<str> = []
+    for f in common.flags { flags.push(f.clone()) }
+    for f in unit.flags { flags.push(f.clone()) }
+
+    let include_paths: Vec<IncludePathSpec> = []
+    for inc in common.include_paths { include_paths.push(inc.clone()) }
+    for inc in unit.include_paths { include_paths.push(inc.clone()) }
+
+    let forced_includes: Vec<ForcedIncludeSpec> = []
+    for fi in common.forced_includes { forced_includes.push(fi.clone()) }
+    for fi in unit.forced_includes { forced_includes.push(fi.clone()) }
+
+    let macro_ops: Vec<MacroOpSpec> = []
+    for m in common.macro_ops { macro_ops.push(m.clone()) }
+    for m in unit.macro_ops { macro_ops.push(m.clone()) }
+
+    ParsedOptions { flags, include_paths, forced_includes, macro_ops }
+}
+
+/// Renders structured options into exact ordered Clang argv tokens without deduplicating
+/// flags, include paths, repeated forced includes, or macro operations.
+pub fn parsed_options_to_argv(opts: ParsedOptions) -> Vec<str> {
     let out: Vec<str> = []
+    for f in opts.flags { out.push(f.clone()) }
+    for inc in opts.include_paths {
+        match inc.kind {
+            "i" => { out.push("-I${inc.path}") }
+            "system" => { out.push("-isystem"); out.push(inc.path.clone()) }
+            "quote" => { out.push("-iquote"); out.push(inc.path.clone()) }
+            "idirafter" => { out.push("-idirafter"); out.push(inc.path.clone()) }
+            _ => { out.push("-I${inc.path}") }
+        }
+    }
+    for fi in opts.forced_includes {
+        match fi.kind {
+            "imacros" => { out.push("-imacros"); out.push(fi.path.clone()) }
+            _ => { out.push("-include"); out.push(fi.path.clone()) }
+        }
+    }
+    for m in opts.macro_ops {
+        if m.op == "undefine" {
+            out.push("-U${m.name}")
+        } else {
+            match m.value {
+                .Some(v) => { out.push("-D${m.name}=$v") }
+                .None => { out.push("-D${m.name}") }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_options_structured(group: std.json.Value, schema: u32) -> ParsedOptions fails { CliError } {
+    let flags: Vec<str> = []
     for item in get_array(group, "flags", false)? {
         let .Str { value: flag } = item else { fail CliError { msg: "E_UNSUPPORTED_FLAG: unsupported compiler flag" } }
         require(is_allowed_flag(flag), "E_UNSUPPORTED_FLAG: unsupported compiler flag '$flag'")?
-        out.push(flag.clone())
+        flags.push(flag.clone())
     }
+
+    let include_paths: Vec<IncludePathSpec> = []
     for item in get_array(group, "includes", false)? {
-        let .Str { value: inc } = item else { fail CliError { msg: "unsafe path" } }
-        out.push("-I${relative_path(inc, false)?}")
+        let .Str { value: inc } = item else { fail CliError { msg: "E_UNSAFE_PATH: unsafe path" } }
+        include_paths.push(IncludePathSpec { kind: "i", path: relative_path(inc, false)? })
     }
+    if schema >= 2u32 {
+        for item in get_array(group, "include_paths", false)? {
+            check_fields(item, ["path", "kind"], "include_paths")?
+            let .Some(.Str { value: raw_path }) = json_get(item, "path") else {
+                fail CliError { msg: "E_UNSAFE_PATH: include_paths entry requires relative string path" }
+            }
+            let rel = relative_path(raw_path, false)?
+            let .Some(.Str { value: kind }) = json_get(item, "kind") else {
+                fail CliError { msg: "E_RECIPE: include_paths entry requires kind ('i', 'system', 'quote', or 'idirafter')" }
+            }
+            let valid_kind = kind == "i" || kind == "system" || kind == "quote" || kind == "idirafter"
+            require(valid_kind, "E_RECIPE: invalid include_paths kind '$kind' (expected 'i', 'system', 'quote', or 'idirafter')")?
+            include_paths.push(IncludePathSpec { kind, path: rel })
+        }
+    }
+
+    let forced_includes: Vec<ForcedIncludeSpec> = []
+    if schema >= 2u32 {
+        for item in get_array(group, "forced_includes", false)? {
+            check_fields(item, ["path", "kind"], "forced_includes")?
+            let .Some(.Str { value: raw_path }) = json_get(item, "path") else {
+                fail CliError { msg: "E_UNSAFE_PATH: forced_includes entry requires relative string path" }
+            }
+            let rel = relative_path(raw_path, false)?
+            let .Some(.Str { value: kind }) = json_get(item, "kind") else {
+                fail CliError { msg: "E_RECIPE: forced_includes entry requires kind ('include' or 'imacros')" }
+            }
+            require(kind == "include" || kind == "imacros",
+                    "E_RECIPE: invalid forced_includes kind '$kind' (expected 'include' or 'imacros')")?
+            forced_includes.push(ForcedIncludeSpec { kind, path: rel })
+        }
+    }
+
+    let has_defines = json_get(group, "defines").is_some()
+    let has_macro_ops = schema >= 2u32 && json_get(group, "macro_ops").is_some()
+    require(!(has_defines && has_macro_ops),
+            "E_RECIPE: cannot specify both 'defines' and 'macro_ops' on the same object")?
+
+    let macro_ops: Vec<MacroOpSpec> = []
     if json_get(group, "defines") is .Some(defs_v) {
-        let .Object { keys, values } = defs_v else { fail CliError { msg: "defines must be an object" } }
+        let .Object { keys, values } = defs_v else { fail CliError { msg: "E_RECIPE: defines must be an object" } }
         let pairs: Vec<(str, str)> = []
         let n = std.num.min<u64>(keys.len(), values.len())
         for i in 0u64..n {
@@ -484,21 +625,61 @@ pub fn parse_options(group: std.json.Value) -> Vec<str> fails { CliError } {
             let _ = check_ident_str(k, "ident")?
             let val_str = match v {
                 .Str { value: s } => s.clone()
-                .Number { .. } => match v.as_i64() {
+                .Number { value } if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") => match v.as_i64() {
                     .Some(num) => std.text.show(num)
-                    .None => { fail CliError { msg: "invalid value for define $k" } }
+                    .None => { fail CliError { msg: "E_RECIPE: invalid value for define $k" } }
                 }
-                _ => { fail CliError { msg: "invalid value for define $k" } }
+                _ => { fail CliError { msg: "E_RECIPE: invalid value for define $k" } }
             }
-            require(is_valid_define_val(val_str), "invalid value for define $k")?
+            require(is_valid_define_val(val_str), "E_RECIPE: invalid value for define $k")?
             pairs.push((k.clone(), val_str))
         }
         pairs.sort_by { a, b =>
             if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
         }
-        for (k, v) in pairs { out.push("-D$k=$v") }
+        for (k, v) in pairs {
+            macro_ops.push(MacroOpSpec { op: "define", name: k.clone(), value: .Some(v.clone()) })
+        }
     }
-    out
+    if has_macro_ops {
+        for item in get_array(group, "macro_ops", false)? {
+            require(item is .Object { .. }, "E_RECIPE: macro_ops entry must be an object")?
+            let .Some(.Str { value: op }) = json_get(item, "op") else {
+                fail CliError { msg: "E_RECIPE: macro_ops entry requires 'op' ('define' or 'undefine')" }
+            }
+            if op == "define" {
+                check_fields(item, ["op", "name", "value"], "macro_ops")?
+                let name = check_ident(json_get(item, "name"), "ident")?
+                let val_opt: Option<str> = match json_get(item, "value") {
+                    .None => .None
+                    .Some(.Str { value: s }) => {
+                        require(is_valid_macro_op_val(s), "E_RECIPE: invalid value for macro_ops define $name")?
+                        .Some(s)
+                    }
+                    .Some(v) => match v {
+                        .Number { value } if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") => match v.as_i64() {
+                            .Some(num) => .Some(std.text.show(num))
+                            .None => { fail CliError { msg: "E_RECIPE: invalid value for macro_ops define $name" } }
+                        }
+                        _ => { fail CliError { msg: "E_RECIPE: invalid value for macro_ops define $name" } }
+                    }
+                }
+                macro_ops.push(MacroOpSpec { op: "define", name, value: val_opt })
+            } else if op == "undefine" {
+                check_fields(item, ["op", "name"], "macro_ops")?
+                let name = check_ident(json_get(item, "name"), "ident")?
+                macro_ops.push(MacroOpSpec { op: "undefine", name, value: .None })
+            } else {
+                fail CliError { msg: "E_RECIPE: invalid macro_ops op '$op' (expected 'define' or 'undefine')" }
+            }
+        }
+    }
+
+    ParsedOptions { flags, include_paths, forced_includes, macro_ops }
+}
+
+pub fn parse_options(group: std.json.Value) -> Vec<str> fails { CliError } {
+    parsed_options_to_argv(parse_options_structured(group, 2u32)?)
 }
 
 priv fn is_valid_sha256(s: str) -> bool {
@@ -610,10 +791,22 @@ pub fn SourcePin.fetch(pin: SourcePin, ws: Workspace) needs { std.sys.Fs, std.sy
     pin.verify()?
 }
 
+pub struct GeneratedFileSpec {
+    pub path: str
+    pub origin: str
+    pub root: str
+    pub kind: str
+    pub sha256: str
+}
+
 pub struct UnitSpec {
     pub name: str
     pub path: str
     pub flags: Vec<str>
+    pub raw_flags: Vec<str> = []
+    pub include_paths: Vec<IncludePathSpec> = []
+    pub forced_includes: Vec<ForcedIncludeSpec> = []
+    pub macro_ops: Vec<MacroOpSpec> = []
     pub isolate: bool
 }
 
@@ -644,6 +837,74 @@ pub struct Recipe {
     pub debug_safety: bool
     pub alloc_canary: bool
     pub alloc_quarantine: u32
+    pub stack_size: u32 = DEFAULT_STACK_SIZE
+    pub common_options: ParsedOptions = ParsedOptions.empty()
+    pub public_headers: Vec<str> = []
+    pub generated: Vec<GeneratedFileSpec> = []
+    pub macro_recovery: str = "off"
+    pub auto_layouts: bool = false
+}
+
+pub fn Recipe.data_lo(r: Recipe) -> u32 {
+    STACK_LO_ADDR + r.stack_size
+}
+
+pub fn Recipe.effective_layouts(r: Recipe) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for h in r.layouts {
+        if seen.insert(h.clone()) { out.push(h.clone()) }
+    }
+    if r.auto_layouts {
+        for h in r.public_headers {
+            if seen.insert(h.clone()) { out.push(h.clone()) }
+        }
+    }
+    out
+}
+
+priv fn validate_generated_rel_path(raw: str) -> str fails { CliError } {
+    require(!raw.is_empty() && !raw.starts_with("/") && !raw.contains("\\") && !raw.contains("\0"),
+            "E_UNSAFE_PATH: unsafe generated path '$raw'")?
+    let rel = relative_path(raw, false) catch {
+        CliError { .. } => { fail CliError { msg: "E_UNSAFE_PATH: unsafe generated path '$raw'" } }
+    }
+    let norm = std.path.normalize(rel)
+    require(norm == rel && norm.starts_with("__generated/") && norm.len() > "__generated/".len(),
+            "E_UNSAFE_PATH: generated file path '$raw' must lie strictly under __generated/")?
+    rel
+}
+
+priv fn parse_generated_files(m: std.json.Value) -> Vec<GeneratedFileSpec> fails { CliError } {
+    let out: Vec<GeneratedFileSpec> = []
+    let seen = Set.new<str>()
+    for item in get_array(m, "generated", false)? {
+        check_fields(item, ["path", "origin", "root", "kind", "sha256"], "generated")?
+        let .Some(.Str { value: raw_path }) = json_get(item, "path") else {
+            fail CliError { msg: "E_UNSAFE_PATH: generated entry requires string path under __generated/" }
+        }
+        let path = validate_generated_rel_path(raw_path)?
+        require(seen.insert(path.clone()), "E_RECIPE: duplicate generated file '$path'")?
+        let .Some(.Str { value: origin }) = json_get(item, "origin") else {
+            fail CliError { msg: "E_RECIPE: generated entry '$path' requires string origin" }
+        }
+        require(!origin.is_empty() && !origin.contains("\0"), "E_RECIPE: invalid generated origin for '$path'")?
+        let .Some(.Str { value: root }) = json_get(item, "root") else {
+            fail CliError { msg: "E_RECIPE: generated entry '$path' requires string root" }
+        }
+        require(!root.contains("\0"), "E_RECIPE: invalid generated root for '$path'")?
+        let .Some(.Str { value: kind }) = json_get(item, "kind") else {
+            fail CliError { msg: "E_RECIPE: generated entry '$path' requires kind ('source', 'header', or 'macro_constants')" }
+        }
+        require(kind == "source" || kind == "header" || kind == "macro_constants",
+                "E_RECIPE: invalid generated kind '$kind' for '$path' (expected 'source', 'header', or 'macro_constants')")?
+        let .Some(.Str { value: digest }) = json_get(item, "sha256") else {
+            fail CliError { msg: "E_RECIPE: generated entry '$path' requires 64-hex sha256" }
+        }
+        require(is_valid_sha256(digest), "E_RECIPE: invalid sha256 for generated entry '$path'")?
+        out.push(GeneratedFileSpec { path, origin, root, kind, sha256: digest })
+    }
+    out
 }
 
 priv fn parse_recipe_schema(m: std.json.Value, label: str) -> u32 fails { CliError } {
@@ -787,12 +1048,43 @@ pub fn load_recipe_at(
             _ => { fail CliError { msg: "E_RECIPE: alloc_quarantine must be an integer in 0..=4096" } }
         }
     }
+    let stack_size: u32 = match json_get(m, "stack_size") {
+        .None => DEFAULT_STACK_SIZE
+        .Some(v) => match v {
+            .Number { value } if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") => match v.as_i64() {
+                .Some(n) if n >= MIN_STACK_SIZE.to_i64() && n <= MAX_STACK_SIZE.to_i64() && (n % 4096i64) == 0i64 => n.to_u32()
+                _ => { fail CliError { msg: "E_RECIPE: stack_size must be a 4096-aligned integer in 65536..=67108864" } }
+            }
+            _ => { fail CliError { msg: "E_RECIPE: stack_size must be a 4096-aligned integer in 65536..=67108864" } }
+        }
+    }
+    let public_headers: Vec<str> = if schema >= 2u32 { str_list_relative(m, "public_headers", false, false)? } else { [] }
+    let generated: Vec<GeneratedFileSpec> = if schema >= 2u32 { parse_generated_files(m)? } else { [] }
+    let macro_recovery = if schema >= 2u32 {
+        match json_get(m, "macro_recovery") {
+            .None => "off"
+            .Some(.Str { value: s }) if s == "off" || s == "explicit" => s
+            .Some(_) => { fail CliError { msg: "E_RECIPE: macro_recovery must be 'off' or 'explicit'" } }
+        }
+    } else {
+        "off"
+    }
+    let auto_layouts = if schema >= 2u32 {
+        match json_get(m, "auto_layouts") {
+            .None => false
+            .Some(.Bool { value: b }) => b
+            .Some(_) => { fail CliError { msg: "E_RECIPE: auto_layouts must be boolean" } }
+        }
+    } else {
+        false
+    }
 
-    let common_opts = parse_options(m)?
+    let common_options = parse_options_structured(m, schema)?
+    let allowed_unit_keys = if schema >= 2u32 { recipe_unit_v2_keys() } else { recipe_unit_v1_keys() }
     let units: Vec<UnitSpec> = []
     let seen_units = Set.new<str>()
     for uv in get_array(m, "units", true)? {
-        check_fields(uv, ["name", "path", "flags", "includes", "defines", "isolate"], "unit")?
+        check_fields(uv, allowed_unit_keys, "unit")?
         let upath = match json_get(uv, "path") {
             .Some(.Str { value: s }) => relative_path(s, false)?
             _ => { fail CliError { msg: "E_UNSAFE_PATH: unsafe path" } }
@@ -809,9 +1101,19 @@ pub fn load_recipe_at(
         let lower_name = std.text.ascii_lower_str(uname)
         require(!seen_units.contains(lower_name), "E_RECIPE: duplicate unit $uname")?
         seen_units.insert(move lower_name)
-        let uflags = common_opts.clone()
-        for f in parse_options(uv)? { uflags.push(f.clone()) }
-        units.push(UnitSpec { name: "unit_$uname", path: upath, flags: move uflags, isolate })
+        let unit_opts = parse_options_structured(uv, schema)?
+        let merged = merge_parsed_options(common_options, unit_opts)
+        let uflags = parsed_options_to_argv(merged)
+        units.push(UnitSpec {
+            name: "unit_$uname",
+            path: upath,
+            flags: move uflags,
+            raw_flags: merged.flags,
+            include_paths: merged.include_paths,
+            forced_includes: merged.forced_includes,
+            macro_ops: merged.macro_ops,
+            isolate
+        })
     }
 
     let exports: Vec<str> = []
@@ -831,7 +1133,8 @@ pub fn load_recipe_at(
         source_name: effective_source, pin, files, units, exports, modules: plan.modules,
         notices, extra, support, patches, layouts, oracle, single_threaded_atomics,
         compact_memory, prune_unexported, step_budget, debug_safety,
-        alloc_canary, alloc_quarantine
+        alloc_canary, alloc_quarantine, stack_size, common_options,
+        public_headers, generated, macro_recovery, auto_layouts
     }
 }
 
@@ -903,14 +1206,48 @@ priv fn apply_patch_bytes(raw: [u8], before: [u8], after: [u8]) -> Option<Vec<u8
     .Some(out.into_vec())
 }
 
+/// Verifies every declared `recipe.generated` file under `<recipe>/src/__generated/`:
+/// no symlink escape (`E_UNSAFE_PATH`), regular file present, size caps (<= 16 MiB/file,
+/// <= 256 MiB total), and exact SHA-256 match (`E_GENERATED_FILE`).
+pub fn Recipe.verify_generated(r: Recipe) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    if r.generated.is_empty() { return [] }
+    let src = checked_in(r.path, "src")?
+    require(is_dir_nofollow(src), "E_GENERATED_FILE: missing source directory $src for generated files")?
+    let total_bytes = 0u64
+    let out: Vec<(str, str)> = []
+    for g in r.generated {
+        let f = checked_in(src, g.path)?
+        require(is_file_nofollow(f), "E_GENERATED_FILE: missing generated file ${g.path}")?
+        let st = std.sys.Fs.lstat(f) catch { e => { fail io_err(e, "cannot stat generated file ${g.path}") } }
+        require(st.len <= GENERATED_FILE_MAX_BYTES,
+                "E_GENERATED_FILE: generated file ${g.path} exceeds 16 MiB limit (${st.len} bytes)")?
+        total_bytes += st.len
+        require(total_bytes <= GENERATED_TOTAL_MAX_BYTES,
+                "E_GENERATED_FILE: total generated files exceed 256 MiB limit ($total_bytes bytes)")?
+        let actual_sha = sha256_file(f)?
+        require(actual_sha == g.sha256,
+                "E_GENERATED_FILE: SHA-256 mismatch for generated file ${g.path} (expected ${g.sha256}, got $actual_sha)")?
+        out.push((g.path.clone(), actual_sha))
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    out
+}
+
 pub fn Recipe.verify(r: Recipe) needs { std.sys.Fs } fails { CliError } {
     if r.pin is .Some(pin) { pin.verify()? }
+    let _ = r.verify_generated()?
 }
 
 pub fn Recipe.fetch(r: Recipe, ws: Workspace) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if r.pin is .Some(pin) { pin.fetch(ws)? }
 }
 
+/// Stages upstream/local recipe inputs into `dest`.
+/// Preserves original unmodified `recipe.generated` files (`src/__generated/*`) for BOTH
+/// native reference builds (`translated = false`) and translated builds (`translated = true`),
+/// while applying translated-only recipe overlays (`extra` and `patches`) solely when `translated = true` (§6.3).
 pub fn Recipe.stage(r: Recipe, dest: str, translated: bool) -> str needs { std.sys.Fs } fails { CliError } {
     r.verify()?
     std.sys.Fs.make_dir_all(dest) catch { e => { fail io_err(e, "cannot create staging directory") } }
@@ -932,6 +1269,25 @@ pub fn Recipe.stage(r: Recipe, dest: str, translated: bool) -> str needs { std.s
     if !missing.is_empty() {
         missing.sort()
         fail CliError { msg: "missing source files ${std.text.join(missing, ", ")}" }
+    }
+    // Always stage original unmodified `recipe.generated` files for both native and translated builds (§6.3).
+    if !r.generated.is_empty() {
+        let src = checked_in(r.path, "src")?
+        for g in r.generated {
+            let f = checked_in(src, g.path)?
+            let out = checked_in(dest, g.path)?
+            if path_exists_nofollow(out) {
+                require(is_file_nofollow(out) && sha256_file(out)? == g.sha256,
+                        "E_GENERATED_FILE: conflicting file staged at ${g.path}")?
+            } else {
+                std.sys.Fs.make_dir_all(path_parent(out)) catch {
+                    e => { fail io_err(e, "cannot create generated staging parent") }
+                }
+                let _ = std.sys.Fs.copy_file(f, out) catch {
+                    e => { fail io_err(e, "cannot stage generated file ${g.path}") }
+                }
+            }
+        }
     }
     if translated {
         if !r.extra.is_empty() {

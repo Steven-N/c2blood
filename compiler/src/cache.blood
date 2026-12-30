@@ -150,29 +150,115 @@ pub fn prune_roots_hash(enabled: bool, roots: Set<str>) -> str {
     sha256_bytes(std.bytes.of_str(std.text.join(sorted, "\n")))
 }
 
-/// Decomposes recipe unit flags (`-std=...`, `-I...`, `-D...`, `-U...`) into structured
-/// `UnitCacheOptions` alongside the exact frontend argv for `unit-cache-v2`.
+/// Decomposes recipe unit flags (`-std=...`, `-I...`, `-isystem`, `-iquote`, `-idirafter`,
+/// `-include`, `-imacros`, `-D...`, `-U...`) into structured `UnitCacheOptions` alongside
+/// the exact frontend argv for `unit-cache-v2`.
 pub fn build_unit_cache_options(uflags: Vec<str>, unit_path: str, features: FeatureSet) -> UnitCacheOptions {
     let flags: Vec<str> = []
     let include_paths: Vec<IncludePathSpec> = []
     let forced_includes: Vec<ForcedIncludeSpec> = []
     let macro_ops: Vec<MacroOpSpec> = []
-    for f in uflags {
+    let i = 0u64
+    while i < uflags.len() {
+        let f = uflags[i]
         if f.starts_with("-I") && f.len() > 2u64 {
             include_paths.push(IncludePathSpec { kind: "i", path: f[2u64..f.len()].clone() })
+            i += 1u64
+        } else if (f == "-isystem" || f == "-iquote" || f == "-idirafter") && i + 1u64 < uflags.len() {
+            let kind = if f == "-isystem" { "system" } else if f == "-iquote" { "quote" } else { "idirafter" }
+            include_paths.push(IncludePathSpec { kind, path: uflags[i + 1u64].clone() })
+            i += 2u64
+        } else if (f == "-include" || f == "-imacros") && i + 1u64 < uflags.len() {
+            let kind = if f == "-imacros" { "imacros" } else { "include" }
+            forced_includes.push(ForcedIncludeSpec { kind, path: uflags[i + 1u64].clone() })
+            i += 2u64
         } else if f.starts_with("-D") && f.len() > 2u64 {
             let eq = f.find_from("=", 2u64) catch { NotFound => f.len() }
             let name = f[2u64..eq].clone()
             let val: Option<str> = if eq < f.len() { .Some(f[eq + 1u64..f.len()].clone()) } else { .None }
             macro_ops.push(MacroOpSpec { op: "define", name, value: val })
+            i += 1u64
         } else if f.starts_with("-U") && f.len() > 2u64 {
             macro_ops.push(MacroOpSpec { op: "undefine", name: f[2u64..f.len()].clone(), value: .None })
+            i += 1u64
         } else {
             flags.push(f.clone())
+            i += 1u64
         }
     }
     let effective_argv = frontend_phase_argv(.AstDump, features, uflags, .None, .None, unit_path)
     UnitCacheOptions { flags, include_paths, forced_includes, macro_ops, effective_argv }
+}
+
+/// Builds `UnitCacheOptions` directly from a parsed `UnitSpec`, preserving exact ordered
+/// `flags`, `include_paths`, `forced_includes`, `macro_ops`, and `effective_argv` without
+/// lossy reparsing or deduplication.
+pub fn build_unit_cache_options_from_unit(u: UnitSpec, features: FeatureSet) -> UnitCacheOptions {
+    if u.raw_flags.is_empty() && u.include_paths.is_empty() &&
+        u.forced_includes.is_empty() && u.macro_ops.is_empty() && !u.flags.is_empty() {
+        return build_unit_cache_options(u.flags, u.path, features)
+    }
+    let effective_argv = frontend_phase_argv(.AstDump, features, u.flags, .None, .None, u.path)
+    UnitCacheOptions {
+        flags: u.raw_flags.clone(),
+        include_paths: u.include_paths.clone(),
+        forced_includes: u.forced_includes.clone(),
+        macro_ops: u.macro_ops.clone(),
+        effective_argv
+    }
+}
+
+pub struct StageFingerprintInput {
+    pub link_order: Vec<str>
+    pub runtime_modules: Vec<str>
+    pub runtime_hashes: Vec<(str, str)>
+    pub generated_hashes: Vec<(str, str)>
+    pub stack_size: u32
+    pub compact_memory: bool
+    pub debug_safety: bool
+    pub alloc_canary: bool
+    pub alloc_quarantine: u32
+    pub macro_recovery: str
+    pub target_profile_fp: str
+}
+
+/// Computes consuming-stage specialization fingerprint for link-stage outputs (`at.blood`,
+/// `image.bin`, `call*.blood`) incorporating `link_order`, `runtime_closure`, `stack_size`,
+/// and `compact_memory` (§3.4 rule 4).
+pub fn link_stage_fingerprint(input: StageFingerprintInput) -> str {
+    let payload = json_obj([
+        ("stage", std.json.Value.Str { value: "link-v2" }),
+        ("target_profile_fp", std.json.Value.Str { value: input.target_profile_fp.clone() }),
+        ("link_order", json_str_list(input.link_order)),
+        ("runtime_closure", json_str_list(input.runtime_modules)),
+        ("runtime_hashes", json_hash_pairs(input.runtime_hashes)),
+        ("stack_size", std.json.Value.from_i64(input.stack_size.to_i64())),
+        ("data_lo", std.json.Value.from_i64((STACK_LO_ADDR + input.stack_size).to_i64())),
+        ("compact_memory", std.json.Value.Bool { value: input.compact_memory })
+    ])
+    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
+}
+
+/// Computes consuming-stage specialization fingerprint for emission-stage outputs
+/// (specialized `cx.blood`, `alloc.blood`, `image.blood`, `code_macros.blood`) incorporating
+/// `link_order`, `runtime_closure`, `stack_size`, `compact_memory`, safety flags, and generated inputs (§3.4 rule 4).
+pub fn emit_stage_fingerprint(input: StageFingerprintInput) -> str {
+    let payload = json_obj([
+        ("stage", std.json.Value.Str { value: "emit-v2" }),
+        ("target_profile_fp", std.json.Value.Str { value: input.target_profile_fp.clone() }),
+        ("link_order", json_str_list(input.link_order)),
+        ("runtime_closure", json_str_list(input.runtime_modules)),
+        ("runtime_hashes", json_hash_pairs(input.runtime_hashes)),
+        ("generated_hashes", json_hash_pairs(input.generated_hashes)),
+        ("stack_size", std.json.Value.from_i64(input.stack_size.to_i64())),
+        ("data_lo", std.json.Value.from_i64((STACK_LO_ADDR + input.stack_size).to_i64())),
+        ("compact_memory", std.json.Value.Bool { value: input.compact_memory }),
+        ("debug_safety", std.json.Value.Bool { value: input.debug_safety }),
+        ("alloc_canary", std.json.Value.Bool { value: input.alloc_canary }),
+        ("alloc_quarantine", std.json.Value.from_i64(input.alloc_quarantine.to_i64())),
+        ("macro_recovery", std.json.Value.Str { value: input.macro_recovery.clone() })
+    ])
+    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
 }
 
 priv fn json_hash_pairs(pairs: Vec<(str, str)>) -> std.json.Value {

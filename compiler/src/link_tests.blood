@@ -981,3 +981,95 @@ test "link_with_needs fails closed BEFORE creating linked/ outputs for every E_L
         }
     }
 }
+
+// ============================================================================
+// §3.2 Coordinated `--data-lo` linker placement & validation tests
+// ============================================================================
+
+test "parse_data_lo_value and parse_link_cli_args enforce 4096-aligned bounds in 0x20000..=0x4010000" {
+    assert parse_data_lo_value("131072") == .Some(0x20000u32)
+    assert parse_data_lo_value("0x20000") == .Some(0x20000u32)
+    assert parse_data_lo_value("196608") == .Some(0x30000u32)
+    assert parse_data_lo_value("0x30000") == .Some(0x30000u32)
+    assert parse_data_lo_value("0x810000") == .Some(0x810000u32)
+    assert parse_data_lo_value("0x1010000") == .Some(0x1010000u32)
+    assert parse_data_lo_value("0x4010000") == .Some(0x4010000u32)
+
+    let bad_vals: Vec<str> = [
+        "", "0", "0x10000", "0x1f000", "0x20001", "0x810100",
+        "0x4011000", "0x5000000", "-4096", "0x", "0xgg", "abc"
+    ]
+    for bv in bad_vals {
+        assert parse_data_lo_value(bv).is_none()
+    }
+
+    let (pos0, d0) = parse_link_cli_args(["link", "obj", "units"])?
+    assert pos0 == ["obj", "units"] && d0 == DEFAULT_LINK_DATA_LO
+
+    let (pos1, d1) = parse_link_cli_args(["link", "obj", "units", "pkg", "--data-lo", "196608"])?
+    assert pos1 == ["obj", "units", "pkg"] && d1 == 0x30000u32
+
+    let (pos2, d2) = parse_link_cli_args(["link", "--data-lo=0x1010000", "obj", "units"])?
+    assert pos2 == ["obj", "units"] && d2 == 0x1010000u32
+
+    let bad_cli: Vec<Vec<str>> = [
+        ["link", "obj"],
+        ["link", "obj", "units", "--data-lo"],
+        ["link", "obj", "units", "--data-lo", "0x20001"],
+        ["link", "obj", "units", "--data-lo", "0x30000", "--data-lo", "0x30000"],
+        ["link", "obj", "units", "--bogus"]
+    ]
+    for argv in bad_cli {
+        let rej = try {
+            let _ = parse_link_cli_args(argv)?
+            false
+        } catch {
+            LinkError { code, .. } => code == "E_USAGE"
+        }
+        assert rej
+    }
+}
+
+test "link_with_needs_rt relocates RO_LO, RO_HI, sections, and static pointer relocs to custom --data-lo" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-link-datalo-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let rt_dir = path_join(work, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(path_join(rt_dir, "empty.blood"), "namespace rt\n")?
+
+        let cdir = path_join(work, "obj")
+        std.sys.Fs.make_dir_all(cdir)?
+        // u1 has 16 bytes RO and 8 bytes RW with a kind-1 RO-relative pointer relocation at rw+0 -> ro+4.
+        let l1 = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 16 8 0 16 16\n"
+        l1.push("var g_ro ro 0 g_ro strong default\nvar g_rw rw 0 g_rw strong default\n")
+        l1.push("reloc rw 0 1 4 4 - -\n")
+        std.sys.write_text(path_join(cdir, "u1.link"), l1)?
+        std.sys.Fs.write(path_join(cdir, "u1.ro"), Vec.filled<u8>(16u64, 0x5au8))?
+        std.sys.Fs.write(path_join(cdir, "u1.rw"), Vec.filled<u8>(8u64, 0u8))?
+        let units_file = path_join(cdir, "units")
+        std.sys.write_text(units_file, "u1\n")?
+
+        // Invalid --data-lo fails closed BEFORE creating linked/.
+        let rc_bad = link_with_needs_rt(["link", cdir.clone(), units_file.clone(), "--data-lo", "0x20001"], [], rt_dir)?
+        assert rc_bad == 1u8
+        assert !path_exists_nofollow(path_join(cdir, "linked"))
+
+        // Custom --data-lo 0x30000 (196608 = 0x10000 + 128 KiB).
+        let rc_ok = link_with_needs_rt(["link", cdir.clone(), units_file, "--data-lo", "196608"], [], rt_dir)?
+        assert rc_ok == 0u8
+        let at_text = std.sys.Fs.read_text(path_join(cdir, "linked/at.blood"))?
+        assert at_text.contains("pub const RO_LO: u32 = 196608u32")
+        assert at_text.contains("pub const RO_HI: u32 = 200704u32")
+        assert at_text.contains("pub const u1_ro: u32 = 196608")
+        assert at_text.contains("pub const u1_rw: u32 = 200704")
+
+        // Verify relocation at rw+0 (image offset 4096) holds ro+4 = 196612 (0x00030004 LE).
+        let img = std.sys.Fs.read(path_join(cdir, "linked/image.bin"))?
+        assert img.len() == 4112u64
+        let ptr_val = std.bytes.load_u32_le(img.view_of(), 4096u64)
+        assert ptr_val == 196612u32
+    }
+}

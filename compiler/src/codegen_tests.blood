@@ -544,11 +544,25 @@ test "recipe validates schema 1|2, alloc_canary, alloc_quarantine bounds, and co
         let got_v1_exp = try { let _ = load_recipe_at(ws, v1_exp_reject.clone(), .None, .Some(v1_exp_reject))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
         assert got_v1_exp
 
-        // v0.3 stack_size remains rejected in v0.2 even under schema: 2.
+        // v0.3 stack_size is accepted in schema: 2 (and validated for bounds & 4096 alignment).
         let v2_stack = path_join(dir, "v2_stack.json")
         std.sys.write_text(v2_stack, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"stack_size\":131072}")?
-        let got_stack_rej = try { let _ = load_recipe_at(ws, v2_stack.clone(), .None, .Some(v2_stack))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
-        assert got_stack_rej
+        let r_stack = load_recipe_at(ws, v2_stack.clone(), .None, .Some(v2_stack))?
+        assert r_stack.stack_size == 131072u32 && r_stack.data_lo() == 0x30000u32
+
+        // schema: 1 rejects v0.3 stack_size and other schema-2 keys with E_RECIPE.
+        let v1_stack = path_join(dir, "v1_stack.json")
+        std.sys.write_text(v1_stack, "{\"schema\":1,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"stack_size\":131072}")?
+        let got_v1_stack = try { let _ = load_recipe_at(ws, v1_stack.clone(), .None, .Some(v1_stack))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
+        assert got_v1_stack
+
+        let bad_stacks: Vec<str> = ["65535", "67108865", "131073", "131072.0", "\"131072\"", "-65536", "true"]
+        for i in 0u64..bad_stacks.len() {
+            let sf = path_join(dir, "bad_stack_$i.json")
+            std.sys.write_text(sf, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"stack_size\":${bad_stacks[i]}}")?
+            let got_bs = try { let _ = load_recipe_at(ws, sf.clone(), .None, .Some(sf))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("stack_size") }
+            assert got_bs
+        }
 
         // Unsupported schema versions fail closed with E_SCHEMA.
         let bad_schemas: Vec<str> = ["0", "3", "\"2\"", "2.0", "true"]
@@ -601,4 +615,509 @@ test "fn_throw_info ignores identifiers ending in fail while catching Blood fail
     assert t2
     let (t3, _) = fn_throw_info("fail rt.Thrown {}\n")
     assert t3
+}
+
+test "schema 2 validates macro_ops, include_paths, forced_includes, generated, and preserves __generated/ in native staging" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let dir = make_temp_dir(ws.build, "v03-schema2-")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let rdir = path_join(dir, "port")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/__generated"))?
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc_a"))?
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc_b"))?
+        std.sys.write_text(path_join(rdir, "src/a.c"), "int ok(void) { return 1; }\n")?
+        std.sys.write_text(path_join(rdir, "src/overlay.h"), "#define OVERLAY 1\n")?
+        let gen_hdr_text = "#define GEN_VAL 42\n"
+        let gen_hdr_path = path_join(rdir, "src/__generated/cfg.h")
+        std.sys.write_text(gen_hdr_path, gen_hdr_text)?
+        let gen_sha = sha256_bytes(std.bytes.of_str(gen_hdr_text))
+        std.sys.write_text(
+            path_join(rdir, "p.patch.json"),
+            "[{\"file\":\"a.c\",\"before\":\"return 1;\",\"after\":\"return 2;\",\"reason\":\"translated-only tweak\"}]\n"
+        )?
+
+        // Full valid schema 2 recipe with macro_ops, include_paths, repeated forced_includes, generated, public_headers, auto_layouts, macro_recovery.
+        let r_ok_path = path_join(rdir, "recipe.json")
+        let r_ok_json = "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"includes\":[\"inc_a\"],"
+        r_ok_json.push("\"include_paths\":[{\"path\":\"inc_b\",\"kind\":\"idirafter\"}],")
+        r_ok_json.push("\"forced_includes\":[{\"path\":\"__generated/cfg.h\",\"kind\":\"include\"},{\"path\":\"__generated/cfg.h\",\"kind\":\"include\"}],")
+        r_ok_json.push("\"macro_ops\":[{\"op\":\"define\",\"name\":\"A\",\"value\":\"1\"},{\"op\":\"undefine\",\"name\":\"A\"}],")
+        r_ok_json.push("\"public_headers\":[\"__generated/cfg.h\"],\"auto_layouts\":true,\"macro_recovery\":\"off\",")
+        r_ok_json.push("\"extra\":[\"overlay.h\"],\"patches\":[\"p.patch.json\"],")
+        r_ok_json.push("\"generated\":[{\"path\":\"__generated/cfg.h\",\"origin\":\"build/cfg.h\",\"root\":\"build\",\"kind\":\"header\",\"sha256\":\"$gen_sha\"}],")
+        r_ok_json.push("\"units\":[{\"path\":\"a.c\",\"include_paths\":[{\"path\":\"inc_a\",\"kind\":\"quote\"}],\"forced_includes\":[{\"path\":\"__generated/cfg.h\",\"kind\":\"imacros\"}],\"macro_ops\":[{\"op\":\"define\",\"name\":\"B\",\"value\":\"7\"}]}],")
+        r_ok_json.push("\"exports\":[\"ok\"],\"runtime\":[\"core\"]}\n")
+        std.sys.write_text(r_ok_path, r_ok_json)?
+
+        let r = load_recipe_at(ws, r_ok_path.clone(), .None, .Some(r_ok_path))?
+        assert r.schema == 2u32 && r.auto_layouts && r.macro_recovery == "off"
+        assert r.public_headers == ["__generated/cfg.h"]
+        assert r.effective_layouts() == ["__generated/cfg.h"]
+        assert r.generated.len() == 1u64 && r.generated[0].path == "__generated/cfg.h"
+        let u = r.units[0]
+        // Exact ordering preserved without deduplication:
+        assert u.include_paths.len() == 3u64
+        assert u.include_paths[0].kind == "i" && u.include_paths[0].path == "inc_a"
+        assert u.include_paths[1].kind == "idirafter" && u.include_paths[1].path == "inc_b"
+        assert u.include_paths[2].kind == "quote" && u.include_paths[2].path == "inc_a"
+        assert u.forced_includes.len() == 3u64
+        assert u.forced_includes[0].kind == "include" && u.forced_includes[1].kind == "include" && u.forced_includes[2].kind == "imacros"
+        assert u.macro_ops.len() == 3u64
+        assert u.macro_ops[0].op == "define" && u.macro_ops[1].op == "undefine" && u.macro_ops[2].name == "B"
+        assert u.flags == [
+            "-Iinc_a", "-idirafter", "inc_b", "-iquote", "inc_a",
+            "-include", "__generated/cfg.h", "-include", "__generated/cfg.h", "-imacros", "__generated/cfg.h",
+            "-DA=1", "-UA", "-DB=7"
+        ]
+
+        // Native staging (`translated = false`) preserves unmodified `__generated/cfg.h`, skips `extra` & `patches` (§6.3)!
+        let stage_native = path_join(dir, "stage_native")
+        let _ = r.stage(stage_native, false)?
+        assert std.sys.Fs.read_text(path_join(stage_native, "__generated/cfg.h"))? == gen_hdr_text
+        assert std.sys.Fs.read_text(path_join(stage_native, "a.c"))? == "int ok(void) { return 1; }\n"
+        assert !path_exists_nofollow(path_join(stage_native, "overlay.h"))
+
+        // Translated staging (`translated = true`) preserves `__generated/cfg.h` AND applies `extra` + `patches`!
+        let stage_trans = path_join(dir, "stage_trans")
+        let _ = r.stage(stage_trans, true)?
+        assert std.sys.Fs.read_text(path_join(stage_trans, "__generated/cfg.h"))? == gen_hdr_text
+        assert std.sys.Fs.read_text(path_join(stage_trans, "a.c"))? == "int ok(void) { return 2; }\n"
+        assert is_file_nofollow(path_join(stage_trans, "overlay.h"))
+
+        // Tampering with generated file fails closed with E_GENERATED_FILE.
+        std.sys.write_text(gen_hdr_path, "#define GEN_VAL 999\n")?
+        let got_mismatch = try {
+            let _ = r.verify_generated()?
+            false
+        } catch {
+            CliError { msg } => msg.contains("E_GENERATED_FILE") && msg.contains("SHA-256 mismatch")
+        }
+        assert got_mismatch
+        std.sys.write_text(gen_hdr_path, gen_hdr_text)?
+
+        // Mixed `defines` + `macro_ops` on top-level fails closed with E_RECIPE.
+        let mixed_top = path_join(rdir, "mixed_top.json")
+        std.sys.write_text(mixed_top, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"defines\":{\"X\":1},\"macro_ops\":[{\"op\":\"define\",\"name\":\"Y\",\"value\":\"2\"}],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_mt = try { let _ = load_recipe_at(ws, mixed_top.clone(), .None, .Some(mixed_top))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("both 'defines' and 'macro_ops'") }
+        assert rej_mt
+
+        // Mixed `defines` + `macro_ops` on unit fails closed with E_RECIPE.
+        let mixed_u = path_join(rdir, "mixed_u.json")
+        std.sys.write_text(mixed_u, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\",\"defines\":{\"X\":1},\"macro_ops\":[{\"op\":\"undefine\",\"name\":\"X\"}]}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_mu = try { let _ = load_recipe_at(ws, mixed_u.clone(), .None, .Some(mixed_u))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("both 'defines' and 'macro_ops'") }
+        assert rej_mu
+
+        // Top-level `defines` + unit `macro_ops` is allowed (different objects).
+        let split_dm = path_join(rdir, "split_dm.json")
+        std.sys.write_text(split_dm, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"defines\":{\"X\":1},\"units\":[{\"path\":\"a.c\",\"macro_ops\":[{\"op\":\"undefine\",\"name\":\"X\"}]}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let r_split = load_recipe_at(ws, split_dm.clone(), .None, .Some(split_dm))?
+        assert r_split.units[0].flags == ["-DX=1", "-UX"]
+
+        // schema: 1 rejects unit-level schema-2 keys (`macro_ops`, `include_paths`, `forced_includes`).
+        let v1_unit_bad = path_join(rdir, "v1_unit_bad.json")
+        std.sys.write_text(v1_unit_bad, "{\"schema\":1,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\",\"macro_ops\":[]}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_v1u = try { let _ = load_recipe_at(ws, v1_unit_bad.clone(), .None, .Some(v1_unit_bad))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
+        assert rej_v1u
+
+        // Generated path outside `__generated/` or traversal fails with E_UNSAFE_PATH.
+        let bad_gen_p = path_join(rdir, "bad_gen_p.json")
+        std.sys.write_text(bad_gen_p, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"generated\":[{\"path\":\"other/cfg.h\",\"origin\":\"x\",\"root\":\"b\",\"kind\":\"header\",\"sha256\":\"$gen_sha\"}],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_gp = try { let _ = load_recipe_at(ws, bad_gen_p.clone(), .None, .Some(bad_gen_p))?; false } catch { CliError { msg } => msg.contains("E_UNSAFE_PATH") }
+        assert rej_gp
+
+        let bad_gen_tr = path_join(rdir, "bad_gen_tr.json")
+        std.sys.write_text(bad_gen_tr, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"generated\":[{\"path\":\"__generated/../a.c\",\"origin\":\"x\",\"root\":\"b\",\"kind\":\"source\",\"sha256\":\"$gen_sha\"}],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_gtr = try { let _ = load_recipe_at(ws, bad_gen_tr.clone(), .None, .Some(bad_gen_tr))?; false } catch { CliError { msg } => msg.contains("E_UNSAFE_PATH") }
+        assert rej_gtr
+
+        // Bad generated SHA-256 fails with E_RECIPE.
+        let bad_gen_sha = path_join(rdir, "bad_gen_sha.json")
+        std.sys.write_text(bad_gen_sha, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"generated\":[{\"path\":\"__generated/cfg.h\",\"origin\":\"x\",\"root\":\"b\",\"kind\":\"header\",\"sha256\":\"not-hex\"}],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+        let rej_gsha = try { let _ = load_recipe_at(ws, bad_gen_sha.clone(), .None, .Some(bad_gen_sha))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") }
+        assert rej_gsha
+    }
+}
+
+test "render_code_macros_blood reconstructs exact typed Blood literals and rejects invalid schemas" {
+    let used = Set.new<str>()
+    assert sanitize_macro_blood_name("FOO", mut used) == "FOO"
+    assert sanitize_macro_blood_name("match", mut used) == "match_"
+    assert sanitize_macro_blood_name("match_", mut used) == "match__2"
+    assert sanitize_macro_blood_name("match_", mut used) == "match__3"
+
+    assert validate_macro_int_value("-2147483648", "i32")
+    assert validate_macro_int_value("2147483647", "i32")
+    assert !validate_macro_int_value("-2147483649", "i32")
+    assert !validate_macro_int_value("2147483648", "i32")
+    assert validate_macro_int_value("4294967295", "u32")
+    assert !validate_macro_int_value("-1", "u32")
+    assert validate_macro_int_value("-9223372036854775808", "i64")
+    assert validate_macro_int_value("9223372036854775807", "i64")
+    assert !validate_macro_int_value("-9223372036854775809", "i64")
+    assert validate_macro_int_value("18446744073709551615", "u64")
+    assert !validate_macro_int_value("18446744073709551616", "u64")
+    assert !validate_macro_int_value("-0", "i32")
+    assert !validate_macro_int_value("00", "u32")
+
+    let valid_json = "{\"schema\":1,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":["
+    valid_json.push("{\"name\":\"MIN32\",\"blood_name\":\"MIN32\",\"c_type\":\"int\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"-2147483648\",\"literal\":\"-2147483648i32\",\"origin\":\"a.h\"},")
+    valid_json.push("{\"name\":\"MAXU32\",\"blood_name\":\"MAXU32\",\"c_type\":\"unsigned int\",\"blood_type\":\"u32\",\"signed\":false,\"width\":32,\"value\":\"4294967295\",\"literal\":\"4294967295u32\",\"origin\":\"a.h\"},")
+    valid_json.push("{\"name\":\"MIN64\",\"blood_name\":\"MIN64\",\"c_type\":\"long long\",\"blood_type\":\"i64\",\"signed\":true,\"width\":64,\"value\":\"-9223372036854775808\",\"literal\":\"-9223372036854775808i64\",\"origin\":\"a.h\"},")
+    valid_json.push("{\"name\":\"MAXU64\",\"blood_name\":\"MAXU64\",\"c_type\":\"unsigned long long\",\"blood_type\":\"u64\",\"signed\":false,\"width\":64,\"value\":\"18446744073709551615\",\"literal\":\"18446744073709551615u64\",\"origin\":\"a.h\"},")
+    valid_json.push("{\"name\":\"match\",\"blood_name\":\"match_\",\"c_type\":\"long\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"11\",\"literal\":\"11i32\",\"origin\":\"a.h\"},")
+    valid_json.push("{\"name\":\"match_\",\"blood_name\":\"match__2\",\"c_type\":\"unsigned long\",\"blood_type\":\"u32\",\"signed\":false,\"width\":32,\"value\":\"22\",\"literal\":\"22u32\",\"origin\":\"a.h\"}")
+    valid_json.push("]}")
+    let code = render_code_macros_blood(valid_json, "__generated/macros.json")?
+    assert code.contains("namespace c2gen.macros\n")
+    assert code.contains("pub const MIN32: i32 = -2147483648i32\n")
+    assert code.contains("pub const MAXU32: u32 = 4294967295u32\n")
+    assert code.contains("pub const MIN64: i64 = -9223372036854775808i64\n")
+    assert code.contains("pub const MAXU64: u64 = 18446744073709551615u64\n")
+    assert code.contains("pub const match_: i32 = 11i32\n")
+    assert code.contains("pub const match__2: u32 = 22u32\n")
+    // Verify specialization rewrites namespace cleanly.
+    assert specialize(code, "demo").contains("namespace demo.code.macros\n")
+
+    // Negative cases: wrong schema, wrong target_profile, tampered literal, raw keyword blood_name, unsupported type.
+    let bad_cases: Vec<(str, str)> = [
+        ("{\"schema\":2,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":[]}", "E_SCHEMA"),
+        ("{\"schema\":1,\"target_profile\":\"x86_64-linux\",\"macros\":[]}", "E_TARGET_PROFILE"),
+        ("{\"schema\":1,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":[{\"name\":\"A\",\"blood_name\":\"A\",\"c_type\":\"double\",\"blood_type\":\"f64\",\"signed\":true,\"width\":64,\"value\":\"1\",\"literal\":\"1f64\"}]}", "E_MACRO_UNSUPPORTED_TYPE"),
+        ("{\"schema\":1,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":[{\"name\":\"A\",\"blood_name\":\"A\",\"c_type\":\"int\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"5\",\"literal\":\"99i32\"}]}", "E_MACRO_INCONSISTENT"),
+        ("{\"schema\":1,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":[{\"name\":\"match\",\"blood_name\":\"match\",\"c_type\":\"int\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"5\",\"literal\":\"5i32\"}]}", "E_MACRO_NAME")
+    ]
+    for (raw, want_code) in bad_cases {
+        let got = try {
+            let _ = render_code_macros_blood(raw, "macros.json")?
+            false
+        } catch {
+            CliError { msg } => msg.contains(want_code)
+        }
+        assert got
+    }
+}
+
+test "stage fingerprints and unit-cache-v2 invalidate on stack_size, compact_memory, generated_hashes, and schema-2 options" {
+    let f = FeatureSet.default()
+    let tp_fp = target_profile_fp(f)
+    let base_stage = StageFingerprintInput {
+        link_order: ["unit_a", "unit_b"],
+        runtime_modules: ["core"],
+        runtime_hashes: [("cx.blood", "h1")],
+        generated_hashes: [("__generated/cfg.h", "g1")],
+        stack_size: DEFAULT_STACK_SIZE,
+        compact_memory: false,
+        debug_safety: false,
+        alloc_canary: false,
+        alloc_quarantine: 0u32,
+        macro_recovery: "off",
+        target_profile_fp: tp_fp.clone()
+    }
+    let l0 = link_stage_fingerprint(base_stage)
+    let e0 = emit_stage_fingerprint(base_stage)
+
+    let s_stack = StageFingerprintInput { stack_size: 131072u32, ..base_stage.clone() }
+    assert link_stage_fingerprint(s_stack) != l0
+    assert emit_stage_fingerprint(s_stack) != e0
+
+    let s_compact = StageFingerprintInput { compact_memory: true, ..base_stage.clone() }
+    assert link_stage_fingerprint(s_compact) != l0
+    assert emit_stage_fingerprint(s_compact) != e0
+
+    let s_order = StageFingerprintInput { link_order: ["unit_b", "unit_a"], ..base_stage.clone() }
+    assert link_stage_fingerprint(s_order) != l0
+    assert emit_stage_fingerprint(s_order) != e0
+
+    let s_gen = StageFingerprintInput { generated_hashes: [("__generated/cfg.h", "g2")], ..base_stage }
+    assert emit_stage_fingerprint(s_gen) != e0
+
+    // Unit-cache-v2 options preserve repeated forced_includes, include_paths kinds, and macro_ops order.
+    let u1 = UnitSpec {
+        name: "unit_a", path: "a.c",
+        flags: ["-idirafter", "inc", "-include", "f.h", "-DA=1", "-UA"],
+        raw_flags: [],
+        include_paths: [IncludePathSpec { kind: "idirafter", path: "inc" }],
+        forced_includes: [ForcedIncludeSpec { kind: "include", path: "f.h" }],
+        macro_ops: [MacroOpSpec { op: "define", name: "A", value: .Some("1") }, MacroOpSpec { op: "undefine", name: "A", value: .None }],
+        isolate: false
+    }
+    let u2 = UnitSpec {
+        forced_includes: [ForcedIncludeSpec { kind: "include", path: "f.h" }, ForcedIncludeSpec { kind: "include", path: "f.h" }],
+        flags: ["-idirafter", "inc", "-include", "f.h", "-include", "f.h", "-DA=1", "-UA"],
+        ..u1.clone()
+    }
+    let k1 = unit_cache_v2_key(UnitCacheKeyInput {
+        target_profile: TARGET_PROFILE_ID, target_profile_fp: tp_fp.clone(),
+        frontend_name: "clang", frontend_version: "17",
+        compiler_fp: "c", headers_fp: "h", driver_fp: "d",
+        runtime_hashes: [], libc_unit_hashes: [],
+        generated_hashes: [("__generated/cfg.h", "g1")], private_shim_hashes: [],
+        unit_name: "unit_a", unit_path: "a.c",
+        options: build_unit_cache_options_from_unit(u1, f),
+        opts: UnitCacheOpts {
+            isolate: false, single_threaded_atomics: false, debug_safety: false,
+            alloc_canary: false, alloc_quarantine: 0u32, step_budget: false,
+            prune_roots_hash: "off", cross_check: "off", feature_set: f
+        },
+        visible_vfs_files: ["a.c"]
+    })
+    let k2 = unit_cache_v2_key(UnitCacheKeyInput {
+        target_profile: TARGET_PROFILE_ID, target_profile_fp: tp_fp.clone(),
+        frontend_name: "clang", frontend_version: "17",
+        compiler_fp: "c", headers_fp: "h", driver_fp: "d",
+        runtime_hashes: [], libc_unit_hashes: [],
+        generated_hashes: [("__generated/cfg.h", "g1")], private_shim_hashes: [],
+        unit_name: "unit_a", unit_path: "a.c",
+        options: build_unit_cache_options_from_unit(u2, f),
+        opts: UnitCacheOpts {
+            isolate: false, single_threaded_atomics: false, debug_safety: false,
+            alloc_canary: false, alloc_quarantine: 0u32, step_budget: false,
+            prune_roots_hash: "off", cross_check: "off", feature_set: f
+        },
+        visible_vfs_files: ["a.c"]
+    })
+    let k3 = unit_cache_v2_key(UnitCacheKeyInput {
+        target_profile: TARGET_PROFILE_ID, target_profile_fp: tp_fp,
+        frontend_name: "clang", frontend_version: "17",
+        compiler_fp: "c", headers_fp: "h", driver_fp: "d",
+        runtime_hashes: [], libc_unit_hashes: [],
+        generated_hashes: [("__generated/cfg.h", "g2")], private_shim_hashes: [],
+        unit_name: "unit_a", unit_path: "a.c",
+        options: build_unit_cache_options_from_unit(u1, f),
+        opts: UnitCacheOpts {
+            isolate: false, single_threaded_atomics: false, debug_safety: false,
+            alloc_canary: false, alloc_quarantine: 0u32, step_budget: false,
+            prune_roots_hash: "off", cross_check: "off", feature_set: f
+        },
+        visible_vfs_files: ["a.c"]
+    })
+    assert k1 != k2 && k1 != k3 && k2 != k3
+}
+
+test "@response tokenizer matches c2blood-cc parity and fails closed on all E_RESPONSE_FILE cases" {
+    // ASCII whitespace (including \x0b and \x0c), literal '...', \-escaped "..." and unquoted bytes,
+    // and ZERO shell/env/glob expansion ($HOME, *, ?, #comment stay literal!).
+    let toks = tokenize_response_file(
+        "  -std=c11\t-I\"my dir/inc\"\n-DFOO='a\\b $$HOME *'\r\x0b-DBAR=\"x\\\"y\\\\z\"\x0c-DGLOB=*.c src/a\\ b.c #notcomment  "
+    )?
+    assert toks == [
+        "-std=c11",
+        "-Imy dir/inc",
+        "-DFOO=a\\b $$HOME *",
+        "-DBAR=x\"y\\z",
+        "-DGLOB=*.c",
+        "src/a b.c",
+        "#notcomment"
+    ]
+    // Empty quoted strings still produce an empty token (matching c2blood-cc).
+    let empty_toks = tokenize_response_file("'' \"\" a")?
+    assert empty_toks == ["", "", "a"]
+
+    // Unterminated quotes and trailing backslashes fail with E_RESPONSE_FILE.
+    let bad_inputs: Vec<str> = [
+        "-DFOO='unterminated",
+        "-DFOO=\"unterminated",
+        "-DFOO=\"trailing\\",
+        "trailing\\"
+    ]
+    for bi in bad_inputs {
+        let rejected = try {
+            let _ = tokenize_response_file(bi)?
+            false
+        } catch {
+            CliError { msg } => msg.contains("E_RESPONSE_FILE")
+        }
+        assert rejected
+    }
+
+    // > 4096 tokens fails with E_RESPONSE_FILE.
+    let many = std.bytes.Bytes.with_capacity(20000u64)
+    for _ in 0u64..4097u64 { many.push_str("a ") }
+    let too_many = try {
+        let _ = tokenize_response_file(many.into_str_lossy())?
+        false
+    } catch {
+        CliError { msg } => msg.contains("E_RESPONSE_FILE")
+    }
+    assert too_many
+
+    // Recursive disk expansion, cycle detection, depth > 8, NUL bytes, > 1 MiB, symlink escape, and .. escape.
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-rsp-test-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let proj = path_join(work, "proj")
+        let outside = path_join(work, "outside.rsp")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text(outside, "-DOUTSIDE=1\n")?
+
+        // Nested left-to-right expansion.
+        std.sys.write_text(path_join(proj, "inner.rsp"), "-DFOO='val 1' -DBAR=\"a\\\"b\"\n")?
+        std.sys.write_text(path_join(proj, "outer.rsp"), "-std=c99 @inner.rsp -std=c11\n")?
+        let expanded = expand_response_args_disk(["@outer.rsp", "@", "-c", "a.c"], proj, [proj.clone()])?
+        assert expanded == ["-std=c99", "-DFOO=val 1", "-DBAR=a\"b", "-std=c11", "@", "-c", "a.c"]
+
+        // Cycle detection -> E_RESPONSE_FILE.
+        std.sys.write_text(path_join(proj, "cyc_a.rsp"), "@cyc_b.rsp\n")?
+        std.sys.write_text(path_join(proj, "cyc_b.rsp"), "@cyc_a.rsp\n")?
+        let cyc_err = try {
+            let _ = expand_response_args_disk(["@cyc_a.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert cyc_err
+
+        // Depth > 8 -> E_RESPONSE_FILE.
+        for d in 0u64..9u64 {
+            let content = if d < 8u64 { "@d${d + 1u64}.rsp\n" } else { "-DEND=1\n" }
+            std.sys.write_text(path_join(proj, "d$d.rsp"), content)?
+        }
+        let depth_err = try {
+            let _ = expand_response_args_disk(["@d0.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert depth_err
+
+        // NUL byte -> E_RESPONSE_FILE.
+        std.sys.Fs.write(path_join(proj, "nul.rsp"), b"-DFOO=1\x00-DBAR=2")?
+        let nul_err = try {
+            let _ = expand_response_args_disk(["@nul.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert nul_err
+
+        // Oversize (> 1 MiB) -> E_RESPONSE_FILE.
+        let over = Vec.filled<u8>(RSP_MAX_FILE_BYTES + 16u64, 'x')
+        std.sys.Fs.write(path_join(proj, "big.rsp"), over)?
+        let big_err = try {
+            let _ = expand_response_args_disk(["@big.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert big_err
+
+        // Path traversal escape `../outside.rsp` -> E_RESPONSE_FILE.
+        let trav_err = try {
+            let _ = expand_response_args_disk(["@../outside.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert trav_err
+
+        // Symlink escape inside proj -> E_RESPONSE_FILE.
+        let link_rsp = path_join(proj, "link.rsp")
+        std.sys.Fs.symlink(outside, link_rsp)?
+        let sym_err = try {
+            let _ = expand_response_args_disk(["@link.rsp"], proj, [proj.clone()])?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert sym_err
+
+        // Total response file size > 4 MiB across multiple <= 1 MiB files -> E_RESPONSE_FILE.
+        let chunk = Vec.filled<u8>(900_000u64, ' ')
+        std.sys.Fs.write(path_join(proj, "chunk.rsp"), chunk)?
+        let total_over = try {
+            let _ = expand_response_args_disk(
+                ["@chunk.rsp", "@chunk.rsp", "@chunk.rsp", "@chunk.rsp", "@chunk.rsp"],
+                proj, [proj.clone()]
+            )?
+            false
+        } catch { CliError { msg } => msg.contains("E_RESPONSE_FILE") }
+        assert total_over
+    }
+}
+
+test "strict flag policy preserves order without dedup, parses -Wp before -W*, and fails closed on unsound/non-C" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-flags-test-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        // 1. Order preservation with ZERO deduplication + -Wp,-DFOO=1 & -Xpreprocessor preserved under -Wall!
+        let cf = classify_compiler_flags([
+            "-target", "x86_64-unknown-linux-gnu",
+            "-arch", "arm64",
+            "-m64",
+            "-march=native",
+            "-isystem", "/usr/include",
+            "-std=c99", "-std=c11", "-std=c99",
+            "-Wall", "-Wextra", "-Werror=unused",
+            "-Wp,-DFOO=1,-UBAR,-I,inc_wp,-include,wp_forced.h",
+            "-Xpreprocessor", "-D", "-Xpreprocessor", "XPP=7",
+            "-include", "step.h", "-include", "step.h",
+            "-imacros", "m.h",
+            "-g", "-pipe", "-MMD", "-MF", "a.d", "-c", "a.c", "-o", "a.o"
+        ], work, "a.c", false)?
+
+        // Exact order preserved without deduplication!
+        assert cf.flags == ["-std=c99", "-std=c11", "-std=c99"]
+        assert cf.raw_forced_includes.len() == 4u64
+        assert cf.raw_forced_includes[0].raw_path == "wp_forced.h" && cf.raw_forced_includes[0].kind == "include"
+        assert cf.raw_forced_includes[1].raw_path == "step.h" && cf.raw_forced_includes[1].kind == "include"
+        assert cf.raw_forced_includes[2].raw_path == "step.h" && cf.raw_forced_includes[2].kind == "include"
+        assert cf.raw_forced_includes[3].raw_path == "m.h" && cf.raw_forced_includes[3].kind == "imacros"
+        assert cf.macro_ops.len() == 3u64
+        assert cf.macro_ops[0].op == "define" && cf.macro_ops[0].name == "FOO" && cf.macro_ops[0].value == .Some("1")
+        assert cf.macro_ops[1].op == "undefine" && cf.macro_ops[1].name == "BAR"
+        assert cf.macro_ops[2].op == "define" && cf.macro_ops[2].name == "XPP" && cf.macro_ops[2].value == .Some("7")
+        assert cf.replaced_flags.contains("-target x86_64-unknown-linux-gnu")
+        assert cf.replaced_flags.contains("-arch arm64")
+        assert cf.replaced_flags.contains("-m64")
+        assert cf.replaced_flags.contains("-march=native")
+        assert cf.replaced_flags.contains("-isystem /usr/include")
+        assert cf.dropped_flags.contains("-Wall")
+        assert cf.dropped_flags.contains("-g")
+        assert cf.unverified_flags.is_empty()
+
+        // 2. Unsound flags ALWAYS fail closed with E_UNSUPPORTED_FLAG even when allow_unverified=true!
+        let unsound: Vec<str> = [
+            "-funsigned-char", "-fsigned-char", "-fshort-enums", "-fpack-struct=1",
+            "-fms-extensions", "-fplan9-extensions", "-fshort-wchar",
+            "-funsigned-bitfields", "-fsigned-bitfields", "-pthread",
+            "-Ofast", "-Wa,--noexecstack", "-funknown-semantic-flag"
+        ]
+        for uf in unsound {
+            for au in [false, true] {
+                let rej = try {
+                    let _ = classify_compiler_flags([uf.clone(), "-c", "a.c"], work, "a.c", au)?
+                    false
+                } catch { CliError { msg } => msg.contains("E_UNSUPPORTED_FLAG") }
+                assert rej
+            }
+        }
+
+        // 3. Preprocessor-affecting driver flags (-O2, -fPIC, -ffreestanding, -fstack-protector-strong):
+        //    rejected in trusted mode, recorded in unverified_flags when allow_unverified=true!
+        for pf in ["-O2", "-fPIC", "-ffreestanding", "-fstack-protector-strong"] {
+            let rej_trusted = try {
+                let _ = classify_compiler_flags([pf.clone(), "-c", "a.c"], work, "a.c", false)?
+                false
+            } catch { CliError { msg } => msg.contains("E_UNSUPPORTED_FLAG") }
+            assert rej_trusted
+
+            let ok_unv = classify_compiler_flags([pf.clone(), "-c", "a.c"], work, "a.c", true)?
+            assert ok_unv.unverified_flags == [pf.clone()]
+            assert ok_unv.flags.is_empty()
+        }
+
+        // 4. Non-C inputs rejected with E_UNSUPPORTED_LANGUAGE!
+        for bad_file in ["foo.cpp", "bar.cc", "baz.cxx", "asm.S", "low.s"] {
+            let rej_lang = try {
+                let _ = classify_compiler_flags(["-c", bad_file.clone()], work, bad_file, false)?
+                false
+            } catch { CliError { msg } => msg.contains("E_UNSUPPORTED_LANGUAGE") }
+            assert rej_lang
+        }
+        for bad_x in ["c++", "assembler", "assembler-with-cpp", "objective-c"] {
+            let rej_x = try {
+                let _ = classify_compiler_flags(["-x", bad_x.clone(), "-c", "a.c"], work, "a.c", false)?
+                false
+            } catch { CliError { msg } => msg.contains("E_UNSUPPORTED_LANGUAGE") }
+            assert rej_x
+        }
+
+        // 5. variant_key is sensitive to exact flag & forced_include order.
+        let v1 = compute_variant_key(work, "a.c", ["-std=c99", "-std=c11"], [], [], [])
+        let v2 = compute_variant_key(work, "a.c", ["-std=c11", "-std=c99"], [], [], [])
+        assert v1 != v2
+    }
 }

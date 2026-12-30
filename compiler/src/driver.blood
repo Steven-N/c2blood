@@ -39,6 +39,12 @@ pub enum CacheMode {
     Disabled,
 }
 
+@derive(Copy, Eq)
+pub enum DriverOutput {
+    Normal,
+    Quiet,
+}
+
 @derive(Copy)
 pub struct BuildPhases {
     pub clang_ns: u64
@@ -449,7 +455,7 @@ priv fn write_runtime_asset(ws: Workspace, name: str, dst: str) needs { std.sys.
     }
 }
 
-priv fn stage_includes(ws: Workspace, dest: str) needs { std.sys.Fs } fails { CliError } {
+pub fn stage_includes(ws: Workspace, dest: str) needs { std.sys.Fs } fails { CliError } {
     match ws.root {
         .Some(r) => { copy_tree(path_join(r, "include"), dest)? }
         .None => {
@@ -519,13 +525,19 @@ priv fn stage_runtime(ws: Workspace, recipe: Recipe, plan: RuntimePlan, base: st
 
 priv fn ensure_unit_inputs(src: str, unit: UnitSpec) needs { std.sys.Fs } fails { CliError } {
     let f = checked_in(src, unit.path)?
-    require(is_file_nofollow(f), "missing translation unit ${unit.path}")?
-    for flag in unit.flags {
-        if flag.starts_with("-I") {
-            let dir = flag[2u64..flag.len()].clone()
-            let d = checked_in(src, dir)?
-            require(is_dir_nofollow(d), "missing include directory $dir")?
-        }
+    require(is_file_nofollow(f), "E_SOURCE: missing translation unit ${unit.path}")?
+    for inc in unit.include_paths {
+        let d = checked_in(src, inc.path)?
+        require(is_dir_nofollow(d), "E_SOURCE: missing include directory ${inc.path}")?
+    }
+    for fi in unit.forced_includes {
+        let direct = checked_in(src, fi.path)?
+        if is_file_nofollow(direct) { continue }
+        let found = for inc in unit.include_paths {
+            let cand = checked_in(src, path_join(inc.path, fi.path))?
+            if is_file_nofollow(cand) { break true }
+        } else { false }
+        require(found, "E_SOURCE: missing forced include ${fi.path}")?
     }
 }
 
@@ -539,6 +551,7 @@ priv fn emit_generated(
     gen: str,
     constructors: bool
 ) needs { std.sys.Fs } fails { CliError } {
+    let data_lo = recipe.data_lo()
     let pairs: Vec<(str, str)> = [(rt_dir.clone(), "runtime"), (linked_dir.clone(), "code")]
     for (dir, prefix) in pairs {
         let entries = std.sys.Fs.list(dir) catch { e => { fail io_err(e, "cannot list generated source dir") } }
@@ -554,6 +567,14 @@ priv fn emit_generated(
             }
             let out_text = specialize(text, recipe.ns)
             if prefix == "runtime" && name == "cx.blood" {
+                if data_lo != DEFAULT_DATA_LO {
+                    let want_stack = "pub const STACK_HI: u32 = ${data_lo}u32"
+                    let want_data = "pub const DATA_LO: u32 = ${data_lo}u32"
+                    out_text = out_text.replace("pub const STACK_HI: u32 = 0x810000u32", want_stack)
+                    out_text = out_text.replace("pub const DATA_LO: u32 = 0x810000u32", want_data)
+                    require(out_text.contains(want_stack) && out_text.contains(want_data),
+                            "E_INTERNAL: failed to specialize STACK_HI/DATA_LO in runtime/cx.blood")?
+                }
                 if recipe.compact_memory {
                     out_text = out_text.replace("pub const DYN_MEM: bool = false", "pub const DYN_MEM: bool = true")
                 }
@@ -623,6 +644,54 @@ priv fn headers_fingerprint(ws: Workspace) -> str needs { std.sys.Fs } fails { C
     }
 }
 
+/// Atomically installs wrapper scripts `(name, content)` into `target_dir` with mode `0755`.
+pub fn install_wrapper_entries(
+    ws: Workspace,
+    target_dir: str,
+    entries: Vec<(str, str)>
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let installed: Vec<str> = []
+    for (wname, content) in entries {
+        let wdest = checked_in(target_dir, wname)?
+        require(!is_symlink(wdest), "E_UNSAFE_PATH: unsafe symlink at $wdest")?
+        let af = std.sys.AtomicFile.create(wdest, 0o755u32) catch {
+            e => { fail io_err(e, "cannot stage wrapper $wname") }
+        }
+        try {
+            af.write_all(std.bytes.of_str(content))?
+        } catch {
+            e => {
+                af.abort()
+                fail io_err(e, "cannot write wrapper $wname")
+            }
+        }
+        af.commit() catch {
+            e => { fail io_err(e, "cannot install wrapper $wname") }
+        }
+        if !(std.os.target() is .Windows) {
+            let wst = std.sys.Fs.lstat(wdest) catch { e => { fail io_err(e, "cannot stat installed wrapper $wname") } }
+            if (wst.mode & 0o777u16) != 0o755u16 {
+                let chmod_bin = find_host_tool("chmod") ?? "/bin/chmod"
+                let _ = run_cmd(ws, [chmod_bin, "0755", wdest.clone()], target_dir, [], 30u64, .None)?
+            }
+        }
+        installed.push(wdest)
+    }
+    installed
+}
+
+/// Extracts and installs all embedded capture wrappers (`c2blood-ar`, `c2blood-cc`) into `target_dir`.
+pub fn install_embedded_wrappers(ws: Workspace, target_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let entries: Vec<(str, str)> = []
+    for wname in embedded_wrapper_names() {
+        let .Some(content) = embedded_wrapper_file(wname) else {
+            fail CliError { msg: "missing embedded wrapper asset $wname" }
+        }
+        entries.push((wname.clone(), content))
+    }
+    install_wrapper_entries(ws, target_dir, entries)?
+}
+
 pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
     let root = ws.require_checkout("install")?
     verify_embedded_assets(root)?
@@ -676,6 +745,7 @@ pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value nee
             fail io_err(e, "cannot install c2blood binary$note")
         }
     }
+    let wrappers = install_embedded_wrappers(ws, target_dir)?
     let st = std.sys.Fs.lstat(dest) catch { e => { fail io_err(e, "cannot stat installed binary") } }
     let sha = sha256_file(dest)?
     let path_env = std.sys.Env.var("PATH") ?? ""
@@ -687,7 +757,8 @@ pub fn install_binary(ws: Workspace, dir_opt: Option<str>) -> std.json.Value nee
         ("bytes", std.json.Value.from_i64(st.len.to_i64())),
         ("in_path", std.json.Value.Bool { value: in_path }),
         ("sha256", std.json.Value.Str { value: sha }),
-        ("version", std.json.Value.Str { value: C2BLOOD_VERSION })
+        ("version", std.json.Value.Str { value: C2BLOOD_VERSION }),
+        ("wrappers", json_str_list(wrappers))
     ])
 }
 
@@ -931,79 +1002,70 @@ priv fn unit_references_header(src: str, unit_path: str, hdr: str) -> bool needs
     false
 }
 
-priv fn parse_define_flag(flag: str) -> Option<(str, str)> {
-    if !flag.starts_with("-D") || flag.len() <= 2u64 { return .None }
-    let eq = flag.find_from("=", 2u64) catch { NotFound => flag.len() }
-    let key = flag[2u64..eq].clone()
-    let val = if eq < flag.len() { flag[eq + 1u64..flag.len()].clone() } else { "" }
-    .Some((key, val))
-}
-
-priv fn unit_defines_map(flags: Vec<str>) -> Map<str, str> {
-    let m = Map.new<str, str>()
-    for f in flags {
-        if parse_define_flag(f) is .Some((k, v)) {
-            m.insert(k, v)
+priv fn macro_ops_effective_defines(ops: Vec<MacroOpSpec>) -> Map<str, Option<str>> {
+    let m = Map.new<str, Option<str>>()
+    for op in ops {
+        if op.op == "undefine" {
+            let _ = m.remove(op.name)
+        } else {
+            m.insert(op.name.clone(), op.value.clone())
         }
     }
     m
 }
 
-priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
-    if recipe.units.is_empty() { return parse_options(recipe.data)? }
+priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.sys.Fs } {
+    if recipe.units.is_empty() { return parsed_options_to_argv(recipe.common_options) }
     let first = recipe.units[0].flags.clone()
     let all_same = for i in 1u64..recipe.units.len() {
         if recipe.units[i].flags != first { break false }
     } else { true }
     if all_same { return first }
 
-    let common = parse_options(recipe.data)?
-
-    // Non-`-I`/`-D` flags: top-level plus any flag shared by every unit.
+    // Compiler flags: top-level plus any raw flag shared by every unit.
     let other_flags: Vec<str> = []
     let seen_other = Set.new<str>()
     let has_std = false
-    for f in common {
-        if !f.starts_with("-I") && !f.starts_with("-D") {
-            if f.starts_with("-std=") { has_std = true }
-            if seen_other.insert(f.clone()) { other_flags.push(f.clone()) }
-        }
+    for f in recipe.common_options.flags {
+        if f.starts_with("-std=") { has_std = true }
+        if seen_other.insert(f.clone()) { other_flags.push(f.clone()) }
     }
-    for f in recipe.units[0].flags {
-        if f.starts_with("-I") || f.starts_with("-D") || seen_other.contains(f) { continue }
+    for f in recipe.units[0].raw_flags {
+        if seen_other.contains(f) { continue }
         if has_std && f.starts_with("-std=") { continue }
         let in_all = for i in 1u64..recipe.units.len() {
-            if !recipe.units[i].flags.contains(f) { break false }
+            if !recipe.units[i].raw_flags.contains(f) { break false }
         } else { true }
         if in_all && seen_other.insert(f.clone()) {
             other_flags.push(f.clone())
         }
     }
 
-    // Include directories: top-level first, then all unique unit `-I` dirs in manifest order.
-    let includes: Vec<str> = []
+    // Include search paths: top-level first, then all unique unit include_paths in manifest order.
+    let include_paths: Vec<IncludePathSpec> = []
     let seen_inc = Set.new<str>()
-    for f in common {
-        if f.starts_with("-I") && seen_inc.insert(f.clone()) {
-            includes.push(f.clone())
-        }
+    for inc in recipe.common_options.include_paths {
+        let key = "${inc.kind}:${inc.path}"
+        if seen_inc.insert(key) { include_paths.push(inc.clone()) }
     }
     for u in recipe.units {
-        for f in u.flags {
-            if f.starts_with("-I") && seen_inc.insert(f.clone()) {
-                includes.push(f.clone())
-            }
+        for inc in u.include_paths {
+            let key = "${inc.kind}:${inc.path}"
+            if seen_inc.insert(key) { include_paths.push(inc.clone()) }
         }
     }
 
-    // Defines: merge non-conflicting defines common to the units referencing each layout header.
-    let unit_defs: Vec<Map<str, str>> = []
-    for u in recipe.units { unit_defs.push(unit_defines_map(u.flags)) }
-    let base_defs = unit_defines_map(common)
-    let merged_defs = Map.new<str, str>()
+    // Forced includes: preserve common forced_includes in exact order.
+    let forced_includes: Vec<ForcedIncludeSpec> = recipe.common_options.forced_includes.clone()
+
+    // Defines: merge non-conflicting effective defines common to units referencing each layout header.
+    let unit_defs: Vec<Map<str, Option<str>>> = []
+    for u in recipe.units { unit_defs.push(macro_ops_effective_defines(u.macro_ops)) }
+    let base_defs = macro_ops_effective_defines(recipe.common_options.macro_ops)
+    let merged_defs = Map.new<str, Option<str>>()
     let conflicted = Set.new<str>()
 
-    for hdr in recipe.layouts {
+    for hdr in recipe.effective_layouts() {
         let matched: Vec<u64> = []
         for i in 0u64..recipe.units.len() {
             if unit_references_header(src, recipe.units[i].path, hdr) {
@@ -1015,11 +1077,10 @@ priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.s
         }
         let first_idx = matched[0]
         for k in unit_defs[first_idx].keys_view() {
-            let .Some(val_v) = unit_defs[first_idx].get_view(k) else { continue }
-            let val = val_v.to_owned()
+            let .Some(val) = unit_defs[first_idx].get_cloned(k) else { continue }
             let agreed = for m_i in 1u64..matched.len() {
                 let ui = matched[m_i]
-                match unit_defs[ui].get_view(k) {
+                match unit_defs[ui].get_cloned(k) {
                     .Some(v2) if v2 == val => {}
                     _ => { break false }
                 }
@@ -1027,7 +1088,11 @@ priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.s
             if !agreed || conflicted.contains(k) { continue }
             let has_prev = merged_defs.contains(k)
             let same_prev = match merged_defs.get_view(k) {
-                .Some(prev) => prev == val
+                .Some(prev) => match (prev, val) {
+                    (.Some(a), .Some(b)) => a == b
+                    (.None, .None) => true
+                    _ => false
+                }
                 .None => false
             }
             if has_prev && !same_prev {
@@ -1041,27 +1106,28 @@ priv fn layout_clang_options(recipe: Recipe, src: str) -> Vec<str> needs { std.s
 
     for k in base_defs.keys_view() {
         if !merged_defs.contains(k) {
-            if base_defs.get_view(k) is .Some(v) {
-                merged_defs.insert(k.clone(), v.to_owned())
+            if base_defs.get_cloned(k) is .Some(v) {
+                merged_defs.insert(k.clone(), v)
             }
         }
     }
 
-    let def_pairs: Vec<(str, str)> = []
-    for k in merged_defs.keys_view() {
-        if merged_defs.get_view(k) is .Some(v) {
-            def_pairs.push((k.clone(), v.to_owned()))
+    let def_keys: Vec<str> = []
+    for k in merged_defs.keys_view() { def_keys.push(k.clone()) }
+    def_keys.sort()
+    let macro_ops: Vec<MacroOpSpec> = []
+    for k in def_keys {
+        if merged_defs.get_cloned(k) is .Some(v) {
+            macro_ops.push(MacroOpSpec { op: "define", name: k.clone(), value: v })
         }
     }
-    def_pairs.sort_by { a, b =>
-        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
-    }
 
-    let out: Vec<str> = []
-    for f in other_flags { out.push(f.clone()) }
-    for f in includes { out.push(f.clone()) }
-    for (k, v) in def_pairs { out.push("-D$k=$v") }
-    out
+    parsed_options_to_argv(ParsedOptions {
+        flags: other_flags,
+        include_paths,
+        forced_includes,
+        macro_ops
+    })
 }
 
 priv struct CompiledUnits {
@@ -1069,6 +1135,7 @@ priv struct CompiledUnits {
     clang_ver: str
     src: str
     sources: Vec<(str, str)>
+    generated_hashes: Vec<(str, str)>
     rt: str
     rt_hashes: Vec<(str, str)>
     rt_env: Vec<str>
@@ -1284,11 +1351,12 @@ priv fn make_unit_cache_key(
     hdr_fp: str,
     drv_fp: str,
     rt_hashes: Vec<(str, str)>,
+    generated_hashes: Vec<(str, str)>,
     visible_vfs_files: Vec<str>,
     prune_hash: str,
     features: FeatureSet
 ) -> str {
-    let options = build_unit_cache_options(u.flags, u.path, features)
+    let options = build_unit_cache_options_from_unit(u, features)
     let opts = UnitCacheOpts {
         isolate: u.isolate,
         single_threaded_atomics: recipe.single_threaded_atomics,
@@ -1310,7 +1378,7 @@ priv fn make_unit_cache_key(
         driver_fp: drv_fp.clone(),
         runtime_hashes: rt_hashes.clone(),
         libc_unit_hashes: [],
-        generated_hashes: [],
+        generated_hashes: generated_hashes.clone(),
         private_shim_hashes: [],
         unit_name: u.name.clone(),
         unit_path: u.path.clone(),
@@ -1324,12 +1392,14 @@ priv fn compile_recipe_units(
     ws: Workspace,
     recipe: Recipe,
     work: str,
-    cache_mode: CacheMode
+    cache_mode: CacheMode,
+    output: DriverOutput
 ) -> CompiledUnits needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     recipe.verify()?
+    let generated_hashes = recipe.verify_generated()?
     let plan = resolve_runtime_plan(recipe.modules)?
     let blood_ver = run_cmd(ws, ["blood", "--version"], ws.build, [], 30u64, .None)?.trim().clone()
-    if !blood_ver.is_empty() && !is_tested_blood_version(blood_ver) {
+    if output == .Normal && !blood_ver.is_empty() && !is_tested_blood_version(blood_ver) {
         std.sys.Stdio.eprintln("warning: untested Blood version '$blood_ver' (c2blood $C2BLOOD_VERSION is tested with Blood $TESTED_BLOOD_VERSION)")
     }
     let frontend = frontend_probe(ws)?
@@ -1358,11 +1428,12 @@ priv fn compile_recipe_units(
     let eff_cache = cache_mode
     stage_includes(ws, path_join(src, "__c2include"))?
 
-    let layout_unit: Option<str> = if !recipe.layouts.is_empty() {
+    let eff_layouts = recipe.effective_layouts()
+    let layout_unit: Option<str> = if !eff_layouts.is_empty() {
         let buf = std.bytes.Bytes.new()
-        for hdr in recipe.layouts {
+        for hdr in eff_layouts {
             let hp = checked_in(src, hdr)?
-            require(is_file_nofollow(hp), "missing layout header $hdr")?
+            require(is_file_nofollow(hp), "E_SOURCE: missing layout header $hdr")?
             buf.push_str("#include \"$hdr\"\n")
         }
         let lu = path_join(src, "__c2layout.c")
@@ -1407,7 +1478,7 @@ priv fn compile_recipe_units(
         } else {
             make_unit_cache_key(
                 recipe, u, frontend, comp_fp, hdr_fp, drv_fp,
-                rt_hashes, visible_vfs_files, pass0_prune_hash, features
+                rt_hashes, generated_hashes, visible_vfs_files, pass0_prune_hash, features
             )
         }
         let hit = eff_cache == .Enabled &&
@@ -1501,7 +1572,7 @@ priv fn compile_recipe_units(
                 } else {
                     make_unit_cache_key(
                         recipe, u, frontend, comp_fp, hdr_fp, drv_fp,
-                        rt_hashes, visible_vfs_files, pass_prune_hash, features
+                        rt_hashes, generated_hashes, visible_vfs_files, pass_prune_hash, features
                     )
                 }
                 let hit = eff_cache == .Enabled &&
@@ -1588,16 +1659,216 @@ priv fn compile_recipe_units(
     write_scratch_text(units_file, ubuf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write units list") } }
 
     CompiledUnits {
-        blood_ver, clang_ver, src, sources, rt, rt_hashes, rt_env, comp_fp, hdr_fp,
+        blood_ver, clang_ver, src, sources, generated_hashes, rt, rt_hashes, rt_env, comp_fp, hdr_fp,
         base_flags, overlay, layout_unit, objects, linked, names, files, units_file,
         constructors, exports_found, clang_ns, unit_ns, units_wall_ns, cache_hits, cache_misses
     }
 }
 
+/// Deterministic Blood keyword/collision sanitization for recovered macro constants (§6.4):
+/// `match` -> `match_`, colliding `match_` -> `match__2`, etc.
+pub fn sanitize_macro_blood_name(c_name: str, mut used: Set<str>) -> str {
+    let base = safe(c_name)
+    if used.insert(base.clone()) { return base }
+    let n = 2u64
+    while true {
+        let cand = "${base}_$n"
+        if used.insert(cand.clone()) { return cand }
+        n += 1u64
+    }
+    base
+}
+
+/// Validates that `val_s` is a canonical base-10 integer string strictly within the range of `blood_type`.
+pub fn validate_macro_int_value(val_s: str, blood_type: str) -> bool {
+    if val_s.is_empty() { return false }
+    let neg = val_s.byte(0u64) == '-'
+    if neg && (blood_type == "u32" || blood_type == "u64") { return false }
+    let digits = if neg { val_s[1u64..val_s.len()] } else { val_s }
+    if digits.is_empty() { return false }
+    if neg && (digits == "0" || digits.byte(0u64) == '0') { return false }
+    if !neg && digits.len() > 1u64 && digits.byte(0u64) == '0' { return false }
+    let mag = 0u64
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return false }
+        let d = (b - '0').to_u64()
+        if mag > (18446744073709551615u64 - d) / 10u64 { return false }
+        mag = mag * 10u64 + d
+    }
+    match blood_type {
+        "i32" => if neg { mag >= 1u64 && mag <= 2147483648u64 } else { mag <= 2147483647u64 }
+        "u32" => !neg && mag <= 4294967295u64
+        "i64" => if neg { mag >= 1u64 && mag <= 9223372036854775808u64 } else { mag <= 9223372036854775807u64 }
+        "u64" => !neg
+        _ => false
+    }
+}
+
+/// Validates a frozen `src/__generated/macros.json` manifest (§6.4) and reconstructs typed
+/// Blood constants (`namespace c2gen.macros`) for specialization into `generated/code_macros.blood`.
+pub fn render_code_macros_blood(json_text: str, label: str) -> str fails { CliError } {
+    let parsed = parse_json_strict(json_text, label)?
+    require(parsed is .Object { .. }, "E_GENERATED_FILE: $label must be a JSON object")?
+    check_fields(parsed, ["schema", "target_profile", "macros"], label)?
+
+    match json_get(parsed, "schema") {
+        .Some(v) => match v {
+            .Number { value } if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") => match v.as_i64() {
+                .Some(1i64) => {}
+                .Some(other) => { fail CliError { msg: "E_SCHEMA: $label: unsupported macros.json schema $other (expected 1)" } }
+                .None => { fail CliError { msg: "E_SCHEMA: $label: macros.json schema must be integer 1" } }
+            }
+            _ => { fail CliError { msg: "E_SCHEMA: $label: macros.json schema must be integer 1" } }
+        }
+        .None => { fail CliError { msg: "E_SCHEMA: $label: missing macros.json schema" } }
+    }
+
+    let .Some(.Str { value: tp }) = json_get(parsed, "target_profile") else {
+        fail CliError { msg: "E_TARGET_PROFILE: $label: missing target_profile" }
+    }
+    require(tp == TARGET_PROFILE_ID,
+            "E_TARGET_PROFILE: $label: target_profile '$tp' does not match '$TARGET_PROFILE_ID'")?
+
+    let .Some(.List { items }) = json_get(parsed, "macros") else {
+        fail CliError { msg: "E_GENERATED_FILE: $label: macros must be a JSON array" }
+    }
+    require(items.len() <= 64u64,
+            "E_MACRO_BUDGET: $label: macro count ${items.len()} exceeds limit 64")?
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + items.len() * 64u64)
+    out.push_str("// Generated by c2blood from __generated/macros.json. Do not edit.\n")
+    out.push_str("// SPDX-License-Identifier: MIT\n\n")
+    out.push_str("namespace c2gen.macros\n")
+
+    let seen_names = Set.new<str>()
+    let seen_blood = Set.new<str>()
+    if items.len() > 0u64 { out.push_byte('\n') }
+
+    for idx in 0u64..items.len() {
+        let item = items.get(idx)
+        require(item is .Object { .. }, "E_GENERATED_FILE: $label: macro entry $idx must be an object")?
+        check_fields(item, ["name", "blood_name", "c_type", "blood_type", "signed", "width", "value", "literal", "origin"], "$label[$idx]")?
+
+        let .Some(.Str { value: name }) = json_get(item, "name") else {
+            fail CliError { msg: "E_MACRO_NAME: $label[$idx]: missing macro name" }
+        }
+        require(is_valid_ident(name), "E_MACRO_NAME: $label[$idx]: invalid C macro name '$name'")?
+        require(seen_names.insert(name.clone()), "E_MACRO_NAME: $label: duplicate macro '$name'")?
+
+        let .Some(.Str { value: bname }) = json_get(item, "blood_name") else {
+            fail CliError { msg: "E_MACRO_NAME: $label[$idx]: missing blood_name for '$name'" }
+        }
+        let expected_bname = sanitize_macro_blood_name(name, mut seen_blood)
+        require(bname == expected_bname,
+                "E_MACRO_NAME: $label[$idx]: blood_name '$bname' disagrees with deterministic sanitized name '$expected_bname' for '$name'")?
+
+        let .Some(.Str { value: c_type }) = json_get(item, "c_type") else {
+            fail CliError { msg: "E_MACRO_UNSUPPORTED_TYPE: $label[$idx]: missing c_type for '$name'" }
+        }
+        let (exp_btype, exp_signed, exp_width): (str, bool, i64) = match c_type {
+            "int" | "long" => ("i32", true, 32i64)
+            "unsigned int" | "unsigned long" => ("u32", false, 32i64)
+            "long long" => ("i64", true, 64i64)
+            "unsigned long long" => ("u64", false, 64i64)
+            _ => { fail CliError { msg: "E_MACRO_UNSUPPORTED_TYPE: $label[$idx]: unsupported c_type '$c_type' for '$name'" } }
+        }
+
+        let .Some(.Str { value: btype }) = json_get(item, "blood_type") else {
+            fail CliError { msg: "E_MACRO_UNSUPPORTED_TYPE: $label[$idx]: missing blood_type for '$name'" }
+        }
+        require(btype == "i32" || btype == "u32" || btype == "i64" || btype == "u64",
+                "E_MACRO_UNSUPPORTED_TYPE: $label[$idx]: unsupported blood_type '$btype' for '$name'")?
+        require(btype == exp_btype,
+                "E_MACRO_INCONSISTENT: $label[$idx]: blood_type '$btype' disagrees with c_type '$c_type' (expected '$exp_btype') for '$name'")?
+
+        let .Some(.Bool { value: is_signed }) = json_get(item, "signed") else {
+            fail CliError { msg: "E_MACRO_INCONSISTENT: $label[$idx]: missing boolean 'signed' for '$name'" }
+        }
+        require(is_signed == exp_signed,
+                "E_MACRO_INCONSISTENT: $label[$idx]: signed=$is_signed disagrees with '$c_type' for '$name'")?
+
+        let width_ok = match json_get(item, "width") {
+            .Some(v) => match v {
+                .Number { value } if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") =>
+                    v.as_i64() == .Some(exp_width)
+                _ => false
+            }
+            .None => false
+        }
+        require(width_ok,
+                "E_MACRO_INCONSISTENT: $label[$idx]: width must be integer $exp_width for '$name'")?
+
+        let .Some(.Str { value: val_s }) = json_get(item, "value") else {
+            fail CliError { msg: "E_MACRO_INCONSISTENT: $label[$idx]: missing decimal string value for '$name'" }
+        }
+        require(validate_macro_int_value(val_s, btype),
+                "E_MACRO_INCONSISTENT: $label[$idx]: value '$val_s' is invalid or out of range for $btype in '$name'")?
+
+        let reconstructed = "$val_s$btype"
+        let .Some(.Str { value: lit_s }) = json_get(item, "literal") else {
+            fail CliError { msg: "E_MACRO_INCONSISTENT: $label[$idx]: missing literal for '$name'" }
+        }
+        require(lit_s == reconstructed,
+                "E_MACRO_INCONSISTENT: $label[$idx]: literal '$lit_s' disagrees with reconstructed '$reconstructed' for '$name'")?
+
+        if json_get(item, "origin") is .Some(ov) {
+            let .Str { value: orig } = ov else {
+                fail CliError { msg: "E_GENERATED_FILE: $label[$idx]: origin must be a string" }
+            }
+            require(!orig.contains("\0") && !orig.contains("\n") && !orig.contains("\r"),
+                    "E_GENERATED_FILE: $label[$idx]: invalid origin string")?
+        }
+
+        out.push_str("pub const $bname: $btype = $reconstructed\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn generate_macros_file(recipe: Recipe, src: str, linked: str) needs { std.sys.Fs } fails { CliError } {
+    if recipe.macro_recovery == "off" { return }
+    let matches: Vec<GeneratedFileSpec> = []
+    for g in recipe.generated {
+        if g.kind == "macro_constants" { matches.push(g.clone()) }
+    }
+    require(matches.len() == 1u64,
+            "E_GENERATED_FILE: macro_recovery 'explicit' requires exactly one 'macro_constants' entry (__generated/macros.json) in generated")?
+    let entry = matches[0]
+    require(entry.path == "__generated/macros.json",
+            "E_GENERATED_FILE: macro_constants entry must be '__generated/macros.json', got '${entry.path}'")?
+    let staged_path = checked_in(src, entry.path)?
+    require(is_file_nofollow(staged_path), "E_GENERATED_FILE: missing staged ${entry.path}")?
+    let actual_sha = sha256_file(staged_path)?
+    require(actual_sha == entry.sha256,
+            "E_GENERATED_FILE: SHA-256 mismatch for ${entry.path} (expected ${entry.sha256}, got $actual_sha)")?
+    let raw_text = std.sys.Fs.read_text(staged_path) catch {
+        std.sys.IoError { .. } => { fail CliError { msg: "E_GENERATED_FILE: cannot read ${entry.path}" } }
+        std.Malformed { .. } => { fail CliError { msg: "E_GENERATED_FILE: invalid UTF-8 in ${entry.path}" } }
+    }
+    let blood_code = render_code_macros_blood(raw_text, entry.path)?
+    write_scratch_text(path_join(linked, "macros.blood"), blood_code) catch {
+        e => { fail io_err(e, "cannot write macros.blood") }
+    }
+}
+
+priv fn generated_files_json(generated: Vec<GeneratedFileSpec>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for g in generated {
+        items.push(json_obj([
+            ("path", std.json.Value.Str { value: g.path.clone() }),
+            ("origin", std.json.Value.Str { value: g.origin.clone() }),
+            ("root", std.json.Value.Str { value: g.root.clone() }),
+            ("kind", std.json.Value.Str { value: g.kind.clone() }),
+            ("sha256", std.json.Value.Str { value: g.sha256.clone() })
+        ]))
+    }
+    json_arr(items)
+}
+
 priv fn generate_layout_file(ws: Workspace, recipe: Recipe, cu: CompiledUnits) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if cu.layout_unit is .Some(lu) {
         let ltree = path_join(cu.objects, "__c2layout.json")
-        let layout_opts = layout_clang_options(recipe, cu.src)?
+        let layout_opts = layout_clang_options(recipe, cu.src)
         frontend_dump_layout(ws, cu.src, cu.overlay, path_name(lu), layout_opts, ltree)?
         let _ = run_cmd(ws, [ws.self_bin.clone(), "layout", ltree.clone(), path_join(cu.linked, "layout.blood")], cu.src, cu.rt_env, 180u64, .None)?
         std.sys.Fs.remove(ltree) catch { e => { fail io_err(e, "cannot remove temporary layout AST") } }
@@ -1608,12 +1879,13 @@ priv fn generate_layout_file(ws: Workspace, recipe: Recipe, cu: CompiledUnits) n
 pub fn analyze_recipe_suggest(
     ws: Workspace,
     recipe: Recipe,
-    cache_mode: CacheMode
+    cache_mode: CacheMode,
+    output: DriverOutput = .Normal
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let work = make_temp_dir(ws.build, "suggest-")?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
 
-    let cu = compile_recipe_units(ws, recipe, work, cache_mode)?
+    let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
     let inspect = inspect_link_files(cu.objects, cu.names, cu.rt)?
 
     let link_ok = false
@@ -1621,11 +1893,13 @@ pub fn analyze_recipe_suggest(
     let image_sha: Option<str> = .None
     if inspect.unresolved.is_empty() {
         let linked_ok = try {
-            let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone()], cu.src, cu.rt_env, 180u64, .None)?
+            let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], cu.src, cu.rt_env, 180u64, .None)?
             true
         } catch {
             CliError { msg } => {
-                std.sys.Stdio.eprintln("warning: link check failed: $msg")
+                if output == .Normal {
+                    std.sys.Stdio.eprintln("warning: link check failed: $msg")
+                }
                 false
             }
         }
@@ -1647,15 +1921,16 @@ pub fn scaffold_recipe(
     recipe: Recipe,
     dest: Option<str>,
     force: bool,
-    cache_mode: CacheMode
+    cache_mode: CacheMode,
+    output: DriverOutput = .Normal
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let _ = validate_scaffold_target(ws, recipe, dest, force)?
 
     let work = make_temp_dir(ws.build, "scaffold-")?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
 
-    let cu = compile_recipe_units(ws, recipe, work, cache_mode)?
-    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone()], cu.src, cu.rt_env, 180u64, .None) catch {
+    let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
+    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], cu.src, cu.rt_env, 180u64, .None) catch {
         e => {
             let hint = suggest_link_failure_hint(ws, recipe, cu.src, e.msg)
             let suffix = if hint.is_empty() { "" } else { "\n$hint" }
@@ -1663,6 +1938,7 @@ pub fn scaffold_recipe(
         }
     }
     generate_layout_file(ws, recipe, cu)?
+    generate_macros_file(recipe, cu.src, cu.linked)?
 
     let absent: Vec<str> = []
     for sym in recipe.exports {
@@ -1720,10 +1996,24 @@ pub fn scaffold_recipe(
         []
     }
 
+    let macros: Vec<LayoutConst> = if recipe.macro_recovery == "explicit" {
+        let mfile = path_join(cu.linked, "macros.blood")
+        if is_file_nofollow(mfile) {
+            let mtext = std.sys.Fs.read_text(mfile) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "missing generated macros file $mfile" } }
+                std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $mfile" } }
+            }
+            parse_layout_consts(mtext)
+        } else { [] }
+    } else {
+        []
+    }
+
     let model = ScaffoldModel {
         fns: exported_fns,
         globals: exported_globals,
         layouts,
+        macros,
         constructors: cu.constructors
     }
     write_api_scaffold(ws, recipe, dest, force, model)?
@@ -1735,9 +2025,10 @@ pub fn translate_recipe(
     out: Option<str>,
     dest: Option<str>,
     mode: TranslateMode,
-    cache_mode: CacheMode
+    cache_mode: CacheMode,
+    output: DriverOutput = .Normal
 ) -> BuildResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
-    require(!(out.is_some() && dest.is_some()), "cannot combine --out and --dest")?
+    require(!(out.is_some() && dest.is_some()), "E_USAGE: cannot combine --out and --dest")?
     let external = dest.is_some()
     let target: Option<str> = match dest {
         .Some(d) => .Some(external_dest(ws, d, true)?)
@@ -1745,7 +2036,7 @@ pub fn translate_recipe(
             .Some(o) => .Some(output_for(ws, recipe, .Some(o.clone()))?)
             .None => if recipe.external {
                 if mode == .Analyze { .None } else {
-                    fail CliError { msg: "external recipe ${recipe.file} requires --dest PATH (or --out NAME)" }
+                    fail CliError { msg: "E_USAGE: external recipe ${recipe.file} requires --dest PATH (or --out NAME)" }
                 }
             } else {
                 .Some(output_for(ws, recipe, .None)?)
@@ -1765,11 +2056,12 @@ pub fn translate_recipe(
     defer { let _ = try std.sys.Fs.remove_tree(work) }
 
     let total_start = std.perf.now_ns()
-    let cu = compile_recipe_units(ws, recipe, work, cache_mode)?
+    let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
     let blood_ver = cu.blood_ver.clone()
     let clang_ver = cu.clang_ver.clone()
     let src = cu.src.clone()
     let sources = cu.sources.clone()
+    let generated_hashes = cu.generated_hashes.clone()
     let rt = cu.rt.clone()
     let rt_hashes = cu.rt_hashes.clone()
     let comp_fp = cu.comp_fp.clone()
@@ -1777,6 +2069,7 @@ pub fn translate_recipe(
     let base_flags = cu.base_flags.clone()
     let objects = cu.objects.clone()
     let linked = cu.linked.clone()
+    let names = cu.names.clone()
     let files = cu.files.clone()
     let constructors = cu.constructors
     let exports_found = cu.exports_found.clone()
@@ -1787,7 +2080,7 @@ pub fn translate_recipe(
     let cache_misses = cu.cache_misses
 
     let link_start = std.perf.now_ns()
-    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", objects.clone(), cu.units_file.clone(), linked.clone()], src, cu.rt_env, 180u64, .None) catch {
+    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", objects.clone(), cu.units_file.clone(), linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], src, cu.rt_env, 180u64, .None) catch {
         e => {
             let suffix = if mode == .Analyze {
                 let hint = suggest_link_failure_hint(ws, recipe, src, e.msg)
@@ -1799,6 +2092,8 @@ pub fn translate_recipe(
     let link_ns = std.perf.now_ns() - link_start
 
     generate_layout_file(ws, recipe, cu)?
+    generate_macros_file(recipe, cu.src, cu.linked)?
+    generate_macros_file(recipe, src, linked)?
 
     let absent: Vec<str> = []
     for sym in recipe.exports {
@@ -1806,7 +2101,7 @@ pub fn translate_recipe(
     }
     if !absent.is_empty() {
         absent.sort()
-        fail CliError { msg: "${std.text.join(files, ", ")}: missing declared exports ${std.text.join(absent, ", ")}" }
+        fail CliError { msg: "E_EXPORT: ${std.text.join(files, ", ")}: missing declared exports ${std.text.join(absent, ", ")}" }
     }
 
     let image = std.sys.Fs.read(path_join(objects, "linked/image.bin")) catch {
@@ -1817,15 +2112,50 @@ pub fn translate_recipe(
         .Some(s) => std.json.Value.Str { value: s.clone() }
         .None => std.json.Value.Null
     }
-    let summary_fields: Vec<(str, std.json.Value)> = [
+    let plan = resolve_runtime_plan(recipe.modules)?
+    let default_features = FeatureSet.default()
+    let tp_fp = target_profile_fp(default_features)
+    let stage_in = StageFingerprintInput {
+        link_order: names,
+        runtime_modules: plan.modules.clone(),
+        runtime_hashes: rt_hashes.clone(),
+        generated_hashes,
+        stack_size: recipe.stack_size,
+        compact_memory: recipe.compact_memory,
+        debug_safety: recipe.debug_safety,
+        alloc_canary: recipe.alloc_canary,
+        alloc_quarantine: recipe.alloc_quarantine,
+        macro_recovery: recipe.macro_recovery.clone(),
+        target_profile_fp: tp_fp.clone()
+    }
+    let link_stage_fp = link_stage_fingerprint(stage_in)
+    let emit_stage_fp = emit_stage_fingerprint(stage_in)
+    let stage_fps_json = json_obj([
+        ("link", std.json.Value.Str { value: link_stage_fp }),
+        ("emit", std.json.Value.Str { value: emit_stage_fp })
+    ])
+    let gen_inputs_json = generated_files_json(recipe.generated)
+
+    let common_report_fields: Vec<(str, std.json.Value)> = [
         ("package", std.json.Value.Str { value: recipe.package.clone() }),
         ("source", source_json.clone()),
         ("units", json_str_list(files)),
         ("exports", json_str_list(recipe.exports)),
         ("definitions", std.json.Value.from_i64(exports_found.len().to_i64())),
         ("static_bytes", std.json.Value.from_i64(image.len().to_i64())),
-        ("image_sha256", std.json.Value.Str { value: image_sha.clone() })
+        ("image_sha256", std.json.Value.Str { value: image_sha.clone() }),
+        ("target_profile", std.json.Value.Str { value: TARGET_PROFILE_ID }),
+        ("target_profile_fp", std.json.Value.Str { value: tp_fp }),
+        ("runtime_modules", json_str_list(plan.modules)),
+        ("package_caps", json_str_list(plan.caps)),
+        ("stage_fingerprints", stage_fps_json)
     ]
+    if recipe.stack_size != DEFAULT_STACK_SIZE {
+        common_report_fields.push(("stack_size", std.json.Value.from_i64(recipe.stack_size.to_i64())))
+    }
+    let summary_fields = common_report_fields.clone()
+    summary_fields.push(("generated", gen_inputs_json.clone()))
+
     if mode == .Analyze {
         let total_ns = std.perf.now_ns() - total_start
         return BuildResult {
@@ -1850,13 +2180,14 @@ pub fn translate_recipe(
         .Some(pin) => pin.raw.clone()
         .None => std.json.Value.Null
     }
-    let record_fields = summary_fields.clone()
+    let record_fields = common_report_fields.clone()
     record_fields.push(("generator", std.json.Value.Str { value: "c2blood" }))
     record_fields.push(("version", std.json.Value.Str { value: C2BLOOD_VERSION }))
     record_fields.push(("clang", std.json.Value.Str { value: clang_ver.clone() }))
     record_fields.push(("blood", std.json.Value.Str { value: blood_ver.clone() }))
     record_fields.push(("manifest", std.json.Value.Str { value: sha256_file(recipe.file)? }))
     record_fields.push(("inputs", json_str_map(sources)))
+    record_fields.push(("generated_files", gen_inputs_json))
     record_fields.push(("source_pin", pin_json))
     record_fields.push(("runtime", json_str_map(rt_hashes)))
     record_fields.push(("flags", json_str_list(base_flags)))
@@ -1878,6 +2209,9 @@ pub fn translate_recipe(
     }
     if recipe.alloc_quarantine > 0u32 {
         record_fields.push(("alloc_quarantine", std.json.Value.from_i64(recipe.alloc_quarantine.to_i64())))
+    }
+    if recipe.macro_recovery != "off" {
+        record_fields.push(("macro_recovery", std.json.Value.Str { value: recipe.macro_recovery.clone() }))
     }
     record_fields.push(("generated", json_str_map(hashes(gen)?)))
     save_json(path_join(gen, "provenance.json"), json_obj(record_fields))?

@@ -927,3 +927,940 @@ test "unit-cache-v2 end-to-end caches prune_unexported+step_budget+debug_safety 
         assert json_get(res_shd, "tree_sha256") != .Some(std.json.Value.Str { value: cold_tree })
     }
 }
+
+priv fn run_cli_raw(
+    ws: Workspace,
+    argv: Vec<str>,
+    cwd: str,
+    extra_env: Vec<str>
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let cmd = build_command(ws, argv, cwd, extra_env, 300u64, .None)?
+    let out = std.sys.Process.run_status(cmd) catch { e => { fail io_err(e, "cannot run c2blood cli") } }
+    let code = match out.status {
+        .Code { code } => code
+        .Signal { number } => (128u8 + number)
+        .Unknown => 1u8
+    }
+    (code, out.stdout, out.stderr)
+}
+
+test "coordinated stack_size end-to-end builds and executes 128 KiB and 16 MiB recipes with exact limits" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-stack-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // --- Recipe 1: custom stack_size = 131072 (128 KiB -> data_lo = 196608 = 0x30000) ---
+        let r_small = path_join(work, "r_small")
+        let d_small = path_join(work, "pkg_small")
+        std.sys.Fs.make_dir_all(path_join(r_small, "src"))?
+        let small_c = "#include <stdlib.h>\n#include <stdint.h>\n"
+        small_c.push("static const char ro_msg[] = \"stack-small\";\n")
+        small_c.push("static int rw_acc = 100;\n")
+        small_c.push("int ro_byte(int i) { return (unsigned char)ro_msg[i]; }\n")
+        small_c.push("int bump_rw(int d) { rw_acc += d; return rw_acc; }\n")
+        small_c.push("uint32_t heap_roundtrip(int v) { int *p = (int *)malloc(16); if (!p) return 0; *p = v; int got = *p; uint32_t addr = (uint32_t)(uintptr_t)p; free(p); return got == v ? addr : 0; }\n")
+        small_c.push("int recurse_4k(int depth) { volatile char buf[4000]; buf[0] = (char)depth; if (depth <= 0) return (int)(unsigned char)buf[0]; return 1 + recurse_4k(depth - 1); }\n")
+        small_c.push("int huge_single_160k(void) { volatile char buf[160000]; buf[0] = 7; return (int)buf[0]; }\n")
+        std.sys.write_text(path_join(r_small, "src/s.c"), small_c)?
+        std.sys.write_text(
+            path_join(r_small, "recipe.json"),
+            "{\"schema\":2,\"package\":\"stksmall\",\"stack_size\":131072,\"files\":[\"s.c\"],\"units\":[{\"path\":\"s.c\"}],\"exports\":[\"ro_byte\",\"bump_rw\",\"heap_roundtrip\",\"recurse_4k\",\"huge_single_160k\"],\"runtime\":[\"core\"]}\n"
+        )?
+
+        let (rc1, out1, err1) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_small.clone(), "--dest", d_small.clone(), "--json"], root, extra_env)?
+        assert rc1 == 0u8 && err1.is_empty()
+        let j1 = parse_json_strict(out1.trim(), "small-build")?
+        assert json_get(j1, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j1, "stack_size") == .Some(std.json.Value.from_i64(131072i64))
+
+        // Verify zero hardcoded DATA_LO / STACK_HI numeric literals in emitted per-unit code.
+        let unit_s_blood = std.sys.Fs.read_text(path_join(d_small, "generated/code_unit_s.blood"))?
+        assert !unit_s_blood.contains("0x810000") && !unit_s_blood.contains("196608")
+        assert unit_s_blood.contains("STACK_HI")
+        // Verify provenance records non-default stack_size and stage_fingerprints.
+        let prov1 = read_json_file(path_join(d_small, "generated/provenance.json"))?
+        assert json_get(prov1, "stack_size") == .Some(std.json.Value.from_i64(131072i64))
+        assert json_get(prov1, "stage_fingerprints").is_some()
+
+        let small_test = "namespace stksmall\n\ntest \"128 KiB stack layout, RO/RW, heap, and exact stack overflow\" {\n"
+        small_test.push("    assert stksmall.mem.STACK_HI == 196608u32\n")
+        small_test.push("    assert stksmall.mem.DATA_LO == 196608u32\n")
+        small_test.push("    assert stksmall.code.at.RO_LO == 196608u32\n")
+        small_test.push("    provide { stksmall.code.call.All } {\n")
+        small_test.push("        let c = machine()\n")
+        small_test.push("        assert c.ro_byte(0) == 115\n")
+        small_test.push("        assert c.bump_rw(23) == 123\n")
+        small_test.push("        let hp = c.heap_roundtrip(777)\n")
+        small_test.push("        assert hp >= stksmall.mem.DATA_LO\n")
+        small_test.push("        assert c.recurse_4k(24)? == 24\n")
+        small_test.push("        let overflowed = try { let _ = c.recurse_4k(40)?; false } catch { stksmall.mem.Thrown {} => true }\n")
+        small_test.push("        assert overflowed && c.fault && c.fault_code == stksmall.mem.FAULT_STACK\n")
+        small_test.push("        let c2 = machine()\n")
+        small_test.push("        let single_ov = try { let _ = c2.huge_single_160k()?; false } catch { stksmall.mem.Thrown {} => true }\n")
+        small_test.push("        assert single_ov && c2.fault && c2.fault_code == stksmall.mem.FAULT_STACK\n")
+        small_test.push("    }\n}\n")
+        std.sys.write_text(path_join(d_small, "api.blood"), small_test)?
+        let _ = run_cmd(ws, ["blood", "test", "."], d_small, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // --- Recipe 2: custom stack_size = 16777216 (16 MiB -> data_lo = 16842752 = 0x1010000) ---
+        let r_big = path_join(work, "r_big")
+        let d_big = path_join(work, "pkg_big")
+        std.sys.Fs.make_dir_all(path_join(r_big, "src"))?
+        let big_c = "#include <stdlib.h>\n#include <stdint.h>\n"
+        big_c.push("static const int ro_k = 9876;\nstatic int rw_k = 1;\n")
+        big_c.push("int get_ro(void) { return ro_k; }\nint add_rw(int x) { rw_k += x; return rw_k; }\n")
+        big_c.push("uint32_t alloc_ptr(void) { void *p = malloc(64); uint32_t a = (uint32_t)(uintptr_t)p; free(p); return a; }\n")
+        big_c.push("int recurse_64k(int depth) { volatile char buf[65000]; buf[0] = (char)(depth & 0x7f); if (depth <= 0) return (int)buf[0]; return 1 + recurse_64k(depth - 1); }\n")
+        std.sys.write_text(path_join(r_big, "src/b.c"), big_c)?
+        std.sys.write_text(
+            path_join(r_big, "recipe.json"),
+            "{\"schema\":2,\"package\":\"stkbig\",\"stack_size\":16777216,\"compact_memory\":true,\"files\":[\"b.c\"],\"units\":[{\"path\":\"b.c\"}],\"exports\":[\"get_ro\",\"add_rw\",\"alloc_ptr\",\"recurse_64k\"],\"runtime\":[\"core\"]}\n"
+        )?
+
+        let (rc2, out2, err2) = run_cli_raw(ws, [cli_prog, "--no-lock", "build", r_big, "--dest", d_big.clone(), "--json"], root, extra_env)?
+        assert rc2 == 0u8 && err2.is_empty()
+        let j2 = parse_json_strict(out2.trim(), "big-build")?
+        assert json_get(j2, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j2, "stack_size") == .Some(std.json.Value.from_i64(16777216i64))
+
+        let big_test = "namespace stkbig\n\ntest \"16 MiB stack exceeds default 8 MiB and traps above 16 MiB\" {\n"
+        big_test.push("    assert stkbig.mem.STACK_HI == 16842752u32\n")
+        big_test.push("    assert stkbig.mem.DATA_LO == 16842752u32\n")
+        big_test.push("    assert stkbig.code.at.RO_LO == 16842752u32\n")
+        big_test.push("    provide { stkbig.code.call.All } {\n")
+        big_test.push("        let c = machine()\n")
+        big_test.push("        assert c.get_ro() == 9876\n")
+        big_test.push("        assert c.add_rw(41) == 42\n")
+        big_test.push("        assert c.alloc_ptr() >= stkbig.mem.DATA_LO\n")
+        big_test.push("        // 160 * 65 KiB = ~10.4 MiB (> 8 MiB default, < 16 MiB custom!)\n")
+        big_test.push("        assert c.recurse_64k(160)? == 160\n")
+        big_test.push("        // 280 * 65 KiB = ~18.2 MiB (> 16 MiB custom -> FAULT_STACK)\n")
+        big_test.push("        let ov = try { let _ = c.recurse_64k(280)?; false } catch { stkbig.mem.Thrown {} => true }\n")
+        big_test.push("        assert ov && c.fault && c.fault_code == stkbig.mem.FAULT_STACK\n")
+        big_test.push("    }\n}\n")
+        std.sys.write_text(path_join(d_big, "api.blood"), big_test)?
+        let _ = run_cmd(ws, ["blood", "test", "."], d_big, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+    }
+}
+
+test "schema 2 end-to-end build exercises include_paths, repeated forced_includes, macro_ops, generated, code_macros, and CLI --json" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-v03-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 1. CLI --json across init + doctor + usage failure.
+        let init_r = path_join(work, "init_r")
+        let init_d = path_join(work, "init_d")
+        let (rc_init, out_init, err_init) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "init", "jdemo", "--recipe", init_r.clone(), "--dest", init_d.clone(), "--json"], root, extra_env)?
+        assert rc_init == 0u8 && err_init.is_empty() && out_init.ends_with("\n")
+        let j_init = parse_json_strict(out_init.trim(), "init-json")?
+        assert json_get(j_init, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_init, "schema") == .Some(std.json.Value.from_i64(1i64))
+        assert json_get(j_init, "package") == .Some(std.json.Value.Str { value: "jdemo" })
+
+        let (rc_doc, out_doc, err_doc) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "doctor", "--json"], root, extra_env)?
+        assert err_doc.is_empty() && out_doc.ends_with("\n")
+        let j_doc = parse_json_strict(out_doc.trim(), "doc-json")?
+        assert json_get(j_doc, "ok") == .Some(std.json.Value.Bool { value: true })
+        let .Some(.Bool { value: doc_healthy }) = json_get(j_doc, "healthy") else { assert false; return }
+        assert (rc_doc == 0u8) == doc_healthy
+        let .Some(rs) = json_get(j_doc, "recipe_schema") else { assert false; return }
+        let .Some(.List { items: v2_keys }) = json_get(rs, "v2_keys") else { assert false; return }
+        let v2_names: Vec<str> = []
+        for idx in 0u64..v2_keys.len() {
+            if v2_keys.get(idx).as_str() is .Some(s) { v2_names.push(s.clone()) }
+        }
+        for want_k in ["stack_size", "macro_ops", "include_paths", "forced_includes", "public_headers", "generated", "macro_recovery", "auto_layouts"] {
+            assert v2_names.contains(want_k)
+        }
+
+        // E_USAGE with --json exits 2 with empty stderr and structured failure envelope.
+        let (rc_u1, out_u1, err_u1) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", "--bogus-flag", "--json"], root, extra_env)?
+        assert rc_u1 == 2u8 && err_u1.is_empty()
+        let j_u1 = parse_json_strict(out_u1.trim(), "usage-json")?
+        assert json_get(j_u1, "ok") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(j_u1, "details").is_none()
+        let .Some(err_obj_u1) = json_get(j_u1, "error") else { assert false; return }
+        assert json_get(err_obj_u1, "code") == .Some(std.json.Value.Str { value: "E_USAGE" })
+        assert json_get(err_obj_u1, "details").is_some()
+
+        // 2. Full schema: 2 recipe with idirafter, repeated forced_includes, macro_ops, generated, auto_layouts, and explicit macro_recovery.
+        let rdir = path_join(work, "v03_recipe")
+        let dest = path_join(work, "v03_pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/__generated"))?
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc_primary"))?
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc_after"))?
+        std.sys.write_text(path_join(rdir, "src/inc_primary/pick.h"), "#define PICKED 10\n")?
+        std.sys.write_text(path_join(rdir, "src/inc_after/pick.h"), "#define PICKED 999\n")?
+        std.sys.write_text(path_join(rdir, "src/inc_after/fallback.h"), "#define FALLBACK_VAL 30\n")?
+        // Unguarded forced include that tracks how many times it was included in exact order!
+        let step_h = "#if !defined(STEP_COUNT)\n#define STEP_COUNT 1\n#elif STEP_COUNT == 1\n#undef STEP_COUNT\n#define STEP_COUNT 2\n#endif\n"
+        std.sys.write_text(path_join(rdir, "src/step.h"), step_h)?
+        let pub_h = "typedef struct { int a; int b; } v03_pair;\n"
+        std.sys.write_text(path_join(rdir, "src/pub.h"), pub_h)?
+        let gen_h = "#define GEN_OFFSET 5\n"
+        std.sys.write_text(path_join(rdir, "src/__generated/gen.h"), gen_h)?
+        let gen_h_sha = sha256_bytes(std.bytes.of_str(gen_h))
+
+        let macros_json = "{\"schema\":1,\"target_profile\":\"wasm32-ilp32-ld64-v1\",\"macros\":["
+        macros_json.push("{\"name\":\"M_MIN32\",\"blood_name\":\"M_MIN32\",\"c_type\":\"int\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"-2147483648\",\"literal\":\"-2147483648i32\",\"origin\":\"pub.h\"},")
+        macros_json.push("{\"name\":\"M_MAXU32\",\"blood_name\":\"M_MAXU32\",\"c_type\":\"unsigned int\",\"blood_type\":\"u32\",\"signed\":false,\"width\":32,\"value\":\"4294967295\",\"literal\":\"4294967295u32\",\"origin\":\"pub.h\"},")
+        macros_json.push("{\"name\":\"M_MIN64\",\"blood_name\":\"M_MIN64\",\"c_type\":\"long long\",\"blood_type\":\"i64\",\"signed\":true,\"width\":64,\"value\":\"-9223372036854775808\",\"literal\":\"-9223372036854775808i64\",\"origin\":\"pub.h\"},")
+        macros_json.push("{\"name\":\"M_MAXU64\",\"blood_name\":\"M_MAXU64\",\"c_type\":\"unsigned long long\",\"blood_type\":\"u64\",\"signed\":false,\"width\":64,\"value\":\"18446744073709551615\",\"literal\":\"18446744073709551615u64\",\"origin\":\"pub.h\"},")
+        macros_json.push("{\"name\":\"match\",\"blood_name\":\"match_\",\"c_type\":\"int\",\"blood_type\":\"i32\",\"signed\":true,\"width\":32,\"value\":\"77\",\"literal\":\"77i32\",\"origin\":\"pub.h\"},")
+        macros_json.push("{\"name\":\"match_\",\"blood_name\":\"match__2\",\"c_type\":\"unsigned long\",\"blood_type\":\"u32\",\"signed\":false,\"width\":32,\"value\":\"88\",\"literal\":\"88u32\",\"origin\":\"pub.h\"}")
+        macros_json.push("]}\n")
+        std.sys.write_text(path_join(rdir, "src/__generated/macros.json"), macros_json)?
+        let macros_sha = sha256_bytes(std.bytes.of_str(macros_json))
+
+        let main_c = "#include \"pick.h\"\n#include \"fallback.h\"\n#include \"__generated/gen.h\"\n#include \"pub.h\"\n"
+        main_c.push("#ifdef REMOVED_MACRO\n#error REMOVED_MACRO should have been undefined\n#endif\n")
+        main_c.push("int compute_v03(void) { return PICKED + FALLBACK_VAL + STEP_COUNT + GEN_OFFSET + KEPT_VAL; }\n")
+        std.sys.write_text(path_join(rdir, "src/main.c"), main_c)?
+
+        let rjson = "{\"schema\":2,\"package\":\"v03demo\",\"files\":[\"main.c\",\"step.h\",\"pub.h\",\"inc_primary/*\",\"inc_after/*\"],"
+        rjson.push("\"includes\":[\"inc_primary\"],\"include_paths\":[{\"path\":\"inc_after\",\"kind\":\"idirafter\"}],")
+        rjson.push("\"forced_includes\":[{\"path\":\"step.h\",\"kind\":\"include\"},{\"path\":\"step.h\",\"kind\":\"include\"}],")
+        rjson.push("\"macro_ops\":[{\"op\":\"define\",\"name\":\"REMOVED_MACRO\",\"value\":\"1\"},{\"op\":\"undefine\",\"name\":\"REMOVED_MACRO\"},{\"op\":\"define\",\"name\":\"KEPT_VAL\",\"value\":\"100\"}],")
+        rjson.push("\"public_headers\":[\"pub.h\"],\"auto_layouts\":true,\"macro_recovery\":\"explicit\",")
+        rjson.push("\"generated\":[{\"path\":\"__generated/gen.h\",\"origin\":\"gen/gen.h\",\"root\":\"build\",\"kind\":\"header\",\"sha256\":\"$gen_h_sha\"},{\"path\":\"__generated/macros.json\",\"origin\":\"macro_recovery\",\"root\":\"build\",\"kind\":\"macro_constants\",\"sha256\":\"$macros_sha\"}],")
+        rjson.push("\"units\":[{\"path\":\"main.c\"}],\"exports\":[\"compute_v03\"],\"runtime\":[\"core\"]}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rjson)?
+
+        // Analyze --json
+        let (rc_an, out_an, err_an) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "analyze", rdir.clone(), "--json"], root, extra_env)?
+        assert rc_an == 0u8 && err_an.is_empty()
+        let j_an = parse_json_strict(out_an.trim(), "analyze-json")?
+        assert json_get(j_an, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_an, "target_profile") == .Some(std.json.Value.Str { value: TARGET_PROFILE_ID })
+
+        // Build --json
+        let (rc_b, out_b, err_b) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--json"], root, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+        let j_b = parse_json_strict(out_b.trim(), "build-json")?
+        assert json_get(j_b, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_b, "target_profile") == .Some(std.json.Value.Str { value: TARGET_PROFILE_ID })
+        assert json_get(j_b, "target_profile_fp").is_some()
+        assert json_get(j_b, "runtime_modules").is_some()
+        assert json_get(j_b, "package_caps").is_some()
+        assert json_get(j_b, "generated").is_some()
+        assert json_get(j_b, "tree_sha256").is_some()
+        // Default stack_size is omitted from build report & provenance.
+        assert json_get(j_b, "stack_size").is_none()
+
+        // Verify generated code_macros.blood AND auto_layouts code_layout.blood exist!
+        assert is_file_nofollow(path_join(dest, "generated/code_macros.blood"))
+        assert is_file_nofollow(path_join(dest, "generated/code_layout.blood"))
+
+        // Write Blood test verifying compute_v03() (10 + 30 + 2 + 5 + 100 = 147) AND every recovered macro constant!
+        let v03_api = "namespace v03demo\n\ntest \"v0.3 schema 2 flags, repeated forced include, auto_layouts, and code_macros\" {\n"
+        v03_api.push("    assert v03demo.code.macros.M_MIN32 == -2147483648i32\n")
+        v03_api.push("    assert v03demo.code.macros.M_MAXU32 == 4294967295u32\n")
+        v03_api.push("    assert v03demo.code.macros.M_MIN64 == -9223372036854775808i64\n")
+        v03_api.push("    assert v03demo.code.macros.M_MAXU64 == 18446744073709551615u64\n")
+        v03_api.push("    assert v03demo.code.macros.match_ == 77i32\n")
+        v03_api.push("    assert v03demo.code.macros.match__2 == 88u32\n")
+        v03_api.push("    assert v03demo.code.layout.size_v03_pair == 8u32\n")
+        v03_api.push("    provide { v03demo.code.call.All } {\n")
+        v03_api.push("        let c = machine()\n")
+        v03_api.push("        assert c.compute_v03() == 147\n")
+        v03_api.push("    }\n}\n")
+        std.sys.write_text(path_join(dest, "api.blood"), v03_api)?
+
+        // Verify --json, Test --json, Fetch --json, Scaffold --json!
+        let (rc_v, out_v, err_v) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "verify", rdir.clone(), "--dest", dest.clone(), "--json"], root, extra_env)?
+        assert rc_v == 0u8 && err_v.is_empty()
+        let j_v = parse_json_strict(out_v.trim(), "verify-json")?
+        assert json_get(j_v, "ok") == .Some(std.json.Value.Bool { value: true })
+
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", rdir.clone(), "--dest", dest.clone(), "--json"], root, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty()
+        let j_t = parse_json_strict(out_t.trim(), "test-json")?
+        assert json_get(j_t, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_t, "package") == .Some(std.json.Value.Str { value: "v03demo" })
+
+        let (rc_f, out_f, err_f) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "fetch", rdir.clone(), "--json"], root, extra_env)?
+        assert rc_f == 0u8 && err_f.is_empty()
+        let j_f = parse_json_strict(out_f.trim(), "fetch-json")?
+        assert json_get(j_f, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_f, "fetched").is_some()
+
+        let (rc_s, out_s, err_s) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "scaffold", rdir.clone(), "--dest", dest.clone(), "--json"], root, extra_env)?
+        assert rc_s == 0u8 && err_s.is_empty()
+        let j_s = parse_json_strict(out_s.trim(), "scaffold-json")?
+        assert json_get(j_s, "ok") == .Some(std.json.Value.Bool { value: true })
+
+        // Legacy --phases WITHOUT --json keeps bare JSON format (no "ok" envelope).
+        let (rc_p, out_p, err_p) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--phases"], root, extra_env)?
+        assert rc_p == 0u8 && err_p.is_empty()
+        let j_p = parse_json_strict(out_p.trim(), "phases-legacy")?
+        assert json_get(j_p, "ok").is_none()
+        assert json_get(j_p, "phases").is_some() && json_get(j_p, "result").is_some()
+
+        // Tamper with generated file -> E_GENERATED_FILE JSON failure envelope + empty stderr.
+        std.sys.write_text(path_join(rdir, "src/__generated/gen.h"), "#define GEN_OFFSET 999\n")?
+        let (rc_gf, out_gf, err_gf) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--json"], root, extra_env)?
+        assert rc_gf == 1u8 && err_gf.is_empty()
+        let j_gf = parse_json_strict(out_gf.trim(), "gen-err")?
+        assert json_get(j_gf, "ok") == .Some(std.json.Value.Bool { value: false })
+        let .Some(gf_err) = json_get(j_gf, "error") else { assert false; return }
+        assert json_get(gf_err, "code") == .Some(std.json.Value.Str { value: "E_GENERATED_FILE" })
+
+        // Bad recipe -> E_RECIPE JSON failure envelope + empty stderr.
+        let bad_r = path_join(work, "bad_recipe.json")
+        std.sys.write_text(bad_r, "{\"schema\":1,\"package\":\"bad\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"],\"stack_size\":131072}\n")?
+        let (rc_br, out_br, err_br) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "analyze", bad_r, "--json"], root, extra_env)?
+        assert rc_br == 1u8 && err_br.is_empty()
+        let j_br = parse_json_strict(out_br.trim(), "recipe-err")?
+        assert json_get(j_br, "ok") == .Some(std.json.Value.Bool { value: false })
+        let .Some(br_err) = json_get(j_br, "error") else { assert false; return }
+        assert json_get(br_err, "code") == .Some(std.json.Value.Str { value: "E_RECIPE" })
+
+        // macro_recovery: "off" (default) does NOT emit code_macros.blood.
+        let off_r = path_join(work, "off_recipe")
+        let off_d = path_join(work, "off_pkg")
+        std.sys.Fs.make_dir_all(path_join(off_r, "src"))?
+        std.sys.write_text(path_join(off_r, "src/a.c"), "int ok(void) { return 1; }\n")?
+        std.sys.write_text(path_join(off_r, "recipe.json"), "{\"schema\":2,\"package\":\"offdemo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}\n")?
+        let (rc_off, _, err_off) = run_cli_raw(ws, [cli_prog, "--no-lock", "build", off_r, "--dest", off_d.clone(), "--json"], root, extra_env)?
+        assert rc_off == 0u8 && err_off.is_empty()
+        assert !path_exists_nofollow(path_join(off_d, "generated/code_macros.blood"))
+    }
+}
+
+test "bundle scans tools/wrappers dynamically and install_wrapper_entries installs executables with mode 0755" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-wrappers-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let fake_root = path_join(work, "repo")
+        std.sys.Fs.make_dir_all(path_join(fake_root, "tools/wrappers"))?
+        let cc_script = "#!/bin/sh\necho cc\n"
+        let ar_script = "#!/bin/sh\necho ar\n"
+        std.sys.write_text(path_join(fake_root, "tools/wrappers/c2blood-cc"), cc_script)?
+        std.sys.write_text(path_join(fake_root, "tools/wrappers/c2blood-ar"), ar_script)?
+
+        let collected = collect_wrapper_assets(fake_root)?
+        assert collected.len() == 2u64
+        assert collected[0].0 == "c2blood-ar" && collected[0].1 == ar_script
+        assert collected[1].0 == "c2blood-cc" && collected[1].1 == cc_script
+
+        let src = render_assets_wrappers_source(fake_root)?
+        assert src.contains("\"c2blood-ar\"") && src.contains("\"c2blood-cc\"")
+        assert src.contains("pub fn embedded_wrapper_names()")
+        assert src.contains("pub fn embedded_wrapper_file(")
+
+        let ws = Workspace.init()?
+        let bin_dir = path_join(work, "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let installed = install_wrapper_entries(ws, bin_dir, collected)?
+        assert installed.len() == 2u64
+        for name in ["c2blood-ar", "c2blood-cc"] {
+            let p = path_join(bin_dir, name)
+            assert is_file_nofollow(p)
+            let st = std.sys.Fs.lstat(p)?
+            if !(std.os.target() is .Windows) {
+                assert (st.mode & 0o777u16) == 0o755u16
+            }
+        }
+        assert std.sys.Fs.read_text(path_join(bin_dir, "c2blood-cc"))? == cc_script
+        assert std.sys.Fs.read_text(path_join(bin_dir, "c2blood-ar"))? == ar_script
+    }
+}
+
+test "importer v2 multi-context ABI verification catches second-context mismatch without #undef hacks" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-abi-mc-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let proj = path_join(work, "proj")
+        std.sys.Fs.make_dir_all(path_join(proj, "dir_a"))?
+        std.sys.Fs.make_dir_all(path_join(proj, "dir_b"))?
+        // Unit A's local config.h matches ILP32 (SIZEOF_LONG=4, HAVE_FORK=0).
+        std.sys.write_text(path_join(proj, "dir_a/config.h"), "#define SIZEOF_LONG 4\n#define HAVE_FORK 0\n")?
+        std.sys.write_text(path_join(proj, "dir_a/a.c"), "#include \"config.h\"\nint fa(void) { return SIZEOF_LONG; }\n")?
+        // Unit B's separate local config.h has SIZEOF_LONG=8 (host LP64 mismatch!).
+        std.sys.write_text(path_join(proj, "dir_b/config.h"), "#define SIZEOF_LONG 8\n")?
+        std.sys.write_text(path_join(proj, "dir_b/b.c"), "#include \"config.h\"\nint fb(void) { return SIZEOF_LONG; }\n")?
+
+        let db = path_join(work, "compile_commands.json")
+        let db_json = "["
+        db_json.push("{\"directory\":\"$proj\",\"file\":\"dir_a/a.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-c\",\"dir_a/a.c\",\"-o\",\"a.o\"]},")
+        db_json.push("{\"directory\":\"$proj\",\"file\":\"dir_b/b.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-c\",\"dir_b/b.c\",\"-o\",\"b.o\"]}")
+        db_json.push("]\n")
+        std.sys.write_text(db, db_json)?
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 1. Trusted mode MUST fail closed with E_ABI_MISMATCH naming dir_b/config.h & SIZEOF_LONG!
+        let rdir1 = path_join(work, "recipe_strict")
+        let (rc1, out1, err1) = run_cli_raw(
+            ws,
+            [cli_prog.clone(), "--no-lock", "import", db.clone(), "--name", "mcabi", "--root", proj.clone(), "--recipe", rdir1.clone(), "--exports", "fa,fb", "--json"],
+            root, extra_env
+        )?
+        assert rc1 == 1u8 && err1.is_empty()
+        let j1 = parse_json_strict(out1.trim(), "abi-err")?
+        assert json_get(j1, "ok") == .Some(std.json.Value.Bool { value: false })
+        let .Some(e1) = json_get(j1, "error") else { assert false; return }
+        assert json_get(e1, "code") == .Some(std.json.Value.Str { value: "E_ABI_MISMATCH" })
+        let .Some(.Str { value: m1 }) = json_get(e1, "message") else { assert false; return }
+        assert m1.contains("dir_b/config.h") && m1.contains("SIZEOF_LONG") && m1.contains("8") && m1.contains("4")
+        // Recipe dir must not have partial recipe.json written on failure.
+        assert !path_exists_nofollow(path_join(rdir1, "recipe.json"))
+
+        // 2. With --allow-unverified, succeeds with trusted_import=false, records exact mismatch,
+        //    and NEVER rewrites config.h or emits post-include #undef overrides!
+        let rdir2 = path_join(work, "recipe_unv")
+        let (rc2, out2, err2) = run_cli_raw(
+            ws,
+            [cli_prog.clone(), "--no-lock", "import", db.clone(), "--name", "mcabi", "--root", proj.clone(), "--recipe", rdir2.clone(), "--exports", "fa,fb", "--allow-unverified", "--json"],
+            root, extra_env
+        )?
+        assert rc2 == 0u8 && err2.is_empty()
+        let j2 = parse_json_strict(out2.trim(), "abi-unv")?
+        assert json_get(j2, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j2, "trusted_import") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(j2, "unverified") == .Some(std.json.Value.Bool { value: true })
+        let .Some(av) = json_get(j2, "abi_verification") else { assert false; return }
+        assert json_get(av, "contexts_probed") == .Some(std.json.Value.from_i64(2i64))
+        assert json_get(av, "passed") == .Some(std.json.Value.Bool { value: false })
+        let .Some(.List { items: mms }) = json_get(av, "mismatches") else { assert false; return }
+        assert mms.len() == 1u64
+        assert json_get(mms.get(0u64), "header") == .Some(std.json.Value.Str { value: "dir_b/config.h" })
+        assert json_get(mms.get(0u64), "macro") == .Some(std.json.Value.Str { value: "SIZEOF_LONG" })
+        // Staged config.h is untouched (zero #undef hacks!).
+        let staged_b_cfg = std.sys.Fs.read_text(path_join(rdir2, "src/dir_b/config.h"))?
+        assert staged_b_cfg == "#define SIZEOF_LONG 8\n" && !staged_b_cfg.contains("#undef")
+
+        // 3. Separate `-I inc_a` vs `-I inc_b` contexts also catch second-context E_ABI_MISMATCH!
+        let proj2 = path_join(work, "proj2")
+        std.sys.Fs.make_dir_all(path_join(proj2, "inc_a"))?
+        std.sys.Fs.make_dir_all(path_join(proj2, "inc_b"))?
+        std.sys.write_text(path_join(proj2, "inc_a/config.h"), "#define SIZEOF_LONG 4\n")?
+        std.sys.write_text(path_join(proj2, "inc_b/config.h"), "#define SIZEOF_LONG 8\n")?
+        std.sys.write_text(path_join(proj2, "u1.c"), "#include \"config.h\"\nint u1(void) { return SIZEOF_LONG; }\n")?
+        std.sys.write_text(path_join(proj2, "u2.c"), "#include \"config.h\"\nint u2(void) { return SIZEOF_LONG; }\n")?
+        let db2 = path_join(work, "cc2.json")
+        let db2_s = "[{\"directory\":\"$proj2\",\"file\":\"u1.c\",\"arguments\":[\"cc\",\"-I\",\"inc_a\",\"-c\",\"u1.c\"]},"
+        db2_s.push("{\"directory\":\"$proj2\",\"file\":\"u2.c\",\"arguments\":[\"cc\",\"-I\",\"inc_b\",\"-c\",\"u2.c\"]}]\n")
+        std.sys.write_text(db2, db2_s)?
+        let (rc3, out3, err3) = run_cli_raw(
+            ws,
+            [cli_prog, "--no-lock", "import", db2, "--name", "incabi", "--root", proj2, "--recipe", path_join(work, "r_inc"), "--exports", "u1,u2", "--json"],
+            root, extra_env
+        )?
+        assert rc3 == 1u8 && err3.is_empty()
+        let j3 = parse_json_strict(out3.trim(), "inc-abi-err")?
+        let .Some(e3) = json_get(j3, "error") else { assert false; return }
+        assert json_get(e3, "code") == .Some(std.json.Value.Str { value: "E_ABI_MISMATCH" })
+        let .Some(.Str { value: m3 }) = json_get(e3, "message") else { assert false; return }
+        assert m3.contains("inc_b/config.h") && m3.contains("SIZEOF_LONG")
+    }
+}
+
+test "importer v2 macro recovery handles i32/u32/i64/u64, keyword sanitization, and rejects nondeterministic/non-ICE/inconsistent" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-macro-rec-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let proj = path_join(work, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let hdr = "#define M_MIN32 (-2147483647 - 1)\n"
+        hdr.push("#define M_MAXU32 4294967295U\n")
+        hdr.push("#define M_MIN64 (-9223372036854775807LL - 1LL)\n")
+        hdr.push("#define M_MAXU64 18446744073709551615ULL\n")
+        hdr.push("#define match 11\n")
+        hdr.push("#define match_ 22UL\n")
+        hdr.push("#define HELPER_CNT __COUNTER__\n")
+        hdr.push("#define BAD_CNT (HELPER_CNT / 4)\n")
+        hdr.push("#define BAD_LINE (__LINE__ + 1)\n")
+        hdr.push("#define BAD_FLOAT 3.14\n")
+        hdr.push("#define BAD_STR \"hello\"\n")
+        hdr.push("#define BAD_FUNC(x) ((x) + 1)\n")
+        hdr.push("static const int k_non_ice = 5;\n")
+        hdr.push("#define BAD_NON_ICE k_non_ice\n")
+        std.sys.write_text(path_join(proj, "defs.h"), hdr)?
+        std.sys.write_text(path_join(proj, "u1.c"), "#include \"defs.h\"\nint fn1(void) { return M_MIN32 == (-2147483647 - 1) ? 1 : 0; }\n")?
+        std.sys.write_text(path_join(proj, "u2.c"), "#include \"defs.h\"\nint fn2(void) { return (int)match; }\n")?
+
+        let db_ok = path_join(work, "ok.json")
+        let db_ok_s = "[{\"directory\":\"$proj\",\"file\":\"u1.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-DM_SHARED=5\",\"-c\",\"u1.c\"]},"
+        db_ok_s.push("{\"directory\":\"$proj\",\"file\":\"u2.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-DM_SHARED=5\",\"-c\",\"u2.c\"]}]\n")
+        std.sys.write_text(db_ok, db_ok_s)?
+
+        // 1. Happy path: recovers i32, u32, i64, u64, INT32_MIN, UINT64_MAX, match -> match_, match_ -> match__2!
+        let r_ok = path_join(work, "r_ok")
+        let (rc_ok, out_ok, err_ok) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_ok.clone(), "--name", "mrec",
+            "--root", proj.clone(), "--recipe", r_ok.clone(), "--exports", "fn1,fn2",
+            "--macro-recovery", "explicit",
+            "--recover", "M_MIN32,M_MAXU32,M_MIN64,M_MAXU64,match,match_,M_SHARED",
+            "--json"
+        ], root, extra_env)?
+        assert rc_ok == 0u8 && err_ok.is_empty()
+        let j_ok = parse_json_strict(out_ok.trim(), "mr-ok")?
+        assert json_get(j_ok, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_ok, "trusted_import") == .Some(std.json.Value.Bool { value: true })
+        let .Some(mr_obj) = json_get(j_ok, "macro_recovery") else { assert false; return }
+        assert json_get(mr_obj, "mode") == .Some(std.json.Value.Str { value: "explicit" })
+        let mjson_text = std.sys.Fs.read_text(path_join(r_ok, "src/__generated/macros.json"))?
+        let rendered = render_code_macros_blood(mjson_text, "__generated/macros.json")?
+        assert rendered.contains("pub const M_MIN32: i32 = -2147483648i32")
+        assert rendered.contains("pub const M_MAXU32: u32 = 4294967295u32")
+        assert rendered.contains("pub const M_MIN64: i64 = -9223372036854775808i64")
+        assert rendered.contains("pub const M_MAXU64: u64 = 18446744073709551615u64")
+        assert rendered.contains("pub const match_: i32 = 11i32")
+        assert rendered.contains("pub const match__2: u32 = 22u32")
+        assert rendered.contains("pub const M_SHARED: i32 = 5i32")
+
+        // 2. Negative macro recovery cases: exact fail-closed error codes!
+        let neg_cases: Vec<(str, str)> = [
+            ("BAD_CNT", "E_MACRO_NONDETERMINISTIC"),
+            ("BAD_LINE", "E_MACRO_NONDETERMINISTIC"),
+            ("BAD_FLOAT", "E_MACRO_UNSUPPORTED_TYPE"),
+            ("BAD_STR", "E_MACRO_UNSUPPORTED_TYPE"),
+            ("BAD_FUNC", "E_MACRO_NOT_CONSTANT"),
+            ("BAD_NON_ICE", "E_MACRO_NOT_CONSTANT"),
+            ("DOES_NOT_EXIST", "E_MACRO_UNDEFINED")
+        ]
+        for (mname, want_code) in neg_cases {
+            let (rc_n, out_n, err_n) = run_cli_raw(ws, [
+                cli_prog.clone(), "--no-lock", "import", db_ok.clone(), "--name", "mrecneg",
+                "--root", proj.clone(), "--recipe", path_join(work, "r_neg_$mname"), "--exports", "fn1",
+                "--macro-recovery", "explicit", "--recover", mname.clone(), "--json"
+            ], root, extra_env)?
+            assert rc_n == 1u8 && err_n.is_empty()
+            let jn = parse_json_strict(out_n.trim(), "mr-neg")?
+            let .Some(en) = json_get(jn, "error") else { assert false; return }
+            assert json_get(en, "code") == .Some(std.json.Value.Str { value: want_code.clone() })
+        }
+
+        // 3. Cross-context inconsistency: value mismatch (-DM_SHARED=5 vs 6) AND type mismatch (1 vs 1U) -> E_MACRO_INCONSISTENT!
+        let db_inc = path_join(work, "inc.json")
+        let db_inc_s = "[{\"directory\":\"$proj\",\"file\":\"u1.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-DM_SHARED=5\",\"-DM_TY=1\",\"-c\",\"u1.c\"]},"
+        db_inc_s.push("{\"directory\":\"$proj\",\"file\":\"u2.c\",\"arguments\":[\"cc\",\"-std=c11\",\"-DM_SHARED=6\",\"-DM_TY=1U\",\"-c\",\"u2.c\"]}]\n")
+        std.sys.write_text(db_inc, db_inc_s)?
+        for inc_m in ["M_SHARED", "M_TY"] {
+            let (rc_ic, out_ic, err_ic) = run_cli_raw(ws, [
+                cli_prog.clone(), "--no-lock", "import", db_inc.clone(), "--name", "mrecinc",
+                "--root", proj.clone(), "--recipe", path_join(work, "r_inc_$inc_m"), "--exports", "fn1,fn2",
+                "--macro-recovery", "explicit", "--recover", inc_m.clone(), "--json"
+            ], root, extra_env)?
+            assert rc_ic == 1u8 && err_ic.is_empty()
+            let jic = parse_json_strict(out_ic.trim(), "mr-inc")?
+            let .Some(eic) = json_get(jic, "error") else { assert false; return }
+            assert json_get(eic, "code") == .Some(std.json.Value.Str { value: "E_MACRO_INCONSISTENT" })
+        }
+
+        // Invalid C identifier -> E_MACRO_NAME; > 64 names -> E_MACRO_BUDGET.
+        let (rc_bn, out_bn, err_bn) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_ok.clone(), "--name", "mrecbn",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_bn"), "--exports", "fn1",
+            "--macro-recovery", "explicit", "--recover", "123_INVALID", "--json"
+        ], root, extra_env)?
+        assert rc_bn == 1u8 && err_bn.is_empty()
+        let jbn = parse_json_strict(out_bn.trim(), "mr-bn")?
+        let .Some(ebn) = json_get(jbn, "error") else { assert false; return }
+        assert json_get(ebn, "code") == .Some(std.json.Value.Str { value: "E_MACRO_NAME" })
+
+        let many_names: Vec<str> = []
+        for k in 0u64..65u64 { many_names.push("M_$k") }
+        let (rc_mb, out_mb, err_mb) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_ok.clone(), "--name", "mrecmb",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_mb"), "--exports", "fn1",
+            "--macro-recovery", "explicit", "--recover", std.text.join(many_names, ","), "--json"
+        ], root, extra_env)?
+        assert rc_mb == 1u8 && err_mb.is_empty()
+        let jmb = parse_json_strict(out_mb.trim(), "mr-mb")?
+        let .Some(emb) = json_get(jmb, "error") else { assert false; return }
+        assert json_get(emb, "code") == .Some(std.json.Value.Str { value: "E_MACRO_BUDGET" })
+
+        // 4. Scaffold wiring (`c2blood scaffold --macro-recovery explicit --recover ... --json`):
+        let r_sc = path_join(work, "r_sc")
+        let d_sc = path_join(work, "d_sc")
+        let (rc_i0, _, err_i0) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_ok, "--name", "screc",
+            "--root", proj, "--recipe", r_sc.clone(), "--dest", d_sc.clone(), "--exports", "fn1,fn2", "--json"
+        ], root, extra_env)?
+        assert rc_i0 == 0u8 && err_i0.is_empty()
+        // Default import has macro_recovery off -> no macros.json yet!
+        assert !path_exists_nofollow(path_join(r_sc, "src/__generated/macros.json"))
+
+        let (rc_sc, out_sc, err_sc) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "scaffold", r_sc.clone(), "--dest", d_sc.clone(),
+            "--macro-recovery", "explicit", "--recover", "M_MIN32,match", "--json"
+        ], root, extra_env)?
+        assert rc_sc == 0u8 && err_sc.is_empty()
+        let jsc = parse_json_strict(out_sc.trim(), "sc-mr")?
+        assert json_get(jsc, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(jsc, "recovered_macros") == .Some(std.json.Value.from_i64(2i64))
+        assert is_file_nofollow(path_join(r_sc, "src/__generated/macros.json"))
+        let sc_text = std.sys.Fs.read_text(path_join(d_sc, "api.scaffold.blood"))?
+        assert sc_text.contains("screc.code.macros.M_MIN32") && sc_text.contains("screc.code.macros.match_")
+    }
+}
+
+test "importer v2 variant disambiguation, --allow-unverified flags, and generated-root security" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-var-sec-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let proj = path_join(work, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text(path_join(proj, "a.c"), "int fa(void) { return VAL; }\n")?
+
+        // 0. Exact duplicate entries merge cleanly with trusted_import: true!
+        let db_dup = path_join(work, "dup.json")
+        let db_dup_s = "[{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-DVAL=1\",\"-c\",\"a.c\"]},"
+        db_dup_s.push("{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-DVAL=1\",\"-c\",\"a.c\"]}]\n")
+        std.sys.write_text(db_dup, db_dup_s)?
+        let (rc_d, out_d, err_d) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_dup, "--name", "vdup",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_dup"), "--exports", "fa", "--json"
+        ], root, extra_env)?
+        assert rc_d == 0u8 && err_d.is_empty()
+        let jd = parse_json_strict(out_d.trim(), "dup-ok")?
+        assert json_get(jd, "trusted_import") == .Some(std.json.Value.Bool { value: true })
+        let .Some(.List { items: dvars }) = json_get(jd, "variants") else { assert false; return }
+        assert dvars.len() == 1u64
+        assert json_get(dvars.get(0u64), "merged_duplicates") == .Some(std.json.Value.from_i64(1i64))
+
+        // 1. Ambiguous variants in compile_commands.json: strict -> E_AMBIGUOUS_VARIANT; --variant first -> unverified!
+        let db_amb = path_join(work, "amb.json")
+        let db_amb_s = "[{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-DVAL=1\",\"-c\",\"a.c\"]},"
+        db_amb_s.push("{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-DVAL=2\",\"-c\",\"a.c\"]}]\n")
+        std.sys.write_text(db_amb, db_amb_s)?
+
+        let (rc_a1, out_a1, err_a1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_amb.clone(), "--name", "vamb",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_amb1"), "--exports", "fa", "--json"
+        ], root, extra_env)?
+        assert rc_a1 == 1u8 && err_a1.is_empty()
+        let ja1 = parse_json_strict(out_a1.trim(), "amb-strict")?
+        let .Some(ea1) = json_get(ja1, "error") else { assert false; return }
+        assert json_get(ea1, "code") == .Some(std.json.Value.Str { value: "E_AMBIGUOUS_VARIANT" })
+
+        let (rc_a2, out_a2, err_a2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_amb, "--name", "vamb",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_amb2"), "--exports", "fa",
+            "--variant", "first", "--json"
+        ], root, extra_env)?
+        assert rc_a2 == 0u8 && err_a2.is_empty()
+        let ja2 = parse_json_strict(out_a2.trim(), "amb-first")?
+        assert json_get(ja2, "trusted_import") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(ja2, "unverified") == .Some(std.json.Value.Bool { value: true })
+
+        // 2. Preprocessor-affecting driver flags (-O2, -fPIC): rejected in trusted mode, allowed under --allow-unverified!
+        let db_opt = path_join(work, "opt.json")
+        std.sys.write_text(db_opt, "[{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-O2\",\"-fPIC\",\"-DVAL=3\",\"-c\",\"a.c\"]}]\n")?
+        let (rc_o1, out_o1, err_o1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_opt.clone(), "--name", "vopt",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_opt1"), "--exports", "fa", "--json"
+        ], root, extra_env)?
+        assert rc_o1 == 1u8 && err_o1.is_empty()
+        let jo1 = parse_json_strict(out_o1.trim(), "opt-strict")?
+        let .Some(eo1) = json_get(jo1, "error") else { assert false; return }
+        assert json_get(eo1, "code") == .Some(std.json.Value.Str { value: "E_UNSUPPORTED_FLAG" })
+
+        let (rc_o2, out_o2, err_o2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_opt, "--name", "vopt",
+            "--root", proj.clone(), "--recipe", path_join(work, "r_opt2"), "--exports", "fa",
+            "--allow-unverified", "--json"
+        ], root, extra_env)?
+        assert rc_o2 == 0u8 && err_o2.is_empty()
+        let jo2 = parse_json_strict(out_o2.trim(), "opt-unv")?
+        assert json_get(jo2, "trusted_import") == .Some(std.json.Value.Bool { value: false })
+        let .Some(.List { items: uflags }) = json_get(jo2, "unverified_flags") else { assert false; return }
+        assert uflags.len() == 2u64
+
+        // 3. Generated-root security: host system path & symlink escape fail with E_UNSAFE_PATH!
+        let db_clean = path_join(work, "clean.json")
+        std.sys.write_text(db_clean, "[{\"directory\":\"$proj\",\"file\":\"a.c\",\"arguments\":[\"cc\",\"-DVAL=1\",\"-c\",\"a.c\"]}]\n")?
+        let (rc_sys, out_sys, err_sys) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", db_clean, "--name", "vsys",
+            "--root", proj.clone(), "--generated-root", "/usr", "--recipe", path_join(work, "r_sys"), "--exports", "fa", "--json"
+        ], root, extra_env)?
+        assert rc_sys == 1u8 && err_sys.is_empty()
+        let jsys = parse_json_strict(out_sys.trim(), "gen-sys")?
+        let .Some(esys) = json_get(jsys, "error") else { assert false; return }
+        assert json_get(esys, "code") == .Some(std.json.Value.Str { value: "E_UNSAFE_PATH" })
+
+        let gen_dir = path_join(work, "gen_bad")
+        std.sys.Fs.make_dir_all(gen_dir)?
+        std.sys.write_text(path_join(work, "secret.h"), "#define SECRET 1\n")?
+        std.sys.Fs.symlink(path_join(work, "secret.h"), path_join(gen_dir, "escape.h"))?
+        std.sys.write_text(path_join(proj, "b.c"), "#include \"escape.h\"\nint fb(void) { return SECRET; }\n")?
+        let db_sym = path_join(work, "sym.json")
+        std.sys.write_text(db_sym, "[{\"directory\":\"$proj\",\"file\":\"b.c\",\"arguments\":[\"cc\",\"-I\",\"$gen_dir\",\"-c\",\"b.c\"]}]\n")?
+        let (rc_sym, out_sym, err_sym) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "import", db_sym, "--name", "vsym",
+            "--root", proj, "--generated-root", gen_dir, "--recipe", path_join(work, "r_sym"), "--exports", "fb", "--json"
+        ], root, extra_env)?
+        assert rc_sym == 1u8 && err_sym.is_empty()
+        let jsym = parse_json_strict(out_sym.trim(), "gen-sym")?
+        let .Some(esym) = json_get(jsym, "error") else { assert false; return }
+        assert json_get(esym, "code") == .Some(std.json.Value.Str { value: "E_UNSAFE_PATH" })
+    }
+}
+
+test "end-to-end capture (c2blood-cc + c2blood-ar) -> import -> deterministic build x2 -> blood check + test" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-cap-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let proj = path_join(work, "proj")
+        let src_dir = path_join(proj, "src")
+        let bld_dir = path_join(proj, "build")
+        let cap_dir = path_join(work, "capture")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(bld_dir)?
+
+        // Generated header located in build_dir (will be isolated into src/__generated/gen_const.h!)
+        std.sys.write_text(path_join(bld_dir, "gen_const.h"), "#define GEN_CONST 30\n#define SIZEOF_LONG 4\n")?
+
+        // Repeated unguarded forced include proving zero deduplication!
+        let step_h = "#if !defined(STEP_COUNT)\n#define STEP_COUNT 1\n#elif STEP_COUNT == 1\n#undef STEP_COUNT\n#define STEP_COUNT 2\n#endif\n"
+        std.sys.write_text(path_join(src_dir, "step.h"), step_h)?
+
+        // Shared public header with integer macros for opt-in Clang-ICE recovery.
+        let pub_h = "#define CAP_MIN32 (-2147483647 - 1)\n#define CAP_MAXU64 18446744073709551615ULL\n#define match 77\n#define match_ 88UL\nint helper_val(void);\nint compute_total(void);\n"
+        std.sys.write_text(path_join(src_dir, "pub.h"), pub_h)?
+
+        std.sys.write_text(
+            path_join(src_dir, "u1.c"),
+            "#include \"pub.h\"\n#include \"gen_const.h\"\nint helper_val(void) { return FROM_WP + GEN_CONST; }\n"
+        )?
+        std.sys.write_text(
+            path_join(src_dir, "u2.c"),
+            "#include \"pub.h\"\nint compute_total(void) { return helper_val() + STEP_COUNT; }\n"
+        )?
+        std.sys.write_text(
+            path_join(src_dir, "tool.c"),
+            "int helper_val(void);\nint main(void) { return helper_val() > 0 ? 0 : 1; }\n"
+        )?
+
+        // Nested @response files!
+        std.sys.write_text(
+            path_join(proj, "inner.rsp"),
+            "-std=c11 -std=c99 -Wall -Wp,-DFROM_WP=10 -include src/step.h -include src/step.h -I build\n"
+        )?
+        std.sys.write_text(
+            path_join(proj, "flags.rsp"),
+            "-std=c99 @inner.rsp -I src\n"
+        )?
+
+        let cc_wrap = path_join(root, "tools/wrappers/c2blood-cc")
+        let ar_wrap = path_join(root, "tools/wrappers/c2blood-ar")
+        let ws = Workspace.init()?
+        let cap_env: Vec<str> = [
+            "C2BLOOD_CAPTURE_DIR=$cap_dir",
+            "C2BLOOD_CAPTURE_ROOT=$proj",
+            "C2BLOOD_REAL_CC=${ws.clang_bin}"
+        ]
+
+        // 1. Build target 1: libdemo.a (u1.c + u2.c using nested @flags.rsp -> @inner.rsp!)
+        let _ = run_cmd(ws, [cc_wrap.clone(), "@flags.rsp", "-c", "src/u1.c", "-o", "build/u1.o"], proj, cap_env, 60u64, .None)?
+        let _ = run_cmd(ws, [cc_wrap.clone(), "@flags.rsp", "-c", "src/u2.c", "-o", "build/u2.o"], proj, cap_env, 60u64, .None)?
+        let _ = run_cmd(ws, [ar_wrap, "rcs", "build/libdemo.a", "build/u1.o", "build/u2.o"], proj, cap_env, 60u64, .None)?
+
+        // 2. Build target 2 in the SAME capture session with a CONFLICTING variant of u1.c (-DFROM_WP=999)!
+        //    Proves --target libdemo.a uniquely resolves u1.c's variant through the capture graph!
+        let _ = run_cmd(ws, [cc_wrap.clone(), "-std=c11", "-DFROM_WP=999", "-I", "src", "-I", "build", "-c", "src/u1.c", "-o", "build/u1_tool.o"], proj, cap_env, 60u64, .None)?
+        let _ = run_cmd(ws, [cc_wrap.clone(), "-std=c11", "-c", "src/tool.c", "-o", "build/tool.o"], proj, cap_env, 60u64, .None)?
+        let _ = run_cmd(ws, [cc_wrap, "build/u1_tool.o", "build/tool.o", "-o", "build/host_tool"], proj, cap_env, 60u64, .None)?
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 3. Without --target, multiple final targets fail closed with E_AMBIGUOUS_VARIANT!
+        let (rc_amb, out_amb, err_amb) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", cap_dir.clone(), "--name", "capdemo",
+            "--recipe", path_join(work, "r_amb"), "--exports", "compute_total", "--json"
+        ], root, extra_env)?
+        assert rc_amb == 1u8 && err_amb.is_empty()
+        let jamb = parse_json_strict(out_amb.trim(), "cap-amb")?
+        let .Some(eamb) = json_get(jamb, "error") else { assert false; return }
+        assert json_get(eamb, "code") == .Some(std.json.Value.Str { value: "E_AMBIGUOUS_VARIANT" })
+
+        // 4. Import with --capture <cap_dir> --target libdemo.a --generated-root build --macro-recovery explicit --json!
+        let rdir = path_join(work, "recipe")
+        let pkg_dir = path_join(work, "pkg")
+        let (rc_imp, out_imp, err_imp) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import",
+            "--capture", cap_dir.clone(),
+            "--target", "libdemo.a",
+            "--root", proj.clone(),
+            "--generated-root", bld_dir.clone(),
+            "--name", "capdemo",
+            "--recipe", rdir.clone(),
+            "--dest", pkg_dir.clone(),
+            "--exports", "compute_total,helper_val",
+            "--macro-recovery", "explicit",
+            "--recover", "CAP_MIN32,CAP_MAXU64,match,match_",
+            "--json"
+        ], root, extra_env)?
+        assert rc_imp == 0u8 && err_imp.is_empty() && out_imp.ends_with("\n")
+        let jimp = parse_json_strict(out_imp.trim(), "cap-imp")?
+        assert json_get(jimp, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(jimp, "trusted_import") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(jimp, "unverified") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(jimp, "source_mode") == .Some(std.json.Value.Str { value: "capture" })
+        assert json_get(jimp, "target_profile") == .Some(std.json.Value.Str { value: TARGET_PROFILE_ID })
+        assert json_get(jimp, "target_profile_fp").is_some()
+        assert json_get(jimp, "runtime_modules").is_some()
+        assert json_get(jimp, "package_caps").is_some()
+
+        // Verify emitted recipe.json is schema: 2 with exact non-deduplicated flags & forced_includes and isolated __generated/!
+        let rec = read_json_file(path_join(rdir, "recipe.json"))?
+        assert json_get(rec, "schema") == .Some(std.json.Value.from_i64(2i64))
+        assert json_get(rec, "macro_recovery") == .Some(std.json.Value.Str { value: "explicit" })
+        assert json_get(rec, "flags") == .Some(json_str_list(["-std=c99", "-std=c11", "-std=c99"]))
+        let .Some(.List { items: fis }) = json_get(rec, "forced_includes") else { assert false; return }
+        assert fis.len() == 2u64
+        assert is_file_nofollow(path_join(rdir, "src/__generated/gen_const.h"))
+        assert is_file_nofollow(path_join(rdir, "src/__generated/macros.json"))
+
+        // 5. Build TWICE asserting identical deterministic `tree_sha256`!
+        let (rc_b1, out_b1, err_b1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", pkg_dir.clone(), "--json"
+        ], root, extra_env)?
+        assert rc_b1 == 0u8 && err_b1.is_empty()
+        let jb1 = parse_json_strict(out_b1.trim(), "cap-b1")?
+        let .Some(.Str { value: tree1 }) = json_get(jb1, "tree_sha256") else { assert false; return }
+
+        let (rc_b2, out_b2, err_b2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", pkg_dir.clone(), "--no-cache", "--json"
+        ], root, extra_env)?
+        assert rc_b2 == 0u8 && err_b2.is_empty()
+        let jb2 = parse_json_strict(out_b2.trim(), "cap-b2")?
+        let .Some(.Str { value: tree2 }) = json_get(jb2, "tree_sha256") else { assert false; return }
+        assert tree1 == tree2
+
+        // 6. Write Blood test exercising translated C functions (FROM_WP=10 + GEN_CONST=30 + STEP_COUNT=2 = 42)
+        //    AND recovered macros, then run `blood check` + `blood test`!
+        let api_test = "namespace capdemo\n\ntest \"captured project executes with exact flags, generated header, repeated forced include, and recovered macros\" {\n"
+        api_test.push("    assert capdemo.code.macros.CAP_MIN32 == -2147483648i32\n")
+        api_test.push("    assert capdemo.code.macros.CAP_MAXU64 == 18446744073709551615u64\n")
+        api_test.push("    assert capdemo.code.macros.match_ == 77i32\n")
+        api_test.push("    assert capdemo.code.macros.match__2 == 88u32\n")
+        api_test.push("    provide { capdemo.code.call.All } {\n")
+        api_test.push("        let c = machine()\n")
+        api_test.push("        assert c.helper_val() == 40\n")
+        api_test.push("        assert c.compute_total() == 42\n")
+        api_test.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg_dir, "api.blood"), api_test)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg_dir, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg_dir, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // 7. Tampering with a captured response snapshot MUST fail closed with E_RESPONSE_FILE!
+        let resp_dir = path_join(cap_dir, "response")
+        let rfiles = std.sys.Fs.list(resp_dir)?
+        assert !rfiles.is_empty()
+        let first_resp = path_join(resp_dir, rfiles[0].name)
+        let orig_resp = std.sys.Fs.read_text(first_resp)?
+        std.sys.write_text(first_resp, "-DTAMPERED=1\n")?
+        let (rc_tam, out_tam, err_tam) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", "--capture", cap_dir.clone(), "--target", "libdemo.a",
+            "--name", "captam", "--recipe", path_join(work, "r_tam"), "--exports", "compute_total", "--json"
+        ], root, extra_env)?
+        assert rc_tam == 1u8 && err_tam.is_empty()
+        let jtam = parse_json_strict(out_tam.trim(), "cap-tamper")?
+        let .Some(etam) = json_get(jtam, "error") else { assert false; return }
+        assert json_get(etam, "code") == .Some(std.json.Value.Str { value: "E_RESPONSE_FILE" })
+        // Restore response snapshot and verify captured error == E_RESPONSE_FILE & non-zero exit fail closed!
+        std.sys.write_text(first_resp, orig_resp)?
+
+        let act1_path = path_join(cap_dir, "actions/000001.json")
+        let act1_orig = std.sys.Fs.read_text(act1_path)?
+        // 8. Selected action with non-zero exit code -> fails closed!
+        let act1_fail = act1_orig.replace("\"code\": 0", "\"code\": 1")
+        std.sys.write_text(act1_path, act1_fail)?
+        let (rc_fexit, out_fexit, err_fexit) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", "--capture", cap_dir.clone(), "--target", "libdemo.a",
+            "--name", "capfexit", "--recipe", path_join(work, "r_fexit"), "--exports", "compute_total", "--json"
+        ], root, extra_env)?
+        assert rc_fexit == 1u8 && err_fexit.is_empty()
+        let jfexit = parse_json_strict(out_fexit.trim(), "cap-fexit")?
+        assert json_get(jfexit, "ok") == .Some(std.json.Value.Bool { value: false })
+
+        // 9. Captured action with `"error": "E_RESPONSE_FILE"` -> fails closed with E_RESPONSE_FILE!
+        let act1_rerr = act1_orig.replace("\"schema\": 1,", "\"error\": \"E_RESPONSE_FILE\", \"schema\": 1,")
+        std.sys.write_text(act1_path, act1_rerr)?
+        let (rc_rerr, out_rerr, err_rerr) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "import", "--capture", cap_dir, "--target", "libdemo.a",
+            "--name", "caprerr", "--recipe", path_join(work, "r_rerr"), "--exports", "compute_total", "--json"
+        ], root, extra_env)?
+        assert rc_rerr == 1u8 && err_rerr.is_empty()
+        let jrerr = parse_json_strict(out_rerr.trim(), "cap-rerr")?
+        let .Some(ererr) = json_get(jrerr, "error") else { assert false; return }
+        assert json_get(ererr, "code") == .Some(std.json.Value.Str { value: "E_RESPONSE_FILE" })
+    }
+}

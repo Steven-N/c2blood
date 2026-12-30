@@ -5,11 +5,1270 @@
 namespace port
 
 pub fn embedded_wrapper_names() -> Vec<str> {
-    []
+    [
+        "c2blood-ar",
+        "c2blood-cc"
+    ]
 }
 
 pub fn embedded_wrapper_file(name: str) -> Option<str> {
-    let _ = name
-    .None
+    match name {
+        "c2blood-ar" => .Some(r#"#!/usr/bin/env python3
+"""c2blood-ar: Non-intrusive archiver build-capture wrapper (docs/production-spec.md §6.1)."""
+import os
+import sys
+
+
+def _self_ids():
+    ids = set()
+    for p in (__file__, sys.argv[0]):
+        if not p:
+            continue
+        for cand in (p, os.path.realpath(p)):
+            try:
+                st = os.stat(cand)
+                ids.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+    return ids
+
+
+def _is_other_exec(path, self_ids):
+    try:
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return False
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino) not in self_ids
+    except OSError:
+        return False
+
+
+def _resolve_real_ar():
+    self_ids = _self_ids()
+    path_dirs = [d or "." for d in os.environ.get("PATH", "").split(os.pathsep) if d != ""]
+    override = os.environ.get("C2BLOOD_REAL_AR", "").strip()
+    if override:
+        if "/" in override:
+            if _is_other_exec(override, self_ids):
+                return override
+        else:
+            for d in path_dirs:
+                cand = os.path.join(d, override)
+                if _is_other_exec(cand, self_ids):
+                    return cand
+    invoked = os.path.basename(sys.argv[0]) if sys.argv else ""
+    names = []
+    if invoked and invoked != "c2blood-ar":
+        names.append(invoked)
+    for name in ("ar", "llvm-ar"):
+        if name not in names:
+            names.append(name)
+    for name in names:
+        for d in path_dirs:
+            cand = os.path.join(d, name)
+            if _is_other_exec(cand, self_ids):
+                return cand
+    return "/usr/bin/ar"
+
+
+_CAPTURE_DIR = os.environ.get("C2BLOOD_CAPTURE_DIR", "")
+if not _CAPTURE_DIR:
+    _real = _resolve_real_ar()
+    os.execvp(_real, [_real] + sys.argv[1:])
+
+# Capture mode imports (deferred so passthrough has minimal startup cost).
+import datetime
+import fcntl
+import hashlib
+import json
+import secrets
+import signal
+import stat
+import subprocess
+
+MAX_RSP_FILE_BYTES = 1 * 1024 * 1024
+MAX_RSP_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_RSP_DEPTH = 8
+MAX_RSP_TOKENS = 4096
+ASCII_WS = " \t\n\r\x0b\x0c"
+
+AR_KEY_CHARS = set("dmpqrstxabcDfiLlNoOPSTuUvV")
+AR_OP_CHARS = set("dmpqrstx")
+AR_LONG_WITH_ARG = {"--plugin", "--target", "--output"}
+
+
+class RspError(Exception):
+    pass
+
+
+def _norm_path(cwd, raw):
+    return os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cwd, raw))
+
+
+def _atomic_write_bytes(path, data):
+    parent = os.path.dirname(path)
+    tmp = os.path.join(parent, f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path, payload):
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, raw)
+
+
+def _within_root(root, target):
+    try:
+        return os.path.commonpath([root, target]) == root and target != root
+    except ValueError:
+        return False
+
+
+def _resolve_rsp_path(raw_path, cwd, allowed_root):
+    if not raw_path or "\0" in raw_path:
+        raise RspError("invalid or NUL response file path")
+    cwd_real = os.path.realpath(cwd)
+    if os.path.isabs(raw_path):
+        parts = [p for p in raw_path.split(os.sep) if p]
+        matched_idx = None
+        prefix = os.sep
+        for idx, part in enumerate(parts):
+            if part == "..":
+                raise RspError(f"response file escapes allowed root: {raw_path}")
+            prefix = os.path.join(prefix, part)
+            if os.path.realpath(prefix) == allowed_root:
+                if os.path.islink(prefix):
+                    raise RspError(f"symlink root alias forbidden: {raw_path}")
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            raise RspError(f"response file escapes allowed root: {raw_path}")
+        cur = allowed_root
+        rel_parts = parts[matched_idx + 1:]
+    else:
+        if not (_within_root(allowed_root, cwd_real) or cwd_real == allowed_root):
+            raise RspError("cwd outside allowed capture root")
+        cur = cwd_real
+        rel_parts = raw_path.split(os.sep)
+
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            parent = os.path.dirname(cur)
+            if not (_within_root(allowed_root, parent) or parent == allowed_root):
+                raise RspError(f"response file escapes allowed root: {raw_path}")
+            cur = parent
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise RspError(f"symlink traversal in response file path: {raw_path}")
+
+    if not _within_root(allowed_root, cur):
+        raise RspError(f"response file outside allowed root: {raw_path}")
+    try:
+        st = os.lstat(cur)
+    except OSError as exc:
+        raise RspError(f"missing response file: {raw_path}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RspError(f"non-regular response file: {raw_path}")
+    return cur, st.st_size
+
+
+def _tokenize_rsp(text):
+    tokens = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i] in ASCII_WS:
+            i += 1
+        if i >= n:
+            break
+        buf = []
+        while i < n and text[i] not in ASCII_WS:
+            ch = text[i]
+            if ch == "'":
+                i += 1
+                start = i
+                while i < n and text[i] != "'":
+                    i += 1
+                if i >= n:
+                    raise RspError("unterminated single quote in response file")
+                buf.append(text[start:i])
+                i += 1
+            elif ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\":
+                        i += 1
+                        if i >= n:
+                            raise RspError("trailing backslash in double-quoted response token")
+                        buf.append(text[i])
+                        i += 1
+                    else:
+                        buf.append(text[i])
+                        i += 1
+                if i >= n:
+                    raise RspError("unterminated double quote in response file")
+                i += 1
+            elif ch == "\\":
+                i += 1
+                if i >= n:
+                    raise RspError("trailing backslash in response file")
+                buf.append(text[i])
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        tokens.append("".join(buf))
+        if len(tokens) > MAX_RSP_TOKENS:
+            raise RspError("response file token limit exceeded")
+    return tokens
+
+
+def _expand_response_files(args, cwd, capture_dir):
+    root_env = os.environ.get("C2BLOOD_CAPTURE_ROOT", "").strip()
+    if root_env:
+        allowed_root = os.path.realpath(os.path.abspath(root_env))
+    else:
+        allowed_root = os.path.realpath(cwd)
+
+    resp_dir = os.path.join(capture_dir, "response")
+    expanded = []
+    snapshots = []
+    seen_snaps = set()
+    total_bytes = [0]
+
+    def visit(items, depth, active):
+        for tok in items:
+            if len(tok) > 1 and tok[0] == "@":
+                if depth + 1 > MAX_RSP_DEPTH:
+                    raise RspError("response file recursion depth exceeded")
+                abs_path, size = _resolve_rsp_path(tok[1:], cwd, allowed_root)
+                if abs_path in active:
+                    raise RspError(f"cyclic response file: {abs_path}")
+                if size > MAX_RSP_FILE_BYTES:
+                    raise RspError(f"response file exceeds 1 MiB: {abs_path}")
+                if total_bytes[0] + size > MAX_RSP_TOTAL_BYTES:
+                    raise RspError("total response file size exceeds 4 MiB")
+                try:
+                    with open(abs_path, "rb") as f:
+                        data = f.read(MAX_RSP_FILE_BYTES + 1)
+                except OSError as exc:
+                    raise RspError(f"cannot read response file: {abs_path}") from exc
+                if len(data) > MAX_RSP_FILE_BYTES:
+                    raise RspError(f"response file exceeds 1 MiB: {abs_path}")
+                total_bytes[0] += len(data)
+                if total_bytes[0] > MAX_RSP_TOTAL_BYTES:
+                    raise RspError("total response file size exceeds 4 MiB")
+                if b"\0" in data:
+                    raise RspError(f"NUL byte in response file: {abs_path}")
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise RspError(f"non-UTF-8 response file: {abs_path}") from exc
+                digest = hashlib.sha256(data).hexdigest()
+                snap_file = os.path.join(resp_dir, digest)
+                if not os.path.exists(snap_file):
+                    _atomic_write_bytes(snap_file, data)
+                key = (tok, abs_path, digest)
+                if key not in seen_snaps:
+                    seen_snaps.add(key)
+                    snapshots.append({"token": tok, "path": abs_path, "sha256": digest})
+                sub_tokens = _tokenize_rsp(text)
+                if len(expanded) + len(sub_tokens) > MAX_RSP_TOKENS:
+                    raise RspError("total expanded token count exceeds 4096")
+                visit(sub_tokens, depth + 1, active | {abs_path})
+            else:
+                if len(expanded) >= MAX_RSP_TOKENS:
+                    raise RspError("total expanded token count exceeds 4096")
+                expanded.append(tok)
+
+    visit(args, 0, frozenset())
+    return expanded, snapshots
+
+
+def _parse_ar(args, cwd):
+    have_key = False
+    extra_before_archive = 0
+    positionals = []
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            positionals.extend(args[i + 1:])
+            break
+        if arg.startswith("--"):
+            if arg in AR_LONG_WITH_ARG and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1 and not positionals:
+            chars = arg[1:]
+            have_key = True
+            for ch in chars:
+                if ch in "abiN":
+                    extra_before_archive += 1
+            i += 1
+            continue
+        if (not have_key and not positionals and arg
+                and set(arg) <= AR_KEY_CHARS and (set(arg) & AR_OP_CHARS)):
+            have_key = True
+            for ch in arg:
+                if ch in "abiN":
+                    extra_before_archive += 1
+            i += 1
+            continue
+        positionals.extend(args[i:])
+        break
+
+    idx = extra_before_archive
+    outputs = []
+    members = []
+    if idx < len(positionals):
+        outputs = [_norm_path(cwd, positionals[idx])]
+        members = [_norm_path(cwd, m) for m in positionals[idx + 1:]]
+    return outputs, members
+
+
+def _init_capture_dirs(capture_dir):
+    os.makedirs(capture_dir, exist_ok=True)
+    for sub in ("actions", "deps", "response"):
+        os.makedirs(os.path.join(capture_dir, sub), exist_ok=True)
+
+
+def _with_seq_lock(capture_dir, fn):
+    lock_path = os.path.join(capture_dir, ".seq.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fn()
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _ensure_session(capture_dir, cwd):
+    session_path = os.path.join(capture_dir, "session.json")
+
+    def _op():
+        if os.path.exists(session_path):
+            try:
+                with open(session_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("session_id"), str):
+                    return data["session_id"]
+            except (OSError, ValueError):
+                pass
+        session_id = secrets.token_hex(16)
+        started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _atomic_write_json(session_path, {
+            "schema": 1,
+            "session_id": session_id,
+            "started_utc": started,
+            "cwd": cwd,
+            "status": "open",
+        })
+        return session_id
+
+    return _with_seq_lock(capture_dir, _op)
+
+
+def _next_seq(capture_dir):
+    seq_path = os.path.join(capture_dir, ".seq")
+
+    def _op():
+        prev = 0
+        if os.path.exists(seq_path):
+            try:
+                with open(seq_path, "r", encoding="utf-8") as f:
+                    txt = f.read().strip()
+                if txt:
+                    prev = int(txt)
+            except (OSError, ValueError):
+                prev = 0
+        seq = prev + 1
+        _atomic_write_bytes(seq_path, f"{seq}\n".encode("ascii"))
+        return seq
+
+    return _with_seq_lock(capture_dir, _op)
+
+
+def _finish(exit_code, sig_num):
+    if sig_num is not None:
+        try:
+            signal.signal(sig_num, signal.SIG_DFL)
+            os.kill(os.getpid(), sig_num)
+        except (OSError, ValueError):
+            pass
+        sys.exit(128 + sig_num)
+    sys.exit(exit_code if exit_code is not None else 1)
+
+
+def main():
+    capture_dir = os.path.abspath(_CAPTURE_DIR)
+    cwd = os.getcwd()
+    real_tool = _resolve_real_ar()
+    _init_capture_dirs(capture_dir)
+    session_id = _ensure_session(capture_dir, cwd)
+
+    raw_args = list(sys.argv[1:])
+    rsp_error = None
+    rsp_detail = None
+    snapshots = []
+    try:
+        expanded_args, snapshots = _expand_response_files(raw_args, cwd, capture_dir)
+    except RspError as exc:
+        rsp_error = "E_RESPONSE_FILE"
+        rsp_detail = str(exc)
+        expanded_args = raw_args
+
+    outputs, members = _parse_ar(expanded_args, cwd)
+
+    proc = subprocess.Popen([real_tool] + raw_args)
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+
+    exit_code = rc if rc >= 0 else None
+    sig_num = -rc if rc < 0 else None
+
+    seq = _next_seq(capture_dir)
+    action = {
+        "schema": 1,
+        "seq": seq,
+        "session_id": session_id,
+        "tool": "ar",
+        "real_tool": real_tool,
+        "argv": list(sys.argv),
+        "cwd": cwd,
+        "kind": "archive",
+        "outputs": outputs,
+        "sources": [],
+        "link_inputs": [],
+        "archive_members": members,
+        "depfile": None,
+        "response_snapshots": snapshots,
+        "exit": {"code": exit_code, "signal": sig_num},
+    }
+    if rsp_error is not None:
+        action["error"] = rsp_error
+        action["error_detail"] = rsp_detail
+
+    action_path = os.path.join(capture_dir, "actions", f"{seq:06d}.json")
+    _atomic_write_json(action_path, action)
+    _finish(exit_code, sig_num)
+
+
+if __name__ == "__main__":
+    main()
+"#)
+        "c2blood-cc" => .Some(r#"#!/usr/bin/env python3
+"""c2blood-cc: Non-intrusive C compiler build-capture wrapper (docs/production-spec.md §6.1)."""
+import os
+import sys
+
+
+def _self_ids():
+    ids = set()
+    for p in (__file__, sys.argv[0]):
+        if not p:
+            continue
+        for cand in (p, os.path.realpath(p)):
+            try:
+                st = os.stat(cand)
+                ids.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+    return ids
+
+
+def _is_other_exec(path, self_ids):
+    try:
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return False
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino) not in self_ids
+    except OSError:
+        return False
+
+
+def _resolve_real_cc():
+    self_ids = _self_ids()
+    path_dirs = [d or "." for d in os.environ.get("PATH", "").split(os.pathsep) if d != ""]
+    override = os.environ.get("C2BLOOD_REAL_CC", "").strip()
+    if override:
+        if "/" in override:
+            if _is_other_exec(override, self_ids):
+                return override
+        else:
+            for d in path_dirs:
+                cand = os.path.join(d, override)
+                if _is_other_exec(cand, self_ids):
+                    return cand
+    invoked = os.path.basename(sys.argv[0]) if sys.argv else ""
+    names = []
+    if invoked and invoked != "c2blood-cc":
+        names.append(invoked)
+    for name in ("clang", "cc", "gcc"):
+        if name not in names:
+            names.append(name)
+    for name in names:
+        for d in path_dirs:
+            cand = os.path.join(d, name)
+            if _is_other_exec(cand, self_ids):
+                return cand
+    return "/usr/bin/clang"
+
+
+_CAPTURE_DIR = os.environ.get("C2BLOOD_CAPTURE_DIR", "")
+if not _CAPTURE_DIR:
+    _real = _resolve_real_cc()
+    os.execvp(_real, [_real] + sys.argv[1:])
+
+# Capture mode imports (deferred so passthrough has minimal startup cost).
+import datetime
+import fcntl
+import hashlib
+import json
+import secrets
+import signal
+import stat
+import subprocess
+
+MAX_RSP_FILE_BYTES = 1 * 1024 * 1024
+MAX_RSP_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_RSP_DEPTH = 8
+MAX_RSP_TOKENS = 4096
+ASCII_WS = " \t\n\r\x0b\x0c"
+
+SOURCE_EXTS = {
+    ".c", ".i", ".s", ".S", ".cc", ".cp", ".cxx", ".cpp", ".CPP", ".c++", ".C",
+    ".ii", ".m", ".mi", ".mm", ".mii", ".M", ".bc", ".ll",
+}
+LINK_EXTS = {".o", ".obj", ".a", ".lo", ".la", ".so", ".dylib", ".lib", ".tbd"}
+SOURCE_LANGS = {
+    "c", "c-header", "cpp-output", "c++", "c++-header", "c++-cpp-output",
+    "objective-c", "objective-c-header", "objective-c-cpp-output",
+    "objective-c++", "objective-c++-header", "objective-c++-cpp-output",
+    "assembler", "assembler-with-cpp",
+}
+ONE_ARG_FLAGS = {
+    "-o", "--output", "-x", "-target", "--target", "-arch", "-isysroot", "--sysroot",
+    "-MF", "-MT", "-MQ", "-MJ", "-I", "-isystem", "-iquote", "-idirafter",
+    "-iframework", "-F", "-L", "-l", "-include", "-imacros", "-include-pch",
+    "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-isystem-after",
+    "-D", "-U", "-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker",
+    "-mllvm", "-z", "-u", "-e", "-T", "-ivfsoverlay", "-dependency-file",
+    "-serialize-diagnostics", "-B", "-specs", "--param", "-G", "-aux-info",
+    "-dumpbase", "-dumpdir", "-install_name", "-compatibility_version",
+    "-current_version", "-framework", "-weak_framework", "-rpath",
+    "-exported_symbols_list", "-unexported_symbols_list", "-filelist",
+    "-force_load", "-lazy_load", "-needed_library", "-reexport_library",
+    "-upward_library", "-weak_library",
+}
+PROBE_DROP_WITH_ARG = {
+    "-o", "--output", "-MF", "-MT", "-MQ", "-MJ",
+    "-dependency-file", "-serialize-diagnostics",
+}
+PROBE_DROP_SOLO = {
+    "-c", "-S", "-E", "-M", "-MM", "-MD", "-MMD", "-MP", "-MG", "-MV",
+    "-pipe", "-save-temps", "-fcolor-diagnostics",
+}
+
+
+class RspError(Exception):
+    pass
+
+
+def _norm_path(cwd, raw):
+    if raw == "-":
+        return "-"
+    return os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cwd, raw))
+
+
+def _atomic_write_bytes(path, data):
+    parent = os.path.dirname(path)
+    tmp = os.path.join(parent, f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path, payload):
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, raw)
+
+
+def _within_root(root, target):
+    try:
+        return os.path.commonpath([root, target]) == root and target != root
+    except ValueError:
+        return False
+
+
+def _resolve_rsp_path(raw_path, cwd, allowed_root):
+    if not raw_path or "\0" in raw_path:
+        raise RspError("invalid or NUL response file path")
+    cwd_real = os.path.realpath(cwd)
+    if os.path.isabs(raw_path):
+        parts = [p for p in raw_path.split(os.sep) if p]
+        matched_idx = None
+        prefix = os.sep
+        for idx, part in enumerate(parts):
+            if part == "..":
+                raise RspError(f"response file escapes allowed root: {raw_path}")
+            prefix = os.path.join(prefix, part)
+            if os.path.realpath(prefix) == allowed_root:
+                if os.path.islink(prefix):
+                    raise RspError(f"symlink root alias forbidden: {raw_path}")
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            raise RspError(f"response file escapes allowed root: {raw_path}")
+        cur = allowed_root
+        rel_parts = parts[matched_idx + 1:]
+    else:
+        if not (_within_root(allowed_root, cwd_real) or cwd_real == allowed_root):
+            raise RspError("cwd outside allowed capture root")
+        cur = cwd_real
+        rel_parts = raw_path.split(os.sep)
+
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            parent = os.path.dirname(cur)
+            if not (_within_root(allowed_root, parent) or parent == allowed_root):
+                raise RspError(f"response file escapes allowed root: {raw_path}")
+            cur = parent
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise RspError(f"symlink traversal in response file path: {raw_path}")
+
+    if not _within_root(allowed_root, cur):
+        raise RspError(f"response file outside allowed root: {raw_path}")
+    try:
+        st = os.lstat(cur)
+    except OSError as exc:
+        raise RspError(f"missing response file: {raw_path}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RspError(f"non-regular response file: {raw_path}")
+    return cur, st.st_size
+
+
+def _tokenize_rsp(text):
+    tokens = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i] in ASCII_WS:
+            i += 1
+        if i >= n:
+            break
+        buf = []
+        while i < n and text[i] not in ASCII_WS:
+            ch = text[i]
+            if ch == "'":
+                i += 1
+                start = i
+                while i < n and text[i] != "'":
+                    i += 1
+                if i >= n:
+                    raise RspError("unterminated single quote in response file")
+                buf.append(text[start:i])
+                i += 1
+            elif ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\":
+                        i += 1
+                        if i >= n:
+                            raise RspError("trailing backslash in double-quoted response token")
+                        buf.append(text[i])
+                        i += 1
+                    else:
+                        buf.append(text[i])
+                        i += 1
+                if i >= n:
+                    raise RspError("unterminated double quote in response file")
+                i += 1
+            elif ch == "\\":
+                i += 1
+                if i >= n:
+                    raise RspError("trailing backslash in response file")
+                buf.append(text[i])
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        tokens.append("".join(buf))
+        if len(tokens) > MAX_RSP_TOKENS:
+            raise RspError("response file token limit exceeded")
+    return tokens
+
+
+def _expand_response_files(args, cwd, capture_dir):
+    root_env = os.environ.get("C2BLOOD_CAPTURE_ROOT", "").strip()
+    if root_env:
+        allowed_root = os.path.realpath(os.path.abspath(root_env))
+    else:
+        allowed_root = os.path.realpath(cwd)
+
+    resp_dir = os.path.join(capture_dir, "response")
+    expanded = []
+    snapshots = []
+    seen_snaps = set()
+    total_bytes = [0]
+
+    def visit(items, depth, active):
+        for tok in items:
+            if len(tok) > 1 and tok[0] == "@":
+                if depth + 1 > MAX_RSP_DEPTH:
+                    raise RspError("response file recursion depth exceeded")
+                abs_path, size = _resolve_rsp_path(tok[1:], cwd, allowed_root)
+                if abs_path in active:
+                    raise RspError(f"cyclic response file: {abs_path}")
+                if size > MAX_RSP_FILE_BYTES:
+                    raise RspError(f"response file exceeds 1 MiB: {abs_path}")
+                if total_bytes[0] + size > MAX_RSP_TOTAL_BYTES:
+                    raise RspError("total response file size exceeds 4 MiB")
+                try:
+                    with open(abs_path, "rb") as f:
+                        data = f.read(MAX_RSP_FILE_BYTES + 1)
+                except OSError as exc:
+                    raise RspError(f"cannot read response file: {abs_path}") from exc
+                if len(data) > MAX_RSP_FILE_BYTES:
+                    raise RspError(f"response file exceeds 1 MiB: {abs_path}")
+                total_bytes[0] += len(data)
+                if total_bytes[0] > MAX_RSP_TOTAL_BYTES:
+                    raise RspError("total response file size exceeds 4 MiB")
+                if b"\0" in data:
+                    raise RspError(f"NUL byte in response file: {abs_path}")
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise RspError(f"non-UTF-8 response file: {abs_path}") from exc
+                digest = hashlib.sha256(data).hexdigest()
+                snap_file = os.path.join(resp_dir, digest)
+                if not os.path.exists(snap_file):
+                    _atomic_write_bytes(snap_file, data)
+                key = (tok, abs_path, digest)
+                if key not in seen_snaps:
+                    seen_snaps.add(key)
+                    snapshots.append({"token": tok, "path": abs_path, "sha256": digest})
+                sub_tokens = _tokenize_rsp(text)
+                if len(expanded) + len(sub_tokens) > MAX_RSP_TOKENS:
+                    raise RspError("total expanded token count exceeds 4096")
+                visit(sub_tokens, depth + 1, active | {abs_path})
+            else:
+                if len(expanded) >= MAX_RSP_TOKENS:
+                    raise RspError("total expanded token count exceeds 4096")
+                expanded.append(tok)
+
+    visit(args, 0, frozenset())
+    return expanded, snapshots
+
+
+def _is_link_input(path):
+    base = os.path.basename(path)
+    _, ext = os.path.splitext(base)
+    if ext in LINK_EXTS:
+        return True
+    if ".so." in base:
+        tail = base.split(".so.", 1)[1]
+        if tail and all(part.isdigit() for part in tail.split(".")):
+            return True
+    return False
+
+
+def _classify_cc(args, cwd):
+    has_c = False
+    has_E = False
+    has_S = False
+    has_M_only = False
+    has_dep_flag = False
+    explicit_out = None
+    explicit_mf = None
+    lang = None
+    sources = []
+    link_inputs = []
+    unknown_pos = []
+
+    i = 0
+    n = len(args)
+    after_dd = False
+    while i < n:
+        arg = args[i]
+        if after_dd:
+            pos = arg
+        elif arg == "--":
+            after_dd = True
+            i += 1
+            continue
+        elif arg == "-c":
+            has_c = True
+            i += 1
+            continue
+        elif arg == "-E":
+            has_E = True
+            i += 1
+            continue
+        elif arg == "-S":
+            has_S = True
+            i += 1
+            continue
+        elif arg in ("-M", "-MM"):
+            has_M_only = True
+            has_dep_flag = True
+            i += 1
+            continue
+        elif arg in ("-MD", "-MMD"):
+            has_dep_flag = True
+            i += 1
+            continue
+        elif arg == "-o" and i + 1 < n:
+            explicit_out = args[i + 1]
+            i += 2
+            continue
+        elif arg.startswith("-o") and len(arg) > 2:
+            explicit_out = arg[2:]
+            i += 1
+            continue
+        elif arg == "--output" and i + 1 < n:
+            explicit_out = args[i + 1]
+            i += 2
+            continue
+        elif arg.startswith("--output="):
+            explicit_out = arg[9:]
+            i += 1
+            continue
+        elif arg == "-MF" and i + 1 < n:
+            explicit_mf = args[i + 1]
+            has_dep_flag = True
+            i += 2
+            continue
+        elif arg.startswith("-MF") and len(arg) > 3:
+            explicit_mf = arg[3:]
+            has_dep_flag = True
+            i += 1
+            continue
+        elif arg == "-dependency-file" and i + 1 < n:
+            explicit_mf = args[i + 1]
+            has_dep_flag = True
+            i += 2
+            continue
+        elif arg.startswith("-Wp,"):
+            parts = arg[4:].split(",")
+            j = 0
+            while j < len(parts):
+                if parts[j] in ("-MD", "-MMD", "-MF") and j + 1 < len(parts):
+                    explicit_mf = parts[j + 1]
+                    has_dep_flag = True
+                    j += 2
+                else:
+                    j += 1
+            i += 1
+            continue
+        elif arg == "-x" and i + 1 < n:
+            lang = None if args[i + 1] == "none" else args[i + 1]
+            i += 2
+            continue
+        elif arg.startswith("-x") and len(arg) > 2:
+            val = arg[2:]
+            lang = None if val == "none" else val
+            i += 1
+            continue
+        elif arg == "-force_load" and i + 1 < n:
+            link_inputs.append(_norm_path(cwd, args[i + 1]))
+            i += 2
+            continue
+        elif arg in ("-sectcreate", "-segprot") and i + 3 < n:
+            i += 4
+            continue
+        elif arg in ONE_ARG_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        elif arg == "-":
+            if lang in SOURCE_LANGS or has_E or has_c or has_S:
+                sources.append("-")
+            i += 1
+            continue
+        elif arg.startswith("-"):
+            i += 1
+            continue
+        else:
+            pos = arg
+
+        full = _norm_path(cwd, pos)
+        if lang in SOURCE_LANGS:
+            sources.append(full)
+        else:
+            _, ext = os.path.splitext(pos)
+            if ext in SOURCE_EXTS:
+                sources.append(full)
+            elif _is_link_input(pos):
+                link_inputs.append(full)
+            else:
+                unknown_pos.append(full)
+        i += 1
+
+    if has_E or (has_M_only and not has_c and not has_S):
+        kind = "preprocess"
+        sources.extend(unknown_pos)
+    elif has_S:
+        kind = "assemble"
+        sources.extend(unknown_pos)
+    elif has_c:
+        kind = "compile"
+        sources.extend(unknown_pos)
+    elif sources:
+        kind = "compile_and_link"
+        link_inputs.extend(unknown_pos)
+    else:
+        kind = "link"
+        link_inputs.extend(unknown_pos)
+
+    outputs = []
+    if explicit_out is not None:
+        outputs = [_norm_path(cwd, explicit_out)]
+    elif kind == "compile":
+        for src in sources:
+            if src != "-":
+                stem = os.path.splitext(os.path.basename(src))[0]
+                outputs.append(os.path.join(cwd, stem + ".o"))
+    elif kind == "assemble":
+        for src in sources:
+            if src != "-":
+                stem = os.path.splitext(os.path.basename(src))[0]
+                outputs.append(os.path.join(cwd, stem + ".s"))
+    elif kind in ("compile_and_link", "link") and (sources or link_inputs):
+        outputs = [os.path.join(cwd, "a.out")]
+
+    build_depfile = None
+    if explicit_mf and explicit_mf != "-":
+        build_depfile = _norm_path(cwd, explicit_mf)
+    elif has_dep_flag and not has_M_only:
+        if explicit_out and explicit_out != "-":
+            out_abs = _norm_path(cwd, explicit_out)
+            base, ext = os.path.splitext(out_abs)
+            build_depfile = (base + ".d") if ext else (out_abs + ".d")
+        elif len(sources) == 1 and sources[0] != "-":
+            stem = os.path.splitext(os.path.basename(sources[0]))[0]
+            build_depfile = os.path.join(cwd, stem + ".d")
+
+    return kind, outputs, sources, link_inputs, build_depfile
+
+
+def _filter_probe_args(args):
+    out = []
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            out.extend(args[i:])
+            break
+        if arg in PROBE_DROP_WITH_ARG:
+            i += 2
+            continue
+        if arg.startswith(("-o", "--output=", "-MF", "-MT", "-MQ", "-MJ")):
+            if arg in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if (arg in PROBE_DROP_SOLO
+                or arg.startswith(("-g", "-save-temps=", "-fdiagnostics-color"))
+                or arg == "-O"
+                or (arg.startswith("-O") and arg[2:3] in "0123szfg")):
+            i += 1
+            continue
+        if arg.startswith("-Wp,"):
+            parts = arg[4:].split(",")
+            kept = []
+            j = 0
+            while j < len(parts):
+                p = parts[j]
+                if p in ("-MD", "-MMD", "-MF", "-MT", "-MQ"):
+                    j += 2
+                elif p in ("-M", "-MM", "-MP"):
+                    j += 1
+                else:
+                    kept.append(p)
+                    j += 1
+            if kept:
+                out.append("-Wp," + ",".join(kept))
+            i += 1
+            continue
+        if arg.startswith("-W"):
+            i += 1
+            continue
+        if arg == "-Xpreprocessor" and i + 1 < n:
+            nxt = args[i + 1]
+            if nxt in ("-M", "-MM", "-MD", "-MMD", "-MP"):
+                i += 2
+                continue
+            if nxt in ("-MF", "-MT", "-MQ"):
+                if i + 3 < n and args[i + 2] == "-Xpreprocessor":
+                    i += 4
+                else:
+                    i += 2
+                continue
+            out.extend([arg, nxt])
+            i += 2
+            continue
+        if arg in ONE_ARG_FLAGS and i + 1 < n:
+            out.extend([arg, args[i + 1]])
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+def _init_capture_dirs(capture_dir):
+    os.makedirs(capture_dir, exist_ok=True)
+    for sub in ("actions", "deps", "response"):
+        os.makedirs(os.path.join(capture_dir, sub), exist_ok=True)
+
+
+def _with_seq_lock(capture_dir, fn):
+    lock_path = os.path.join(capture_dir, ".seq.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fn()
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _ensure_session(capture_dir, cwd):
+    session_path = os.path.join(capture_dir, "session.json")
+
+    def _op():
+        if os.path.exists(session_path):
+            try:
+                with open(session_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("session_id"), str):
+                    return data["session_id"]
+            except (OSError, ValueError):
+                pass
+        session_id = secrets.token_hex(16)
+        started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _atomic_write_json(session_path, {
+            "schema": 1,
+            "session_id": session_id,
+            "started_utc": started,
+            "cwd": cwd,
+            "status": "open",
+        })
+        return session_id
+
+    return _with_seq_lock(capture_dir, _op)
+
+
+def _next_seq(capture_dir):
+    seq_path = os.path.join(capture_dir, ".seq")
+
+    def _op():
+        prev = 0
+        if os.path.exists(seq_path):
+            try:
+                with open(seq_path, "r", encoding="utf-8") as f:
+                    txt = f.read().strip()
+                if txt:
+                    prev = int(txt)
+            except (OSError, ValueError):
+                prev = 0
+        seq = prev + 1
+        _atomic_write_bytes(seq_path, f"{seq}\n".encode("ascii"))
+        return seq
+
+    return _with_seq_lock(capture_dir, _op)
+
+
+def _snapshot_depfile(real_tool, expanded_args, kind, sources, build_depfile,
+                      capture_dir, seq, cwd, rsp_error):
+    deps_dir = os.path.join(capture_dir, "deps")
+    rel_dep = f"deps/{seq:06d}.d"
+    final_dep = os.path.join(capture_dir, rel_dep)
+
+    if build_depfile and os.path.isfile(build_depfile):
+        try:
+            with open(build_depfile, "rb") as f:
+                data = f.read()
+            _atomic_write_bytes(final_dep, data)
+            return {
+                "origin": "build",
+                "path": rel_dep,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        except OSError:
+            return None
+
+    if kind == "compile" and len(sources) == 1 and sources[0] != "-" and not rsp_error:
+        tmp_dep = os.path.join(deps_dir, f".probe.{os.getpid()}.{seq:06d}.d")
+        probe_args = _filter_probe_args(expanded_args)
+        probe_env = dict(os.environ)
+        probe_env.pop("C2BLOOD_CAPTURE_DIR", None)
+        try:
+            res = subprocess.run(
+                [real_tool, *probe_args, "-MM", "-MF", tmp_dep],
+                cwd=cwd,
+                env=probe_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_dep):
+                with open(tmp_dep, "rb") as f:
+                    data = f.read()
+                os.replace(tmp_dep, final_dep)
+                return {
+                    "origin": "probe",
+                    "path": rel_dep,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            if os.path.exists(tmp_dep):
+                try:
+                    os.unlink(tmp_dep)
+                except OSError:
+                    pass
+    return None
+
+
+def _finish(exit_code, sig_num):
+    if sig_num is not None:
+        try:
+            signal.signal(sig_num, signal.SIG_DFL)
+            os.kill(os.getpid(), sig_num)
+        except (OSError, ValueError):
+            pass
+        sys.exit(128 + sig_num)
+    sys.exit(exit_code if exit_code is not None else 1)
+
+
+def main():
+    capture_dir = os.path.abspath(_CAPTURE_DIR)
+    cwd = os.getcwd()
+    real_tool = _resolve_real_cc()
+    _init_capture_dirs(capture_dir)
+    session_id = _ensure_session(capture_dir, cwd)
+
+    raw_args = list(sys.argv[1:])
+    rsp_error = None
+    rsp_detail = None
+    snapshots = []
+    try:
+        expanded_args, snapshots = _expand_response_files(raw_args, cwd, capture_dir)
+    except RspError as exc:
+        rsp_error = "E_RESPONSE_FILE"
+        rsp_detail = str(exc)
+        expanded_args = raw_args
+
+    kind, outputs, sources, link_inputs, build_depfile = _classify_cc(expanded_args, cwd)
+
+    proc = subprocess.Popen([real_tool] + raw_args)
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+
+    exit_code = rc if rc >= 0 else None
+    sig_num = -rc if rc < 0 else None
+
+    seq = _next_seq(capture_dir)
+    depfile = None
+    if exit_code == 0 and sig_num is None:
+        depfile = _snapshot_depfile(
+            real_tool, expanded_args, kind, sources, build_depfile,
+            capture_dir, seq, cwd, rsp_error,
+        )
+
+    action = {
+        "schema": 1,
+        "seq": seq,
+        "session_id": session_id,
+        "tool": "cc",
+        "real_tool": real_tool,
+        "argv": list(sys.argv),
+        "cwd": cwd,
+        "kind": kind,
+        "outputs": outputs,
+        "sources": sources,
+        "link_inputs": link_inputs,
+        "archive_members": [],
+        "depfile": depfile,
+        "response_snapshots": snapshots,
+        "exit": {"code": exit_code, "signal": sig_num},
+    }
+    if rsp_error is not None:
+        action["error"] = rsp_error
+        action["error_detail"] = rsp_detail
+
+    action_path = os.path.join(capture_dir, "actions", f"{seq:06d}.json")
+    _atomic_write_json(action_path, action)
+    _finish(exit_code, sig_num)
+
+
+if __name__ == "__main__":
+    main()
+"#)
+        _ => .None
+    }
 }
 

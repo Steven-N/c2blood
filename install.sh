@@ -288,6 +288,25 @@ chmod 755 "$TMP_DEST"
 mv -f "$TMP_DEST" "${INSTALL_DIR}/c2blood"
 TMP_DEST=""
 
+BIN_DIR="${BIN_SRC%/*}"
+for wrapper in c2blood-cc c2blood-ar; do
+    WRAP_SRC=""
+    if [ -f "${BIN_DIR}/${wrapper}" ] && [ ! -L "${BIN_DIR}/${wrapper}" ]; then
+        WRAP_SRC="${BIN_DIR}/${wrapper}"
+    elif [ -f "${BIN_DIR}/tools/wrappers/${wrapper}" ] && [ ! -L "${BIN_DIR}/tools/wrappers/${wrapper}" ]; then
+        WRAP_SRC="${BIN_DIR}/tools/wrappers/${wrapper}"
+    fi
+    if [ -n "$WRAP_SRC" ]; then
+        [ ! -L "${INSTALL_DIR}/${wrapper}" ] || die "refusing to overwrite symlink at ${INSTALL_DIR}/${wrapper}"
+        TMP_DEST="${INSTALL_DIR}/.${wrapper}.tmp.$$"
+        cp "$WRAP_SRC" "$TMP_DEST"
+        chmod 755 "$TMP_DEST"
+        mv -f "$TMP_DEST" "${INSTALL_DIR}/${wrapper}"
+        TMP_DEST=""
+        printf 'Installed %s to %s/%s\n' "$wrapper" "$INSTALL_DIR" "$wrapper"
+    fi
+done
+
 INSTALLED_VER=$("${INSTALL_DIR}/c2blood" --version)
 printf 'Installed c2blood %s to %s/c2blood\n' "$INSTALLED_VER" "$INSTALL_DIR"
 
