@@ -1170,21 +1170,52 @@ fn G.switch_on(mut g: G, n: u32, v: E, ty: u32) {
                 if !pat.is_empty() { pat.push(" | ") }
                 pat.push("$m")
             }
+            let needs_loop = false
+            for m in ci..end {
+                for s in arms[m].items {
+                    if g.breaks(s, false) { needs_loop = true; break }
+                }
+                if needs_loop { break }
+            }
+            if !needs_loop {
+                let end_breaks = for s in arms[end].items {
+                    if g.breaks(s, false) { break true }
+                } else { false }
+                if end_breaks && !g.tail_ok(arms[end].items, 0u64) {
+                    needs_loop = true
+                }
+            }
             g.line("$pat => {")
             g.depth += 1u64
-            let k = g.frames.len()
-            let before = g.open_loop("")
-            g.brk = .Loop { k }
-            for m in ci..end + 1u64 {
-                if arms[m].items.is_empty() { continue }
-                g.line("if $at <= $m {")
-                g.depth += 1u64
-                g.list(arms[m].items, 0u64)
-                g.depth -= 1u64
-                g.line("}")
+            if needs_loop {
+                let k = g.frames.len()
+                let before = g.open_loop("")
+                g.brk = .Loop { k }
+                for m in ci..end + 1u64 {
+                    if arms[m].items.is_empty() { continue }
+                    g.line("if $at <= $m {")
+                    g.depth += 1u64
+                    g.list(arms[m].items, 0u64)
+                    g.depth -= 1u64
+                    g.line("}")
+                }
+                g.line("break")
+                g.close_loop(move before, "true")
+            } else {
+                for m in ci..end {
+                    if arms[m].items.is_empty() { continue }
+                    g.line("if $at <= $m {")
+                    g.depth += 1u64
+                    g.brk = .Nowhere
+                    g.list(arms[m].items, 0u64)
+                    g.depth -= 1u64
+                    g.line("}")
+                }
+                if !arms[end].items.is_empty() {
+                    g.brk = .Tail
+                    g.list(arms[end].items, 0u64)
+                }
             }
-            g.line("break")
-            g.close_loop(move before, "true")
             g.brk = old
             g.depth -= 1u64
             g.line("}")

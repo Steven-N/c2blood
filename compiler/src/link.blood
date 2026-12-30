@@ -430,13 +430,12 @@ pub fn layer_needs_clause(extra_needs: Vec<str>) -> str {
     " needs { ${std.text.join(extra_needs, ", ")} }"
 }
 
-/// Formats the `needs { rt.World, ... }` clause on generated dispatch and constructor wrappers.
+/// Formats the `needs { rt.World }` clause on generated dispatch and constructor wrappers.
+/// Optional OS services in `C2BLOOD_NEEDS` are already members of `rt.World` (synthesized by
+/// `driver.blood`), so duplicating them alongside `rt.World` is redundant.
 pub fn world_needs_clause(extra_needs: Vec<str>) -> str {
-    let items: Vec<str> = ["rt.World"]
-    for s in extra_needs {
-        if s != "rt.World" { items.push(s.clone()) }
-    }
-    "needs { ${std.text.join(items, ", ")} }"
+    let _ = extra_needs
+    "needs { rt.World }"
 }
 
 fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -1070,14 +1069,19 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
             call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
         }
     }
-    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 1u8\n    defer { c.ctor_state = 2u8 }\n")
-    for hk in live_ctors {
-        call.push_str("    let _ = c.call6(${hk.call_expr}, rt.SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+    call.push_str("\n/// What C runs before `main`.\n")
+    if live_ctors.is_empty() {
+        call.push_str("@inline pub fn rt.Cx.run_constructors(mut c: rt.Cx) fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 2u8\n}\n")
+    } else {
+        call.push_str("pub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 1u8\n    defer { c.ctor_state = 2u8 }\n")
+        for hk in live_ctors {
+            call.push_str("    let _ = c.call6(${hk.call_expr}, rt.SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+        }
+        call.push_str("}\n")
     }
-    call.push_str("}\n")
     call.push_str("\n/// What C runs during guest teardown (`Cx.finalize()`).\n")
     if live_dtors.is_empty() {
-        call.push_str("@inline pub fn run_destructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } { let _ = c }\n")
+        call.push_str("@inline pub fn run_destructors(mut c: rt.Cx) fails { rt.Thrown } { let _ = c }\n")
     } else {
         call.push_str("pub fn run_destructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {\n")
         for hk in live_dtors {

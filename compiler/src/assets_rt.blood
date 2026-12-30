@@ -959,15 +959,16 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if DYN_MEM || std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u64,
-        frames: [], dyn: [], dyn_gen: 0u32, marks: [],
-        fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO,
+        fault_addr: 0u32, fault: false, fault_code: FAULT_NONE,
+        finalized: false, finalizing: 0u8, exited: false, ctor_state: 0u8,
+        jump_seq: 0u64, jump_target_seq: 0u64,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
-        finalized: false, finalizing: 0u8, exited: false, exit_status: 0i32,
-        ctor_state: 0u8, jump_target_seq: 0u64,
+        exit_status: 0i32, dyn_gen: 0u32,
         ro_lo: 0u32, ro_hi: 0u32,
+        frames: [], dyn: [], marks: [],
         alloc_meta: Map.new<u32, AllocMeta>(), quarantine: [],
-        res: HostResources.new()
+        res: HostResources {}
     }
 }
 "#)
@@ -1034,16 +1035,16 @@ namespace rt
 /// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
 @inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if !c.write_ok(p, n) { return }
-    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, n) { return }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
 }
 @cold @overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if !c.write_ok(p, n) { return }
-    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, n) { return }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
     std.slice.fill(mut s, v)
 }
@@ -1091,8 +1092,8 @@ namespace rt
 /// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
 @inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if !c.write_ok(to, n) { return }
-    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, n) { return }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
     if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     if n > 64u32 { copy_long(mut c, to, from, n); return }
     let m = c.all_mut()
@@ -1100,8 +1101,8 @@ namespace rt
 }
 @cold @overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if !c.write_ok(to, n) { return }
-    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, n) { return }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
     if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
 }
@@ -1123,7 +1124,7 @@ namespace rt
 
 /// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 1u32) { return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 1u32) { return to }
     if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m[from.to_u64()]
@@ -1131,7 +1132,7 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 2u32) { return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 2u32) { return to }
     if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u16_le(from.to_u64())
@@ -1139,7 +1140,7 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 4u32) { return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 4u32) { return to }
     if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u32_le(from.to_u64())
@@ -1147,7 +1148,7 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 8u32) { return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 8u32) { return to }
     if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u64_le(from.to_u64())
@@ -1155,7 +1156,7 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 16u32) { return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 16u32) { return to }
     if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
@@ -1163,8 +1164,8 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
-    if !c.write_ok(to, 32u32) { return to }
-    if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, 32u32) { return to }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
     if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
@@ -1174,42 +1175,42 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 1u32) { return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 1u32) { return p }
     let m = c.all_mut()
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 2u32) { return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 2u32) { return p }
     let m = c.all_mut()
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 4u32) { return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 4u32) { return p }
     let m = c.all_mut()
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 8u32) { return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 8u32) { return p }
     let m = c.all_mut()
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 16u32) { return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 16u32) { return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
-    if !c.write_ok(p, 32u32) { return p }
-    if !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 32u32) { return p }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
@@ -1296,8 +1297,8 @@ namespace rt
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
     if n == 0u32 { return to }
-    if !c.write_ok(to, n) { return to }
-    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(to, n) { return to }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
     if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
@@ -1305,8 +1306,8 @@ namespace rt
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
     if n == 0u32 { return p }
-    if !c.write_ok(p, n) { return p }
-    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, n) { return p }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
     p
@@ -1395,7 +1396,7 @@ namespace rt
         return to
     }
     if n <= 64u32 { c2_copy_in(mut m, to, from, n); return to }
-    if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
+    if !(DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
     m_move_large(mut m, to, from, n)
     to
 }
@@ -1413,7 +1414,7 @@ namespace rt
     }
     let b = v.to_u8()
     if n <= 128u32 { c2_fill_in(mut m, p, b, n); return p }
-    if !fits_m(m, p, n) { fault = true; return p }
+    if !(DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, n) { fault = true; return p }
     let end = p.to_u64() + n.to_u64()
     std.slice.fill<u8>(mut m[p.to_u64()..end], b)
     p
@@ -2223,7 +2224,7 @@ pub struct Mark {
 }
 
 pub struct Cx {
-    pub host: Host = Host.new()
+    /// Hot cache line 0 (<= 64 bytes): backing memory, heap/stack pointers, loop fuel, and fault/lifecycle flags.
     /// The memory: always `MEMORY` bytes on POSIX by default; dynamically grown up to `MEMORY`
     /// when `DYN_MEM` is enabled or on Windows.
     pub m: Vec<u8>
@@ -2235,41 +2236,43 @@ pub struct Cx {
     pub fuel: u64
     /// The top of the shadow stack.
     pub sp: u32
-    /// Monotonic 64-bit counter identifying each dynamic `setjmp` invocation.
-    pub jump_seq: u64
-    /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
-    pub frames: Vec<u32> = []
-    /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
-    pub dyn: Vec<DynAlloc> = []
-    /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
-    pub dyn_gen: u32 = 0u32
-    /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
-    pub marks: Vec<MarkSlot> = []
+    /// Guest address associated with the first fault.
+    pub fault_addr: u32
     /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
     /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
     pub fault_code: u8
-    /// Guest address associated with the first fault.
-    pub fault_addr: u32
-    pub exc_group: u32
-    pub exc_code: u32
-    pub exc_msg: u32
-    pub exc_data: u32
     /// Host-controlled terminal and lifecycle state (never read back from guest memory).
     pub finalized: bool = false
     pub finalizing: u8 = 0u8
     pub exited: bool = false
-    pub exit_status: i32 = 0i32
     pub ctor_state: u8 = 0u8
+    /// Cold tail: exception/jump/lifecycle metadata, dynamic frames/marks, debug tables, host resources, and host state.
+    /// Monotonic 64-bit counter identifying each dynamic `setjmp` invocation.
+    pub jump_seq: u64
     pub jump_target_seq: u64 = 0u64
+    pub exc_group: u32
+    pub exc_code: u32
+    pub exc_msg: u32
+    pub exc_data: u32
+    pub exit_status: i32 = 0i32
+    /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
+    pub dyn_gen: u32 = 0u32
     /// Read-only static data bounds `[ro_lo, ro_hi)`; empty when `ro_lo == ro_hi`.
     pub ro_lo: u32 = 0u32
     pub ro_hi: u32 = 0u32
+    /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
+    pub frames: Vec<u32> = []
+    /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
+    pub dyn: Vec<DynAlloc> = []
+    /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
+    pub marks: Vec<MarkSlot> = []
     /// Authoritative allocator metadata and FIFO quarantine queue (active when canaries/quarantine enabled).
     pub alloc_meta: Map<u32, AllocMeta> = Map.new<u32, AllocMeta>()
     pub quarantine: Vec<u32> = []
-    /// Host-owned resource tables (non-linear; authoritative v1.0 FD/OFD/socket isolation).
-    pub res: HostResources = HostResources.new()
+    /// Host-owned resource tables (non-linear; lazily initialized on first FD/socket use).
+    pub res: HostResources = HostResources {}
+    pub host: Host = Host.new()
 }
 
 /// Records a machine fault, preserving the first fault code and address.
@@ -2425,7 +2428,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
-    if !c.write_ok(p, 1u32) { return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 1u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
         let n = c.m.len()
         put_u8(mut c.m[0u64..n], p.to_u64(), v)
@@ -2434,7 +2437,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
-    if !c.write_ok(p, 2u32) { return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 2u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
         let n = c.m.len()
         std.bytes.store_u16_le_slice(mut c.m[0u64..n], p.to_u64(), v)
@@ -2443,7 +2446,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
-    if !c.write_ok(p, 4u32) { return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 4u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
         let n = c.m.len()
         std.bytes.store_u32_le_slice(mut c.m[0u64..n], p.to_u64(), v)
@@ -2452,7 +2455,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
-    if !c.write_ok(p, 8u32) { return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(p, 8u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
         let n = c.m.len()
         std.bytes.store_u64_le_slice(mut c.m[0u64..n], p.to_u64(), v)
@@ -3946,19 +3949,15 @@ pub fn HostSockSlot.empty() -> HostSockSlot {
 }
 
 pub fn HostResources.new() -> HostResources {
-    let r = HostResources {}
-    r.ensure_init()
-    r
+    HostResources {}
 }
 
-pub fn HostResources.ensure_init(mut r: HostResources) {
-    if r.ready && r.fds.len() == HOST_FD_MAX.to_u64() &&
-        r.ofds.len() == HOST_FD_MAX.to_u64() &&
-        r.socks.len() == HOST_FD_MAX.to_u64() &&
-        r.sock_local_paths.len() == HOST_FD_MAX.to_u64() &&
-        r.sock_peer_paths.len() == HOST_FD_MAX.to_u64() {
-        return
-    }
+@inline(always) pub fn HostResources.ensure_init(mut r: HostResources) {
+    if r.ready { return }
+    r.init_slow()
+}
+
+@cold priv fn HostResources.init_slow(mut r: HostResources) {
     let cap = HOST_FD_MAX.to_u64()
     let fds = Vec.with_capacity<HostFdSlot>(cap)
     let ofds = Vec.with_capacity<HostOfd>(cap)
@@ -5410,8 +5409,7 @@ pub const NAN: f64 = 0.0 / 0.0
     if width == 0u32 { return }
     let base = p + (bit >> 3u32)
     let span = ((bit & 7u32) + width + 7u32) >> 3u32
-    if !c.write_ok(base, span) { return }
-    if !fits(c, base, span) { c.trip(FAULT_OOB, base); return }
+    if (DEBUG_SAFETY || DYN_MEM || std.os.target() is .Windows) && !c.write_ok(base, span) { return }
     let m = c.all_mut()
     write_bits_in(mut m, p, bit, width, v)
 }

@@ -4983,3 +4983,121 @@ test "E1.5 allocator reciprocal-vs-modulo, packed S_LISTED, calloc, and snapshot
         assert out_t.contains("passed=2 failed=0")
     }
 }
+
+test "E1.6 lazy HostResources, DYN_MEM boundary faults, and break-free switch fallthrough chains" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e16-cleanups-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+
+        let r_dir = path_join(work, "recipe")
+        let p_dir = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+
+        // Use enough AST weight (>60) per fallthrough chain so switch_on exercises the non-simple `let _at` chain path.
+        let c_src = "#include <stdint.h>\n"
+        c_src.push("static int step_mix(int a, int b) { return a + b; }\n")
+        c_src.push("int sw_nobreak(int k) {\n")
+        c_src.push("    int acc = 0;\n")
+        c_src.push("    switch (k) {\n")
+        c_src.push("        case 4: acc = step_mix(acc, 400); acc = step_mix(acc, 300); acc = step_mix(acc, 200); acc = step_mix(acc, 100);\n")
+        c_src.push("        case 3: acc = step_mix(acc, 40); acc = step_mix(acc, 30); acc = step_mix(acc, 20); acc = step_mix(acc, 10);\n")
+        c_src.push("        case 2: acc = step_mix(acc, 4); acc = step_mix(acc, 3); acc = step_mix(acc, 2); acc = step_mix(acc, 1);\n")
+        c_src.push("        case 1: acc = step_mix(acc, 1); break;\n")
+        c_src.push("        default: acc = -1; break;\n")
+        c_src.push("    }\n    return acc;\n}\n")
+        c_src.push("int sw_earlybreak(int k, int stop) {\n")
+        c_src.push("    int acc = 0;\n")
+        c_src.push("    switch (k) {\n")
+        c_src.push("        case 4: acc = step_mix(acc, 400); acc = step_mix(acc, 300); acc = step_mix(acc, 200); acc = step_mix(acc, 100); if (stop == 4) break;\n")
+        c_src.push("        case 3: acc = step_mix(acc, 40); acc = step_mix(acc, 30); acc = step_mix(acc, 20); acc = step_mix(acc, 10); if (stop == 3) break;\n")
+        c_src.push("        case 2: acc = step_mix(acc, 4); acc = step_mix(acc, 3); acc = step_mix(acc, 2); acc = step_mix(acc, 1); if (stop == 2) break;\n")
+        c_src.push("        case 1: acc = step_mix(acc, 1); break;\n")
+        c_src.push("        default: return -5;\n")
+        c_src.push("    }\n    return acc;\n}\n")
+        std.sys.write_text(path_join(r_dir, "src/sw.c"), c_src)?
+        std.sys.write_text(
+            path_join(r_dir, "recipe.json"),
+            "{\"schema\":2,\"package\":\"e16test\",\"namespace\":\"e16test\",\"files\":[\"sw.c\"],\"units\":[{\"path\":\"sw.c\"}],\"exports\":[\"sw_nobreak\",\"sw_earlybreak\"],\"runtime\":[\"core\"],\"compact_memory\":true,\"debug_safety\":true}\n"
+        )?
+
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        // Verify generated code: both take the multi-arm fallthrough chain (`0 | 1 | 2 | 3`),
+        // sw_nobreak omits `while true`, while sw_earlybreak keeps `while true`.
+        let u_txt = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_sw.blood"))?
+        let pos_nb = u_txt.find("pub fn sw_nobreak(") catch { NotFound => 0u64 }
+        let pos_eb = u_txt.find("pub fn sw_earlybreak(") catch { NotFound => 0u64 }
+        assert pos_nb > 0u64 && pos_eb > pos_nb
+        let nb_body = u_txt[pos_nb..pos_eb]
+        let eb_body = u_txt[pos_eb..u_txt.len()]
+        assert nb_body.contains("0 | 1 | 2 | 3 => {")
+        assert !nb_body.contains("while true")
+        assert eb_body.contains("0 | 1 | 2 | 3 => {")
+        assert eb_body.contains("while true")
+
+        let tsrc = "namespace e16test\n"
+        tsrc.push("test \"e16 lazy res, DYN_MEM boundary OOB, and switch fallthrough parity\" {\n")
+        tsrc.push("    let vm = machine()\n")
+        tsrc.push("    assert !vm.res.ready && vm.res.fds.is_empty() && vm.res.ofds.is_empty()\n")
+        tsrc.push("    assert !vm.res.has_live_unborrowed() && vm.can_restore_snapshot()\n")
+        tsrc.push("    provide { e16test.code.call.All } {\n")
+        tsrc.push("        assert vm.sw_nobreak(4i32) == 1111i32\n")
+        tsrc.push("        assert vm.sw_nobreak(3i32) == 111i32\n")
+        tsrc.push("        assert vm.sw_nobreak(2i32) == 11i32\n")
+        tsrc.push("        assert vm.sw_nobreak(1i32) == 1i32\n")
+        tsrc.push("        assert vm.sw_nobreak(0i32) == -1i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(4i32, 0i32) == 1111i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(4i32, 4i32) == 1000i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(3i32, 0i32) == 111i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(3i32, 3i32) == 100i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(3i32, 2i32) == 110i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(2i32, 2i32) == 10i32\n")
+        tsrc.push("        assert vm.sw_earlybreak(9i32, 0i32) == -5i32\n")
+        tsrc.push("    }\n")
+        tsrc.push("    assert !vm.fault\n")
+        // DYN_MEM boundary OOB: write_ok alone catches mem_len - width + 1 with exact FAULT_OOB + fault_addr
+        tsrc.push("    let mlen = vm.mem_len().to_u32()\n")
+        tsrc.push("    let vm_o1 = machine()\n")
+        tsrc.push("    let _ = vm_o1.c2_fill32(mlen - 31u32, 0x55u8)\n")
+        tsrc.push("    assert vm_o1.fault && vm_o1.fault_code == e16test.mem.FAULT_OOB && vm_o1.fault_addr == mlen - 31u32\n")
+        tsrc.push("    let vm_o2 = machine()\n")
+        tsrc.push("    let _ = vm_o2.c2_copy32(mlen - 31u32, e16test.mem.STACK_LO)\n")
+        tsrc.push("    assert vm_o2.fault && vm_o2.fault_code == e16test.mem.FAULT_OOB && vm_o2.fault_addr == mlen - 31u32\n")
+        tsrc.push("    let vm_o3 = machine()\n")
+        tsrc.push("    let _ = vm_o3.c2_copy32(e16test.mem.STACK_LO, mlen - 31u32)\n")
+        tsrc.push("    assert vm_o3.fault && vm_o3.fault_code == e16test.mem.FAULT_OOB && vm_o3.fault_addr == mlen - 31u32\n")
+        tsrc.push("    let vm_o4 = machine()\n")
+        tsrc.push("    vm_o4.set_bits(mlen - 2u32, 4u32, 1u32, 17u32, 0x1ffffu64)\n")
+        tsrc.push("    assert vm_o4.fault && vm_o4.fault_code == e16test.mem.FAULT_OOB && vm_o4.fault_addr == mlen - 2u32\n")
+        tsrc.push("    let vm_o5 = machine()\n")
+        tsrc.push("    let _ = vm_o5.memset(mlen - 199u32, 0x42i32, 200u32)\n")
+        tsrc.push("    assert vm_o5.fault && vm_o5.fault_code == e16test.mem.FAULT_OOB && vm_o5.fault_addr == mlen - 199u32\n")
+        tsrc.push("    let vm_o6 = machine()\n")
+        tsrc.push("    let _ = vm_o6.c2_fill_const(mlen - 47u32, 0x11u8, 48u32)\n")
+        tsrc.push("    assert vm_o6.fault && vm_o6.fault_code == e16test.mem.FAULT_OOB && vm_o6.fault_addr == mlen - 47u32\n")
+        tsrc.push("    let vm_o7 = machine()\n")
+        tsrc.push("    vm_o7.set_u32(16u32, 1u32)\n")
+        tsrc.push("    assert vm_o7.fault && vm_o7.fault_code == e16test.mem.FAULT_NULL_DEREF && vm_o7.fault_addr == 16u32\n")
+        tsrc.push("}\n")
+        std.sys.write_text(path_join(p_dir, "e16_test.blood"), tsrc)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "test", r_dir, "--dest", p_dir
+        ], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty()
+        assert out_t.contains("passed=2 failed=0")
+    }
+}
