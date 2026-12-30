@@ -1378,3 +1378,59 @@ test "leading VLA in tangled CFG succeeds while non-leading VLA in tangled CFG f
     let done_bad = g_bad.run_unit_with_roots("u.c", Set.new<str>())
     assert !done_bad.troubles.is_empty() && done_bad.troubles[0].contains("E_UNSUPPORTED: variable-length array")
 }
+
+test "builtin fabs/copysign lower directly and always_inline survives above 300 AST nodes" {
+    // 1. Direct lowering of __builtin_fabs, __builtin_fabsf, __builtin_copysign, __builtin_copysignf
+    let fjson = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    fjson.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_fabs\",\"type\":{\"qualType\":\"double (double)\"}},")
+    fjson.push("{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_fabsf\",\"type\":{\"qualType\":\"float (float)\"}},")
+    fjson.push("{\"id\":\"0x12\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_copysign\",\"type\":{\"qualType\":\"double (double, double)\"}},")
+    fjson.push("{\"id\":\"0x13\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_copysignf\",\"type\":{\"qualType\":\"float (float, float)\"}},")
+    fjson.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"fops\",\"type\":{\"qualType\":\"float (float, double)\"},\"inner\":[")
+    fjson.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"a\",\"type\":{\"qualType\":\"float\"}},")
+    fjson.push("{\"id\":\"0x22\",\"kind\":\"ParmVarDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"double\"}},")
+    fjson.push("{\"id\":\"0x23\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    fjson.push("{\"id\":\"0x24\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x25\",\"kind\":\"VarDecl\",\"name\":\"d\",\"type\":{\"qualType\":\"double\"},\"init\":\"c\",\"inner\":[")
+    fjson.push("{\"id\":\"0x26\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"double\"},\"inner\":[")
+    fjson.push("{\"id\":\"0x27\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"double (*)(double, double)\"},\"inner\":[{\"id\":\"0x28\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double (double, double)\"},\"referencedDecl\":{\"id\":\"0x12\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_copysign\",\"type\":{\"qualType\":\"double (double, double)\"}}}]},")
+    fjson.push("{\"id\":\"0x29\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"double\"},\"inner\":[{\"id\":\"0x2a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"double (*)(double)\"},\"inner\":[{\"id\":\"0x2b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double (double)\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_fabs\",\"type\":{\"qualType\":\"double (double)\"}}}]},{\"id\":\"0x2c\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"double\"},\"inner\":[{\"id\":\"0x2d\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double\"},\"referencedDecl\":{\"id\":\"0x22\",\"kind\":\"ParmVarDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"double\"}}}]}]},")
+    fjson.push("{\"id\":\"0x2e\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"double\"},\"inner\":[{\"id\":\"0x2f\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double\"},\"referencedDecl\":{\"id\":\"0x22\",\"kind\":\"ParmVarDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"double\"}}}]}]}]}]},")
+    fjson.push("{\"id\":\"0x30\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    fjson.push("{\"id\":\"0x31\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"float\"},\"inner\":[")
+    fjson.push("{\"id\":\"0x32\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"float (*)(float, float)\"},\"inner\":[{\"id\":\"0x33\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"float (float, float)\"},\"referencedDecl\":{\"id\":\"0x13\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_copysignf\",\"type\":{\"qualType\":\"float (float, float)\"}}}]},")
+    fjson.push("{\"id\":\"0x34\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"float\"},\"inner\":[{\"id\":\"0x35\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"float (*)(float)\"},\"inner\":[{\"id\":\"0x36\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"float (float)\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"FunctionDecl\",\"name\":\"__builtin_fabsf\",\"type\":{\"qualType\":\"float (float)\"}}}]},{\"id\":\"0x37\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"float\"},\"inner\":[{\"id\":\"0x38\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"float\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"a\",\"type\":{\"qualType\":\"float\"}}}]}]},")
+    fjson.push("{\"id\":\"0x39\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FloatingCast\",\"type\":{\"qualType\":\"float\"},\"inner\":[{\"id\":\"0x3a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"double\"},\"inner\":[{\"id\":\"0x3b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double\"},\"referencedDecl\":{\"id\":\"0x25\",\"kind\":\"VarDecl\",\"name\":\"d\",\"type\":{\"qualType\":\"double\"}}}]}]}]}]}]}]}]}")
+    let tf = Tree.read(std.bytes.of_str(fjson))?
+    let gf = G.new(move tf, "u", "u.c", Map.new<str, Native>())
+    let donef = gf.run_unit_with_roots("u.c", Set.new<str>())
+    assert donef.troubles.is_empty()
+    assert donef.code.contains("std.f64.abs(") && donef.code.contains("std.f32.abs(")
+    assert donef.code.contains("std.f64.copysign(") && donef.code.contains("std.f32.copysign(")
+    assert !donef.code.contains("rt.copysign(")
+
+    // 2. Large __attribute__((always_inline)) function (>300 AST nodes) retains @inline(always).
+    let ajson = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    ajson.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"big_always\",\"storageClass\":\"static\",\"inline\":true,\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    ajson.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},")
+    ajson.push("{\"id\":\"0x12\",\"kind\":\"AlwaysInlineAttr\"},")
+    ajson.push("{\"id\":\"0x13\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    for k in 0u32..80u32 {
+        let base = 0x100u32 + k * 8u32
+        ajson.push("{\"id\":\"0x${base}\",\"kind\":\"CompoundAssignOperator\",\"opcode\":\"+=\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+        ajson.push("{\"id\":\"0x${base + 1u32}\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}},")
+        ajson.push("{\"id\":\"0x${base + 2u32}\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+        ajson.push("{\"id\":\"0x${base + 3u32}\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"},")
+        ajson.push("{\"id\":\"0x${base + 4u32}\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"2\"}]}]},")
+    }
+    ajson.push("{\"id\":\"0x900\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x901\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x902\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]},")
+    ajson.push("{\"id\":\"0x910\",\"kind\":\"FunctionDecl\",\"name\":\"caller\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    ajson.push("{\"id\":\"0x911\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},")
+    ajson.push("{\"id\":\"0x912\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x913\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x914\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    ajson.push("{\"id\":\"0x915\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"int (*)(int)\"},\"inner\":[{\"id\":\"0x916\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (int)\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"big_always\",\"type\":{\"qualType\":\"int (int)\"}}}]},")
+    ajson.push("{\"id\":\"0x917\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x918\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x911\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}]}]}")
+    let ta = Tree.read(std.bytes.of_str(ajson))?
+    let ga = G.new(move ta, "u", "u.c", Map.new<str, Native>())
+    let donea = ga.run_unit_with_roots("u.c", Set.new<str>())
+    assert donea.troubles.is_empty()
+    assert donea.code.contains("@inline(always) @overflow(wrap)\nfn big_always(")
+}
