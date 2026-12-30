@@ -312,7 +312,7 @@ c2blood import ./upstream/zlib \
 c2blood build ./ports/zlib --dest ./packages/zlib
 ```
 
-Write `packages/zlib/api.blood` (note that `compressBound` is a pure calculation that `c2blood` proves cannot trap, so Blood lets you call it directly without `catch`):
+Write `packages/zlib/api.blood` (unlike `compress2` and `uncompress`, `compressBound` only does simple arithmetic and can never fail at runtime, so you call it directly without a `catch` block):
 
 ```blood
 namespace zlib
