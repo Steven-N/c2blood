@@ -165,10 +165,11 @@ FAMILIES = {
     """,
     "vla": """
         U n=(x&15u)+1u;
+        U m=n;
         U a[n];
-        for(U i=0;i<n;++i) a[i]=i*7u + y;
+        for(U i=0;i<m;++i) a[i]=i*7u + y;
         n=1;
-        U r=a[v%(sizeof a/sizeof *a)]+(U)sizeof a+n;
+        U r=a[v%m]+m*(U)sizeof *a+n;
     """,
     "nonlocal": """
         volatile U z=x;

@@ -114,8 +114,8 @@ def ensure_linux_blood(arch):
     return dest
 
 
-def run_linux(suite, arch):
-    """Run the Linux `verify` job inside local Docker (ubuntu:24.04) with zero GitHub Actions usage."""
+def run_linux(suite, arch, job="verify"):
+    """Run the Linux CI job(s) inside local Docker (ubuntu:24.04) with zero GitHub Actions usage."""
     if not shutil.which("docker"):
         raise Problem("docker is required for `linux` mode")
     if arch == "auto":
@@ -123,10 +123,49 @@ def run_linux(suite, arch):
         arch = "arm64" if mach in ("arm64", "aarch64") else "x86_64"
     blood_tar = ensure_linux_blood(arch)
     docker_platform = "linux/arm64" if arch == "arm64" else "linux/amd64"
+    verify_cmds = ""
+    if job in ("verify", "all"):
+        suite_cmds = "./ci full" if suite == "full" else "./ci smoke\n./ci negative"
+        verify_cmds = f"""
+./c2blood doctor
+./c2blood doctor --json
+./dev job
+./dev demo
+./dev consumer job cjson lua qoi lz4
+./dev consumer sql sqlite
+inst_dir="/tmp/installed-bin"
+ext_dir="/tmp/external workspace"
+state_dir="/tmp/standalone-state"
+mkdir -p "$inst_dir" "$ext_dir"
+./dev install --dir "$inst_dir"
+cli="$inst_dir/c2blood"
+(
+  cd "$ext_dir"
+  export C2BLOOD_STATE="$state_dir"
+  "$cli" doctor --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["mode"]=="standalone" and d["assets"]["status"]=="embedded", d'
+  "$cli" init greet
+  "$cli" analyze ./ports/greet
+  "$cli" build ./ports/greet --dest ./packages/greet
+  "$cli" verify ./ports/greet --dest ./packages/greet
+  "$cli" test ./ports/greet --dest ./packages/greet
+)
+./c2blood build answer lz4 qoi cjson lua atlas sqlite
+./c2blood verify answer lz4 qoi cjson lua atlas sqlite
+python3 -B tools/release.py --self-test
+python3 -B tools/audit_genericity.py
+{suite_cmds}
+"""
+    san_cmds = ""
+    if job in ("sanitizers", "all"):
+        san_cmds = """
+./ci sanitized
+./ci slt
+./ci sqlite-upgrade
+"""
     script = f"""
 set -euo pipefail
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends clang make binutils python3 time ca-certificates curl >/dev/null
+apt-get install -y -qq clang make binutils python3 time ca-certificates curl >/dev/null
 mkdir -p /tmp/blood /tmp/repo
 tar -xzf /repo/.local/inputs/{blood_tar.name} -C /tmp/blood
 blood_bin="$(find /tmp/blood -maxdepth 2 -name blood -type f | head -n 1)"
@@ -142,16 +181,8 @@ rm -rf /tmp/repo/.local /tmp/repo/.git
 mkdir -p /tmp/repo/.local/inputs
 cp -a /repo/.local/inputs/. /tmp/repo/.local/inputs/
 cd /tmp/repo
-./c2blood doctor
-./c2blood build answer lz4 qoi cjson lua atlas sqlite
-./c2blood verify answer lz4 qoi cjson lua atlas sqlite
-python3 -B tools/release.py --self-test
-if [ "{suite}" = "full" ]; then
-  ./ci full
-else
-  ./ci smoke
-  ./ci negative
-fi
+{verify_cmds}
+{san_cmds}
 """
     step([
         "docker", "run", "--rm",
@@ -225,9 +256,10 @@ def main():
     sub.add_parser("sanitizers", help="Run the CI slt-and-sanitizers job locally")
     sub.add_parser("release", help="Run the 4-gate offline release rehearsal locally")
 
-    p_lin = sub.add_parser("linux", help="Run the Linux CI verify job inside local Docker")
+    p_lin = sub.add_parser("linux", help="Run the Linux CI job(s) inside local Docker")
     p_lin.add_argument("--suite", choices=("smoke", "full"), default="smoke")
     p_lin.add_argument("--arch", choices=("auto", "arm64", "x86_64"), default="auto")
+    p_lin.add_argument("--job", dest="linux_job", choices=("verify", "sanitizers", "all"), default="verify")
 
     sub.add_parser("clang-latest", help="Test Clang 23 AST translation on lz4hc, cJSON, and SQLite via Docker")
 
@@ -239,7 +271,7 @@ def main():
     elif args.job == "release":
         run_release()
     elif args.job == "linux":
-        run_linux(args.suite, args.arch)
+        run_linux(args.suite, args.arch, args.linux_job)
     elif args.job == "clang-latest":
         run_clang_latest()
 

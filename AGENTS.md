@@ -1,6 +1,6 @@
 # c2blood Agent Guide
 
-Follow this checklist for every change in this repository so GitHub Actions stays green and never wastes runner minutes on broken pushes.
+Follow this checklist before every push so GitHub Actions stays green and never burns runner minutes on broken pushes.
 
 ## Toolchain and Generated Artifacts
 
@@ -19,7 +19,7 @@ Follow this checklist for every change in this repository so GitHub Actions stay
 
 ## Pre-Push Verification Gates
 
-Run every applicable gate locally and confirm exit code `0` before pushing to `origin/main`:
+Match the exact suite GitHub Actions will run on the target branch before pushing—pushes to `main` run `./ci full` and `slt-and-sanitizers` across macOS and Linux, so never rely on `smoke` alone for code changes pushed to `main`.
 
 1. **Compiler check, lint, genericity, and unit tests** (every change):
    ```sh
@@ -27,28 +27,30 @@ Run every applicable gate locally and confirm exit code `0` before pushing to `o
    python3 -B tools/audit_genericity.py
    python3 -B tools/release.py --self-test
    ```
-2. **Core CI suites** (every code or recipe change):
+2. **Full local `verify` job** (required before pushing any change under `compiler/`, `runtime/`, `tools/`, `ci`, `include/`, or `recipes/` to `main`):
    ```sh
-   ./ci smoke
-   ./ci negative
+   python3 -B tools/ci_local.py verify --suite full
    ```
-3. **Newer-Clang AST and Linux verification** (required whenever touching `compiler/src/tree.blood`, `expr.blood`, `stmt.blood`, `unit.blood`, `frontend.blood`, `driver.blood`, `env.blood`, or `runtime/`):
-   ```sh
-   python3 -B tools/ci_local.py clang-latest
-   python3 -B tools/ci_local.py linux --suite smoke
-   ```
-4. **Release rehearsal** (required before pushing CLI, asset, workflow, or packaging changes):
-   ```sh
-   python3 -B tools/ci_local.py release
-   ```
-5. **Sanitizers and SQLite suites** (required whenever touching `runtime/`, `recipes/sqlite*`, or `tools/check_*.py`):
+   *(For docs-only edits, `python3 -B tools/release.py --self-test` and `python3 -B tools/audit_genericity.py` suffice; for PR branches that only trigger `smoke`, `verify --suite smoke` matches PR CI.)*
+3. **Full `slt-and-sanitizers` job** (required before pushing changes under `compiler/`, `runtime/`, `recipes/`, or `tools/check_*.py` to `main`):
    ```sh
    python3 -B tools/ci_local.py sanitizers
    ```
+4. **Newer-Clang AST and Linux Docker verification** (required before pushing changes under `compiler/`, `runtime/`, `tools/`, `include/`, or `ci`):
+   ```sh
+   python3 -B tools/ci_local.py clang-latest
+   python3 -B tools/ci_local.py linux --suite full --job all
+   ```
+5. **Release rehearsal** (required before pushing CLI, asset, workflow, or packaging changes):
+   ```sh
+   python3 -B tools/ci_local.py release
+   ```
+
+Confirm exit code `0` on every applicable gate before running `git push`.
 
 ## Running CI Jobs Standalone
 
-- Locally via `tools/ci_local.py`: `verify [--suite smoke|full]`, `sanitizers`, `release`, `linux [--suite smoke|full] [--arch auto|arm64|x86_64]`, `clang-latest`.
+- Locally via `tools/ci_local.py` (zero GitHub Actions cost): `verify [--suite smoke|full]`, `sanitizers`, `release`, `linux [--suite smoke|full] [--job verify|sanitizers|all] [--arch auto|arm64|x86_64]`, `clang-latest`.
 - On GitHub Actions without running the full matrix: trigger `.github/workflows/ci.yml` via `workflow_dispatch` and select a single `job` (`verify` or `slt-and-sanitizers`), `platform` (`linux-x86_64`, `linux-arm64`, `macos-arm64`), and `suite` (`smoke` or `full`), or trigger `.github/workflows/release.yml` with `dry_run: true` and a single `target`.
 
 ## Reference Pointers

@@ -16,7 +16,7 @@ from inputs import Recipe, Source, obj, require
 
 PIN = "ctests-5c7275656d751de0e68b2d340a95b5681858ed07"
 LEDGER = ROOT / "tests" / "corpus_ledger.json"
-SANITIZED = ["clang", "-std=gnu11", "-O1", "-ffp-contract=off", "-Werror=unsequenced",
+SANITIZED = ["clang", "-std=gnu11", "-fsigned-char", "-O1", "-ffp-contract=off", "-Werror=unsequenced",
              "-Werror=uninitialized", "-Werror=format", "-fsanitize=undefined,float-cast-overflow",
              "-fno-sanitize-recover=all"]
 
@@ -449,7 +449,7 @@ def generated(builder, indices=None):
         inputs = ["-I", src, native_main, *[src / f for f in files], "-o", reference]
         run([*SANITIZED, *inputs], cwd=root)
         sanitized = run([reference], cwd=root)
-        run(["clang", "-std=gnu11", "-O3", "-ffp-contract=off", *inputs], cwd=root)
+        run(["clang", "-std=gnu11", "-fsigned-char", "-O3", "-ffp-contract=off", *inputs], cwd=root)
         expected = run([reference], cwd=root)
         require(len(expected) == len(indices) * len(SALTS) * 4, "wrong native result length")
         compare("native-optimization", SEED, indices, sanitized, expected)

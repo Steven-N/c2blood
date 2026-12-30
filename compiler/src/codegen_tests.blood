@@ -1349,3 +1349,32 @@ test "Clang 20+ ExprWithCleanups and MaterializeTemporaryExpr unwrap in initiali
     assert done.code.contains("pub fn check_cleanups(")
     assert done.code.contains("mk(")
 }
+
+test "leading VLA in tangled CFG succeeds while non-leading VLA in tangled CFG fails closed" {
+    // 1. Leading VLA in declaration prefix dominates every label -> succeeds cleanly.
+    let ok_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    ok_json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"lead_vla\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    ok_json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}},")
+    ok_json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    ok_json.push("{\"id\":\"0x13\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"VarDecl\",\"name\":\"buf\",\"type\":{\"qualType\":\"char[n]\"}}]},")
+    ok_json.push("{\"id\":\"0x15\",\"kind\":\"IfStmt\",\"inner\":[{\"id\":\"0x16\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"},{\"id\":\"0x17\",\"kind\":\"LabelStmt\",\"name\":\"lbl\",\"declId\":\"0x18\",\"inner\":[{\"id\":\"0x19\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x1a\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}]}]},")
+    ok_json.push("{\"id\":\"0x1b\",\"kind\":\"GotoStmt\",\"label\":\"lbl\",\"targetLabelDeclId\":\"0x18\"}]}]}]}")
+    let t_ok = Tree.read(std.bytes.of_str(ok_json))?
+    let g_ok = G.new(move t_ok, "u", "u.c", Map.new<str, Native>())
+    let done_ok = g_ok.run_unit_with_roots("u.c", Set.new<str>())
+    assert done_ok.troubles.is_empty()
+    assert done_ok.code.contains("c.enter_dyn_handle(")
+
+    // 2. Non-leading VLA after a non-declaration statement in tangled CFG -> fails closed.
+    let bad_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    bad_json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"late_vla\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    bad_json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}},")
+    bad_json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    bad_json.push("{\"id\":\"0x15\",\"kind\":\"IfStmt\",\"inner\":[{\"id\":\"0x16\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"},{\"id\":\"0x17\",\"kind\":\"LabelStmt\",\"name\":\"lbl\",\"declId\":\"0x18\",\"inner\":[{\"id\":\"0x19\",\"kind\":\"NullStmt\"}]}]},")
+    bad_json.push("{\"id\":\"0x13\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"VarDecl\",\"name\":\"buf\",\"type\":{\"qualType\":\"char[n]\"}}]},")
+    bad_json.push("{\"id\":\"0x1b\",\"kind\":\"GotoStmt\",\"label\":\"lbl\",\"targetLabelDeclId\":\"0x18\"}]}]}]}")
+    let t_bad = Tree.read(std.bytes.of_str(bad_json))?
+    let g_bad = G.new(move t_bad, "u", "u.c", Map.new<str, Native>())
+    let done_bad = g_bad.run_unit_with_roots("u.c", Set.new<str>())
+    assert !done_bad.troubles.is_empty() && done_bad.troubles[0].contains("E_UNSUPPORTED: variable-length array")
+}

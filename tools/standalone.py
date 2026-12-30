@@ -21,17 +21,28 @@ def check_in(builder, out):
     for unit, path, flags, _ in recipe.units:
         name = Path(path).stem
         names.append(name)
-        generated = (p / "generated" / f"code_{unit}.blood").read_text()
-        line = next(line for line in generated.splitlines() if f".{unit}_main(" in line)
+        line = None
+        for rel in ("code_bind.blood", f"code_{unit}.blood"):
+            cand = p / "generated" / rel
+            if not cand.is_file():
+                continue
+            for l in cand.read_text().splitlines():
+                if f".{unit}_main(" in l:
+                    line = l
+                    break
+            if line is not None:
+                break
+        if line is None:
+            raise Problem(f"missing generated binding for .{unit}_main( in {p / 'generated'}")
         suffix = "?" if " fails " in line else ""
         arms.append(f'            "{name}" => vm.{unit}_main(){suffix}')
         exe = BUILD / "reference"
         libm = ["-lm"] if sys.platform.startswith("linux") else []
-        run(["clang", "-std=gnu11", "-O1", "-ffp-contract=off", "-Werror=unsequenced", "-Werror=format", "-Werror=uninitialized",
+        run(["clang", "-std=gnu11", "-fsigned-char", "-O1", "-ffp-contract=off", "-Werror=unsequenced", "-Werror=format", "-Werror=uninitialized",
              "-fsanitize=undefined,float-cast-overflow", "-fno-sanitize-recover=all",
              *flags, recipe.path / "src" / path, *libm, "-o", exe])
         references.append(run([exe], timeout=10))
-        run(["clang", "-std=gnu11", "-O3", "-ffp-contract=off", *flags,
+        run(["clang", "-std=gnu11", "-fsigned-char", "-O3", "-ffp-contract=off", *flags,
              recipe.path / "src" / path, *libm, "-o", exe])
         compare("fixture-native", name, path, references[-1], run([exe], timeout=10))
     (p / "exercise.blood").write_text("""namespace standalone
@@ -51,6 +62,10 @@ pub fn execute(program: str) -> Vec<u8> fails { standalone.mem.Thrown } {
 """)
     results = Driver("standalone", p)((0, 0, k.encode()) for k in names)
     for k, native, blood in zip(names, references, results):
+        # C11 §7.21.6.1 leaves printf("%p", NULL) implementation-defined:
+        # BSD/macOS and c2blood print "0x0", while glibc prints "(nil)".
+        if sys.platform.startswith("linux"):
+            native = native.replace(b"(nil)", b"0x0")
         compare("fixture", k, (recipe.path / "src" / (k+".c")).read_bytes(), native, blood)
     return dict(passed=len(names), cases=names, failed=0, skipped={
         "except": "requires application-specific exception macros and support code"})

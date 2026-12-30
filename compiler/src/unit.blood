@@ -2586,6 +2586,7 @@ priv struct ScopedWalk {
     gotos: Vec<(u32, u64, Vec<(u32, u64)>)>
     first_cleanup: u32
     first_vla: u32
+    first_flattened_vla: u32
 }
 
 priv fn G.is_vla_decl_node(g: G, n: u32) -> bool {
@@ -2618,6 +2619,9 @@ priv fn G.walk_scoped(mut g: G, n: u32, mut chain: Vec<(u32, u64)>, mut sw: Scop
                         let is_vl = g.is_vla_decl_node(d)
                         if is_cl && sw.first_cleanup == 0u32 { sw.first_cleanup = d }
                         if is_vl && sw.first_vla == 0u32 { sw.first_vla = d }
+                        if is_vl && (!chain.is_empty() || saw_non_decl) && sw.first_flattened_vla == 0u32 {
+                            sw.first_flattened_vla = d
+                        }
                         if is_cl || is_vl {
                             decls.push((idx, d))
                             if has_live_label && saw_non_decl {
@@ -2668,6 +2672,7 @@ priv fn G.walk_scoped(mut g: G, n: u32, mut chain: Vec<(u32, u64)>, mut sw: Scop
                     let is_vl = g.is_vla_decl_node(d)
                     if is_cl && sw.first_cleanup == 0u32 { sw.first_cleanup = d }
                     if is_vl && sw.first_vla == 0u32 { sw.first_vla = d }
+                    if is_vl && sw.first_flattened_vla == 0u32 { sw.first_flattened_vla = d }
                     if is_cl || is_vl { decls.push((0u64, d)) }
                 }
                 if !decls.is_empty() { sw.scope_decls.insert(n, move decls) }
@@ -2708,6 +2713,7 @@ priv fn G.validate_scoped_jumps(mut g: G, body: u32) {
         gotos: [],
         first_cleanup: 0u32,
         first_vla: 0u32,
+        first_flattened_vla: 0u32,
     }
     let chain: Vec<(u32, u64)> = []
     g.walk_scoped(body, mut chain, mut sw)
@@ -2715,8 +2721,8 @@ priv fn G.validate_scoped_jumps(mut g: G, body: u32) {
         if sw.first_cleanup != 0u32 {
             g.trouble(sw.first_cleanup, "E_UNSUPPORTED: cleanup variable in flattened control flow")
         }
-        if sw.first_vla != 0u32 {
-            g.trouble(sw.first_vla, "E_UNSUPPORTED: variable-length array in flattened control flow")
+        if sw.first_flattened_vla != 0u32 {
+            g.trouble(sw.first_flattened_vla, "E_UNSUPPORTED: variable-length array in flattened control flow")
         }
         return
     }
