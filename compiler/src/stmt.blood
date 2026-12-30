@@ -23,7 +23,8 @@ pub fn G.line(mut g: G, s: str) {
             if b[i] == '{' { deep += 1u64 }
             if b[i] == '}' { deep -= 1u64 }
             if b[i] != 7u8 || deep > 0u64 { continue }
-            let remarks = std.mem.take(mut g.remarks)
+            let remarks = move g.remarks
+            g.remarks = []
             g.line(s[0u64..i])
             g.remarks = move remarks
             g.line(s[i + 1u64..s.len()])
@@ -154,12 +155,15 @@ fn G.weight(g: G, n: u32) -> u32 {
 fn G.open_loop(mut g: G, back: str) -> std.bytes.Bytes {
     g.frames.push(Frame { back: back.clone(), var: "", used: false, passes: Vec.new<u64>() })
     g.depth += 1u64
-    std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let before = move g.out
+    g.out = std.bytes.Bytes.new()
+    before
 }
 
 /// Ends it: writes the loop, and after it the jumps that go further out.
 fn G.close_loop(mut g: G, move before: std.bytes.Bytes, cond: str) {
-    let body = std.mem.replace(mut g.out, move before)
+    let body = move g.out
+    g.out = move before
     g.depth -= 1u64
     let f = g.frames.pop() catch { NotFound => { return } }
     if f.used { g.line("let ${f.var}: u32 = 0") }
@@ -303,7 +307,10 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
                     }
                 }
                 let k0 = g.t.at(items[i]).kind
-                let single_branch = end == i + 1u64 && (k0 == .Switch || (k0 == .If && !g.if_both_store(items[i])))
+                let single_branch = end == i + 1u64 && (
+                    (k0 == .Switch && !g.switch_multi_store(items[i])) ||
+                    (k0 == .If && !g.if_both_store(items[i]))
+                )
                 if !single_branch && (s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop)) {
                     let mv = g.fresh_hoist_var()
                     g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
@@ -400,12 +407,15 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
 
 /// `if q { a } else { b }`, leaving out empty halves.
 fn G.either(mut g: G, q: E, a: Vec<u32>, b: Vec<u32>) {
-    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let before = move g.out
+    g.out = std.bytes.Bytes.new()
     g.depth += 1u64
     g.list(a, 0u64)
-    let first = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let first = move g.out
+    g.out = std.bytes.Bytes.new()
     g.list(b, 0u64)
-    let second = std.mem.replace(mut g.out, move before)
+    let second = move g.out
+    g.out = move before
     g.depth -= 1u64
     if first.is_empty() && second.is_empty() { g.line("let _ = ${q.s}"); return }
     if first.is_empty() {
@@ -503,11 +513,13 @@ fn G.machine(mut g: G, items: Vec<u32>, from: u64) {
         let b = if s + 1u64 < count { starts[s + 1u64] } else { flat.len() }
         if a == b { continue }
         if count == 1u64 { g.run(flat, a, b); continue }
-        let save = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+        let save = move g.out
+        g.out = std.bytes.Bytes.new()
         g.depth += 1u64
         g.run(flat, a, b)
         g.depth -= 1u64
-        let body = std.mem.replace(mut g.out, move save)
+        let body = move g.out
+        g.out = move save
         if body.is_empty() { continue }
         if s + 1u64 == count { let t = body.to_str() ?? ""; g.out.push_str(dedent(t)) } else {
             g.line("if $at <= $s {")
@@ -647,6 +659,50 @@ priv fn G.if_both_store(mut g: G, n: u32) -> bool {
     let sy = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
     let sn = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
     g.hoist_scan(yes, false, mut sy) && sy.stores > 0u32 && g.hoist_scan(no, false, mut sn) && sn.stores > 0u32
+}
+
+/// Whether a standalone `.Switch` stores on at least two arms (and at least half of its arms),
+/// merging per-arm `slice_mut` stubs into a single entry stub without hoisting over read-only switches.
+priv fn G.switch_multi_store(mut g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    if x.kind != .Switch { return false }
+    let body = g.last_child(n)
+    let kids: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
+    let total_arms = 0u64
+    let storing_arms = 0u64
+    let cur_stores = false
+    let in_arm = false
+    for k in kids {
+        let y = g.t.at(k)
+        if y.kind == .Case || y.kind == .Default {
+            if in_arm && cur_stores { storing_arms += 1u64 }
+            total_arms += 1u64
+            in_arm = true
+            cur_stores = false
+            let node = k
+            while true {
+                let z = g.t.at(node)
+                if z.kind == .Case { node = g.last_child(node) }
+                else if z.kind == .Default { node = z.child }
+                else { break }
+            }
+            if node != 0u32 {
+                if g.entered(node, true) { return false }
+                let sa = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+                if !g.hoist_scan(node, false, mut sa) { return false }
+                if sa.stores > 0u32 { cur_stores = true }
+            }
+        } else {
+            if g.entered(k, true) { return false }
+            if in_arm {
+                let sa = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
+                if !g.hoist_scan(k, false, mut sa) { return false }
+                if sa.stores > 0u32 { cur_stores = true }
+            }
+        }
+    }
+    if in_arm && cur_stores { storing_arms += 1u64 }
+    total_arms >= 2u64 && storing_arms >= 2u64 && storing_arms * 2u64 >= total_arms
 }
 
 /// Checks whether a statement item can join a call-free hoisted statement run in `G.run`.
@@ -1243,7 +1299,8 @@ fn G.has_labels(g: G, items: Vec<u32>) -> bool {
 
 fn G.arm(mut g: G, pat: str, items: Vec<u32>, tail: bool) {
     let old_brk = g.brk
-    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let before = move g.out
+    g.out = std.bytes.Bytes.new()
     g.depth += 1u64
     if tail {
         g.brk = .Tail
@@ -1260,7 +1317,8 @@ fn G.arm(mut g: G, pat: str, items: Vec<u32>, tail: bool) {
     }
     g.brk = old_brk
     g.depth -= 1u64
-    let body = std.mem.replace(mut g.out, move before)
+    let body = move g.out
+    g.out = move before
     if body.is_empty() { g.line("$pat => {}"); return }
     g.line("$pat => {")
     g.out.push_bytes(body.view_of())
@@ -1613,7 +1671,8 @@ priv fn G.init_text_in(mut g: G, base: str, off: u32, ty: u32, init: u32, zeroed
     let mark = g.ro.len()
     let relocs = g.relocs.len()
     let at = g.place_ro(size, 4u32)
-    let prior = std.mem.replace(mut g.automatic_init, true)
+    let prior = g.automatic_init
+    g.automatic_init = true
     let constant = g.fill(true, at, ty, init)
     g.automatic_init = prior
     if constant {
@@ -1714,14 +1773,16 @@ pub fn G.statement_value(mut g: G, n: u32, ty: u32) -> E {
     let body = g.t.at(n).child
     let kids = g.children(body)
     if kids.is_empty() { return atom("()", ty) }
-    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let before = move g.out
+    g.out = std.bytes.Bytes.new()
     g.depth += 1u64
     let last = kids[kids.len() - 1u64]
     g.run(kids, 0u64, kids.len() - 1u64)
     let e = if g.y.at(ty).shape == .Void { g.stmt(last); atom("()", ty) } else { g.value(last) }
     g.line(e.typed(g.y))
     g.depth -= 1u64
-    let body = std.mem.replace(mut g.out, move before)
+    let body = move g.out
+    g.out = move before
     let text = body.to_str() ?? ""
     let pad = ""
     for i in 0u64..g.depth { let _ = i; pad.push("    ") }
@@ -1729,17 +1790,22 @@ pub fn G.statement_value(mut g: G, n: u32, ty: u32) -> E {
 }
 
 // ---------------------------------------------------------------------------
-/// What `f` writes, with a handler around it. Tracks protected-region direct throws and callees
-/// structurally (`ef_catch`) with zero `?` text scanning. False when nothing in it can throw.
-priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
+/// Begins a protected `try` region tracking direct throws and callees structurally (`ef_catch`).
+priv fn G.begin_catch(mut g: G) -> (u32, std.bytes.Bytes) {
     let reg_id = g.next_catch_id
     g.next_catch_id += 1u32
     g.catch_stack.push(CatchRegion { id: reg_id, direct_throw: false, callees: [], callee_set: Set.new<str>() })
-    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let before = move g.out
+    g.out = std.bytes.Bytes.new()
     g.depth += 1u64
-    f(mut g)
+    (reg_id, before)
+}
+
+/// Closes a protected `try` region opened by `begin_catch`, emitting `handler` iff anything inside may throw.
+priv fn G.end_catch(mut g: G, reg_id: u32, move before: std.bytes.Bytes, handler: str) {
     g.depth -= 1u64
-    let body = std.mem.replace(mut g.out, move before)
+    let body = move g.out
+    g.out = move before
     let reg = g.catch_stack.pop() catch {
         NotFound => CatchRegion { id: reg_id, direct_throw: true, callees: [], callee_set: Set.new<str>() }
     }
@@ -1747,7 +1813,7 @@ priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
     if !reg.direct_throw && reg.callees.is_empty() {
         let text = body.to_str() ?? ""
         g.out.push_str(dedent(text))
-        return false
+        return
     }
     g.line("try {")
     if !reg.direct_throw {
@@ -1759,7 +1825,6 @@ priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
     g.line("} catch { rt.Thrown { .. } => { $handler } }")
     // The catch handler (`c.landed(...)?`) runs outside this `try` region and may rethrow.
     g.note_direct_throw()
-    true
 }
 
 // setjmp and longjmp (activation-scoped with complete continuation coverage)
@@ -1950,7 +2015,9 @@ priv fn G.emit_setjmp_stmt(mut g: G, n: u32, sj: SetjmpStmt, items: Vec<u32>, fr
     if sj is .If { assign_lhs: 0u32, body, landing: 0u32, .. } {
         if from >= to {
             if body != 0u32 {
-                let _ = g.caught_by("let _ = c.landed($mark, $env)?") { g => { g.stmt(body) } }
+                let (rid, cb) = g.begin_catch()
+                g.stmt(body)
+                g.end_catch(rid, move cb, "let _ = c.landed($mark, $env)?")
             }
             return
         }
@@ -1960,8 +2027,8 @@ priv fn G.emit_setjmp_stmt(mut g: G, n: u32, sj: SetjmpStmt, items: Vec<u32>, fr
     let before = g.open_loop("")
     let reenter = g.fresh()
     g.line("let $reenter = false")
-    let _ = g.caught_by("$val = c.landed($mark, $env)?; $reenter = true") { g => {
-        match sj {
+    let (rid, cb) = g.begin_catch()
+    match sj {
             .If { assign_lhs, body, landing, .. } => {
                 if assign_lhs != 0u32 {
                     let lt = g.type_of(assign_lhs)
@@ -2026,7 +2093,7 @@ priv fn G.emit_setjmp_stmt(mut g: G, n: u32, sj: SetjmpStmt, items: Vec<u32>, fr
             .Bare { .. } | .None => {}
         }
         if from < to { g.run(items, from, to) }
-    } }
+    g.end_catch(rid, move cb, "$val = c.landed($mark, $env)?; $reenter = true")
     g.line("if !$reenter { break }")
     g.close_loop(move before, "true")
 }

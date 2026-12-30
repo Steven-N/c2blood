@@ -398,8 +398,10 @@ priv fn G.use_global(mut g: G, k: u32) {
     g.globals[i].off = at
     g.globals[i].placed = true
     if init != 0u32 {
-        let old = std.mem.replace(mut g.fname, g.globals[i].name.clone())
-        let temporary = std.mem.replace(mut g.automatic_init, false)
+        let old = move g.fname
+        g.fname = g.globals[i].name.clone()
+        let temporary = g.automatic_init
+        g.automatic_init = false
         if !g.fill(ro, at, ty, init) { g.trouble(init, "unsupported static initializer") }
         g.automatic_init = temporary
         g.fname = move old
@@ -1490,7 +1492,8 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.hoist_mem = false
     g.hoist_var = ""
     if g.frame > 8388608 { g.trouble(n, "static frame exceeds the 8 MiB guest stack") }
-    let text = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let text = move g.out
+    g.out = std.bytes.Bytes.new()
     let o = std.bytes.Bytes.new()
     let shape = g.y.at(g.ret).shape
     let ret = if g.ret_struct { "u32" } else { g.y.blood(g.ret) }
@@ -2968,7 +2971,11 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     let idx = g.collect_all_tolerant()
     let reach = g.compute_reachable(idx, roots)
     g.validate_reachable(idx, reach)
-    if !g.troubles.is_empty() { return Done { code: "", link: "", ro: [], rw: [], troubles: std.mem.take(mut g.troubles) } }
+    if !g.troubles.is_empty() {
+        let tr = move g.troubles
+        g.troubles = []
+        return Done { code: "", link: "", ro: [], rw: [], troubles: move tr }
+    }
     // extern functions first (or named roots when `C2BLOOD_ROOTS` is set), and whatever they lead to
     for i in 0u64..g.funcs.len() {
         if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
@@ -3005,7 +3012,11 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             }
         }
     }
-    if !g.troubles.is_empty() { return Done { code: "", link: "", ro: [], rw: [], troubles: std.mem.take(mut g.troubles) } }
+    if !g.troubles.is_empty() {
+        let tr = move g.troubles
+        g.troubles = []
+        return Done { code: "", link: "", ro: [], rw: [], troubles: move tr }
+    }
     // Enqueue reachable non-static function aliases and promote any static targets they point to.
     let emitted_fn_aliases: Vec<u64> = []
     for i in 0u64..g.funcs.len() {
@@ -3340,8 +3351,16 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         }
         l.push_str("reloc $sec ${r.off} ${r.kind} 4 ${r.add} $sym $rst\n")
     }
-    for w in std.mem.take(mut g.y.odd) { g.troubles.push("${g.path}: $w") }
-    Done { code: o.to_str() ?? std.text.from_utf8_lossy(o.view_of()), link: l.to_str() ?? "", ro: std.mem.take(mut g.ro), rw: std.mem.take(mut g.rw), troubles: std.mem.take(mut g.troubles) }
+    let odd_notes = move g.y.odd
+    g.y.odd = []
+    for w in odd_notes { g.troubles.push("${g.path}: $w") }
+    let ro = move g.ro
+    g.ro = []
+    let rw = move g.rw
+    g.rw = []
+    let tr = move g.troubles
+    g.troubles = []
+    Done { code: o.to_str() ?? std.text.from_utf8_lossy(o.view_of()), link: l.to_str() ?? "", ro: move ro, rw: move rw, troubles: move tr }
 }
 
 /// Emits canonical structural type lines for used non-static globals.

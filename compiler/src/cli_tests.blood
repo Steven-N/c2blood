@@ -5101,3 +5101,86 @@ test "E1.6 lazy HostResources, DYN_MEM boundary faults, and break-free switch fa
         assert out_t.contains("passed=2 failed=0")
     }
 }
+
+test "E1.2 switch_multi_store stub merging and British LICENCE* notice discovery" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e12-licence-sw-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+
+        // 1. British spelling `LICENCE.md` (e.g. Monocypher) is auto-detected by `c2blood import` into notices.
+        let up_dir = path_join(work, "upstream_mono")
+        let port_dir = path_join(work, "port_mono")
+        let pkg_dir = path_join(work, "pkg_mono")
+        std.sys.Fs.make_dir_all(up_dir)?
+        std.sys.write_text(path_join(up_dir, "LICENCE.md"), "BSD-2-Clause / CC0-1.0\n")?
+        std.sys.write_text(path_join(up_dir, "LICENCE"), "Secondary notice\n")?
+        let c_src = "#include <stdint.h>\n"
+        c_src.push("void store_switch(uint32_t *out, int mode, uint32_t a, uint32_t b) {\n")
+        c_src.push("    switch (mode) {\n")
+        c_src.push("        case 0: out[0] = a; out[1] = b; break;\n")
+        c_src.push("        case 1: out[0] = a + b; out[1] = a - b; break;\n")
+        c_src.push("        case 2: out[0] = a ^ b; out[1] = a & b; break;\n")
+        c_src.push("        default: out[0] = 0; out[1] = 0; break;\n")
+        c_src.push("    }\n}\n")
+        std.sys.write_text(path_join(up_dir, "swm.c"), c_src)?
+
+        let (rc_imp, _, err_imp) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", up_dir, "--name", "monotest",
+            "--recipe", port_dir.clone(), "--dest", pkg_dir.clone()
+        ], work, extra_env)?
+        assert rc_imp == 0u8 && err_imp.is_empty()
+        assert is_file_nofollow(path_join(port_dir, "src/LICENCE.md"))
+        assert is_file_nofollow(path_join(port_dir, "src/LICENCE"))
+        let rec = read_json_file(path_join(port_dir, "recipe.json"))?
+        assert json_get(rec, "notices") == .Some(json_str_list(["LICENCE", "LICENCE.md"]))
+
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", port_dir.clone(), "--dest", pkg_dir.clone()
+        ], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        // 2. Verify `store_switch` merged per-arm `slice_mut` stubs into ONE entry stub.
+        let u_txt = std.sys.Fs.read_text(path_join(pkg_dir, "generated/code_unit_swm.blood"))?
+        let stub_count = 0u64
+        for line in u_txt.lines() {
+            if line.contains(".slice_mut(0u64, c.mem_len())") { stub_count += 1u64 }
+        }
+        assert stub_count == 1u64
+
+        // 3. Verify runtime parity of the hoisted multi-arm storing switch.
+        let tsrc = "namespace monotest\n"
+        tsrc.push("test \"e12 hoisted store_switch parity\" {\n")
+        tsrc.push("    let vm = machine()\n")
+        tsrc.push("    let p = vm.malloc(8u32)\n")
+        tsrc.push("    assert p != 0u32\n")
+        tsrc.push("    provide { monotest.code.call.All } {\n")
+        tsrc.push("        vm.store_switch(p, 0i32, 10u32, 3u32)\n")
+        tsrc.push("        assert vm.u32(p) == 10u32 && vm.u32(p + 4u32) == 3u32\n")
+        tsrc.push("        vm.store_switch(p, 1i32, 10u32, 3u32)\n")
+        tsrc.push("        assert vm.u32(p) == 13u32 && vm.u32(p + 4u32) == 7u32\n")
+        tsrc.push("        vm.store_switch(p, 2i32, 10u32, 3u32)\n")
+        tsrc.push("        assert vm.u32(p) == 9u32 && vm.u32(p + 4u32) == 2u32\n")
+        tsrc.push("        vm.store_switch(p, 9i32, 10u32, 3u32)\n")
+        tsrc.push("        assert vm.u32(p) == 0u32 && vm.u32(p + 4u32) == 0u32\n")
+        tsrc.push("    }\n")
+        tsrc.push("    assert !vm.fault\n")
+        tsrc.push("}\n")
+        std.sys.write_text(path_join(pkg_dir, "swm_test.blood"), tsrc)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "test", port_dir, "--dest", pkg_dir
+        ], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty()
+        assert out_t.contains("passed=2 failed=0")
+    }
+}
