@@ -135,6 +135,7 @@ pub struct ParsedLink {
     pub relocs: Vec<LinkReloc>
     pub roots: Vec<LinkRoot>
     pub efs: Vec<LinkEf>
+    pub fxs: Vec<(str, u8)>
     pub ef_catches: Vec<LinkEfCatch>
     pub sigs: Vec<(str, str)>
     pub types: Vec<(str, str)>
@@ -181,8 +182,9 @@ pub struct Linker {
     pub data_lo: u32
     ro_lo: u32
     ro_hi: u32
-    /// Raw structural `ef` and `ef_catch` records across units.
+    /// Raw structural `ef`, `fx`, and `ef_catch` records across units.
     raw_efs: Vec<(u64, LinkEf)>
+    raw_fxs: Vec<(u64, str, u8)>
     raw_ef_catches: Vec<(u64, LinkEfCatch)>
     /// Extern function names called from hand-written `C2BLOOD_RUNTIME` Blood code (kept `fails { rt.Thrown }`).
     pinned_failing: Set<str>
@@ -205,7 +207,7 @@ pub fn Linker.new(data_lo: u32 = DEFAULT_LINK_DATA_LO) -> Linker {
         double: [], type_errors: [],
         raw_ctors: [], raw_dtors: [], roots: [], image: [],
         data_lo, ro_lo: data_lo, ro_hi: data_lo,
-        raw_efs: [], raw_ef_catches: [], pinned_failing: Set.new<str>(),
+        raw_efs: [], raw_fxs: [], raw_ef_catches: [], pinned_failing: Set.new<str>(),
     }
 }
 
@@ -947,6 +949,53 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         }
     }
     let non_throwing = compute_non_throwing(ef_map, ef_direct, natives, k.pinned_failing)
+    // 7b. Solve exact transitive capability needs (`0=none`, `1=Calls`, `2=World`) across
+    // BOTH unguarded (`ef`) and try-guarded (`ef_catch`) call edges (try/catch never handles `needs`).
+    let all_callees = Map.new<str, Vec<str>>()
+    let direct_needs = Map.new<str, u8>()
+    let needs_dup = Set.new<str>()
+    for (_, ef) in k.raw_efs {
+        if dropped_impls.contains(ef.key) { continue }
+        if all_callees.contains(ef.key) {
+            needs_dup.insert(ef.key.clone())
+        } else {
+            all_callees.insert(ef.key.clone(), ef.callees.clone())
+        }
+    }
+    for (_, ec) in k.raw_ef_catches {
+        if dropped_impls.contains(ec.key) { continue }
+        let cur = all_callees.remove(ec.key) ?? Vec.new<str>()
+        for ce in ec.callees { cur.push(ce.clone()) }
+        all_callees.insert(ec.key.clone(), move cur)
+    }
+    for (_, fkey, dk) in k.raw_fxs {
+        if dropped_impls.contains(fkey) { continue }
+        let prev = direct_needs.lookup(fkey) ?? NEEDS_NONE
+        if dk > prev { direct_needs.insert(fkey.clone(), dk) }
+    }
+    for sym in win_keys {
+        if all_callees.contains(sym) { continue }
+        match resolve_sym(k, winners, sym, .Some(.Fn)) {
+            .CFn { c_name, unit, .. } => {
+                let impl_key = "${k.units[unit].name}:$c_name"
+                if all_callees.contains(impl_key) {
+                    all_callees.insert(sym.clone(), [impl_key])
+                }
+            }
+            .LocalStaticFn { key, .. } => {
+                if all_callees.contains(key) {
+                    all_callees.insert(sym.clone(), [key])
+                }
+            }
+            .NativeFn { name, .. } => {
+                if name != sym {
+                    all_callees.insert(sym.clone(), [name])
+                }
+            }
+            _ => {}
+        }
+    }
+    let fn_needs = compute_fn_needs(all_callees, direct_needs, needs_dup, natives)
     let need_may_throw = Set.new<str>()
     for (_, ec) in k.raw_ef_catches {
         if dropped_impls.contains(ec.key) { continue }
@@ -1230,23 +1279,26 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
                 .CFn { c_name, unit, mangled, sig, .. } => {
                     let impl_key = "${k.units[unit].name}:$c_name"
                     let target_throws = !non_throwing.contains(impl_key)
+                    let target_needs = fn_needs.lookup(impl_key) ?? NEEDS_WORLD
                     let alias_sig = if w.kind == .AliasFn { k.signatures.lookup(sym) ?? sig.clone() } else { sig.clone() }
                     emit_bind_unit_wrapper(mut bind, BindUnitSpec {
                         sym: sym.clone(), expose_sig: alias_sig, unit_name: k.units[unit].name.clone(),
-                        mangled, target_sig: sig, sym_throws, target_throws
+                        mangled, target_sig: sig, sym_throws, target_throws, target_needs
                     })
                 }
                 .LocalStaticFn { key, unit, mangled, sig, .. } => {
                     let target_throws = !non_throwing.contains(key)
+                    let target_needs = fn_needs.lookup(key) ?? NEEDS_WORLD
                     let alias_sig = if w.kind == .AliasFn { k.signatures.lookup(sym) ?? sig.clone() } else { sig.clone() }
                     emit_bind_unit_wrapper(mut bind, BindUnitSpec {
                         sym: sym.clone(), expose_sig: alias_sig, unit_name: k.units[unit].name.clone(),
-                        mangled, target_sig: sig, sym_throws, target_throws
+                        mangled, target_sig: sig, sym_throws, target_throws, target_needs
                     })
                 }
                 .NativeFn { name, fails, .. } => {
                     let alias_sig = k.signatures.lookup(sym) ?? (k.signatures.lookup(name) ?? "()")
-                    emit_bind_native_wrapper(mut bind, sym, alias_sig, name, sym_throws, fails)
+                    let nat_needs = if natives.lookup(name) is .Some(n) { n.needs_kind } else { NEEDS_WORLD }
+                    emit_bind_native_wrapper(mut bind, sym, alias_sig, name, sym_throws, fails, nat_needs)
                 }
                 _ => {}
             }
@@ -1465,7 +1517,7 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     if deliver_pkg is .Some(pkg_dir) {
         let names: Vec<str> = []
         for u in k.units { names.push(u.name.clone()) }
-        deliver(dir, pkg_dir, names, natives, non_throwing, dropped_impls, need_may_throw)?
+        deliver(dir, pkg_dir, names, natives, non_throwing, dropped_impls, need_may_throw, fn_needs)?
     }
     0u8
 }
@@ -1731,6 +1783,12 @@ priv fn cast_same_class(expr: str, from_ty: str, to_ty: str) -> str {
     "$expr.to_$to_ty()"
 }
 
+priv fn needs_clause_of(nk: u8) -> str {
+    if nk == NEEDS_NONE { "" }
+    else if nk == NEEDS_CALLS { " needs { rt.Calls }" }
+    else { " needs { rt.World }" }
+}
+
 priv struct BindUnitSpec {
     sym: str
     expose_sig: str
@@ -1739,6 +1797,7 @@ priv struct BindUnitSpec {
     target_sig: str
     sym_throws: bool
     target_throws: bool
+    target_needs: u8
 }
 
 priv fn emit_bind_unit_wrapper(mut out: std.bytes.Bytes, spec: BindUnitSpec) {
@@ -1748,6 +1807,7 @@ priv fn emit_bind_unit_wrapper(mut out: std.bytes.Bytes, spec: BindUnitSpec) {
     let ret_ty = blood_ret_of_atom(use_sig[0])
     let tgt_ret_ty = blood_ret_of_atom(tp[0])
     let arrow = if ret_ty.is_empty() { "" } else { " -> $ret_ty" }
+    let needs_cl = needs_clause_of(spec.target_needs)
     let fails_cl = if spec.sym_throws { " fails { rt.Thrown }" } else { "" }
     let qm = if spec.target_throws { "?" } else { "" }
     let params = "mut c: rt.Cx"
@@ -1761,7 +1821,7 @@ priv fn emit_bind_unit_wrapper(mut out: std.bytes.Bytes, spec: BindUnitSpec) {
     }
     let call_s = "c2gen.${spec.unit_name}.${spec.mangled}($args)$qm"
     let body = if ret_ty.is_empty() { call_s } else { cast_same_class(call_s, tgt_ret_ty, ret_ty) }
-    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(spec.sym)}($params)$arrow needs { rt.World }$fails_cl { $body }\n")
+    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(spec.sym)}($params)$arrow$needs_cl$fails_cl { $body }\n")
 }
 
 priv fn emit_bind_native_wrapper(
@@ -1770,11 +1830,13 @@ priv fn emit_bind_native_wrapper(
     expose_sig: str,
     native_name: str,
     sym_throws: bool,
-    native_fails: bool
+    native_fails: bool,
+    native_needs: u8
 ) {
     let ep = expose_sig.split(",")
     let ret_ty = blood_ret_of_atom(ep[0])
     let arrow = if ret_ty.is_empty() { "" } else { " -> $ret_ty" }
+    let needs_cl = needs_clause_of(native_needs)
     let fails_cl = if sym_throws || native_fails { " fails { rt.Thrown }" } else { "" }
     let qm = if native_fails { "?" } else { "" }
     let params = "mut c: rt.Cx"
@@ -1786,7 +1848,7 @@ priv fn emit_bind_native_wrapper(
         if idx > 0u64 { args.push(", ") }
         args.push("a$idx")
     }
-    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow needs { rt.World }$fails_cl { c.${method(native_name)}($args)$qm }\n")
+    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow$needs_cl$fails_cl { c.${method(native_name)}($args)$qm }\n")
 }
 
 priv fn emit_weak_undef_stub(mut out: std.bytes.Bytes, sym: str, sig: str) {
@@ -1803,7 +1865,7 @@ priv fn emit_weak_undef_stub(mut out: std.bytes.Bytes, sym: str, sig: str) {
     }
     let zero = zero_literal_for_atom(parts[0])
     let tail = if zero.is_empty() { "" } else { "; $zero" }
-    out.push_str("@cold @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow needs { rt.World } fails { rt.Thrown } { ${ignores}let _ = c.bad_call(0u32)?$tail }\n")
+    out.push_str("@cold @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow fails { rt.Thrown } { ${ignores}let _ = c.bad_call(0u32)?$tail }\n")
 }
 
 const NOTICE: str = "// Support generated by c2blood. Do not edit.\n// SPDX-License-Identifier: MIT"
@@ -2094,6 +2156,7 @@ pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkErro
     let relocs: Vec<LinkReloc> = []
     let roots: Vec<LinkRoot> = []
     let efs: Vec<LinkEf> = []
+    let fxs: Vec<(str, u8)> = []
     let ef_catches: Vec<LinkEfCatch> = []
     let sigs: Vec<(str, str)> = []
     let types: Vec<(str, str)> = []
@@ -2339,6 +2402,18 @@ pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkErro
                 }
                 efs.push(LinkEf { key: w[1].clone(), direct_throw, callees })
             }
+            "fx" => {
+                if w.len() != 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed fx record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fx key '${w[1]}'" }
+                }
+                let dk: u8 = if w[2] == "0" { NEEDS_NONE } else if w[2] == "1" { NEEDS_CALLS } else if w[2] == "2" { NEEDS_WORLD } else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fx needs kind '${w[2]}' (expected 0|1|2)" }
+                }
+                fxs.push((w[1].clone(), dk))
+            }
             "ef_catch" => {
                 if w.len() < 3u64 {
                     fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed ef_catch record '$l'" }
@@ -2402,6 +2477,7 @@ pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkErro
         relocs,
         roots,
         efs,
+        fxs,
         ef_catches,
         sigs,
         types,
@@ -2552,6 +2628,9 @@ pub fn Linker.read_parsed(mut k: Linker, parsed: ParsedLink) {
     }
     for ef in parsed.efs {
         k.raw_efs.push((me, ef.clone()))
+    }
+    for (fkey, dk) in parsed.fxs {
+        k.raw_fxs.push((me, fkey.clone(), dk))
     }
     for ec in parsed.ef_catches {
         k.raw_ef_catches.push((me, ec.clone()))
@@ -3018,6 +3097,71 @@ pub fn compute_non_throwing(
         if alive[i] { pure.insert(names[i].clone()) }
     }
     pure
+}
+
+/// Conservative whole-program monotone fixpoint computing minimal capability needs
+/// (`NEEDS_NONE = 0`, `NEEDS_CALLS = 1`, `NEEDS_WORLD = 2`) for every translated function.
+pub fn compute_fn_needs(
+    all_callees: Map<str, Vec<str>>,
+    direct_needs: Map<str, u8>,
+    needs_dup: Set<str>,
+    natives: Map<str, Native>
+) -> Map<str, u8> {
+    let names: Vec<str> = []
+    let id_of = Map.new<str, u64>()
+    let keys = all_callees.keys()
+    keys.sort()
+    for key in keys {
+        let id = names.len()
+        id_of.insert(key.clone(), id)
+        names.push(key.clone())
+    }
+    let n = names.len()
+    let level = Vec.filled<u8>(n, NEEDS_NONE)
+    let rev: Vec<Vec<u64>> = []
+    for _ in 0u64..n { rev.push(Vec.new<u64>()) }
+    let queue: Vec<u64> = []
+    for i in 0u64..n {
+        let cur: u8 = direct_needs.lookup(names[i]) ?? NEEDS_NONE
+        if needs_dup.contains(names[i]) { cur = NEEDS_WORLD }
+        if all_callees.get_view(names[i]) is .Some(callees) {
+            for callee in callees {
+                if !callee.contains(":") {
+                    if natives.lookup(callee) is .Some(nat) {
+                        if nat.needs_kind > cur { cur = nat.needs_kind }
+                        continue
+                    }
+                }
+                if id_of.lookup(callee) is .Some(cid) {
+                    rev[cid].push(i)
+                } else {
+                    // Unknown/unresolved callee conservatively requires World.
+                    cur = NEEDS_WORLD
+                }
+            }
+        }
+        if cur > NEEDS_NONE {
+            level[i] = cur
+            queue.push(i)
+        }
+    }
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let cur = queue[qh]
+        qh += 1u64
+        let lv = level[cur]
+        for caller in rev[cur] {
+            if lv > level[caller] {
+                level[caller] = lv
+                queue.push(caller)
+            }
+        }
+    }
+    let out = Map.new<str, u8>()
+    for i in 0u64..n {
+        out.insert(names[i].clone(), level[i])
+    }
+    out
 }
 
 /// What a file written by hand needs of the linker: a number for each of its own functions that C calls through a

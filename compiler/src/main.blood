@@ -8,20 +8,107 @@ namespace port
 // Internal frontend. The project driver supplies isolated source and runtime directories.
 priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
+/// True when `hdr` has balanced parameter `(...)` and contains the function body opener `{`
+/// (ignoring `{ ... }` blocks belonging to `needs { ... }` or `fails { ... }` clauses).
+priv fn native_sig_complete(hdr: str) -> bool {
+    let open = hdr.find("(") catch { NotFound => { return false } }
+    let depth: i32 = 0i32
+    let close = hdr.len()
+    let i = open
+    while i < hdr.len() {
+        let b = hdr.byte(i)
+        if b == '(' { depth += 1i32 }
+        else if b == ')' {
+            depth -= 1i32
+            if depth == 0i32 { close = i; break }
+        }
+        i += 1u64
+    }
+    if close >= hdr.len() { return false }
+    let k = close + 1u64
+    while k < hdr.len() {
+        let rest = hdr[k..hdr.len()].trim_start()
+        if rest.starts_with("needs") && rest.len() > 5u64 {
+            let after_n = rest[5u64..rest.len()].trim_start()
+            if after_n.starts_with("{") {
+                let cpos = hdr.find_from("}", k) catch { NotFound => { return false } }
+                k = cpos + 1u64
+                continue
+            }
+        }
+        if rest.starts_with("fails") && rest.len() > 5u64 {
+            let after_f = rest[5u64..rest.len()].trim_start()
+            if after_f.starts_with("{") {
+                let cpos = hdr.find_from("}", k) catch { NotFound => { return false } }
+                k = cpos + 1u64
+                continue
+            }
+        }
+        let b = hdr.byte(k)
+        if b == '{' { return true }
+        k += 1u64
+    }
+    false
+}
+
+/// Classifies the `needs { ... }` clause on a hand-written runtime `pub fn Cx.*` signature.
+priv fn classify_native_needs(sig: str) -> u8 {
+    let at = sig.find("needs {") catch { NotFound => { return NEEDS_NONE } }
+    let end = sig.find_from("}", at) catch { NotFound => { return NEEDS_WORLD } }
+    let inner = sig[at + 7u64..end].trim()
+    if inner.is_empty() { return NEEDS_NONE }
+    if inner == "Calls" || inner == "rt.Calls" { return NEEDS_CALLS }
+    NEEDS_WORLD
+}
+
 /// The functions written by hand: `pub fn Cx.name(` or `pub fn rt.Cx.name(` in the files of a directory.
 fn read_natives(dir: str) -> Map<str, Native> needs { std.sys.Fs } fails { std.sys.IoError } {
     let m = Map.new<str, Native>()
     for text in native_texts(dir)? {
-        // a long signature may go on in the next line
-        for l in text.replace("\n(", "(").lines() {
+        // a long signature may span several lines before its body `{`
+        let ls = text.replace("\n(", "(").lines()
+        let li: u64 = 0u64
+        while li < ls.len() {
+            let l = ls[li]
+            li += 1u64
             if !l.contains("pub fn ") || l.trim().starts_with("//") { continue }
             let at = l.find("fn Cx.") catch { NotFound => { l.find("fn rt.Cx.") catch { NotFound => { continue } } } }
             let dot = l.find_from("Cx.", at) catch { NotFound => { continue } }
             let open = l.find_from("(", dot) catch { NotFound => { continue } }
             let name = l[dot + 3u64..open].clone()
             if machine_own(name) { continue }
+            let hdr = l.clone()
+            let extra: u64 = 0u64
+            while !native_sig_complete(hdr) && li < ls.len() && extra < 24u64 {
+                hdr.push(" ")
+                hdr.push(ls[li].trim())
+                li += 1u64
+                extra += 1u64
+            }
+            // Trim body after the signature's opening `{` so body text cannot skew `needs`/`fails`.
+            let sig_only = hdr.clone()
+            let cp = hdr.find(")") catch { NotFound => hdr.len() }
+            if cp < hdr.len() {
+                let scan = cp + 1u64
+                while scan < hdr.len() {
+                    let rest = hdr[scan..hdr.len()].trim_start()
+                    if (rest.starts_with("needs") || rest.starts_with("fails")) && rest.len() > 5u64 && rest[5u64..rest.len()].trim_start().starts_with("{") {
+                        let cpos = hdr.find_from("}", scan) catch { NotFound => hdr.len() }
+                        scan = if cpos < hdr.len() { cpos + 1u64 } else { hdr.len() }
+                        continue
+                    }
+                    if hdr.byte(scan) == '{' {
+                        sig_only = hdr[0u64..scan].clone()
+                        break
+                    }
+                    scan += 1u64
+                }
+            }
             // `memcpy_` and the like stand for C names that Blood keeps for itself
-            m.insert(move name, Native { fails: l.contains("fails {") })
+            m.insert(move name, Native {
+                fails: sig_only.contains("fails {"),
+                needs_kind: classify_native_needs(sig_only)
+            })
         }
     }
     m

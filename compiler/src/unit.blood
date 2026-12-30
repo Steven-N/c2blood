@@ -114,6 +114,7 @@ pub fn G.collect(mut g: G, n: u32) {
             let alias_tgt = g.extract_alias_target(n)
             let is_weak = x.has(F_WEAK)
             let is_hidden = x.has(F_HIDDEN)
+            let is_noreturn = x.has(F_NORETURN) || g.t.text(x.ty).contains("__attribute__((noreturn))")
             if g.func_named.lookup(name) is .Some(k) {
                 let i = k.to_u64()
                 if x.has(F_STATIC) { g.funcs[i].is_static = true }
@@ -122,12 +123,14 @@ pub fn G.collect(mut g: G, n: u32) {
                 if is_weak { g.funcs[i].is_weak = true }
                 if is_hidden { g.funcs[i].is_hidden = true }
                 if !alias_tgt.is_empty() { g.funcs[i].alias_target = alias_tgt }
+                if x.has(F_COLD) { g.funcs[i].cold = true }
+                if is_noreturn { g.funcs[i].noreturn = true }
                 g.funcs[i].inline_mode = merge_inline(g.funcs[i].inline_mode, inline_of(x))
                 if body != 0u32 { g.funcs[i].node = n; g.funcs[i].ty = ty }
                 return
             }
             let k = g.funcs.len().to_u32()
-            g.funcs.push(Func { name: name.clone(), node: if body != 0u32 { n } else { 0u32 }, ty, is_static: x.has(F_STATIC) || gnu_copy(x), is_inline: own_copy(x), is_weak, is_hidden, alias_target: alias_tgt, pub_local: false, inline_mode: inline_of(x), variadic: x.has(F_VARIADIC), used: false, taken: false, noreturn: false, slot: 0u32 })
+            g.funcs.push(Func { name: name.clone(), node: if body != 0u32 { n } else { 0u32 }, ty, is_static: x.has(F_STATIC) || gnu_copy(x), is_inline: own_copy(x), is_weak, is_hidden, alias_target: alias_tgt, pub_local: false, inline_mode: inline_of(x), variadic: x.has(F_VARIADIC), used: false, taken: false, cold: x.has(F_COLD), noreturn: is_noreturn, slot: 0u32 })
             g.func_named.insert(name, k)
         }
         _ => {}
@@ -2762,6 +2765,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     g.fname = emit_name.clone()
     g.fn_key = "${g.unit}:$emit_name"
     g.fn_direct_throw = false
+    g.fn_direct_needs = NEEDS_NONE
     g.fn_unguarded_callees = []
     g.fn_unguarded_set = Set.new<str>()
     g.fn_catch_regions = []
@@ -3076,8 +3080,8 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
         // Thin Cx-ABI wrapper preserving 100% external, bind, and dispatch compatibility.
         let wargs = std.text.join(wrap_args, ", ")
         let wsep: str = if wargs.is_empty() { "" } else { ", " }
-        let wrap_inl = if g.funcs[i].inline_mode == .Never { "" } else if g.funcs[i].inline_mode == .Always && inl == "@inline(always) " { "@inline(always) " } else { "@inline " }
-        o.push_str("${wrap_inl}@overflow(wrap)\n$head$arrow needs { rt.World }\x0e$fn_key\x04 {\n")
+        let wrap_inl = if (g.funcs[i].cold || g.funcs[i].noreturn) && g.funcs[i].inline_mode != .Always { "@cold " } else if g.funcs[i].inline_mode == .Never { "" } else if g.funcs[i].inline_mode == .Always && inl == "@inline(always) " { "@inline(always) " } else { "@inline " }
+        o.push_str("${wrap_inl}@overflow(wrap)\n$head$arrow\x10$fn_key\x04\x0e$fn_key\x04 {\n")
         if sm == SLICE_PURE {
             o.push_str("    let _ = c\n    $mname($wargs)\n")
         } else if sm == SLICE_RO {
@@ -3103,12 +3107,13 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
         o.push_str("}\n")
         g.fn_effects.insert(k, FnEffect {
             direct_throw: sm == SLICE_SP && (g.has_frame || g.called_slice_sp),
+            direct_needs: NEEDS_NONE,
             callees: [],
             catches: []
         })
         return o.to_str() ?? std.text.from_utf8_lossy(o.view_of())
     }
-    o.push_str("${inl}@overflow(wrap)\n$head$arrow needs { rt.World }\x0e$fn_key\x04 {\n")
+    o.push_str("${inl}@overflow(wrap)\n$head$arrow\x10$fn_key\x04\x0e$fn_key\x04 {\n")
     // Three-tier frame prologue (§7.2):
     //   Tier 1: plain static frame -> inline c.sp bump + inline c.sp restore (zero Vec/defer)
     //   Tier 2: cleanup-only static frame -> inline c.sp bump + defer c.leave(fp) (zero Vec)
@@ -3216,6 +3221,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     }
     let eff = FnEffect {
         direct_throw: g.fn_direct_throw,
+        direct_needs: g.fn_direct_needs,
         callees: g.fn_unguarded_callees.clone(),
         catches
     }
@@ -3283,6 +3289,7 @@ fn is_plain(s: str) -> bool { !s.contains("(") && !s.contains("{") }
 priv fn G.inline_attr(g: G, k: u32, body: u32, emitted: str) -> str {
     let i = k.to_u64()
     let mode = g.funcs[i].inline_mode
+    if (g.funcs[i].cold || g.funcs[i].noreturn) && mode != .Always { return "@cold " }
     if mode == .Never { return "@inline(never) " }
     let name = g.funcs[i].name.clone()
     let q = g.y.at(g.funcs[i].ty)
@@ -5266,7 +5273,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     }
     // Co-located same-file cleanup guard helpers (`__attribute__((cleanup(fn)))`)
     for cg in g.cleanup_guards {
-        o.push_str("\n@overflow(wrap)\npriv fn ${cg.guard_name}(mut c: rt.Cx, p: u32) needs { rt.World }\x0e${cg.guard_key}\x04 {\n")
+        o.push_str("\n@overflow(wrap)\npriv fn ${cg.guard_name}(mut c: rt.Cx, p: u32)\x10${cg.guard_key}\x04\x0e${cg.guard_key}\x04 {\n")
         o.push_str("    if c.exc_group == 0u32 {\n        ${cg.call_stmt}\n    }\n}\n")
     }
     // what the linker has to know (strict link-v2 format, docs/production-spec.md §7.1)
@@ -5358,13 +5365,16 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         }
         l.push_str("alias ${gv.name} $tgt_key $st var\n")
     }
-    // Structural effect edges (`ef` + `ef_catch`) for every emitted function (no `?` text scanning).
+    // Structural effect edges (`ef` + `fx` + `ef_catch`) for every emitted function (no `?` text scanning).
     for i in 0u64..g.funcs.len() {
         if g.fn_effects.get_view(i.to_u32()) is .Some(eff) {
             let key = "${g.unit}:${g.funcs[i].name}"
             l.push_str("ef $key ${if eff.direct_throw { "1" } else { "0" }}")
             for ce in eff.callees { l.push_byte(' '); l.push_str(ce) }
             l.push_byte('\n')
+            if eff.direct_needs > 0u8 {
+                l.push_str("fx $key ${eff.direct_needs}\n")
+            }
             for (rid, rcallees) in eff.catches {
                 l.push_str("ef_catch $key $rid")
                 for ce in rcallees { l.push_byte(' '); l.push_str(ce) }
@@ -5379,6 +5389,9 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         l.push_str("ef $ekey ${if eff.direct_throw { "1" } else { "0" }}")
         for ce in eff.callees { l.push_byte(' '); l.push_str(ce) }
         l.push_byte('\n')
+        if eff.direct_needs > 0u8 {
+            l.push_str("fx $ekey ${eff.direct_needs}\n")
+        }
         for (rid, rcallees) in eff.catches {
             l.push_str("ef_catch $ekey $rid")
             for ce in rcallees { l.push_byte(' '); l.push_str(ce) }

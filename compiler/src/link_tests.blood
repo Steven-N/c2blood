@@ -128,6 +128,37 @@ test "settled strips fails and ? for proven non-throwing extern/static functions
     assert outer_thunk("()", "c.bar(", false) == "{ c.bar(); 0u64 }"
 }
 
+test "compute_fn_needs and settled narrow needs across pure, Calls, and World" {
+    let all_callees = Map.new<str, Vec<str>>()
+    all_callees.insert("u:pure_fn", ["strlen"])
+    all_callees.insert("u:calls_leaf", [])
+    all_callees.insert("u:calls_caller", ["u:calls_leaf"])
+    all_callees.insert("u:world_leaf", ["open"])
+    all_callees.insert("u:world_in_try", ["u:world_leaf"])
+    let direct_needs = Map.new<str, u8>()
+    direct_needs.insert("u:calls_leaf", NEEDS_CALLS)
+    let natives = Map.new<str, Native>()
+    natives.insert("strlen", Native { fails: false, needs_kind: NEEDS_NONE })
+    natives.insert("open", Native { fails: false, needs_kind: NEEDS_WORLD })
+    let fn_needs = compute_fn_needs(all_callees, direct_needs, Set.new<str>(), natives)
+    assert (fn_needs.lookup("u:pure_fn") ?? 9u8) == NEEDS_NONE
+    assert (fn_needs.lookup("u:calls_leaf") ?? 9u8) == NEEDS_CALLS
+    assert (fn_needs.lookup("u:calls_caller") ?? 9u8) == NEEDS_CALLS
+    assert (fn_needs.lookup("u:world_leaf") ?? 9u8) == NEEDS_WORLD
+    assert (fn_needs.lookup("u:world_in_try") ?? 9u8) == NEEDS_WORLD
+
+    let raw = "fn pure_fn(mut c: rt.Cx)\x10u:pure_fn\x04\x0eu:pure_fn\x04 {}\n"
+    raw.push("fn calls_caller(mut c: rt.Cx)\x10u:calls_caller\x04\x0eu:calls_caller\x04 {}\n")
+    raw.push("fn world_in_try(mut c: rt.Cx)\x10u:world_in_try\x04\x0eu:world_in_try\x04 {}\n")
+    let nt = Set.new<str>()
+    nt.insert("u:pure_fn")
+    nt.insert("u:world_in_try")
+    let out = std.text.from_utf8_lossy(settled(std.bytes.of_str(raw), natives, nt, Set.new<str>(), Set.new<str>(), fn_needs))
+    assert out.contains("fn pure_fn(mut c: rt.Cx) {}\n")
+    assert out.contains("fn calls_caller(mut c: rt.Cx) needs { rt.Calls } fails { rt.Thrown } {}\n")
+    assert out.contains("fn world_in_try(mut c: rt.Cx) needs { rt.World } {}\n")
+}
+
 test "can_reg_overflow accepts sound register combinations and rejects exotic mixed 64-bit cases" {
     let y = Types.new()
     // All <=32-bit combinations (including mixed sign) fit in i64/u64
@@ -1201,9 +1232,9 @@ test "link_with_needs_rt enforces weak-zero, mixed weak+strong error, alias shar
         assert f_txt.contains("pub const al_tgt: u32 = 4026535936u32\n")
 
         let bind_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/bind.blood"))?
-        assert bind_txt.contains("pub fn rt.Cx.opt_fn(mut c: rt.Cx, a0: i32) -> i32 needs { rt.World } fails { rt.Thrown } { let _ = a0; let _ = c.bad_call(0u32)?; 0i32 }")
-        assert bind_txt.contains("pub fn rt.Cx.al_tgt(mut c: rt.Cx, a0: i32) -> i32 needs { rt.World } { c2gen.u1.tgt(mut c, a0) }")
-        assert bind_txt.contains("pub fn rt.Cx.bad_weak(mut c: rt.Cx) needs { rt.World } { c2gen.u2.bad_weak(mut c) }")
+        assert bind_txt.contains("pub fn rt.Cx.opt_fn(mut c: rt.Cx, a0: i32) -> i32 fails { rt.Thrown } { let _ = a0; let _ = c.bad_call(0u32)?; 0i32 }")
+        assert bind_txt.contains("pub fn rt.Cx.al_tgt(mut c: rt.Cx, a0: i32) -> i32 { c2gen.u1.tgt(mut c, a0) }")
+        assert bind_txt.contains("pub fn rt.Cx.bad_weak(mut c: rt.Cx) { c2gen.u2.bad_weak(mut c) }")
 
         let call_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/call.blood"))?
         // Losing weak ctor `bad_weak` was dropped; u2:st_init (prio 150) precedes u1:st_init (prio 300).

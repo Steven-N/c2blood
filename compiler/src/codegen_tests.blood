@@ -1555,3 +1555,26 @@ test "native static const RO table promotion and escape guard" {
     assert !b_dyn.contains("C2_RO_") && b_dyn.contains("S + ")
     assert !b_esc.contains("C2_RO_")
 }
+
+test "C cold and noreturn attributes lower to @cold and indirect calls emit fx 1" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"cold_err\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x12\",\"kind\":\"ColdAttr\"},")
+    json.push("{\"id\":\"0x13\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x15\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x16\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]},")
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"call_cb\",\"type\":{\"qualType\":\"int (int (*)(int), int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"fp\",\"type\":{\"qualType\":\"int (*)(int)\"}},")
+    json.push("{\"id\":\"0x22\",\"kind\":\"ParmVarDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x23\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x24\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x25\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x26\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int (*)(int)\"},\"inner\":[{\"id\":\"0x27\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (*)(int)\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"fp\",\"type\":{\"qualType\":\"int (*)(int)\"}}}]},{\"id\":\"0x28\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x29\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x22\",\"kind\":\"ParmVarDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}]},")
+    json.push("{\"id\":\"0x30\",\"kind\":\"FunctionDecl\",\"name\":\"die_gnu\",\"type\":{\"qualType\":\"void (void) __attribute__((noreturn))\"},\"inner\":[{\"id\":\"0x31\",\"kind\":\"CompoundStmt\",\"inner\":[]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.code.contains("@cold @overflow(wrap)\npub fn cold_err(") || done.code.contains("@cold @overflow(wrap)\npriv fn c2m_cold_err(")
+    assert done.code.contains("@cold @overflow(wrap)\npub fn die_gnu(") || done.code.contains("@cold @overflow(wrap)\npriv fn c2m_die_gnu(")
+    assert done.link.contains("fx u:call_cb 1\n")
+    assert !done.link.contains("fx u:cold_err")
+    assert done.code.contains("\x10u:call_cb\x04")
+}

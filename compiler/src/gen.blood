@@ -52,6 +52,7 @@ pub struct Func {
     variadic: bool
     used: bool
     taken: bool
+    cold: bool = false
     noreturn: bool
     /// Its number among the unit's functions whose address is taken.
     slot: u32
@@ -66,6 +67,7 @@ pub struct CatchRegion {
 
 pub struct FnEffect {
     direct_throw: bool
+    direct_needs: u8 = 0u8
     callees: Vec<str>
     catches: Vec<(u32, Vec<str>)>
 }
@@ -108,8 +110,12 @@ pub struct CleanupGuard {
 }
 
 /// A hand-written function: whether it can fail and so needs a `?`.
+pub const NEEDS_NONE: u8 = 0u8
+pub const NEEDS_CALLS: u8 = 1u8
+pub const NEEDS_WORLD: u8 = 2u8
+
 @derive(Copy)
-pub struct Native { fails: bool }
+pub struct Native { fails: bool, needs_kind: u8 = 0u8 }
 
 pub struct Reloc { ro: bool, off: u32, kind: u8, name: str, add: u32 }
 
@@ -284,8 +290,9 @@ pub struct G {
     static_aliased_vars: Set<u32> = Set.new<u32>()
     /// Qualified key (`<unit>:<name>`) of the function currently being lowered.
     fn_key: str = ""
-    /// Structural throw tracking for the function currently being lowered.
+    /// Structural throw and capability-needs tracking for the function currently being lowered.
     fn_direct_throw: bool = false
+    fn_direct_needs: u8 = 0u8
     fn_unguarded_callees: Vec<str> = []
     fn_unguarded_set: Set<str> = Set.new<str>()
     fn_catch_regions: Vec<CatchRegion> = []
@@ -293,6 +300,11 @@ pub struct G {
     next_catch_id: u32 = 0u32
     /// Recorded structural throw graphs (`ef` + `ef_catch`) per emitted function index.
     fn_effects: Map<u32, FnEffect> = Map.new<u32, FnEffect>()
+}
+
+/// Records a direct capability need (`NEEDS_CALLS` or `NEEDS_WORLD`) in the current function.
+pub fn G.note_direct_needs(mut g: G, kind: u8) {
+    if kind > g.fn_direct_needs { g.fn_direct_needs = kind }
 }
 
 /// Records an unguarded direct throw (`?`) in the innermost open `try` region, or in the function.

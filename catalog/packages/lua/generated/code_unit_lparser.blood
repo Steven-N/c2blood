@@ -17,20 +17,20 @@ priv fn c2m_luaY_nvarstack(fs: u32, c2_m: [u8]) -> u8 {
     return c2m_reglevel(fs, lua.mem.m_i16(fs + 54, c2_m).to_i32(), c2_m)
 }
 @inline @overflow(wrap)
-pub fn luaY_nvarstack(mut c: lua.mem.Cx, fs: u32) -> u8 needs { lua.mem.World } {
+pub fn luaY_nvarstack(mut c: lua.mem.Cx, fs: u32) -> u8 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_luaY_nvarstack(fs, c2_m)
 }
 
 @overflow(wrap)
-pub fn luaY_checklimit(mut c: lua.mem.Cx, fs: u32, v: i32, l: i32, what: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+pub fn luaY_checklimit(mut c: lua.mem.Cx, fs: u32, v: i32, l: i32, what: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if lua.mem.int(v > l) != 0 {
         errorlimit(mut c, fs, l, what)?
     }
 }
 
 @overflow(wrap)
-pub fn luaY_parser(mut c: lua.mem.Cx, L: u32, z: u32, anchor: u32, buff: u32, dyd: u32, name: u32, firstchar: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+pub fn luaY_parser(mut c: lua.mem.Cx, L: u32, z: u32, anchor: u32, buff: u32, dyd: u32, name: u32, firstchar: i32) -> u32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 160u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 160u32
@@ -61,7 +61,7 @@ pub fn luaY_parser(mut c: lua.mem.Cx, L: u32, z: u32, anchor: u32, buff: u32, dy
 }
 
 @overflow(wrap)
-fn statement(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn statement(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let line: i32 = c.i32(ls + 4)
     // may be needed for error messages
     c.luaE_incCstack(c.u32(ls + 52))?
@@ -167,17 +167,17 @@ fn statement(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem
 }
 
 @inline(always) @overflow(wrap)
-fn expr(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn expr(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _ = subexpr(mut c, ls, v, 0)?
 }
 
-@inline(always) @overflow(wrap)
-fn error_expected(mut c: lua.mem.Cx, ls: u32, token: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+@cold @overflow(wrap)
+fn error_expected(mut c: lua.mem.Cx, ls: u32, token: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     c.luaX_syntaxerror(ls, c.luaO_pushfstring(c.u32(ls + 52), S + 75, c.va([c.luaX_token2str(ls, token)?.to_u64()])?)?)?  // "%s expected"
 }
 
-@inline(always) @overflow(wrap)
-fn errorlimit(mut c: lua.mem.Cx, fs: u32, limit: i32, what: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+@cold @overflow(wrap)
+fn errorlimit(mut c: lua.mem.Cx, fs: u32, limit: i32, what: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let L: u32 = lua.mem.m_u32(lua.mem.m_u32(fs + 8, _1) + 52, _1)
     let msg: u32 = 0
@@ -189,7 +189,7 @@ fn errorlimit(mut c: lua.mem.Cx, fs: u32, limit: i32, what: u32) needs { lua.mem
 
 /// Test whether next token is 'c'; if so, skip it.
 @inline(always) @overflow(wrap)
-fn testnext(mut c: lua.mem.Cx, ls: u32, c_: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn testnext(mut c: lua.mem.Cx, ls: u32, c_: i32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if c.i32(ls + 16) == c_ {
         c.luaX_next(ls)?
         return 1
@@ -201,7 +201,7 @@ fn testnext(mut c: lua.mem.Cx, ls: u32, c_: i32) -> i32 needs { lua.mem.World } 
 
 /// Check that next token is 'c'.
 @inline(always) @overflow(wrap)
-fn check(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn check(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if c.i32(ls + 16) != c_ {
         error_expected(mut c, ls, c_)?
     }
@@ -209,7 +209,7 @@ fn check(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.World } fails { lu
 
 /// Check that next token is 'c' and skip it.
 @inline(always) @overflow(wrap)
-fn checknext(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn checknext(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     check(mut c, ls, c_)?
     c.luaX_next(ls)?
 }
@@ -218,7 +218,7 @@ fn checknext(mut c: lua.mem.Cx, ls: u32, c_: i32) needs { lua.mem.World } fails 
 /// raise an error that the expected 'what' should match a 'who'
 /// in line 'where' (if that is not the current line).
 @inline(always) @overflow(wrap)
-fn check_match(mut c: lua.mem.Cx, ls: u32, what: i32, who: i32, where: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn check_match(mut c: lua.mem.Cx, ls: u32, what: i32, who: i32, where: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if lua.mem.int(testnext(mut c, ls, what)? == 0) != 0 {
         if where == c.i32(ls + 4) {
             // all in the same line?
@@ -231,7 +231,7 @@ fn check_match(mut c: lua.mem.Cx, ls: u32, what: i32, who: i32, where: i32) need
 }
 
 @inline(always) @overflow(wrap)
-fn str_checkname(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn str_checkname(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let ts: u32 = 0
     check(mut c, ls, 292)?
     ts = c.u32(ls + 24)
@@ -246,7 +246,7 @@ priv fn c2m_init_exp(e: u32, k: u32, i: i32, mut c2_m: [u8], mut c2_f: bool) {
     lua.mem.m_set_i32(e + 8, i, mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn init_exp(mut c: lua.mem.Cx, e: u32, k: u32, i: i32) needs { lua.mem.World } {
+fn init_exp(mut c: lua.mem.Cx, e: u32, k: u32, i: i32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_init_exp(e, k, i, mut c2_m, mut c.fault)
 }
@@ -258,20 +258,20 @@ priv fn c2m_codestring(e: u32, s: u32, mut c2_m: [u8], mut c2_f: bool) {
     lua.mem.m_set_u32(e + 8, s, mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn codestring(mut c: lua.mem.Cx, e: u32, s: u32) needs { lua.mem.World } {
+fn codestring(mut c: lua.mem.Cx, e: u32, s: u32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_codestring(e, s, mut c2_m, mut c.fault)
 }
 
 @inline(always) @overflow(wrap)
-fn codename(mut c: lua.mem.Cx, ls: u32, e: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn codename(mut c: lua.mem.Cx, ls: u32, e: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     codestring(mut c, e, str_checkname(mut c, ls)?)
 }
 
 /// Register a new local variable in the active 'Proto' (for debug
 /// information).
 @inline @overflow(wrap)
-fn registerlocalvar(mut c: lua.mem.Cx, ls: u32, fs: u32, varname: u32) -> i16 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn registerlocalvar(mut c: lua.mem.Cx, ls: u32, fs: u32, varname: u32) -> i16 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let f: u32 = lua.mem.m_u32(fs, _1)
     let oldsize: i32 = lua.mem.m_i32(f + 32, _1)
@@ -290,7 +290,7 @@ fn registerlocalvar(mut c: lua.mem.Cx, ls: u32, fs: u32, varname: u32) -> i16 ne
 /// Create a new variable with the given 'name' and given 'kind'.
 /// Return its index in the function.
 @inline @overflow(wrap)
-fn new_varkind(mut c: lua.mem.Cx, ls: u32, name: u32, kind: u8) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn new_varkind(mut c: lua.mem.Cx, ls: u32, name: u32, kind: u8) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let L: u32 = lua.mem.m_u32(ls + 52, _1)
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
@@ -307,7 +307,7 @@ fn new_varkind(mut c: lua.mem.Cx, ls: u32, name: u32, kind: u8) -> i32 needs { l
 
 /// Create a new local variable with the given 'name' and regular kind.
 @inline(always) @overflow(wrap)
-fn new_localvar(mut c: lua.mem.Cx, ls: u32, name: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn new_localvar(mut c: lua.mem.Cx, ls: u32, name: u32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     return new_varkind(mut c, ls, name, 0)?
 }
 
@@ -319,7 +319,7 @@ priv fn c2m_getlocalvardesc(fs: u32, vidx: i32, c2_m: [u8]) -> u32 {
     return lua.mem.m_u32(lua.mem.m_u32(lua.mem.m_u32(fs + 8, c2_m) + 68, c2_m), c2_m) + (lua.mem.m_i32(fs + 44, c2_m) + vidx).to_u32() * 24
 }
 @inline @overflow(wrap)
-fn getlocalvardesc(mut c: lua.mem.Cx, fs: u32, vidx: i32) -> u32 needs { lua.mem.World } {
+fn getlocalvardesc(mut c: lua.mem.Cx, fs: u32, vidx: i32) -> u32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_getlocalvardesc(fs, vidx, c2_m)
 }
@@ -342,7 +342,7 @@ priv fn c2m_reglevel(fs: u32, nvar: i32, c2_m: [u8]) -> u8 {
     return 0
 }
 @inline @overflow(wrap)
-fn reglevel(mut c: lua.mem.Cx, fs: u32, nvar: i32) -> u8 needs { lua.mem.World } {
+fn reglevel(mut c: lua.mem.Cx, fs: u32, nvar: i32) -> u8 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_reglevel(fs, nvar, c2_m)
 }
@@ -361,7 +361,7 @@ priv fn c2m_localdebuginfo(fs: u32, vidx: i32, c2_m: [u8]) -> u32 {
     0
 }
 @inline @overflow(wrap)
-fn localdebuginfo(mut c: lua.mem.Cx, fs: u32, vidx: i32) -> u32 needs { lua.mem.World } {
+fn localdebuginfo(mut c: lua.mem.Cx, fs: u32, vidx: i32) -> u32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_localdebuginfo(fs, vidx, c2_m)
 }
@@ -375,7 +375,7 @@ priv fn c2m_init_var(fs: u32, e: u32, vidx: i32, mut c2_m: [u8], mut c2_f: bool)
     lua.mem.m_set_u8(e + 8, lua.mem.m_u8(c2m_getlocalvardesc(fs, vidx, c2_m) + 10, c2_m), mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn init_var(mut c: lua.mem.Cx, fs: u32, e: u32, vidx: i32) needs { lua.mem.World } {
+fn init_var(mut c: lua.mem.Cx, fs: u32, e: u32, vidx: i32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_init_var(fs, e, vidx, mut c2_m, mut c.fault)
 }
@@ -384,7 +384,7 @@ fn init_var(mut c: lua.mem.Cx, fs: u32, e: u32, vidx: i32) needs { lua.mem.World
 /// if 'e' is t[exp] where t is the vararg parameter, change it to index
 /// a real table. (Virtual vararg tables cannot be changed.)
 @overflow(wrap)
-fn check_readonly(mut c: lua.mem.Cx, ls: u32, e: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn check_readonly(mut c: lua.mem.Cx, ls: u32, e: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m.slice_mut(0u64, c.mem_len())
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
     let varname: u32 = 0
@@ -435,7 +435,7 @@ fn check_readonly(mut c: lua.mem.Cx, ls: u32, e: u32) needs { lua.mem.World } fa
 
 /// Start the scope for the last 'nvars' created variables.
 @inline @overflow(wrap)
-fn adjustlocalvars(mut c: lua.mem.Cx, ls: u32, nvars: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn adjustlocalvars(mut c: lua.mem.Cx, ls: u32, nvars: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
     let reglevel: i32 = c2m_luaY_nvarstack(fs, _1).to_i32()
@@ -466,7 +466,7 @@ priv fn c2m_removevars(fs: u32, tolevel: i32, mut c2_m: [u8], mut c2_f: bool) {
     }
 }
 @inline @overflow(wrap)
-fn removevars(mut c: lua.mem.Cx, fs: u32, tolevel: i32) needs { lua.mem.World } {
+fn removevars(mut c: lua.mem.Cx, fs: u32, tolevel: i32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_removevars(fs, tolevel, mut c2_m, mut c.fault)
 }
@@ -488,13 +488,13 @@ priv fn c2m_searchupvalue(fs: u32, name: u32, c2_m: [u8]) -> i32 {
     return -1
 }
 @inline @overflow(wrap)
-fn searchupvalue(mut c: lua.mem.Cx, fs: u32, name: u32) -> i32 needs { lua.mem.World } {
+fn searchupvalue(mut c: lua.mem.Cx, fs: u32, name: u32) -> i32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_searchupvalue(fs, name, c2_m)
 }
 
 @inline @overflow(wrap)
-fn allocupvalue(mut c: lua.mem.Cx, fs: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn allocupvalue(mut c: lua.mem.Cx, fs: u32) -> u32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let f: u32 = lua.mem.m_u32(fs, _1)
     let oldsize: i32 = lua.mem.m_i32(f + 12, _1)
@@ -508,7 +508,7 @@ fn allocupvalue(mut c: lua.mem.Cx, fs: u32) -> u32 needs { lua.mem.World } fails
 }
 
 @inline @overflow(wrap)
-fn newupvalue(mut c: lua.mem.Cx, fs: u32, name: u32, v: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn newupvalue(mut c: lua.mem.Cx, fs: u32, name: u32, v: u32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let up: u32 = allocupvalue(mut c, fs)?
     let _1 = c.m.slice_mut(0u64, c.mem_len())
     let prev: u32 = lua.mem.m_u32(fs + 4, _1)
@@ -586,7 +586,7 @@ priv fn c2m_searchvar(fs: u32, n: u32, var: u32, mut c2_m: [u8], mut c2_f: bool)
     return -1
 }
 @inline @overflow(wrap)
-fn searchvar(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32) -> i32 needs { lua.mem.World } {
+fn searchvar(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32) -> i32 {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_searchvar(fs, n, var, mut c2_m, mut c.fault)
 }
@@ -604,7 +604,7 @@ priv fn c2m_markupval(fs: u32, level: i32, mut c2_m: [u8], mut c2_f: bool) {
     lua.mem.m_set_u8(fs + 59, 1, mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn markupval(mut c: lua.mem.Cx, fs: u32, level: i32) needs { lua.mem.World } {
+fn markupval(mut c: lua.mem.Cx, fs: u32, level: i32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_markupval(fs, level, mut c2_m, mut c.fault)
 }
@@ -618,7 +618,7 @@ priv fn c2m_marktobeclosed(fs: u32, mut c2_m: [u8], mut c2_f: bool) {
     lua.mem.m_set_u8(fs + 59, 1, mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn marktobeclosed(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World } {
+fn marktobeclosed(mut c: lua.mem.Cx, fs: u32) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_marktobeclosed(fs, mut c2_m, mut c.fault)
 }
@@ -627,7 +627,7 @@ fn marktobeclosed(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World } {
 /// this upvalue into all intermediate functions. If it is a global, set
 /// 'var' as 'void' as a flag.
 @overflow(wrap)
-fn singlevaraux(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32, base: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn singlevaraux(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32, base: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let v: i32 = searchvar(mut c, fs, n, var)
     // look up variables at current level
     if v >= 0 {
@@ -671,7 +671,7 @@ fn singlevaraux(mut c: lua.mem.Cx, fs: u32, n: u32, var: u32, base: i32) needs {
 }
 
 @inline @overflow(wrap)
-fn buildglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn buildglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -696,7 +696,7 @@ fn buildglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.m
 /// Find a variable with the given name 'n', handling global variables
 /// too.
 @inline @overflow(wrap)
-fn buildvar(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn buildvar(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fs: u32 = c.u32(ls + 48)
     init_exp(mut c, var, 11, -1)
     // global by default
@@ -719,14 +719,14 @@ fn buildvar(mut c: lua.mem.Cx, ls: u32, varname: u32, var: u32) needs { lua.mem.
 }
 
 @inline(always) @overflow(wrap)
-fn singlevar(mut c: lua.mem.Cx, ls: u32, var: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn singlevar(mut c: lua.mem.Cx, ls: u32, var: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     buildvar(mut c, ls, str_checkname(mut c, ls)?, var)?
 }
 
 /// Adjust the number of results from an expression list 'e' with 'nexps'
 /// expressions to 'nvars' values.
 @inline @overflow(wrap)
-fn adjust_assign(mut c: lua.mem.Cx, ls: u32, nvars: i32, nexps: i32, e: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn adjust_assign(mut c: lua.mem.Cx, ls: u32, nvars: i32, nexps: i32, e: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fs: u32 = c.u32(ls + 48)
     let needed: i32 = nvars - nexps
     // extra values needed
@@ -763,8 +763,8 @@ fn adjust_assign(mut c: lua.mem.Cx, ls: u32, nvars: i32, nexps: i32, e: u32) nee
 
 /// Generates an error that a goto jumps into the scope of some
 /// variable declaration.
-@inline(always) @overflow(wrap)
-fn jumpscopeerror(mut c: lua.mem.Cx, ls: u32, gt: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+@cold @overflow(wrap)
+fn jumpscopeerror(mut c: lua.mem.Cx, ls: u32, gt: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let tsname: u32 = lua.mem.m_u32(c2m_getlocalvardesc(lua.mem.m_u32(ls + 48, _1), lua.mem.m_i16(gt + 12, _1).to_i32(), _1) + 16, _1)
     let varname: u32 = if tsname != 0 { if lua.mem.m_i8(tsname + 7, _1).to_i32() >= 0 { tsname + 16 } else { lua.mem.m_u32(tsname + 16, _1) } } else { S + 651 }  // "*"
@@ -778,7 +778,7 @@ fn jumpscopeerror(mut c: lua.mem.Cx, ls: u32, gt: u32) needs { lua.mem.World } f
 /// or out of the scope of some variable and the block has upvalues
 /// (signaled by parameter 'bup').
 @overflow(wrap)
-fn closegoto(mut c: lua.mem.Cx, ls: u32, g: i32, label: u32, bup: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn closegoto(mut c: lua.mem.Cx, ls: u32, g: i32, label: u32, bup: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let i: i32 = 0
     let _1 = c.m[0u64..c.mem_len()]
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
@@ -832,14 +832,14 @@ priv fn c2m_findlabel(ls: u32, name: u32, ilb: i32, c2_m: [u8]) -> u32 {
     return 0
 }
 @inline @overflow(wrap)
-fn findlabel(mut c: lua.mem.Cx, ls: u32, name: u32, ilb: i32) -> u32 needs { lua.mem.World } {
+fn findlabel(mut c: lua.mem.Cx, ls: u32, name: u32, ilb: i32) -> u32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_findlabel(ls, name, ilb, c2_m)
 }
 
 /// Adds a new label/goto in the corresponding list.
 @inline @overflow(wrap)
-fn newlabelentry(mut c: lua.mem.Cx, ls: u32, l: u32, name: u32, line: i32, pc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn newlabelentry(mut c: lua.mem.Cx, ls: u32, l: u32, name: u32, line: i32, pc: i32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let n: i32 = c.i32(l + 4)
     c.set_u32(l, c.luaM_growaux_(c.u32(ls + 52), c.u32(l), n, l + 8, 16, 32767, S + 436)?)  // "labels/gotos"
     let _1 = c.m.slice_mut(0u64, c.mem_len())
@@ -859,7 +859,7 @@ fn newlabelentry(mut c: lua.mem.Cx, ls: u32, l: u32, name: u32, line: i32, pc: i
 /// against a label, if it needs a CLOSE, the two instructions swap
 /// positions, so that the CLOSE comes before the jump.
 @inline(always) @overflow(wrap)
-fn newgotoentry(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn newgotoentry(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fs: u32 = c.u32(ls + 48)
     let pc: i32 = c.luaK_jump(fs)?
     // create jump
@@ -874,7 +874,7 @@ fn newgotoentry(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) -> i32 needs {
 /// a close instruction if necessary.
 /// Returns true iff it added a close instruction.
 @inline(always) @overflow(wrap)
-fn createlabel(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32, last: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn createlabel(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32, last: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
     let ll: u32 = lua.mem.m_u32(ls + 68, _1) + 24
@@ -892,7 +892,7 @@ fn createlabel(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32, last: i32) need
 /// its 'nactvar' is updated with the level of the inner block,
 /// as the variables of the inner block are now out of scope.
 @inline @overflow(wrap)
-fn solvegotos(mut c: lua.mem.Cx, fs: u32, bl: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn solvegotos(mut c: lua.mem.Cx, fs: u32, bl: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let ls: u32 = lua.mem.m_u32(fs + 8, _1)
     let gl: u32 = lua.mem.m_u32(ls + 68, _1) + 12
@@ -943,20 +943,20 @@ priv fn c2m_enterblock(fs: u32, bl: u32, isloop: u8, mut c2_m: [u8], mut c2_f: b
     lua.mem.m_set_u32(fs + 12, bl, mut c2_m, mut c2_f)
 }
 @inline @overflow(wrap)
-fn enterblock(mut c: lua.mem.Cx, fs: u32, bl: u32, isloop: u8) needs { lua.mem.World } {
+fn enterblock(mut c: lua.mem.Cx, fs: u32, bl: u32, isloop: u8) {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_enterblock(fs, bl, isloop, mut c2_m, mut c.fault)
 }
 
 /// generates an error for an undefined 'goto'.
-@inline(always) @overflow(wrap)
-fn undefgoto(mut c: lua.mem.Cx, ls: u32, gt: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+@cold @overflow(wrap)
+fn undefgoto(mut c: lua.mem.Cx, ls: u32, gt: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // breaks are checked when created, cannot be undefined
     c.luaK_semerror(ls, S + 223, c.va([(if c.i8(c.u32(gt) + 7).to_i32() >= 0 { c.u32(gt) + 16 } else { c.u32(c.u32(gt) + 16) }).to_u64(), c.i32(gt + 8).to_u64()])?)?  // "no visible label '%s' for <goto> at line %d"
 }
 
 @inline @overflow(wrap)
-fn leaveblock(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn leaveblock(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let bl: u32 = lua.mem.m_u32(fs + 12, _1)
     let ls: u32 = lua.mem.m_u32(fs + 8, _1)
@@ -990,7 +990,7 @@ fn leaveblock(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World } fails { lua.me
 
 /// adds a new prototype into list of prototypes
 @overflow(wrap)
-fn addprototype(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn addprototype(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let clp: u32 = 0
     let _1 = c.m[0u64..c.mem_len()]
     let L: u32 = lua.mem.m_u32(ls + 52, _1)
@@ -1016,7 +1016,7 @@ fn addprototype(mut c: lua.mem.Cx, ls: u32) -> u32 needs { lua.mem.World } fails
 /// so that, if it invokes the GC, the GC knows which registers
 /// are in use at that time.
 @inline(always) @overflow(wrap)
-fn codeclosure(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn codeclosure(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let fs: u32 = lua.mem.m_u32(lua.mem.m_u32(ls + 48, _1) + 4, _1)
     init_exp(mut c, v, 20, c.luaK_codeABx(fs, 79, 0, c.i32(fs + 36) - 1)?)
@@ -1024,7 +1024,7 @@ fn codeclosure(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails
 }
 
 @overflow(wrap)
-fn open_func(mut c: lua.mem.Cx, ls: u32, fs: u32, bl: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn open_func(mut c: lua.mem.Cx, ls: u32, fs: u32, bl: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m.slice_mut(0u64, c.mem_len())
     let L: u32 = lua.mem.m_u32(ls + 52, _1)
     let f: u32 = lua.mem.m_u32(fs, _1)
@@ -1059,7 +1059,7 @@ fn open_func(mut c: lua.mem.Cx, ls: u32, fs: u32, bl: u32) needs { lua.mem.World
 }
 
 @overflow(wrap)
-fn close_func(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn close_func(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
@@ -1114,13 +1114,13 @@ priv fn c2m_block_follow(ls: u32, withuntil: i32, c2_m: [u8]) -> i32 {
     0
 }
 @inline @overflow(wrap)
-fn block_follow(mut c: lua.mem.Cx, ls: u32, withuntil: i32) -> i32 needs { lua.mem.World } {
+fn block_follow(mut c: lua.mem.Cx, ls: u32, withuntil: i32) -> i32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_block_follow(ls, withuntil, c2_m)
 }
 
 @inline @overflow(wrap)
-fn statlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn statlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // statlist -> { stat [';'] }
     while block_follow(mut c, ls, 1) == 0 {
         if c.i32(ls + 16) == 274 {
@@ -1133,7 +1133,7 @@ fn statlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.
 }
 
 @inline @overflow(wrap)
-fn fieldsel(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn fieldsel(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1149,7 +1149,7 @@ fn fieldsel(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { 
 }
 
 @inline(always) @overflow(wrap)
-fn yindex(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn yindex(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // index -> '[' expr ']'
     c.luaX_next(ls)?
     // skip the '['
@@ -1159,7 +1159,7 @@ fn yindex(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lu
 }
 
 @inline @overflow(wrap)
-fn recfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn recfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 80u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 80u32
@@ -1188,7 +1188,7 @@ fn recfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails {
 }
 
 @inline(always) @overflow(wrap)
-fn closelistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn closelistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     c.luaK_exp2nextreg(fs, cc)?
     c.set_u32(cc, 0)
     if c.i32(cc + 36) >= c.i32(cc + 40) {
@@ -1201,7 +1201,7 @@ fn closelistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.World } f
 }
 
 @inline @overflow(wrap)
-fn lastlistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn lastlistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if c.i32(cc + 36) == 0 {
         return
     }
@@ -1221,7 +1221,7 @@ fn lastlistfield(mut c: lua.mem.Cx, fs: u32, cc: u32) needs { lua.mem.World } fa
 }
 
 @inline(always) @overflow(wrap)
-fn listfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn listfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // listfield -> exp
     expr(mut c, ls, cc)?
     let _1 = c.m.slice_mut(0u64, c.mem_len())
@@ -1229,7 +1229,7 @@ fn listfield(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails 
 }
 
 @inline @overflow(wrap)
-fn field(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn field(mut c: lua.mem.Cx, ls: u32, cc: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // field -> listfield | recfield
     match c.i32(ls + 16) {
         292i32 => {
@@ -1273,13 +1273,13 @@ priv fn c2m_maxtostore(fs: u32, c2_m: [u8]) -> i32 {
     0
 }
 @inline @overflow(wrap)
-fn maxtostore(mut c: lua.mem.Cx, fs: u32) -> i32 needs { lua.mem.World } {
+fn maxtostore(mut c: lua.mem.Cx, fs: u32) -> i32 {
     let c2_m = c.m[0u64..c.mem_len()]
     c2m_maxtostore(fs, c2_m)
 }
 
 @overflow(wrap)
-fn constructor(mut c: lua.mem.Cx, ls: u32, t: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn constructor(mut c: lua.mem.Cx, ls: u32, t: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -1328,14 +1328,14 @@ fn constructor(mut c: lua.mem.Cx, ls: u32, t: u32) needs { lua.mem.World } fails
 
 /// }======================================================================
 @inline(always) @overflow(wrap)
-fn setvararg(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn setvararg(mut c: lua.mem.Cx, fs: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     c.set_u8(c.u32(fs) + 7, c.u8(c.u32(fs) + 7) | 1)
     // by default, use hidden vararg arguments
     let _ = c.luaK_codeABCk(fs, 83, 0, 0, 0, 0)?
 }
 
 @inline @overflow(wrap)
-fn parlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn parlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     // parlist -> [ {NAME ','} (NAME | '...') ]
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
@@ -1380,7 +1380,7 @@ fn parlist(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.T
 }
 
 @inline @overflow(wrap)
-fn body(mut c: lua.mem.Cx, ls: u32, e: u32, ismethod: i32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn body(mut c: lua.mem.Cx, ls: u32, e: u32, ismethod: i32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 80u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 80u32
@@ -1407,7 +1407,7 @@ fn body(mut c: lua.mem.Cx, ls: u32, e: u32, ismethod: i32, line: i32) needs { lu
 }
 
 @inline @overflow(wrap)
-fn explist(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn explist(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // explist -> expr { ',' expr }
     let n: i32 = 1
     // at least one expression
@@ -1421,7 +1421,7 @@ fn explist(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.World } fa
 }
 
 @overflow(wrap)
-fn funcargs(mut c: lua.mem.Cx, ls: u32, f: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn funcargs(mut c: lua.mem.Cx, ls: u32, f: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1488,7 +1488,7 @@ fn funcargs(mut c: lua.mem.Cx, ls: u32, f: u32) needs { lua.mem.World } fails { 
 /// {======================================================================
 /// Expression parsing
 @inline @overflow(wrap)
-fn primaryexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn primaryexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // primaryexp -> NAME | '(' expr ')'
     match c.i32(ls + 16) {
         40i32 => {
@@ -1510,7 +1510,7 @@ fn primaryexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails 
 }
 
 @inline @overflow(wrap)
-fn suffixedexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn suffixedexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -1555,7 +1555,7 @@ fn suffixedexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails
 }
 
 @overflow(wrap)
-fn simpleexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn simpleexp(mut c: lua.mem.Cx, ls: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // simpleexp -> FLT | INT | STRING | NIL | TRUE | FALSE | ... |
     // constructor | FUNCTION body | suffixedexp
     match c.i32(ls + 16) {
@@ -1631,7 +1631,7 @@ priv fn c2m_getunopr(op: i32) -> u32 {
     0
 }
 @inline @overflow(wrap)
-fn getunopr(mut c: lua.mem.Cx, op: i32) -> u32 needs { lua.mem.World } {
+fn getunopr(mut c: lua.mem.Cx, op: i32) -> u32 {
     let _ = c
     c2m_getunopr(op)
 }
@@ -1709,7 +1709,7 @@ priv fn c2m_getbinopr(op: i32) -> u32 {
     0
 }
 @inline @overflow(wrap)
-fn getbinopr(mut c: lua.mem.Cx, op: i32) -> u32 needs { lua.mem.World } {
+fn getbinopr(mut c: lua.mem.Cx, op: i32) -> u32 {
     let _ = c
     c2m_getbinopr(op)
 }
@@ -1717,7 +1717,7 @@ fn getbinopr(mut c: lua.mem.Cx, op: i32) -> u32 needs { lua.mem.World } {
 /// subexpr -> (simpleexp | unop subexpr) { binop subexpr }
 /// where 'binop' is any binary operator with a priority higher than 'limit'
 @overflow(wrap)
-fn subexpr(mut c: lua.mem.Cx, ls: u32, v: u32, limit: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn subexpr(mut c: lua.mem.Cx, ls: u32, v: u32, limit: i32) -> u32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1758,7 +1758,7 @@ fn subexpr(mut c: lua.mem.Cx, ls: u32, v: u32, limit: i32) -> u32 needs { lua.me
 /// {======================================================================
 /// Rules for Statements
 @inline @overflow(wrap)
-fn block(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn block(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1777,7 +1777,7 @@ fn block(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thr
 /// table. If so, save original upvalue/local value in a safe place and
 /// use this safe copy in the previous assignment.
 @overflow(wrap)
-fn check_conflict(mut c: lua.mem.Cx, ls: u32, lh: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn check_conflict(mut c: lua.mem.Cx, ls: u32, lh: u32, v: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let lh = lh
     let _1 = c.m.slice_mut(0u64, c.mem_len())
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
@@ -1828,7 +1828,7 @@ fn check_conflict(mut c: lua.mem.Cx, ls: u32, lh: u32, v: u32) needs { lua.mem.W
 
 /// Create code to store the "top" register in 'var'
 @inline @overflow(wrap)
-fn storevartop(mut c: lua.mem.Cx, fs: u32, var: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn storevartop(mut c: lua.mem.Cx, fs: u32, var: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1845,7 +1845,7 @@ fn storevartop(mut c: lua.mem.Cx, fs: u32, var: u32) needs { lua.mem.World } fai
 /// assignment -> suffixedexp restassign
 /// restassign -> ',' suffixedexp restassign | '=' explist
 @overflow(wrap)
-fn restassign(mut c: lua.mem.Cx, ls: u32, lh: u32, nvars: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn restassign(mut c: lua.mem.Cx, ls: u32, lh: u32, nvars: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 64u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 64u32
@@ -1888,7 +1888,7 @@ fn restassign(mut c: lua.mem.Cx, ls: u32, lh: u32, nvars: i32) needs { lua.mem.W
 }
 
 @inline @overflow(wrap)
-fn cond(mut c: lua.mem.Cx, ls: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn cond(mut c: lua.mem.Cx, ls: u32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1907,7 +1907,7 @@ fn cond(mut c: lua.mem.Cx, ls: u32) -> i32 needs { lua.mem.World } fails { lua.m
 }
 
 @inline(always) @overflow(wrap)
-fn gotostat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn gotostat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let name: u32 = str_checkname(mut c, ls)?
     // label's name
     let _ = newgotoentry(mut c, ls, name, line)?
@@ -1915,7 +1915,7 @@ fn gotostat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails
 
 /// Break statement. Semantically equivalent to "goto break".
 @inline @overflow(wrap)
-fn breakstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn breakstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let bl: u32 = 0
     // to look for an enclosing loop
     bl = c.u32(c.u32(ls + 48) + 12)
@@ -1940,7 +1940,7 @@ fn breakstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fail
 /// Check whether there is already a label with the given 'name' at
 /// current function.
 @inline(always) @overflow(wrap)
-fn checkrepeated(mut c: lua.mem.Cx, ls: u32, name: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn checkrepeated(mut c: lua.mem.Cx, ls: u32, name: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let lb: u32 = c2m_findlabel(ls, name, lua.mem.m_i32(lua.mem.m_u32(ls + 48, _1) + 48, _1), _1)
     if lua.mem.int(lb != 0) != 0 {
@@ -1950,7 +1950,7 @@ fn checkrepeated(mut c: lua.mem.Cx, ls: u32, name: u32) needs { lua.mem.World } 
 }
 
 @inline @overflow(wrap)
-fn labelstat(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn labelstat(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // label -> '::' NAME '::'
     checknext(mut c, ls, 288)?
     // skip double colon
@@ -1964,7 +1964,7 @@ fn labelstat(mut c: lua.mem.Cx, ls: u32, name: u32, line: i32) needs { lua.mem.W
 }
 
 @inline @overflow(wrap)
-fn whilestat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn whilestat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -1989,7 +1989,7 @@ fn whilestat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fail
 }
 
 @inline @overflow(wrap)
-fn repeatstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn repeatstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -2033,7 +2033,7 @@ fn repeatstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fai
 /// Read an expression and generate code to put its results in next
 /// stack slot.
 @inline @overflow(wrap)
-fn exp1(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn exp1(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2047,7 +2047,7 @@ fn exp1(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thro
 /// (Jump addresses are relative in Lua). 'back' true means
 /// a back jump.
 @inline @overflow(wrap)
-fn fixforjump(mut c: lua.mem.Cx, fs: u32, pc: i32, dest: i32, back: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn fixforjump(mut c: lua.mem.Cx, fs: u32, pc: i32, dest: i32, back: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     let jmp: u32 = lua.mem.m_u32(lua.mem.m_u32(fs, _1) + 52, _1) + pc.to_u32() * 4
     let offset: i32 = dest - (pc + 1)
@@ -2062,7 +2062,7 @@ fn fixforjump(mut c: lua.mem.Cx, fs: u32, pc: i32, dest: i32, back: i32) needs {
 
 /// Generate code for a 'for' loop.
 @inline @overflow(wrap)
-fn forbody(mut c: lua.mem.Cx, ls: u32, base: i32, line: i32, nvars: i32, isgen: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn forbody(mut c: lua.mem.Cx, ls: u32, base: i32, line: i32, nvars: i32, isgen: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2096,7 +2096,7 @@ fn forbody(mut c: lua.mem.Cx, ls: u32, base: i32, line: i32, nvars: i32, isgen: 
 }
 
 @inline @overflow(wrap)
-fn fornum(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn fornum(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let _1 = c.m[0u64..c.mem_len()]
     // fornum -> NAME = exp,exp[,exp] forbody
     let fs: u32 = lua.mem.m_u32(ls + 48, _1)
@@ -2125,7 +2125,7 @@ fn fornum(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.mem.W
 }
 
 @inline @overflow(wrap)
-fn forlist(mut c: lua.mem.Cx, ls: u32, indexname: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn forlist(mut c: lua.mem.Cx, ls: u32, indexname: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2165,7 +2165,7 @@ fn forlist(mut c: lua.mem.Cx, ls: u32, indexname: u32) needs { lua.mem.World } f
 }
 
 @inline @overflow(wrap)
-fn forstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn forstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2197,7 +2197,7 @@ fn forstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails 
 }
 
 @inline @overflow(wrap)
-fn test_then_block(mut c: lua.mem.Cx, ls: u32, escapelist: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn test_then_block(mut c: lua.mem.Cx, ls: u32, escapelist: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // test_then_block -> [IF | ELSEIF] cond THEN block
     let fs: u32 = c.u32(ls + 48)
     let condtrue: i32 = 0
@@ -2217,7 +2217,7 @@ fn test_then_block(mut c: lua.mem.Cx, ls: u32, escapelist: u32) needs { lua.mem.
 }
 
 @inline @overflow(wrap)
-fn ifstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn ifstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
@@ -2242,7 +2242,7 @@ fn ifstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails {
 }
 
 @inline @overflow(wrap)
-fn localfunc(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn localfunc(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2263,7 +2263,7 @@ fn localfunc(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem
 }
 
 @inline @overflow(wrap)
-fn getvarattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn getvarattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // attrib -> ['<' NAME '>']
     if testnext(mut c, ls, 60)? != 0 {
         let ts: u32 = str_checkname(mut c, ls)?
@@ -2286,7 +2286,7 @@ fn getvarattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.Wor
 }
 
 @inline(always) @overflow(wrap)
-fn checktoclose(mut c: lua.mem.Cx, fs: u32, level: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn checktoclose(mut c: lua.mem.Cx, fs: u32, level: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     if level != -1 {
         // is there a to-be-closed variable?
         marktobeclosed(mut c, fs)
@@ -2295,7 +2295,7 @@ fn checktoclose(mut c: lua.mem.Cx, fs: u32, level: i32) needs { lua.mem.World } 
 }
 
 @overflow(wrap)
-fn localstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn localstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2360,7 +2360,7 @@ fn localstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem
 }
 
 @inline @overflow(wrap)
-fn getglobalattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn getglobalattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let kind: u8 = getvarattribute(mut c, ls, df)?
     match kind.to_i32() {
         3i32 => {
@@ -2380,7 +2380,7 @@ fn getglobalattribute(mut c: lua.mem.Cx, ls: u32, df: u8) -> u8 needs { lua.mem.
 }
 
 @inline @overflow(wrap)
-fn checkglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn checkglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2402,7 +2402,7 @@ fn checkglobal(mut c: lua.mem.Cx, ls: u32, varname: u32, line: i32) needs { lua.
 /// the stack to the corresponding table description. 'n' is the variable
 /// being handled, range [0, nvars - 1].
 @overflow(wrap)
-fn initglobal(mut c: lua.mem.Cx, ls: u32, nvars: i32, firstidx: i32, n: i32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn initglobal(mut c: lua.mem.Cx, ls: u32, nvars: i32, firstidx: i32, n: i32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -2432,7 +2432,7 @@ fn initglobal(mut c: lua.mem.Cx, ls: u32, nvars: i32, firstidx: i32, n: i32, lin
 }
 
 @inline @overflow(wrap)
-fn globalnames(mut c: lua.mem.Cx, ls: u32, defkind: u8) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn globalnames(mut c: lua.mem.Cx, ls: u32, defkind: u8) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fs: u32 = c.u32(ls + 48)
     let nvars: i32 = 0
     let lastidx: i32 = 0
@@ -2453,7 +2453,7 @@ fn globalnames(mut c: lua.mem.Cx, ls: u32, defkind: u8) needs { lua.mem.World } 
 }
 
 @inline(always) @overflow(wrap)
-fn globalstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn globalstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // globalstat -> (GLOBAL) attrib '*'
     // globalstat -> (GLOBAL) attrib NAME attrib {',' NAME attrib}
     let fs: u32 = c.u32(ls + 48)
@@ -2470,7 +2470,7 @@ fn globalstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.me
 }
 
 @inline @overflow(wrap)
-fn globalfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn globalfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -2494,7 +2494,7 @@ fn globalfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fai
 }
 
 @inline(always) @overflow(wrap)
-fn globalstatfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn globalstatfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // stat -> GLOBAL globalfunc | GLOBAL globalstat
     c.luaX_next(ls)?
     // skip 'global'
@@ -2506,7 +2506,7 @@ fn globalstatfunc(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World }
 }
 
 @inline @overflow(wrap)
-fn funcname(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn funcname(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     // funcname -> NAME {fieldsel} [':' NAME]
     let ismethod: i32 = 0
     singlevar(mut c, ls, v)?
@@ -2521,7 +2521,7 @@ fn funcname(mut c: lua.mem.Cx, ls: u32, v: u32) -> i32 needs { lua.mem.World } f
 }
 
 @inline @overflow(wrap)
-fn funcstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn funcstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 48u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 48u32
@@ -2540,7 +2540,7 @@ fn funcstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails
 }
 
 @inline @overflow(wrap)
-fn exprstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn exprstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2565,7 +2565,7 @@ fn exprstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.
 }
 
 @overflow(wrap)
-fn retstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn retstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
@@ -2610,7 +2610,7 @@ fn retstat(mut c: lua.mem.Cx, ls: u32) needs { lua.mem.World } fails { lua.mem.T
 /// compiles the main function, which is a regular vararg function with an
 /// upvalue named LUA_ENV
 @inline @overflow(wrap)
-fn mainfunc(mut c: lua.mem.Cx, ls: u32, fs: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+fn mainfunc(mut c: lua.mem.Cx, ls: u32, fs: u32) needs { lua.mem.Calls } fails { lua.mem.Thrown } {
     let fp = c.sp
     if fp + 32u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 32u32
