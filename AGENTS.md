@@ -15,6 +15,7 @@ Follow this checklist before every push so GitHub Actions stays green and never 
   ./c2blood build answer atlas cjson lua lz4 qoi sqlite sqlite_fs
   ```
 - Keep tracked files free of host-specific absolute paths and library-specific compiler branches; `tools/release.py --self-test` and `tools/audit_genericity.py` enforce both.
+- **Fix `c2blood` generically—never spot-patch ported examples:** Every bug fix, compatibility improvement, and performance optimization must live in `c2blood` itself (`compiler/`, `runtime/`, `include/`, or starter scaffolding) so **any** C library translated by any user gets it automatically. Never work around a compiler/runtime limitation or performance bottleneck by hand-patching `catalog/packages/*`, `catalog/examples/*`, or `recipes/*` (those are verification testbeds, not places to hide fixes).
 - When adding a new top-level file, add it to `TOP` in `tools/release.py`.
 
 ## Pre-Push Verification Gates
