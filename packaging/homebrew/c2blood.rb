@@ -24,13 +24,13 @@ class C2blood < Formula
   end
 
   def install
-    bin.install "c2blood"
+    bin.install "c2blood", "c2blood-cc", "c2blood-ar"
   end
 
   def caveats
     <<~EOS
-      c2blood requires Blood 0.0.26 and Clang at runtime:
-        - Blood 0.0.26: https://github.com/anomalyco/blood/releases/tag/v0.0.26
+      c2blood requires Blood 0.0.28 and Clang at runtime:
+        - Blood 0.0.28: https://github.com/anomalyco/blood/releases/tag/v0.0.28
         - Clang: Xcode Command Line Tools on macOS (`xcode-select --install`),
           or `clang` from your system package manager on Linux.
 
@@ -41,6 +41,8 @@ class C2blood < Formula
   test do
     require "json"
     assert_equal version.to_s, shell_output("#{bin}/c2blood --version").strip
+    assert_predicate bin/"c2blood-cc", :executable?
+    assert_predicate bin/"c2blood-ar", :executable?
 
     # `c2blood doctor --json` exits 1 when Blood is absent in Homebrew's clean
     # test sandbox, while still emitting a complete JSON diagnostic report.

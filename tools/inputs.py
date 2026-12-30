@@ -49,13 +49,13 @@ STACK_SIZE_DEFAULT = 8388608
 GENERATED_FILE_MAX_BYTES = 16 * 1024 * 1024
 GENERATED_TOTAL_MAX_BYTES = 256 * 1024 * 1024
 
-# Exact Blood 0.0.26 10 package capability tokens (docs/production-spec.md §3.3).
+# Exact Blood 0.0.28 10 package capability tokens (docs/production-spec.md §3.3).
 PACKAGE_CAPS = (
     ".Fs", ".Net", ".Process", ".Env", ".Stdio",
     ".Tty", ".Clock", ".Random", ".Db", ".Scheduler",
 )
 
-# Verified Blood 0.0.26 service shareability registry (§3.3).
+# Verified Blood 0.0.28 service shareability registry (§3.3).
 SERVICE_REGISTRY = {
     # Shareable service allowlist (10)
     "std.sys.Clock": {"shareable": True, "cap": ".Clock"},
@@ -68,7 +68,7 @@ SERVICE_REGISTRY = {
     "std.sys.Random": {"shareable": True, "cap": ".Random"},
     "std.sys.Threads": {"shareable": True, "cap": ".Scheduler"},
     "std.sys.TlsRoots": {"shareable": True, "cap": ".Net"},
-    # Non-shareable services verified against Blood 0.0.26 std.sig (8)
+    # Non-shareable services verified against Blood 0.0.28 std.sig (8)
     "std.sys.Env": {"shareable": False, "cap": ".Env"},
     "std.sys.Unix": {"shareable": False, "cap": ".Net"},
     "std.sys.Signals": {"shareable": False, "cap": None},

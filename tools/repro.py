@@ -1261,7 +1261,7 @@ def _make_synthetic_bundle(
         "created_utc": "2026-01-01T00:00:00Z",
         "tool": {
             "c2blood_version": "0.2.0-dev",
-            "blood_version": "0.0.26",
+            "blood_version": "0.0.28",
             "host": sys.platform,
             "opt": 3,
         },

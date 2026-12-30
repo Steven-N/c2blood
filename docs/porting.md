@@ -12,7 +12,7 @@ Always port reviewed C sources. Clang, translated guest code, and native compari
 
 `doctor` -> `init` / `import` -> `fetch` -> `analyze` -> `build` -> `scaffold` -> `verify` -> `test`
 
-Start with `c2blood doctor` to confirm Blood `0.0.26`, Clang, the frozen `wasm32-ilp32-ld64-v1` target profile, and embedded assets are healthy.
+Start with `c2blood doctor` to confirm Blood `0.0.28`, Clang, the frozen `wasm32-ilp32-ld64-v1` target profile, and embedded assets are healthy.
 
 ### Step 1: Import the Upstream Project (`c2blood import`)
 

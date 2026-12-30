@@ -1,6 +1,6 @@
 # Homebrew Tap Formula for `c2blood`
 
-[c2blood.rb](c2blood.rb) installs the prebuilt standalone `c2blood` binary from GitHub Releases for the three platforms supported by Blood 0.0.26:
+[c2blood.rb](c2blood.rb) installs the prebuilt standalone `c2blood` binary from GitHub Releases for the three platforms supported by Blood 0.0.28:
 
 - macOS Apple Silicon (`macos-arm64`)
 - Linux x86_64 (`linux-x86_64`)
@@ -37,4 +37,4 @@ brew test Steven-N/tap/c2blood
 c2blood doctor
 ```
 
-`c2blood` requires Blood 0.0.26 and Clang on `PATH` (or via `C2BLOOD_BLOOD` / `C2BLOOD_CLANG`) to compile and check generated Blood packages.
+`c2blood` requires Blood 0.0.28 and Clang on `PATH` (or via `C2BLOOD_BLOOD` / `C2BLOOD_CLANG`) to compile and check generated Blood packages.

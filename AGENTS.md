@@ -4,9 +4,9 @@ Follow this checklist before every push so GitHub Actions stays green and never 
 
 ## Toolchain and Generated Artifacts
 
-- Pin Blood `0.0.26` when building, testing, or refreshing catalog provenance:
+- Pin Blood `0.0.28` when building, testing, or refreshing catalog provenance:
   ```sh
-  export C2BLOOD_BLOOD="${C2BLOOD_BLOOD:-$HOME/.blood/toolchains/v0.0.26/blood}"
+  export C2BLOOD_BLOOD="${C2BLOOD_BLOOD:-$HOME/.blood/toolchains/v0.0.28/blood}"
   export C2BLOOD_CLANG="${C2BLOOD_CLANG:-/usr/bin/clang}"
   ```
 - After editing files in `runtime/`, `include/`, `notices/`, `tools/wrappers/`, or `tests/harness/`: run `./dev bundle-assets` so `compiler/src/assets_*.blood` and `compiler/src/oracle_assets.blood` match on-disk files.

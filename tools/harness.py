@@ -1098,7 +1098,7 @@ def bisect_failure(
     failures_root: Path | None = None,
     bundle_id_hint: str | None = None,
     c2blood_version: str = "0.2.0",
-    blood_version: str = "0.0.26",
+    blood_version: str = "0.0.28",
 ) -> BisectionResult:
     """Execute §5.2 5-step bisection protocol (determinism, prefix k, single-record, ddmin, bundle)."""
     if not initial.failed or initial.signature is None:

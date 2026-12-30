@@ -100,7 +100,7 @@ detect_target() {
                     if [ "$translated" = "1" ]; then
                         printf 'macos-arm64'
                     else
-                        die "unsupported macOS architecture: x86_64 (Intel). Prebuilt c2blood binaries match Blood 0.0.26 official targets (macos-arm64, linux-x86_64, linux-arm64). See https://github.com/${REPO} to build from source."
+                        die "unsupported macOS architecture: x86_64 (Intel). Prebuilt c2blood binaries match Blood 0.0.28 official targets (macos-arm64, linux-x86_64, linux-arm64). See https://github.com/${REPO} to build from source."
                     fi
                     ;;
                 *)

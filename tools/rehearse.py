@@ -271,6 +271,11 @@ def gate2_offline_install(root, work, other, child_env, steps):
     pkg_root.mkdir()
     shutil.copyfile(staged_bin, pkg_root / "c2blood")
     (pkg_root / "c2blood").chmod(0o755)
+    for wrapper in ("c2blood-cc", "c2blood-ar"):
+        wsrc = stage_bin / wrapper
+        require(wsrc.is_file() and not wsrc.is_symlink(), f"staged {wrapper} wrapper missing")
+        shutil.copyfile(wsrc, pkg_root / wrapper)
+        (pkg_root / wrapper).chmod(0o755)
     for doc_name in ("README.md", "LICENSE"):
         shutil.copyfile(root / doc_name, pkg_root / doc_name)
 
@@ -295,6 +300,10 @@ def gate2_offline_install(root, work, other, child_env, steps):
 
     installed_bin = install_bin_dir / "c2blood"
     require(installed_bin.is_file() and not installed_bin.is_symlink(), "installed c2blood binary missing")
+    for wrapper in ("c2blood-cc", "c2blood-ar"):
+        wdest = install_bin_dir / wrapper
+        require(wdest.is_file() and not wdest.is_symlink() and os.access(wdest, os.X_OK),
+                f"installed {wrapper} wrapper missing or not executable")
     got_ver = _run_step(
         [installed_bin, "--version"],
         cwd=other,

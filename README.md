@@ -29,7 +29,7 @@ Several real-world C libraries are already ported and verified in [catalog/packa
 
 ## How to use it
 
-**Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.26`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for recording build commands (`c2blood import --run`) and running native C comparison tests.
+**Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.28`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for recording build commands (`c2blood import --run`) and running native C comparison tests.
 
 ### 1. Install c2blood
 
@@ -45,7 +45,7 @@ Or build and install from a cloned checkout with `./dev install` (use `--dir DIR
 
 Every end-user `c2blood` command runs in order from setup through testing (every subcommand also supports `--json` for machine-readable output):
 
-1. **c2blood doctor** — confirm `blood 0.0.26`, `clang`, and bundled assets are ready.
+1. **c2blood doctor** — confirm `blood 0.0.28`, `clang`, and bundled assets are ready.
 2. **c2blood import** *(existing C project, header-only `.h` file, `.c` folder, or `compile_commands.json`)* — generates `ports/<name>/recipe.json` and `packages/<name>/package.blood` automatically, including pure runtime modules (`text`, `math`, `scan`, etc.) and any upstream `LICENSE` file. Pass `--run "<build cmd>"` to record a `Makefile`, `./configure`, CMake, or Meson build automatically. *(Or run `c2blood init <name>` to create a tiny self-contained starter project from scratch.)*
 3. **c2blood fetch** *(only if your recipe downloads a remote archive)* — download and SHA-256-verify pinned upstream tarballs.
 4. **c2blood analyze <recipe> --suggest** *(optional)* — dry-run check before writing files; flags unresolved symbols and suggests runtime modules (add `--apply` to apply pure runtime modules directly to `recipe.json`).
@@ -181,7 +181,7 @@ The CLI, C-to-Blood compiler ([compiler/](compiler)), and modular C runtime ([ru
 
 When building a recipe, `c2blood` stages the C files and runs Clang against freestanding [include/](include) headers under one consistent 32-bit little-endian layout (32-bit `int`, `long`, and pointers; 64-bit `long long`; 8-byte IEEE-754 `long double`). Clang is used only to parse C into a syntax tree—it never compiles C to native binaries; all executable code is compiled by `blood` from the generated Blood source. Each C file lowers to readable Blood source with incremental per-file caching, and the linker resolves strong and weak symbols, aliases, priority-ordered startup/shutdown functions, and cross-file C type checks before checking the result with `blood` and atomically swapping `generated/` into place.
 
-At runtime, each translated C instance lives inside its own flat byte-array memory space with a shadow stack (8 MiB default, configurable via `stack_size`), heap allocator, runtime signature checks on indirect function-pointer calls, and 21 opt-in runtime modules. Pure libraries run with zero OS permissions (`caps: []`), while opt-in OS modules map C calls directly onto Blood `0.0.26`'s capability-checked `std.sys` services (clock, randomness, environment, filesystem, networking, stdio, and basic process execution).
+At runtime, each translated C instance lives inside its own flat byte-array memory space with a shadow stack (8 MiB default, configurable via `stack_size`), heap allocator, runtime signature checks on indirect function-pointer calls, and 21 opt-in runtime modules. Pure libraries run with zero OS permissions (`caps: []`), while opt-in OS modules map C calls directly onto Blood `0.0.28`'s capability-checked `std.sys` services (clock, randomness, environment, filesystem, networking, stdio, and basic process execution).
 
 For safety and debugging, opt-in `debug_safety`, `alloc_canary`, and `alloc_quarantine` catch null-pointer writes, writes to `const` read-only data, heap buffer overruns, and use-after-free bugs with structured error codes (`Context.fault()`). Open OS file descriptors and sockets are stored strictly in protected host-side tables (`HostResources`), so buggy C code inside guest memory cannot forge or leak system handles.
 
