@@ -9,6 +9,15 @@ on:
         description: Build, verify, and package release assets without publishing a GitHub Release
         type: boolean
         default: true
+      target:
+        description: Target platform(s) to build
+        type: choice
+        default: linux-x86_64
+        options:
+          - all
+          - linux-x86_64
+          - linux-arm64
+          - macos-arm64
 
 permissions:
   contents: read
@@ -18,29 +27,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Select target matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute release target matrix
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_TARGET: ${{ github.event.inputs.target || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          all_targets = [
+              {
+                  "name": "macOS arm64",
+                  "os": "macos-15",
+                  "target": "macos-arm64",
+                  "blood_asset": "blood-0.0.26-macos-arm64.tar.gz",
+                  "blood_sha256": "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028",
+              },
+              {
+                  "name": "Linux x86_64",
+                  "os": "ubuntu-latest",
+                  "target": "linux-x86_64",
+                  "blood_asset": "blood-0.0.26-linux-x86_64.tar.gz",
+                  "blood_sha256": "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6",
+              },
+              {
+                  "name": "Linux arm64",
+                  "os": "ubuntu-24.04-arm",
+                  "target": "linux-arm64",
+                  "blood_asset": "blood-0.0.26-linux-arm64.tar.gz",
+                  "blood_sha256": "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870",
+              },
+          ]
+          chosen = all_targets
+          if os.environ["EVENT"] == "workflow_dispatch" and os.environ["IN_TARGET"] != "all":
+              chosen = [t for t in all_targets if t["target"] == os.environ["IN_TARGET"]]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps({'include': chosen})}\n")
+          PY
+
   build:
     name: Build ${{ matrix.name }}
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: macOS arm64
-            os: macos-15
-            target: macos-arm64
-            blood_asset: blood-0.0.26-macos-arm64.tar.gz
-            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-          - name: Linux x86_64
-            os: ubuntu-latest
-            target: linux-x86_64
-            blood_asset: blood-0.0.26-linux-x86_64.tar.gz
-            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          - name: Linux arm64
-            os: ubuntu-24.04-arm
-            target: linux-arm64
-            blood_asset: blood-0.0.26-linux-arm64.tar.gz
-            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout

@@ -40,7 +40,7 @@ CASES = [
     ("checked-copy", "int answer(int i){char b[4];__builtin___memcpy_chk(b,&i,4,3);return b[0];}", "unsupported builtin"),
     ("weakref", 'static int helper(void) __attribute__((weakref("target"))); int answer(int i){return helper ? helper() : i;}', "E_UNSUPPORTED"),
     ("huge-frame", "int answer(int i){int b[5000000];b[0]=3;return i+b[0];}", "static frame exceeds"),
-    ("unknown-init", "int answer(int i){int x=__builtin_bit_cast(int,1.0f);return x+i;}", "unsupported initializer"),
+    ("unknown-init", "int answer(int i){int x=__builtin_bit_cast(int,1.0f);return x+i;}", "expression of kind other"),
     ("mode", "typedef int tiny __attribute__((mode(QI)));int answer(int i){return (tiny)i;}", "unsupported declaration"),
     ("undefined-static", "static int f(int);int answer(int i){return f(i);}", "undefined-internal"),
     ("vla-sizeof", "int answer(int n){int a[n];return (int)sizeof(a);}", "sizeof on a variable-length array"),

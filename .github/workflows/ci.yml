@@ -10,10 +10,27 @@ on:
       suite:
         description: Verification suite to run
         type: choice
-        default: full
+        default: smoke
         options:
           - smoke
           - full
+      job:
+        description: Job(s) to run standalone
+        type: choice
+        default: verify
+        options:
+          - all
+          - verify
+          - slt-and-sanitizers
+      platform:
+        description: Runner platform(s) to run
+        type: choice
+        default: linux-x86_64
+        options:
+          - all
+          - linux-x86_64
+          - linux-arm64
+          - macos-arm64
 
 permissions:
   contents: read
@@ -23,26 +40,86 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Select matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_verify: ${{ steps.plan.outputs.run_verify }}
+      run_slt: ${{ steps.plan.outputs.run_slt }}
+      verify_matrix: ${{ steps.plan.outputs.verify_matrix }}
+      slt_matrix: ${{ steps.plan.outputs.slt_matrix }}
+    steps:
+      - name: Compute job and platform matrix
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          IN_JOB: ${{ github.event.inputs.job || 'all' }}
+          IN_PLATFORM: ${{ github.event.inputs.platform || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          event = os.environ["EVENT"]
+          ref = os.environ["REF"]
+          in_job = os.environ["IN_JOB"]
+          in_platform = os.environ["IN_PLATFORM"]
+
+          all_verify = [
+              {
+                  "id": "macos-arm64",
+                  "name": "macOS arm64",
+                  "os": "macos-15",
+                  "blood_asset": "blood-0.0.26-macos-arm64.tar.gz",
+                  "blood_sha256": "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028",
+              },
+              {
+                  "id": "linux-x86_64",
+                  "name": "Linux x86_64",
+                  "os": "ubuntu-latest",
+                  "blood_asset": "blood-0.0.26-linux-x86_64.tar.gz",
+                  "blood_sha256": "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6",
+              },
+              {
+                  "id": "linux-arm64",
+                  "name": "Linux arm64",
+                  "os": "ubuntu-24.04-arm",
+                  "blood_asset": "blood-0.0.26-linux-arm64.tar.gz",
+                  "blood_sha256": "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870",
+              },
+          ]
+          all_slt = [m for m in all_verify if m["id"] in ("macos-arm64", "linux-x86_64")]
+
+          if event == "workflow_dispatch":
+              run_verify = in_job in ("all", "verify")
+              run_slt = in_job in ("all", "slt-and-sanitizers")
+              if in_platform != "all":
+                  verify_m = [m for m in all_verify if m["id"] == in_platform]
+                  slt_m = [m for m in all_verify if m["id"] == in_platform]
+              else:
+                  verify_m, slt_m = all_verify, all_slt
+          else:
+              run_verify = True
+              run_slt = event == "push" and (ref == "refs/heads/main" or ref.startswith("refs/tags/"))
+              verify_m, slt_m = all_verify, all_slt
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"run_verify={'true' if (run_verify and verify_m) else 'false'}\n")
+              f.write(f"run_slt={'true' if (run_slt and slt_m) else 'false'}\n")
+              f.write(f"verify_matrix={json.dumps({'include': verify_m or all_verify[:1]})}\n")
+              f.write(f"slt_matrix={json.dumps({'include': slt_m or all_slt[:1]})}\n")
+          PY
+
   verify:
     name: ${{ matrix.name }}
+    needs: [plan]
+    if: needs.plan.outputs.run_verify == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: macOS arm64
-            os: macos-15
-            blood_asset: blood-0.0.26-macos-arm64.tar.gz
-            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-          - name: Linux x86_64
-            os: ubuntu-latest
-            blood_asset: blood-0.0.26-linux-x86_64.tar.gz
-            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          - name: Linux arm64
-            os: ubuntu-24.04-arm
-            blood_asset: blood-0.0.26-linux-arm64.tar.gz
-            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+      matrix: ${{ fromJSON(needs.plan.outputs.verify_matrix) }}
 
     steps:
       - name: Checkout
@@ -151,23 +228,13 @@ jobs:
 
   slt-and-sanitizers:
     name: Sanitizers & sqllogictest (${{ matrix.name }})
-    if: >-
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
-      || github.event_name == 'workflow_dispatch'
+    needs: [plan]
+    if: needs.plan.outputs.run_slt == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: macOS arm64
-            os: macos-15
-            blood_asset: blood-0.0.26-macos-arm64.tar.gz
-            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-          - name: Linux x86_64
-            os: ubuntu-latest
-            blood_asset: blood-0.0.26-linux-x86_64.tar.gz
-            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+      matrix: ${{ fromJSON(needs.plan.outputs.slt_matrix) }}
 
     steps:
       - name: Checkout

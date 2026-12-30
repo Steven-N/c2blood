@@ -21,7 +21,7 @@ NAME = "c2blood-" + VERSION
 ARCHIVE = NAME + ".tar.gz"
 AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "packaging",
          "recipes", "runtime", "tests", "tools"}
-TOP = {"c2blood", "ci", "dev", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
+TOP = {"AGENTS.md", "c2blood", "ci", "dev", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
        "PROVENANCE.md", "sources.lock.json", ".gitignore"}
 TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml", ".sh", ".rb",
         ".cmake", ".ini", ".cmd", ".ps1"}
