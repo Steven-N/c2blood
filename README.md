@@ -112,9 +112,9 @@ The CLI, C-to-Blood compiler ([compiler/](compiler)), and modular C runtime ([ru
 
 When building a recipe, `c2blood` stages the C files and runs Clang against freestanding [include/](include) headers under one consistent 32-bit little-endian layout (32-bit `int`, `long`, and pointers; 64-bit `long long`; 8-byte IEEE-754 `long double`). Clang is used only to parse C into a syntax tree—it never compiles C to native binaries; all executable code is compiled by `blood` from the generated Blood source. Each C file lowers to readable Blood source with incremental per-file caching, and the linker resolves strong and weak symbols, aliases, priority-ordered startup/shutdown functions, and cross-file C type checks before checking the result with `blood` and atomically swapping `generated/` into place.
 
-At runtime, each translated C instance lives inside its own flat byte-array memory space with a shadow stack (8 MiB default, configurable via `stack_size`), heap allocator, always-on WebAssembly-style calling-shape checks on indirect function pointers, and 21 opt-in runtime modules. Pure libraries run with zero OS permissions (`caps: []`), while opt-in OS modules map C calls directly onto Blood `0.0.26`'s capability-checked `std.sys` services (clock, randomness, environment, filesystem, networking, stdio, and basic process execution).
+At runtime, each translated C instance lives inside its own flat byte-array memory space with a shadow stack (8 MiB default, configurable via `stack_size`), heap allocator, runtime signature checks on indirect function-pointer calls, and 21 opt-in runtime modules. Pure libraries run with zero OS permissions (`caps: []`), while opt-in OS modules map C calls directly onto Blood `0.0.26`'s capability-checked `std.sys` services (clock, randomness, environment, filesystem, networking, stdio, and basic process execution).
 
-For safety and debugging, opt-in `debug_safety`, `alloc_canary`, and `alloc_quarantine` trap null-page writes, writes to `const` read-only data, heap buffer overruns, and use-after-free bugs with structured fault codes (`Context.fault()`). Open OS file descriptors and sockets are stored strictly in protected host-side tables (`HostResources`), so buggy C code inside guest memory cannot forge or leak system handles.
+For safety and debugging, opt-in `debug_safety`, `alloc_canary`, and `alloc_quarantine` catch null-pointer writes, writes to `const` read-only data, heap buffer overruns, and use-after-free bugs with structured error codes (`Context.fault()`). Open OS file descriptors and sockets are stored strictly in protected host-side tables (`HostResources`), so buggy C code inside guest memory cannot forge or leak system handles.
 
 ## What `c2blood` v1.0 can and cannot do
 
@@ -122,7 +122,7 @@ The frozen `v1.0` contract is summarized below and documented in full in [docs/c
 
 | Area | Supported in `v1.0` | Not Supported in `v1.0` |
 | --- | --- | --- |
-| C language & linking | C99/C11/C17 and GNU99/GNU11/GNU17; full 8-byte `long double`; weak/strong symbols, aliases, priority constructors/destructors, and cross-file C type checking; WebAssembly-style indirect function-pointer checks; `__attribute__((cleanup))`; full-function `setjmp`/`longjmp`; scoped variable-length arrays and `alloca`; compiler memory barriers (`asm volatile("" ::: "memory")`); single-threaded C11 atomics. | C++, `_Complex`, `__int128`, SIMD vector intrinsics, computed `goto`, `weakref`, hardware-specific inline assembly, multidimensional variable-length arrays, `sigsetjmp`/`siglongjmp`, and ABI-changing compiler flags (`-funsigned-char`, `-fshort-enums`, `-fpack-struct*`). |
+| C language & linking | C89/C99/C11/C17 and GNU89/GNU99/GNU11/GNU17; full 8-byte `long double`; weak/strong symbols, aliases, priority constructors/destructors, and cross-file C type checking; runtime signature checks on indirect function-pointer calls; `__attribute__((cleanup))`; full-function `setjmp`/`longjmp`; scoped variable-length arrays and `alloca`; compiler memory barriers (`asm volatile("" ::: "memory")`); single-threaded C11 atomics. | C++, `_Complex`, `__int128`, SIMD vector intrinsics, computed `goto`, `weakref`, hardware-specific inline assembly, multidimensional variable-length arrays, `sigsetjmp`/`siglongjmp`, and ABI-changing compiler flags (`-funsigned-char`, `-fshort-enums`, `-fpack-struct*`). |
 | Runtime & OS | 21 modular units: zero-permission core, text/printf, scanf, math, sort, `setjmp`/`exit`, stdio, UTC time, wchar, single-threaded `st_pthread`, static compile-time `dl`, vendored `musl 1.2.6` `fnmatch` and `getopt`, plus capability-gated clock, random, env, filesystem (`flock` + non-blocking open-file byte-range locks), networking, stdio, and basic process (`getpid`, `system`). | Real multi-threaded OS `pthreads` and shared memory (waiting on upstream Blood primitives), writable shared `mmap` (so no multi-process SQLite WAL), `fork`/`exec`/`posix_spawn`, `popen` pipes, live OS signals, loading native `.so`/`.dylib` plugins from disk, and classic POSIX process-scoped `fcntl` locks. |
 | Safety & platforms | Null-page and `const` read-only write protection (`debug_safety`), heap overrun canaries (`alloc_canary`), delayed-reuse quarantine (`alloc_quarantine`), structured fault reporting (`Context.fault()`), host-owned file/socket handle isolation (`HostResources`), and macOS arm64 + Linux x86_64/arm64 hosts. | Per-object bounds proofs against hostile C code, 64-bit guest address spaces (each instance has up to ~4 GiB of 32-bit guest memory; use `compact_memory: true` to start at 16 MiB), and Windows host support (deferred post-`v1.0`). |
 
@@ -137,11 +137,11 @@ Real C libraries do not all look the same, so the flags you pass to `c2blood imp
 | 3 | **zlib** (multi-file `./configure` library) | Shows a 15-file C library whose `./configure` script generates a header (`zconf.h`) before `make` runs, and using `--exclude` to drop optional file-I/O source files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
 | 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and shows opting into real filesystem permissions with `--runtime os_fs` (which writes `caps: [.Fs]` into `package.blood`) and `needs { std.sys.Fs }` in your Blood wrapper. | `caps: [.Fs]` |
 
-In all four examples, you never write stub `.c` files, edit `recipe.json`, or edit `package.blood` by hand—the only file you write is `packages/<name>/api.blood` (your Blood API and tests). All four can be run one after another in the same empty directory without colliding, and every generated package includes `<pkg>.mem.*` marshaling helpers (`alloc_bytes`, `alloc_str`, `alloc_zeroed`, `read_bytes`, `read_cstr`) to safely move data between Blood and guest memory.
+In all four examples, `c2blood` generates the recipe, `package.blood`, and translated code automatically; the only file you write is `packages/<name>/api.blood` (the Blood wrapper exposing the functions you want your app to call, plus a test). Run `c2blood scaffold ./ports/<name> --dest ./packages/<name>` if you want a generated starting template for `api.blood`. All four examples can be run one after another in the same empty directory without colliding.
 
 ### 1. Single-header C library with no build system (QOI)
 
-Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as a single `.h` file with no `.c` files and no `Makefile`. Because all of the C code inside `qoi.h` is guarded behind `#ifdef QOI_IMPLEMENTATION`, you point `c2blood import` directly at `qoi.h` and pass `-D QOI_IMPLEMENTATION` (plus `-D QOI_NO_STDIO` to leave out optional file I/O). `c2blood` automatically generates the `.c` stub, copies `LICENSE`, extracts C struct field offsets (`qoi.code.layout.*`), writes `recipe.json`, and creates `packages/qoi/package.blood` with `caps: []`:
+Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as a single `.h` file with no `.c` files and no `Makefile`. Because all of the C code inside `qoi.h` is guarded behind `#ifdef QOI_IMPLEMENTATION`, you point `c2blood import` directly at `qoi.h` and pass `-D QOI_IMPLEMENTATION` (plus `-D QOI_NO_STDIO` to leave out optional file I/O). `c2blood` generates the `.c` stub, copies `LICENSE`, extracts C struct field offsets, writes `recipe.json`, and creates `packages/qoi/package.blood` with `caps: []`:
 
 ```sh
 git clone --depth 1 https://github.com/phoboslab/qoi.git upstream/qoi
@@ -156,9 +156,9 @@ c2blood import ./upstream/qoi/qoi.h \
 c2blood build ./ports/qoi --dest ./packages/qoi
 ```
 
-*(If you want to inspect the generated C function signatures and struct layout constants before writing `api.blood`, run `c2blood scaffold ./ports/qoi --dest ./packages/qoi` to view `packages/qoi/api.scaffold.blood`, then delete or rename it so Blood does not compile two wrappers in the same package. For a plain folder of `.c` files with no build system, pass the folder directly: `c2blood import ./upstream/mylib --name mylib --dest ./packages/mylib`.)*
+*(For a plain folder of `.c` files with no build system, pass the folder directly: `c2blood import ./upstream/mylib --name mylib --dest ./packages/mylib`.)*
 
-Write `packages/qoi/api.blood` with a Blood wrapper and an inline test:
+Write the Blood wrapper and test in `packages/qoi/api.blood`:
 
 ```blood
 namespace qoi
@@ -252,7 +252,7 @@ c2blood import ./upstream/cjson \
 c2blood build ./ports/cjson --dest ./packages/cjson
 ```
 
-Write `packages/cjson/api.blood` (`cjson.mem.alloc_str` and `cjson.mem.read_cstr` handle NUL-terminated C strings safely):
+Write `packages/cjson/api.blood`:
 
 ```blood
 namespace cjson
@@ -312,7 +312,7 @@ c2blood import ./upstream/zlib \
 c2blood build ./ports/zlib --dest ./packages/zlib
 ```
 
-Write `packages/zlib/api.blood` (unlike `compress2` and `uncompress`, `compressBound` only does simple arithmetic and can never fail at runtime, so you call it directly without a `catch` block):
+Write `packages/zlib/api.blood`:
 
 ```blood
 namespace zlib
@@ -388,9 +388,9 @@ c2blood test ./ports/zlib --dest ./packages/zlib
 
 ### 4. Opting into real OS permissions for disk I/O (zlib `.gz` files)
 
-Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you *do* want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`). `c2blood import` writes the matching `caps: [.Fs]` into `packages/zlib_fs/package.blood`, and Blood requires your wrapper functions to declare `needs { std.sys.Fs }` (calling `vm.finalize()` on exit so host-owned file handles always close cleanly).
+Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you *do* want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`). `c2blood import` writes the matching `caps: [.Fs]` into `packages/zlib_fs/package.blood`, and Blood requires your wrapper functions to declare `needs { std.sys.Fs }`.
 
-Using the already-configured `upstream/zlib` checkout from Example 3—this time keeping all 15 files including `gz*.c` and defining `-D NO_STRERROR` (which `zlib` uses when `strerror` is omitted):
+Using the already-configured `upstream/zlib` checkout from Example 3—this time keeping all 15 files including `gz*.c` and passing `--runtime os_fs` and `-D NO_STRERROR`:
 
 ```sh
 c2blood import ./upstream/zlib \
@@ -406,7 +406,7 @@ c2blood import ./upstream/zlib \
 c2blood build ./ports/zlib_fs --dest ./packages/zlib_fs
 ```
 
-Write `packages/zlib_fs/api.blood` to write and read real `.gz` files on disk, verifying the `0x1f 0x8b` gzip file header:
+Write `packages/zlib_fs/api.blood` to write and read real `.gz` files on disk:
 
 ```blood
 namespace zlib_fs
