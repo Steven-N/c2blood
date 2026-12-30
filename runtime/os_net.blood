@@ -191,24 +191,9 @@ priv fn os_sock_resolve(mut c: Cx, fd: i32) -> Option<(u32, u32)> {
     .Some((oidx, sidx))
 }
 
-@inline @overflow(wrap) priv fn os_bswap16(x: u16) -> u16 {
-    ((x & 0xffu16) << 8u16) | (x >> 8u16)
-}
+@inline(always) priv fn os_bswap16(x: u16) -> u16 { x.swap_bytes() }
 
-@inline @overflow(wrap) priv fn os_bswap32(x: u32) -> u32 {
-    ((x & 0x000000ffu32) << 24u32) |
-    ((x & 0x0000ff00u32) << 8u32) |
-    ((x & 0x00ff0000u32) >> 8u32) |
-    ((x & 0xff000000u32) >> 24u32)
-}
-
-@inline @overflow(wrap) priv fn pack_u64_le(bs: [u8], off: u64, n: u64) -> u64 {
-    let v = 0u64
-    for i in 0u64..n {
-        v = v | (bs[off + i].to_u64() << (i * 8u64))
-    }
-    v
-}
+@inline(always) priv fn os_bswap32(x: u32) -> u32 { x.swap_bytes() }
 
 @overflow(wrap) priv fn os_net_read_cstr_opt(mut c: Cx, p: u32, max_len: u64) -> Option<str> {
     if p == 0u32 { return .None }
@@ -233,13 +218,13 @@ priv fn os_slot_store_addr(mut c: Cx, sidx: u32, is_peer: bool, addr: std.sys.So
     match addr {
         .V4 { ip, port: p } => {
             let octs = ip.octets()
-            lo = pack_u64_le(octs[0u64..4u64], 0u64, 4u64)
+            lo = std.bytes.load_u32_le(octs[0u64..4u64], 0u64).to_u64()
             port = p
         }
         .V6 { ip, port: p, scope_id } => {
             let bs = ip.octets()
-            lo = pack_u64_le(bs[0u64..16u64], 0u64, 8u64)
-            hi = pack_u64_le(bs[0u64..16u64], 8u64, 8u64)
+            lo = std.bytes.load_u64_le(bs[0u64..16u64], 0u64)
+            hi = std.bytes.load_u64_le(bs[0u64..16u64], 8u64)
             port = p
             scope = scope_id
         }
@@ -1522,7 +1507,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     match parsed {
         .Ok(ip) => {
             let o = ip.octets()
-            o[0].to_u32() | (o[1].to_u32() << 8u32) | (o[2].to_u32() << 16u32) | (o[3].to_u32() << 24u32)
+            std.bytes.load_u32_le(o[0u64..4u64], 0u64)
         }
         .Err(_) => 0xffffffffu32
     }
@@ -1535,7 +1520,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
         .Ok(ip) => {
             if inp != 0u32 && inp >= RT_LO && fits(c, inp, 4u32) {
                 let o = ip.octets()
-                for i in 0u32..4u32 { c.set_u8(inp + i, o[i.to_u64()]) }
+                c.set_u32(inp, std.bytes.load_u32_le(o[0u64..4u64], 0u64))
             }
             1i32
         }

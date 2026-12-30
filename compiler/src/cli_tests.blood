@@ -4740,3 +4740,134 @@ test "E1.3 bulk copy, constant struct copy/zero, and SIMD memcmp edge parity" {
         assert out_t.contains("passed=2 failed=0")
     }
 }
+
+test "E1.4 exhaustive bitfield spans 1..9 (default, DYN_MEM, DEBUG_SAFETY)" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e14-bits-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        // Packed structs exercising spans 1, 2, 3, 4, 5, 6, 7, 8, and 9 with signed/unsigned/bool fields and canary guards.
+        let c_src = "#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n"
+        c_src.push("struct __attribute__((packed)) bf_all {\n")
+        c_src.push("    uint8_t c0;\n")
+        c_src.push("    uint32_t s1_a:1; uint32_t s1_b:5; int32_t s1_s:2;\n")           // span 1
+        c_src.push("    uint32_t s2_a:3; uint32_t s2_b:10; uint32_t s2_c:3;\n")          // span 2
+        c_src.push("    uint32_t s3_p:1; uint32_t s3_v:16; int32_t s3_sv:7;\n")          // span 3 (bit=1,w=16)
+        c_src.push("    uint32_t s4_v:32;\n")                                            // span 4
+        c_src.push("    uint64_t s5_p:1; uint64_t s5_v:32; uint64_t s5_t:7;\n")          // span 5 (bit=1,w=32)
+        c_src.push("    uint64_t s6_p:3; uint64_t s6_v:40; uint64_t s6_t:5;\n")          // span 6 (bit=3,w=40)
+        c_src.push("    uint64_t s7_p:5; uint64_t s7_v:48; uint64_t s7_t:3;\n")          // span 7 (bit=5,w=48)
+        c_src.push("    uint64_t s8_v:64;\n")                                            // span 8
+        c_src.push("    uint64_t s9_p:1; uint64_t s9_v:64; uint64_t s9_t:7;\n")          // span 9 (bit=1,w=64)
+        c_src.push("    uint64_t s9b_p:7; int64_t s9b_sv:64; uint64_t s9b_t:1;\n")       // span 9 (bit=7,w=64 signed)
+        c_src.push("    uint64_t s9c_p:5; uint64_t s9c_v:60; uint64_t s9c_t:7;\n")       // span 9 (bit=5,w=60)
+        c_src.push("    bool flag_a:1; bool flag_b:1; uint8_t pad_f:6;\n")
+        c_src.push("    uint8_t c1;\n};\n")
+        c_src.push("int check_packed(void) {\n")
+        c_src.push("    struct bf_all x; memset(&x, 0xA5, sizeof(x));\n")
+        c_src.push("    x.c0 = 0x5A; x.c1 = 0xC3;\n")
+        c_src.push("    x.s1_a = 1; x.s1_b = 27; x.s1_s = -2;\n")
+        c_src.push("    x.s2_a = 5; x.s2_b = 713; x.s2_c = 6;\n")
+        c_src.push("    x.s3_p = 1; x.s3_v = 0xBEEFu; x.s3_sv = -37;\n")
+        c_src.push("    x.s4_v = 0xCAFEBABEu;\n")
+        c_src.push("    x.s5_p = 1; x.s5_v = 0x12345678u; x.s5_t = 0x55;\n")
+        c_src.push("    x.s6_p = 5; x.s6_v = 0xAB12345678ULL; x.s6_t = 0x19;\n")
+        c_src.push("    x.s7_p = 0x15; x.s7_v = 0xDEAD12345678ULL; x.s7_t = 5;\n")
+        c_src.push("    x.s8_v = 0x0123456789ABCDEFULL;\n")
+        c_src.push("    x.s9_p = 1; x.s9_v = 0xFEDCBA9876543211ULL; x.s9_t = 0x5A;\n")
+        c_src.push("    x.s9b_p = 0x55; x.s9b_sv = -0x123456789ABCDEFLL; x.s9b_t = 1;\n")
+        c_src.push("    x.s9c_p = 0x17; x.s9c_v = 0x0ABCDE123456789FULL; x.s9c_t = 0x6B;\n")
+        c_src.push("    x.flag_a = true; x.flag_b = false; x.pad_f = 0x2A;\n")
+        c_src.push("    if (x.c0 != 0x5A || x.c1 != 0xC3) return -1;\n")
+        c_src.push("    if (x.s1_a != 1 || x.s1_b != 27 || x.s1_s != -2) return -2;\n")
+        c_src.push("    if (x.s2_a != 5 || x.s2_b != 713 || x.s2_c != 6) return -3;\n")
+        c_src.push("    if (x.s3_p != 1 || x.s3_v != 0xBEEFu || x.s3_sv != -37) return -4;\n")
+        c_src.push("    if (x.s4_v != 0xCAFEBABEu) return -5;\n")
+        c_src.push("    if (x.s5_p != 1 || x.s5_v != 0x12345678u || x.s5_t != 0x55) return -6;\n")
+        c_src.push("    if (x.s6_p != 5 || x.s6_v != 0xAB12345678ULL || x.s6_t != 0x19) return -7;\n")
+        c_src.push("    if (x.s7_p != 0x15 || x.s7_v != 0xDEAD12345678ULL || x.s7_t != 5) return -8;\n")
+        c_src.push("    if (x.s8_v != 0x0123456789ABCDEFULL) return -9;\n")
+        c_src.push("    if (x.s9_p != 1 || x.s9_v != 0xFEDCBA9876543211ULL || x.s9_t != 0x5A) return -10;\n")
+        c_src.push("    if (x.s9b_p != 0x55 || x.s9b_sv != -0x123456789ABCDEFLL || x.s9b_t != 1) return -11;\n")
+        c_src.push("    if (x.s9c_p != 0x17 || x.s9c_v != 0x0ABCDE123456789FULL || x.s9c_t != 0x6B) return -12;\n")
+        c_src.push("    if (!x.flag_a || x.flag_b || x.pad_f != 0x2A) return -13;\n")
+        // Also overwrite individual odd-span fields and verify adjacent fields stay intact
+        c_src.push("    x.s3_v = 0x1234u; x.s5_v = 0x87654321u; x.s6_v = 0x55AAAA5555ULL; x.s7_v = 0x112233445566ULL; x.s9_v = 0xAAAAAAAAAAAAAAAAULL;\n")
+        c_src.push("    if (x.s3_p != 1 || x.s3_v != 0x1234u || x.s3_sv != -37) return -14;\n")
+        c_src.push("    if (x.s5_p != 1 || x.s5_v != 0x87654321u || x.s5_t != 0x55) return -15;\n")
+        c_src.push("    if (x.s6_p != 5 || x.s6_v != 0x55AAAA5555ULL || x.s6_t != 0x19) return -16;\n")
+        c_src.push("    if (x.s7_p != 0x15 || x.s7_v != 0x112233445566ULL || x.s7_t != 5) return -17;\n")
+        c_src.push("    if (x.s9_p != 1 || x.s9_v != 0xAAAAAAAAAAAAAAAAULL || x.s9_t != 0x5A) return -18;\n")
+        c_src.push("    if (x.c0 != 0x5A || x.c1 != 0xC3) return -19;\n")
+        c_src.push("    return 99;\n}\n")
+
+        let modes: Vec<(str, str)> = [
+            ("def", ""),
+            ("dyn", ",\"compact_memory\":true"),
+            ("dbg", ",\"debug_safety\":true")
+        ]
+        for mi in 0u64..modes.len() {
+            let (tag, flags) = modes[mi]
+            let r_dir = path_join(work, "port_bf_$tag")
+            let p_dir = path_join(work, "pkg_bf_$tag")
+            std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+            std.sys.write_text(path_join(r_dir, "src/bf.c"), c_src)?
+            std.sys.write_text(
+                path_join(r_dir, "recipe.json"),
+                "{\"schema\":2,\"package\":\"bftest_$tag\",\"namespace\":\"bftest_$tag\",\"files\":[\"bf.c\"],\"units\":[{\"path\":\"bf.c\"}],\"exports\":[\"check_packed\"],\"runtime\":[\"core\"]$flags}\n"
+            )?
+            let (rc_b, _, err_b) = run_cli_raw(ws, [
+                cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+            ], work, extra_env)?
+            assert rc_b == 0u8 && err_b.is_empty()
+            // Direct runtime matrix test over ALL (width 1..=64 x bit 0..=15) vs byte-by-byte reference!
+            let btest = "namespace bftest_$tag\n"
+            btest.push("test \"packed C bitfields and exhaustive 1..64 matrix ($tag)\" {\n")
+            btest.push("    let vm = machine()\n")
+            btest.push("    let r = provide { bftest_$tag.code.call.All } { vm.check_packed()? }\n")
+            btest.push("    assert r == 99i32 && !vm.fault\n")
+            btest.push("    let p = vm.malloc(64u32)\n")
+            btest.push("    assert p != 0u32\n")
+            btest.push("    for bit in 0u32..16u32 {\n")
+            btest.push("        for width in 1u32..65u32 {\n")
+            btest.push("            let ref_b: Vec<u8> = []\n")
+            btest.push("            for i in 0u32..16u32 {\n")
+            btest.push("                let init = ((i * 37u32 + bit * 11u32 + width * 7u32) & 255u32).to_u8()\n")
+            btest.push("                vm.set_u8(p + i, init)\n")
+            btest.push("                ref_b.push(init)\n")
+            btest.push("            }\n")
+            btest.push("            let val = (0x9e3779b97f4a7c15u64 ^ (bit.to_u64() << 5u64) ^ (width.to_u64() * 0x0101010101010101u64))\n")
+            btest.push("            vm.set_bits(p, 8u32, bit, width, val)\n")
+            btest.push("            assert !vm.fault\n")
+            btest.push("            for k in 0u32..width {\n")
+            btest.push("                let pos = bit + k\n")
+            btest.push("                let bi = (pos >> 3u32).to_u64()\n")
+            btest.push("                let bm = 1u8 << (pos & 7u32).to_u8()\n")
+            btest.push("                ref_b[bi] = if ((val >> k.to_u64()) & 1u64) != 0u64 { ref_b[bi] | bm } else { ref_b[bi] & (bm ^ 255u8) }\n")
+            btest.push("            }\n")
+            btest.push("            for i in 0u32..16u32 { assert vm.u8(p + i) == ref_b[i.to_u64()] }\n")
+            btest.push("            let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }\n")
+            btest.push("            let got = vm.bits(p, 8u32, bit, width)\n")
+            btest.push("            assert got == (val & mask)\n")
+            btest.push("            let up = (64u32 - width).to_u64()\n")
+            btest.push("            assert vm.bits_signed(p, 8u32, bit, width) == (((val & mask) << up).to_i64() >> up.to_i64())\n")
+            btest.push("        }\n    }\n    vm.free(p)\n}\n")
+            std.sys.write_text(path_join(p_dir, "bf_test.blood"), btest)?
+            let (rc_t, out_t, err_t) = run_cli_raw(ws, [
+                cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir
+            ], work, extra_env)?
+            assert rc_t == 0u8 && err_t.is_empty()
+            assert out_t.contains("passed=2 failed=0")
+        }
+    }
+}

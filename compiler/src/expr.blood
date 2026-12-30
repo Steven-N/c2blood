@@ -138,12 +138,22 @@ fn G.load(mut g: G, p: Place) -> E {
             let a = vla_elem_addr(vla_base, vi, elem_size, off)
             let q = g.y.at(ty)
             if is_bits {
-                let inner = if q.shape == .Bool {
-                    "c.bits(${a.s}, ${q.size}, $bit, $width) != 0"
-                } else if q.signed {
-                    g.convert(atom("c.bits_signed(${a.s}, ${q.size}, $bit, $width)", T_I64), ty).s
+                let inner = if g.hoist_mem {
+                    if q.shape == .Bool {
+                        "rt.m_bits(${a.s}, ${q.size}, $bit, $width, ${g.hoist_var}) != 0"
+                    } else if q.signed {
+                        g.convert(atom("rt.m_bits_signed(${a.s}, ${q.size}, $bit, $width, ${g.hoist_var})", T_I64), ty).s
+                    } else {
+                        g.convert(atom("rt.m_bits(${a.s}, ${q.size}, $bit, $width, ${g.hoist_var})", T_U64), ty).s
+                    }
                 } else {
-                    g.convert(atom("c.bits(${a.s}, ${q.size}, $bit, $width)", T_U64), ty).s
+                    if q.shape == .Bool {
+                        "c.bits(${a.s}, ${q.size}, $bit, $width) != 0"
+                    } else if q.signed {
+                        g.convert(atom("c.bits_signed(${a.s}, ${q.size}, $bit, $width)", T_I64), ty).s
+                    } else {
+                        g.convert(atom("c.bits(${a.s}, ${q.size}, $bit, $width)", T_U64), ty).s
+                    }
                 }
                 let z = typed_zero(g.y, ty)
                 return atom("{ let $vi: i64 = $idx; if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base); $z } else { $inner } }", ty)
@@ -206,13 +216,21 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
             let q = g.y.at(ty)
             if is_bits {
                 let u = g.convert(v, T_U64)
-                let pre = if !is_plain(u.s) {
+                if !is_plain(u.s) {
                     let vv = g.fresh()
-                    let st = "c.set_bits(${a.s}, ${q.size}, $bit, $width, $vv)"
+                    let st = if g.hoist_mem {
+                        "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $vv, mut ${g.hoist_var}, mut c.fault)"
+                    } else {
+                        "c.set_bits(${a.s}, ${q.size}, $bit, $width, $vv)"
+                    }
                     return "let $vv: u64 = ${u.s}\x07let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { $st }"
-                } else { "" }
-                let _ = pre
-                return "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}) }"
+                }
+                let st = if g.hoist_mem {
+                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut c.fault)"
+                } else {
+                    "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
+                }
+                return "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { $st }"
             }
             if q.shape == .Rec || q.shape == .Arr {
                 let sz = g.y.size(g.t, ty)
