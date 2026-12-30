@@ -891,6 +891,98 @@ pub fn build_suggest_report(
     json_obj(fields)
 }
 
+/// Returns a copy of JSON object `v` with `key` replaced (or appended if missing).
+pub fn json_obj_with_field(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = []
+            let replaced = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == key {
+                    entries.push((k.clone(), val.clone()))
+                    replaced = true
+                } else {
+                    entries.push((k.clone(), values.get(i).clone()))
+                }
+            }
+            if !replaced {
+                entries.push((key.clone(), val.clone()))
+            }
+            json_obj(entries)
+        }
+        _ => json_obj([(key.clone(), val.clone())])
+    }
+}
+
+priv fn modules_conflict(a: str, b: str) -> bool {
+    if runtime_module_spec(a) is .Some(sa) {
+        if sa.conflicts.contains(b) { return true }
+    }
+    if runtime_module_spec(b) is .Some(sb) {
+        if sb.conflicts.contains(a) { return true }
+    }
+    false
+}
+
+/// Selects only pure, zero-permission runtime modules from `candidates` that do
+/// not conflict with `enabled` modules or with each other.
+pub fn filter_pure_runtime_additions(enabled: Vec<str>, candidates: Vec<str>) -> Vec<str> {
+    let active: Vec<str> = []
+    let active_set = Set.new<str>()
+    for m in enabled {
+        if active_set.insert(m.clone()) { active.push(m.clone()) }
+    }
+    let sorted = candidates.clone()
+    sorted.sort()
+    let added: Vec<str> = []
+    for m in sorted {
+        if active_set.contains(m) { continue }
+        let .Some(spec) = runtime_module_spec(m) else { continue }
+        if spec.mode != "pure" { continue }
+        let blocked = for cur in active {
+            if modules_conflict(cur, m) { break true }
+        } else { false }
+        if blocked { continue }
+        // Also verify all transitive deps are pure and conflict-free.
+        let dep_blocked = for dep in spec.deps {
+            let .Some(dspec) = runtime_module_spec(dep) else { break true }
+            if dspec.mode != "pure" { break true }
+            let dconf = for cur in active {
+                if modules_conflict(cur, dep) { break true }
+            } else { false }
+            if dconf { break true }
+        } else { false }
+        if dep_blocked { continue }
+        active_set.insert(m.clone())
+        active.push(m.clone())
+        added.push(m.clone())
+    }
+    added
+}
+
+/// Applies suggested pure runtime modules to `recipe_file` in place, preserving all other keys.
+/// Returns `(applied_additions, final_runtime_modules)`.
+pub fn apply_pure_runtime_to_recipe_file(
+    recipe_file: str,
+    current_modules: Vec<str>,
+    candidates: Vec<str>
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let added = filter_pure_runtime_additions(current_modules, candidates)
+    if added.is_empty() {
+        return ([], current_modules.clone())
+    }
+    let merged: Vec<str> = []
+    for m in current_modules { merged.push(m.clone()) }
+    for m in added { merged.push(m.clone()) }
+    let plan = resolve_runtime_plan(merged)?
+    let doc = read_json_file(recipe_file)?
+    let updated = json_obj_with_field(doc, "runtime", json_str_list(plan.modules))
+    save_json(recipe_file, updated)?
+    (added, plan.modules)
+}
+
 test "parse_unresolved_from_linker extracts functions, globals, and callbacks" {
     let err = "a.c:10:5: unresolved function sin\na.c:12:3: unresolved global stderr\nb.c:4:1: unresolved callback cmp_fn\n"
     let got = parse_unresolved_from_linker(err)

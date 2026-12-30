@@ -4393,3 +4393,136 @@ test "v1.0 Wave 1A: HostResources tampering immunity, POSIX dup/dup2 FD-vs-OFD s
         let _ = run_cmd(ws, ["blood", "test", "."], pstd, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
     }
 }
+
+test "import --run, header-only .h, directory + --exclude, auto pure runtime, --runtime os_fs, and analyze --apply" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-ux-import-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 0. `c2blood import --help` exposes ergonomic flags and hides internal helper-script names.
+        let (rc_h, out_h, _) = run_cli_raw(ws, [cli_prog.clone(), "import", "--help"], root, extra_env)?
+        assert rc_h == 0u8
+        assert out_h.contains("--run") && out_h.contains("--define") && out_h.contains("--exclude")
+        assert out_h.contains("--layout") && out_h.contains("--runtime")
+        assert !out_h.contains("c2blood-cc") && !out_h.contains("c2blood-ar")
+
+        // 1. Header-only `.h` import: auto-generates stub .c, LICENSE notice, layout, exports, and builds cleanly.
+        let hdr_src = path_join(work, "hdr_src")
+        std.sys.Fs.make_dir_all(hdr_src)?
+        std.sys.write_text(path_join(hdr_src, "LICENSE"), "MIT Test License\n")?
+        std.sys.write_text(
+            path_join(hdr_src, "pair.h"),
+            "struct pair_box { int a; int b; };\nint pair_sum(const struct pair_box *p);\n#ifdef PAIR_IMPL\nint pair_sum(const struct pair_box *p) { return p->a + p->b + PAIR_BIAS; }\n#endif\n"
+        )?
+        let r_hdr = path_join(work, "ports/hdrdemo")
+        let p_hdr = path_join(work, "pkgs/hdrdemo")
+        let (rc_1, out_1, err_1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", path_join(hdr_src, "pair.h"),
+            "--name", "hdrdemo",
+            "-D", "PAIR_IMPL",
+            "-D", "PAIR_BIAS=5",
+            "--recipe", r_hdr.clone(),
+            "--dest", p_hdr.clone(),
+            "--json"
+        ], work, extra_env)?
+        assert rc_1 == 0u8 && err_1.is_empty()
+        let j1 = parse_json_strict(out_1.trim(), "hdr-import")?
+        assert json_get(j1, "source_mode") == .Some(std.json.Value.Str { value: "header" })
+        assert json_get(j1, "exports_placeholder") == .Some(std.json.Value.Bool { value: false })
+        assert is_file_nofollow(path_join(r_hdr, "src/hdrdemo_impl.c"))
+        assert is_file_nofollow(path_join(r_hdr, "src/LICENSE"))
+        let rec1 = read_json_file(path_join(r_hdr, "recipe.json"))?
+        assert json_get(rec1, "layouts") == .Some(json_str_list(["pair.h"]))
+        assert json_get(rec1, "notices") == .Some(json_str_list(["LICENSE"]))
+        assert json_get(rec1, "exports") == .Some(json_str_list(["pair_sum"]))
+        let (rc_1b, _, err_1b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_hdr, "--dest", p_hdr.clone(), "--json"
+        ], work, extra_env)?
+        assert rc_1b == 0u8 && err_1b.is_empty()
+        assert is_file_nofollow(path_join(p_hdr, "generated/code_layout.blood"))
+        assert std.sys.Fs.read_text(path_join(p_hdr, "package.blood"))?.contains("caps: []")
+
+        // 2. Plain directory import with --exclude and automatic pure runtime detection (`math`).
+        let dir_src = path_join(work, "dir_src")
+        std.sys.Fs.make_dir_all(dir_src)?
+        std.sys.write_text(path_join(dir_src, "calc.c"), "#include <math.h>\ndouble abs_add(double x) { return fabs(x) + 1.0; }\n")?
+        std.sys.write_text(path_join(dir_src, "skip_me.c"), "int broken_unused(void) { return missing_os_call(); }\n")?
+        let r_dir = path_join(work, "ports/dirdemo")
+        let p_dir = path_join(work, "pkgs/dirdemo")
+        let (rc_2, out_2, err_2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", dir_src,
+            "--name", "dirdemo",
+            "--exclude", "skip_*.c",
+            "--recipe", r_dir.clone(),
+            "--dest", p_dir.clone(),
+            "--json"
+        ], work, extra_env)?
+        assert rc_2 == 0u8 && err_2.is_empty()
+        let j2 = parse_json_strict(out_2.trim(), "dir-import")?
+        assert json_get(j2, "source_mode") == .Some(std.json.Value.Str { value: "directory" })
+        assert json_get(j2, "units") == .Some(json_str_list(["calc.c"]))
+        assert json_get(j2, "auto_added_runtime") == .Some(json_str_list(["math"]))
+        let (rc_2b, _, err_2b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone(), "--json"
+        ], work, extra_env)?
+        assert rc_2b == 0u8 && err_2b.is_empty()
+
+        // 2b. `c2blood analyze --apply` adds pure runtime modules back into recipe.json automatically.
+        let rec2_doc = read_json_file(path_join(r_dir, "recipe.json"))?
+        save_json(path_join(r_dir, "recipe.json"), json_obj_with_field(rec2_doc, "runtime", json_str_list(["core"])))?
+        let (rc_2a, out_2a, err_2a) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "analyze", r_dir.clone(), "--apply", "--json"
+        ], work, extra_env)?
+        assert rc_2a == 0u8 && err_2a.is_empty()
+        let j2a = parse_json_strict(out_2a.trim(), "analyze-apply")?
+        assert json_get(j2a, "link_ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j2a, "applied_runtime") == .Some(json_str_list(["math"]))
+
+        // 3. `c2blood import --run` wraps `make` automatically + `--runtime os_fs` writes `caps: [.Fs]`.
+        let mk_src = path_join(work, "mk_src")
+        std.sys.Fs.make_dir_all(mk_src)?
+        std.sys.write_text(
+            path_join(mk_src, "fshelper.c"),
+            "#include <fcntl.h>\n#include <unistd.h>\n#ifndef EXTRA_VAL\n#define EXTRA_VAL 1\n#endif\nint open_and_close(const char *p) { int fd = open(p, O_RDONLY); if (fd >= 0) close(fd); return fd >= 0 ? EXTRA_VAL : -1; }\n"
+        )?
+        std.sys.write_text(
+            path_join(mk_src, "Makefile"),
+            "libfshelper.a: fshelper.o\n\tar rcs $@ $^\nfshelper.o: fshelper.c\n\t$(CC) -std=c11 -c fshelper.c -o fshelper.o\n"
+        )?
+        let r_mk = path_join(work, "ports/mkdemo")
+        let p_mk = path_join(work, "pkgs/mkdemo")
+        let (rc_3, out_3, err_3) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", mk_src,
+            "--name", "mkdemo",
+            "--run", "make libfshelper.a",
+            "--target", "libfshelper.a",
+            "--runtime", "os_fs",
+            "-D", "EXTRA_VAL=42",
+            "--recipe", r_mk.clone(),
+            "--dest", p_mk.clone(),
+            "--json"
+        ], work, extra_env)?
+        assert rc_3 == 0u8 && err_3.is_empty()
+        let j3 = parse_json_strict(out_3.trim(), "run-import")?
+        assert json_get(j3, "source_mode") == .Some(std.json.Value.Str { value: "capture" })
+        assert json_get(j3, "trusted_import") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j3, "package_caps") == .Some(json_str_list([".Fs"]))
+        assert std.sys.Fs.read_text(path_join(p_mk, "package.blood"))?.contains("caps: [.Fs]")
+        let (rc_3b, _, err_3b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_mk, "--dest", p_mk, "--json"
+        ], work, extra_env)?
+        assert rc_3b == 0u8 && err_3b.is_empty()
+    }
+}

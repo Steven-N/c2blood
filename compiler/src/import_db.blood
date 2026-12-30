@@ -23,6 +23,7 @@ pub const MACRO_MAX_AST_BYTES: u64 = 67_108_864u64
 pub struct ImportRequest {
     pub db_path: Option<str>
     pub capture_dir: Option<str>
+    pub run_cmd: Option<str> = .None
     pub name: str
     pub root: Option<str>
     pub recipe: Option<str>
@@ -34,6 +35,10 @@ pub struct ImportRequest {
     pub allow_unverified: bool = false
     pub macro_recovery: str = "off"
     pub recover_macros: Vec<str> = []
+    pub defines: Vec<str> = []
+    pub excludes: Vec<str> = []
+    pub layouts: Vec<str> = []
+    pub runtimes: Vec<str> = []
     pub force: bool = false
     pub quiet: bool = false
 }
@@ -762,6 +767,238 @@ priv fn parse_exports_flag(raw: str) -> Vec<str> fails { CliError } {
     out
 }
 
+priv fn parse_define_flags(raws: Vec<str>) -> Vec<MacroOpSpec> fails { CliError } {
+    let out: Vec<MacroOpSpec> = []
+    for raw in raws {
+        let s = raw.trim()
+        require(!s.is_empty(), "E_USAGE: empty value in --define")?
+        let eq = s.find("=") catch { NotFound => s.len() }
+        let name = s[0u64..eq].trim()
+        require(is_valid_ident(name), "E_USAGE: invalid macro name '$name' in --define")?
+        let val: Option<str> = if eq < s.len() {
+            .Some(s[eq + 1u64..s.len()].clone())
+        } else {
+            .None
+        }
+        out.push(MacroOpSpec { op: "define", name: name.clone(), value: val })
+    }
+    out
+}
+
+priv fn parse_runtime_flags(raws: Vec<str>) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in raws {
+        for part in raw.split(",") {
+            let m = part.trim()
+            require(!m.is_empty(), "E_USAGE: empty module name in --runtime")?
+            require(runtime_module_spec(m).is_some(), "E_RECIPE: unknown runtime module '$m'")?
+            if seen.insert(m.clone()) {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn unit_matches_exclude(rel_path: str, excludes: Vec<str>) -> bool {
+    let base = path_name(rel_path)
+    for pat in excludes {
+        let p = pat.trim()
+        if p.is_empty() { continue }
+        if glob_match(rel_path, p) || glob_match(base, p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn discover_c_sources_walk(
+    src_root: str,
+    rel: str,
+    skip_dirs: Vec<str>,
+    excludes: Vec<str>,
+    mut out: Vec<str>
+) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { src_root } else { path_join(src_root, rel) }
+    for sd in skip_dirs {
+        if dir == sd { return }
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = path_join(dir, name)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if st.kind == .Dir {
+            if is_skipped_walk_dir(name) { continue }
+            discover_c_sources_walk(src_root, child_rel, skip_dirs, excludes, mut out)
+        } else if st.kind == .File {
+            if std.text.ascii_lower_str(path_ext(name)) == ".c" {
+                let ok = try {
+                    let _ = relative_path(child_rel, false)?
+                    true
+                } catch { CliError { .. } => false }
+                if ok && !unit_matches_exclude(child_rel, excludes) {
+                    out.push(child_rel)
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_root_notices(src_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt", "COPYRIGHT"]
+    let out: Vec<str> = []
+    for name in candidates {
+        let full = path_join(src_root, name)
+        if is_file_nofollow(full) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_layout_headers(
+    raw_layouts: Vec<str>,
+    staged_headers: Vec<str>,
+    generated_entries: Vec<GeneratedFileSpec>,
+    default_header: Option<str>
+) -> Vec<str> fails { CliError } {
+    let all_hdrs: Vec<str> = []
+    let hdr_set = Set.new<str>()
+    for h in staged_headers {
+        if hdr_set.insert(h.clone()) { all_hdrs.push(h.clone()) }
+    }
+    for ge in generated_entries {
+        if ge.kind == "header" && hdr_set.insert(ge.path.clone()) {
+            all_hdrs.push(ge.path.clone())
+        }
+    }
+    if raw_layouts.is_empty() {
+        match default_header {
+            .Some(dh) => {
+                if hdr_set.contains(dh) { return [dh.clone()] }
+                return []
+            }
+            .None => { return [] }
+        }
+    }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in raw_layouts {
+        for part in raw.split(",") {
+            let trimmed = part.trim()
+            let clean = if trimmed.starts_with("./") { trimmed[2u64..trimmed.len()].clone() } else { trimmed.clone() }
+            require(!clean.is_empty(), "E_USAGE: empty header path in --layout")?
+            let rel = relative_path(clean, false)?
+            if hdr_set.contains(rel) {
+                if seen.insert(rel.clone()) { out.push(rel) }
+                continue
+            }
+            let base = path_name(rel)
+            let matches: Vec<str> = []
+            for h in all_hdrs {
+                if path_name(h) == base { matches.push(h.clone()) }
+            }
+            if matches.len() == 1u64 {
+                if seen.insert(matches[0].clone()) { out.push(matches[0].clone()) }
+            } else if matches.len() > 1u64 {
+                fail CliError { msg: "E_SOURCE: --layout '$trimmed' matched multiple headers (${std.text.join(matches, ", ")}); pass a relative path" }
+            } else {
+                fail CliError { msg: "E_SOURCE: --layout header '$trimmed' was not found in staged headers" }
+            }
+        }
+    }
+    out
+}
+
+/// Runs a user build command with automatic compiler/archiver capture shims placed
+/// in an isolated temporary directory inside `work`, returning the capture directory.
+priv fn run_build_capture(
+    ws: Workspace,
+    project_dir: str,
+    cmd_str: str,
+    work: str
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    require(!cmd_str.trim().is_empty(), "E_USAGE: --run requires a non-empty build command")?
+    let shim_dir = path_join(work, "shims")
+    let cap_dir = path_join(work, "capture")
+    std.sys.Fs.make_dir_all(shim_dir) catch { e => { fail io_err(e, "cannot create build shim directory") } }
+    std.sys.Fs.make_dir_all(cap_dir) catch { e => { fail io_err(e, "cannot create build capture directory") } }
+
+    match ws.root {
+        .Some(r) => {
+            let entries: Vec<(str, str)> = []
+            for wname in ["c2blood-ar", "c2blood-cc"] {
+                let wsrc = path_join(r, "tools/wrappers/$wname")
+                let text = std.sys.Fs.read_text(wsrc) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        fail CliError { msg: "E_TOOLCHAIN: missing build capture wrapper $wsrc" }
+                    }
+                }
+                entries.push((wname.clone(), text))
+            }
+            let _ = install_wrapper_entries(ws, shim_dir, entries)?
+        }
+        .None => {
+            let _ = install_embedded_wrappers(ws, shim_dir)?
+        }
+    }
+
+    for alias in ["cc", "clang", "gcc"] {
+        std.sys.Fs.symlink("c2blood-cc", path_join(shim_dir, alias)) catch {
+            e => { fail io_err(e, "cannot link compiler shim $alias") }
+        }
+    }
+    for alias in ["ar", "llvm-ar"] {
+        std.sys.Fs.symlink("c2blood-ar", path_join(shim_dir, alias)) catch {
+            e => { fail io_err(e, "cannot link archiver shim $alias") }
+        }
+    }
+    let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    let sh_path = if host_path.is_empty() { shim_dir.clone() } else { "$shim_dir:$host_path" }
+    let real_ar = find_host_tool("ar") ?? "/usr/bin/ar"
+    let cap_env: Vec<str> = [
+        "PATH=$sh_path",
+        "CC=cc",
+        "AR=ar",
+        "C2BLOOD_CAPTURE_DIR=$cap_dir",
+        "C2BLOOD_REAL_CC=${ws.clang_bin}",
+        "C2BLOOD_REAL_AR=$real_ar"
+    ]
+    if std.os.target() is .MacOs {
+        let real_libtool = find_host_tool("libtool") ?? "/usr/bin/libtool"
+        if is_file_follow(real_libtool) {
+            std.sys.Fs.symlink("c2blood-ar", path_join(shim_dir, "libtool")) catch {
+                e => { fail io_err(e, "cannot link libtool shim") }
+            }
+            cap_env.push("C2BLOOD_REAL_LIBTOOL=$real_libtool")
+        }
+    }
+    let _ = run_cmd(ws, ["/bin/sh", "-c", cmd_str.clone()], project_dir, cap_env, 600u64, .None) catch {
+        CliError { msg } => { fail CliError { msg: "E_BUILD: build command failed: $msg" } }
+    }
+
+    let sess_file = path_join(cap_dir, "session.json")
+    let actions_dir = path_join(cap_dir, "actions")
+    let has_actions = if is_file_nofollow(sess_file) && is_dir_nofollow(actions_dir) {
+        let ents = std.sys.Fs.list(actions_dir) catch { std.sys.IoError { .. } => [] }
+        for e in ents {
+            if e.name.ends_with(".json") { break true }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    require(has_actions,
+        "E_SOURCE: build command succeeded but no C compiler invocations were recorded (if artifacts were already built, run a clean build such as 'make clean && make ...' or 'make -B ...')")?
+    cap_dir
+}
+
 /// Validates and parses `--macro-recovery` + `--recover` CLI arguments.
 pub fn parse_macro_recovery_cli(
     mode_opt: Option<str>,
@@ -1187,7 +1424,9 @@ pub fn classify_compiler_flags(
         }
 
         // 5. Recipe-allowed flags (preserved in EXACT order — NEVER deduplicated!)
-        let norm_flag = if tok.starts_with("--std=") {
+        let norm_flag = if tok == "-ansi" {
+            "-std=c90"
+        } else if tok.starts_with("--std=") {
             "-std=${tok[6u64..tok.len()]}"
         } else {
             tok.clone()
@@ -3515,13 +3754,13 @@ priv fn infer_source_root(
     inferred
 }
 
-/// Imports either a `compile_commands.json` file or a `c2blood-cc`/`c2blood-ar` capture
-/// session directory into a verified `schema: 2` c2blood `recipe.json` and emits a
-/// reproducible JSON translation report (§6.1–§6.4).
+/// Imports C sources, a header-only library, a build command (`--run`), a
+/// `compile_commands.json` file, or a capture session directory into a verified
+/// `schema: 2` c2blood `recipe.json` and emits a reproducible JSON translation report.
 pub fn import_project(
     ws: Workspace,
     req: ImportRequest
-) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
     let pkg = check_ident_str(req.name, "name")?
     require(req.variant == "strict" || req.variant == "first",
             "E_USAGE: --variant must be 'strict' or 'first', got '${req.variant}'")?
@@ -3534,33 +3773,14 @@ pub fn import_project(
         require(req.recover_macros.is_empty(),
                 "E_USAGE: --recover requires --macro-recovery explicit")?
     }
+    let extra_defines = parse_define_flags(req.defines)?
+    let extra_runtimes = parse_runtime_flags(req.runtimes)?
 
-    // Resolve input source: capture directory vs compile_commands.json.
+    // Resolve output directories and validate upfront before running any build command.
+    require(!(req.capture_dir.is_some() && req.run_cmd.is_some()),
+            "E_USAGE: cannot specify both --capture and --run")?
     require(!(req.db_path.is_some() && req.capture_dir.is_some()),
-            "E_USAGE: cannot specify both a positional DB path and --capture DIR")?
-    let source_mode = ""
-    let input_path = ""
-    if req.capture_dir is .Some(cdir) {
-        let resolved = external_path(cdir)?
-        require(is_dir_nofollow(resolved), "E_SOURCE: capture directory not found: $resolved")?
-        require(is_file_nofollow(path_join(resolved, "session.json")),
-                "E_SOURCE: missing session.json in capture directory $resolved")?
-        source_mode = "capture"
-        input_path = resolved
-    } else if req.db_path is .Some(dbp) {
-        let resolved = external_path(dbp)?
-        if is_dir_nofollow(resolved) && is_file_nofollow(path_join(resolved, "session.json")) {
-            source_mode = "capture"
-            input_path = resolved
-        } else if is_file_nofollow(resolved) {
-            source_mode = "compile_commands"
-            input_path = resolved
-        } else {
-            fail CliError { msg: "E_SOURCE: compile database or capture directory not found: $resolved" }
-        }
-    } else {
-        fail CliError { msg: "E_USAGE: import requires a compile_commands.json path or --capture DIR" }
-    }
+            "E_USAGE: cannot specify both a positional INPUT path and --capture DIR")?
 
     let recipe_dir = validate_recipe_out_dir(ws, req.recipe ?? "ports/$pkg")?
     let recipe_file = checked_in(recipe_dir, "recipe.json")?
@@ -3590,6 +3810,60 @@ pub fn import_project(
         .None => .None
     }
 
+    // Create temporary work directory early so `--run` shims/captures and staging all clean up atomically.
+    let work = make_temp_dir(ws.build, "import-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let stage_src = path_join(work, "stage_src")
+    std.sys.Fs.make_dir_all(stage_src) catch { e => { fail io_err(e, "cannot create import staging dir") } }
+
+    let source_mode = ""
+    let input_path = ""
+    let direct_src_root_opt: Option<str> = .None
+    let stub_unit_rel: Option<str> = .None
+    let default_layout_header: Option<str> = .None
+    let forced_stage_headers: Vec<str> = []
+
+    if req.run_cmd is .Some(cmd_str) {
+        let proj_raw = req.db_path ?? "."
+        let proj_dir = external_path(proj_raw)?
+        require(is_dir_nofollow(proj_dir), "E_SOURCE: project directory not found: $proj_dir")?
+        let cap_dir = run_build_capture(ws, proj_dir, cmd_str, work)?
+        source_mode = "capture"
+        input_path = cap_dir
+    } else if req.capture_dir is .Some(cdir) {
+        let resolved = external_path(cdir)?
+        require(is_dir_nofollow(resolved), "E_SOURCE: capture directory not found: $resolved")?
+        require(is_file_nofollow(path_join(resolved, "session.json")),
+                "E_SOURCE: missing session.json in capture directory $resolved")?
+        source_mode = "capture"
+        input_path = resolved
+    } else if req.db_path is .Some(dbp) {
+        let resolved = external_path(dbp)?
+        if is_dir_nofollow(resolved) && is_file_nofollow(path_join(resolved, "session.json")) {
+            source_mode = "capture"
+            input_path = resolved
+        } else if is_file_nofollow(resolved) {
+            let ext = std.text.ascii_lower_str(path_ext(resolved))
+            if ext == ".h" {
+                source_mode = "header"
+                input_path = resolved
+            } else if ext == ".c" {
+                source_mode = "source"
+                input_path = resolved
+            } else {
+                source_mode = "compile_commands"
+                input_path = resolved
+            }
+        } else if is_dir_nofollow(resolved) {
+            source_mode = "directory"
+            input_path = resolved
+        } else {
+            fail CliError { msg: "E_SOURCE: input path not found: $resolved" }
+        }
+    } else {
+        fail CliError { msg: "E_USAGE: import requires an INPUT path (directory, .c/.h file, or compile_commands.json) or --run CMD" }
+    }
+
     let exports_list: Vec<str> = []
     let exports_placeholder = false
     match req.exports {
@@ -3609,7 +3883,7 @@ pub fn import_project(
     let build_dirs: Vec<str> = []
     let build_dir_seen = Set.new<str>()
 
-    // 1. Ingest actions from either capture directory or compile_commands.json.
+    // 1. Ingest actions from capture session, compile_commands.json, header-only .h, single .c, or directory.
     if source_mode == "capture" {
         let cap = ingest_capture_session(input_path, req.target, req.variant, req.allow_unverified)?
         raw_actions = cap.actions
@@ -3619,6 +3893,107 @@ pub fn import_project(
         }
         for ur in cap.unverified_reasons {
             add_unique_str(mut unverified_reasons, mut unverified_seen, ur)
+        }
+    } else if source_mode == "header" {
+        require(req.target.is_none(), "E_USAGE: --target is only supported when importing a build capture")?
+        let h_root = match req.root {
+            .Some(r) => {
+                let rr = external_path(r)?
+                require(is_dir_nofollow(rr), "E_SOURCE: source root is not a directory: $rr")?
+                rr
+            }
+            .None => path_parent(input_path)
+        }
+        let .Some(h_parts) = relative_under(h_root, input_path) else {
+            fail CliError { msg: "E_UNSAFE_PATH: header $input_path is outside source root $h_root" }
+        }
+        require(!h_parts.is_empty(), "E_UNSAFE_PATH: invalid header path $input_path")?
+        let rel_h = relative_path(std.text.join(h_parts, "/"), false)?
+        let cand_stub = "${pkg}_impl.c"
+        let chosen_stub = if is_file_nofollow(path_join(h_root, cand_stub)) {
+            "c2blood_${pkg}_impl.c"
+        } else {
+            cand_stub
+        }
+        let stub_dst = checked_in(stage_src, chosen_stub)?
+        let stub_body = "/* Generated by c2blood import for header-only library */\n#include \"$rel_h\"\n"
+        std.sys.write_text(stub_dst, stub_body) catch {
+            e => { fail io_err(e, "cannot write generated header-only implementation unit $chosen_stub") }
+        }
+        direct_src_root_opt = .Some(h_root.clone())
+        stub_unit_rel = .Some(chosen_stub.clone())
+        default_layout_header = .Some(rel_h.clone())
+        forced_stage_headers.push(rel_h.clone())
+        let args: Vec<str> = ["-I", h_root.clone()]
+        let h_parent = path_parent(input_path)
+        if h_parent != h_root {
+            args.push("-I")
+            args.push(h_parent)
+        }
+        raw_actions.push(RawTuAction {
+            dir: h_root.clone(),
+            file: path_join(h_root, chosen_stub),
+            args,
+            dep_paths: [input_path.clone()],
+            seq: 1u64
+        })
+    } else if source_mode == "source" {
+        require(req.target.is_none(), "E_USAGE: --target is only supported when importing a build capture")?
+        let s_root = match req.root {
+            .Some(r) => {
+                let rr = external_path(r)?
+                require(is_dir_nofollow(rr), "E_SOURCE: source root is not a directory: $rr")?
+                rr
+            }
+            .None => path_parent(input_path)
+        }
+        direct_src_root_opt = .Some(s_root.clone())
+        let args: Vec<str> = ["-I", s_root.clone()]
+        let s_parent = path_parent(input_path)
+        if s_parent != s_root {
+            args.push("-I")
+            args.push(s_parent)
+        }
+        raw_actions.push(RawTuAction {
+            dir: s_root.clone(),
+            file: input_path.clone(),
+            args,
+            dep_paths: [],
+            seq: 1u64
+        })
+    } else if source_mode == "directory" {
+        require(req.target.is_none(), "E_USAGE: --target is only supported when importing a build capture")?
+        let d_root = match req.root {
+            .Some(r) => {
+                let rr = external_path(r)?
+                require(is_dir_nofollow(rr), "E_SOURCE: source root is not a directory: $rr")?
+                rr
+            }
+            .None => input_path.clone()
+        }
+        direct_src_root_opt = .Some(d_root.clone())
+        let skip_c: Vec<str> = [recipe_dir.clone()]
+        if dest_dir_opt is .Some(dd) { skip_c.push(dd.clone()) }
+        let found_c: Vec<str> = []
+        discover_c_sources_walk(d_root, "", skip_c, req.excludes, mut found_c)
+        require(!found_c.is_empty(),
+            "E_SOURCE: no .c files found in $d_root (for a header-only library, pass the .h file with -D <IMPL_MACRO>; for a Makefile/CMake project, pass --run \"<build command>\")")?
+        for ci in 0u64..found_c.len() {
+            let rel_c = found_c[ci]
+            let abs_c = path_join(d_root, rel_c)
+            let args: Vec<str> = ["-I", d_root.clone()]
+            let c_parent = path_parent(abs_c)
+            if c_parent != d_root {
+                args.push("-I")
+                args.push(c_parent)
+            }
+            raw_actions.push(RawTuAction {
+                dir: d_root.clone(),
+                file: abs_c,
+                args,
+                dep_paths: [],
+                seq: ci + 1u64
+            })
         }
     } else {
         require(req.target.is_none(),
@@ -3678,13 +4053,16 @@ pub fn import_project(
     }
 
     // 2. Determine source root and generated file roots.
-    let src_root = match req.root {
-        .Some(r) => {
-            let resolved = external_path(r)?
-            require(is_dir_nofollow(resolved), "E_SOURCE: source root is not a directory: $resolved")?
-            resolved
+    let src_root = match direct_src_root_opt {
+        .Some(dr) => dr
+        .None => match req.root {
+            .Some(r) => {
+                let resolved = external_path(r)?
+                require(is_dir_nofollow(resolved), "E_SOURCE: source root is not a directory: $resolved")?
+                resolved
+            }
+            .None => infer_source_root(raw_actions, explicit_gen_root)?
         }
-        .None => infer_source_root(raw_actions, explicit_gen_root)?
     }
 
     let gen_roots: Vec<(str, str)> = []
@@ -3704,12 +4082,6 @@ pub fn import_project(
             }
         }
     }
-
-    // Stage into a clean temporary work directory first so failed validations leave `<recipe_dir>` untouched!
-    let work = make_temp_dir(ws.build, "import-")?
-    defer { let _ = try std.sys.Fs.remove_tree(work) }
-    let stage_src = path_join(work, "stage_src")
-    std.sys.Fs.make_dir_all(stage_src) catch { e => { fail io_err(e, "cannot create import staging dir") } }
 
     let gen_state = GenCaptureState {
         roots: gen_roots,
@@ -3766,6 +4138,12 @@ pub fn import_project(
                     fail CliError { msg: "E_UNSAFE_PATH: unsafe source file path '$rel'" }
                 }
             }
+        }
+        if !req.excludes.is_empty() && unit_matches_exclude(safe_rel, req.excludes) {
+            continue
+        }
+        for dm in extra_defines {
+            cf.macro_ops.push(dm.clone())
         }
 
         // Map ordered include_paths (no dedup, preserving kind and order!).
@@ -3983,6 +4361,9 @@ pub fn import_project(
         all_unit_paths.push(u.rel_path.clone())
         if !u.is_generated { normal_unit_paths.push(u.rel_path.clone()) }
     }
+    for fh in forced_stage_headers {
+        src_headers.insert(fh.clone())
+    }
     let headers: Vec<str> = []
     for h in src_headers.items_view() {
         if !unit_rel_set.contains(h) && !h.starts_with("__generated/") {
@@ -3993,7 +4374,17 @@ pub fn import_project(
 
     let staged_count = gen_state.entries.len()
     let to_copy_normal: Vec<str> = []
-    for p in normal_unit_paths { to_copy_normal.push(p.clone()) }
+    for p in normal_unit_paths {
+        let is_stub = match stub_unit_rel {
+            .Some(srel) => srel == p
+            .None => false
+        }
+        if is_stub {
+            staged_count += 1u64
+        } else {
+            to_copy_normal.push(p.clone())
+        }
+    }
     for h in headers { to_copy_normal.push(h.clone()) }
     for rel in to_copy_normal {
         let src_f = checked_in(src_root, rel)?
@@ -4003,6 +4394,20 @@ pub fn import_project(
         let _ = std.sys.Fs.copy_file(src_f, dst_f) catch { e => { fail io_err(e, "cannot stage source file $rel") } }
         staged_count += 1u64
     }
+
+    // Stage top-level upstream license/notice files automatically when present in `src_root`.
+    let notice_files = discover_root_notices(src_root)
+    for nf in notice_files {
+        let src_f = checked_in(src_root, nf)?
+        let dst_f = checked_in(stage_src, nf)?
+        if !path_exists_nofollow(dst_f) {
+            let _ = std.sys.Fs.copy_file(src_f, dst_f) catch { e => { fail io_err(e, "cannot stage notice file $nf") } }
+            staged_count += 1u64
+        }
+    }
+
+    // Resolve `--layout` headers (or auto-include the header for header-only imports).
+    let layout_headers = resolve_layout_headers(req.layouts, headers, gen_state.entries, default_layout_header)?
 
     // 5. Multi-context ABI `_Static_assert` verification (self-probe + every distinct context!).
     let abi_report = verify_abi_multi_context(ws, stage_src, work, units, req.allow_unverified)?
@@ -4080,13 +4485,23 @@ pub fn import_project(
     } else {
         build_files_patterns(all_unit_paths, [])
     }
+    for nf in notice_files {
+        if !files_patterns.contains(nf) { files_patterns.push(nf.clone()) }
+    }
 
     let unit_json_items: Vec<std.json.Value> = []
     for u in units {
         unit_json_items.push(make_unit_schema2_json(u, lcp_f, lcp_i, lcp_fi, lcp_m))
     }
 
-    let runtime_mods: Vec<str> = ["core", "text"]
+    let runtime_mods: Vec<str> = if source_mode == "header" || source_mode == "source" || source_mode == "directory" {
+        ["core"]
+    } else {
+        ["core", "text"]
+    }
+    for rm in extra_runtimes {
+        if !runtime_mods.contains(rm) { runtime_mods.push(rm.clone()) }
+    }
     let plan = resolve_runtime_plan(runtime_mods)?
 
     let recipe_fields: Vec<(str, std.json.Value)> = [
@@ -4098,6 +4513,12 @@ pub fn import_project(
         ("exports", json_str_list(exports_list)),
         ("runtime", json_str_list(plan.modules))
     ]
+    if !layout_headers.is_empty() {
+        recipe_fields.push(("layouts", json_str_list(layout_headers)))
+    }
+    if !notice_files.is_empty() {
+        recipe_fields.push(("notices", json_str_list(notice_files)))
+    }
     if !common_flags.is_empty() {
         recipe_fields.push(("flags", json_str_list(common_flags)))
     }
@@ -4130,15 +4551,78 @@ pub fn import_project(
             std.sys.Fs.remove_tree(final_src) catch { e => { fail io_err(e, "cannot replace recipe src dir") } }
         }
         copy_tree(stage_src, final_src)?
-    } else if !gen_state.entries.is_empty() {
-        // Still copy `__generated/` when importing in-place into `<recipe_dir>/src`.
-        let stage_gen = path_join(stage_src, "__generated")
-        if is_dir_nofollow(stage_gen) {
-            copy_tree(stage_gen, path_join(final_src, "__generated"))?
+    } else {
+        if !gen_state.entries.is_empty() {
+            // Still copy `__generated/` when importing in-place into `<recipe_dir>/src`.
+            let stage_gen = path_join(stage_src, "__generated")
+            if is_dir_nofollow(stage_gen) {
+                copy_tree(stage_gen, path_join(final_src, "__generated"))?
+            }
+        }
+        if stub_unit_rel is .Some(srel) {
+            let _ = std.sys.Fs.copy_file(path_join(stage_src, srel), path_join(final_src, srel)) catch {
+                e => { fail io_err(e, "cannot publish generated stub unit $srel") }
+            }
         }
     }
 
     save_json(recipe_file, json_obj(recipe_fields))?
+
+    // 8b. Auto-detect missing pure runtime modules (never auto-enabling OS capabilities)
+    //     and populate candidate exports when `--exports` was omitted.
+    let auto_added_runtime: Vec<str> = []
+    let suggest_opt: Option<std.json.Value> = try {
+        let loaded = load_recipe(ws, recipe_dir, .None)?
+        .Some(analyze_recipe_suggest(ws, loaded, .Enabled, .Quiet)?)
+    } catch {
+        CliError { .. } => .None
+    }
+    if suggest_opt is .Some(srep) {
+        let recipe_changed = false
+        let doc = read_json_file(recipe_file)?
+        if json_get(srep, "suggested_add_runtime") is .Some(.List { items: sadd }) {
+            let cand_mods: Vec<str> = []
+            for i in 0u64..sadd.len() {
+                if sadd.get(i) is .Str { value: m } { cand_mods.push(m.clone()) }
+            }
+            let pure_add = filter_pure_runtime_additions(plan.modules, cand_mods)
+            if !pure_add.is_empty() {
+                let merged_rt: Vec<str> = []
+                for m in plan.modules { merged_rt.push(m.clone()) }
+                for m in pure_add { merged_rt.push(m.clone()) }
+                let new_plan_opt: Option<RuntimePlan> = try {
+                    .Some(resolve_runtime_plan(merged_rt)?)
+                } catch { CliError { .. } => .None }
+                if new_plan_opt is .Some(new_plan) {
+                    plan = new_plan
+                    auto_added_runtime = pure_add.clone()
+                    doc = json_obj_with_field(doc, "runtime", json_str_list(plan.modules))
+                    recipe_changed = true
+                    add_unique_str(mut notes, mut note_seen,
+                        "auto-enabled pure runtime modules: ${std.text.join(pure_add, ", ")}")
+                }
+            }
+        }
+        if exports_placeholder {
+            if json_get(srep, "candidate_exports") is .Some(.List { items: cands }) && cands.len() > 0u64 {
+                let auto_exps: Vec<str> = []
+                for i in 0u64..cands.len() {
+                    if cands.get(i) is .Str { value: sym } {
+                        if is_valid_ident(sym) { auto_exps.push(sym.clone()) }
+                    }
+                }
+                if !auto_exps.is_empty() {
+                    exports_list = auto_exps
+                    exports_placeholder = false
+                    doc = json_obj_with_field(doc, "exports", json_str_list(exports_list))
+                    recipe_changed = true
+                }
+            }
+        }
+        if recipe_changed {
+            save_json(recipe_file, doc)?
+        }
+    }
 
     // Initialize `<dest>/package.blood` if `--dest` was given and does not already exist.
     if dest_dir_opt is .Some(dd) {
@@ -4149,6 +4633,19 @@ pub fn import_project(
             let pkg_blood = "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    caps: [$caps_s]\n}\n"
             std.sys.Fs.write_atomic(pkg_manifest, std.bytes.of_str(pkg_blood)) catch {
                 e => { fail io_err(e, "cannot write package.blood") }
+            }
+        } else if !plan.caps.is_empty() {
+            let existing = std.sys.Fs.read_text(pkg_manifest) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "E_IO: cannot read existing $pkg_manifest" } }
+                std.Malformed { .. } => { fail CliError { msg: "E_IO: invalid UTF-8 in existing $pkg_manifest" } }
+            }
+            let missing_caps: Vec<str> = []
+            for c in plan.caps {
+                if !existing.contains(c) { missing_caps.push(c.clone()) }
+            }
+            if !missing_caps.is_empty() {
+                add_unique_str(mut notes, mut note_seen,
+                    "existing $pkg_manifest is missing required capabilities: ${std.text.join(missing_caps, ", ")}")
             }
         }
     }
@@ -4279,6 +4776,7 @@ pub fn import_project(
         ("abi_verification", abi_json),
         ("macro_recovery", macro_recovery_json),
         ("runtime_modules", json_str_list(plan.modules)),
+        ("auto_added_runtime", json_str_list(auto_added_runtime)),
         ("package_caps", json_str_list(plan.caps)),
         ("exports", json_str_list(exports_list)),
         ("exports_placeholder", std.json.Value.Bool { value: exports_placeholder }),

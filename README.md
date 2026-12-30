@@ -29,11 +29,11 @@ Several real-world C libraries are already ported and verified in [catalog/packa
 
 ## How to use it
 
-**Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.26`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for build-capture wrappers (`c2blood-cc`, `c2blood-ar`) and native C comparison tests.
+**Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.26`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for recording build commands (`c2blood import --run`) and running native C comparison tests.
 
 ### 1. Install `c2blood`
 
-Install a prebuilt standalone binary (macOS arm64, Linux x86_64, Linux arm64 — verifies `SHA256SUMS` and installs `c2blood`, `c2blood-cc`, and `c2blood-ar` into `~/.local/bin`; pass `--from-dir DIR` for offline installs):
+Install a prebuilt standalone binary (macOS arm64, Linux x86_64, Linux arm64 — verifies `SHA256SUMS` and installs into `~/.local/bin`; pass `--from-dir DIR` for offline installs):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Steven-N/c2blood/main/install.sh | sh
@@ -46,13 +46,10 @@ Or build and install from a cloned checkout with `./dev install` (use `--dir DIR
 Every end-user `c2blood` command runs in order from setup through testing (every subcommand also supports `--json` for machine-readable output):
 
 1. **`c2blood doctor`** — confirm `blood 0.0.26`, `clang`, and bundled assets are ready.
-2. **Create a `recipe.json` describing which C files and flags to translate** — pick the path that matches your library (see [End-to-end porting examples](#end-to-end-porting-examples) below for full walkthroughs of each):
-   - **`c2blood import`** *(existing C project with Make, `./configure`, CMake, or Meson)* — wrap the normal build with `c2blood-cc` / `c2blood-ar` (or pass an existing `compile_commands.json`) so `c2blood` generates `recipe.json` automatically.
-   - **Write `recipe.json` by hand** *(single-file or header-only C library with no build system)* — drop the `.h`/`.c` files into `ports/<name>/src/` and list them in a short `recipe.json`.
-   - **`c2blood init <name>`** *(trying `c2blood` from scratch)* — creates a tiny starter C file, `recipe.json`, and Blood wrapper so you can test the pipeline without cloning anything.
+2. **`c2blood import`** *(existing C project, header-only `.h` file, `.c` folder, or `compile_commands.json`)* — generates `ports/<name>/recipe.json` and `packages/<name>/package.blood` automatically, including pure runtime modules (`text`, `math`, `scan`, etc.) and any upstream `LICENSE` file. Pass `--run "<build cmd>"` to record a `Makefile`, `./configure`, CMake, or Meson build automatically. *(Or run `c2blood init <name>` to create a tiny self-contained starter project from scratch.)*
 3. **`c2blood fetch`** *(only if your recipe downloads a remote archive)* — download and SHA-256-verify pinned upstream tarballs.
-4. **`c2blood analyze <recipe> --suggest`** — dry-run check before writing files; flags unresolved symbols and prints the exact runtime modules (`text`, `math`, `os_fs`, etc.) to enable.
-5. **`c2blood build <recipe> --dest <pkg>`** — translate the C files and atomically update `<pkg>/generated/` without touching your handwritten Blood files (and initialize `<pkg>/package.blood` if it does not exist yet).
+4. **`c2blood analyze <recipe> --suggest`** *(optional)* — dry-run check before writing files; flags unresolved symbols and suggests runtime modules (add `--apply` to apply pure runtime modules directly to `recipe.json`).
+5. **`c2blood build <recipe> --dest <pkg>`** — translate the C files and atomically update `<pkg>/generated/` without touching your handwritten Blood files.
 6. **`c2blood scaffold <recipe> --dest <pkg>`** *(once, optional)* — generate a starter Blood wrapper (`api.scaffold.blood`) with the exported C signatures and struct offsets; rename or delete it once you write `api.blood`.
 7. **`c2blood verify`** / **`c2blood test`** — check that `generated/` is up to date, run `blood test`, and run native C comparison tests if configured.
 
@@ -96,54 +93,35 @@ The frozen `v1.0` contract is summarized below and documented in full in [docs/c
 
 ## End-to-end porting examples
 
-Real C libraries do not all look the same, so the exact steps depend on how the upstream project is packaged and whether it touches the operating system. Four complete, runnable walkthroughs are shown below—each starting from `git clone` of a real upstream repository and ending with a passing `c2blood test`—because together they cover the four situations you will actually run into:
+Real C libraries do not all look the same, so the flags you pass to `c2blood import` depend on how the upstream project is packaged and whether it touches the operating system. Four complete, runnable walkthroughs are shown below—each starting from `git clone` of a real upstream repository and ending with a passing `c2blood test`—because together they cover the four situations you will actually run into:
 
 | # | Library | Why this variation is included | Permissions |
 | --- | --- | --- | --- |
-| 1 | **QOI** (single-header image codec) | No `Makefile` or configure script to capture; shows writing `recipe.json` by hand, compiling a header-only library with an `*_IMPLEMENTATION` stub, and reading C struct offsets via `"layouts"`. | `caps: []` |
-| 2 | **cJSON** (`Makefile` JSON library) | Shows wrapping an existing `Makefile` with `c2blood-cc` / `c2blood-ar` and `c2blood import --target`, why real builds often need `--allow-unverified`, and using `analyze --suggest` to enable extra pure runtime modules (`math`, `scan`). | `caps: []` |
-| 3 | **zlib** (multi-file `./configure` library) | Shows a 15-file C library whose `./configure` script generates a header (`zconf.h`) before `make` runs, capturing the archive, and dropping optional file-I/O source files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
-| 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and shows all three explicit opt-ins required when translated C opens real files on disk (`os_fs` in `recipe.json`, `caps: [.Fs]` in `package.blood`, and `needs { std.sys.Fs }` in `api.blood`). | `caps: [.Fs]` |
+| 1 | **QOI** (single-header image codec) | Header-only library with no `.c` files and no build system; shows pointing `c2blood import` directly at a `.h` file with `-D` macros so `c2blood` generates the implementation unit, struct layout constants, license notice, and `recipe.json` automatically. | `caps: []` |
+| 2 | **cJSON** (`Makefile` JSON library) | Shows `c2blood import --run "make ..."` recording an existing `Makefile` build automatically, why upstream optimization/PIC flags need `--allow-unverified`, and automatic detection of pure runtime modules (`math`, `scan`). | `caps: []` |
+| 3 | **zlib** (multi-file `./configure` library) | Shows a 15-file C library whose `./configure` script generates a header (`zconf.h`) before `make` runs, and using `--exclude` to drop optional file-I/O source files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
+| 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and shows opting into real filesystem permissions with `--runtime os_fs` (which writes `caps: [.Fs]` into `package.blood`) and `needs { std.sys.Fs }` in your Blood wrapper. | `caps: [.Fs]` |
 
-All four examples assume `c2blood`, `c2blood-cc`, and `c2blood-ar` are on your `PATH` (`c2blood doctor` passes) and can be run one after another in the same empty working directory without colliding. Every generated package automatically includes `<pkg>.mem.*` marshaling helpers (`alloc_bytes`, `alloc_str`, `alloc_zeroed`, `read_bytes`, `read_cstr`) to safely move data between Blood and guest memory.
+In all four examples, you never write stub `.c` files, edit `recipe.json`, or edit `package.blood` by hand—the only file you write is `packages/<name>/api.blood` (your Blood API and tests). All four can be run one after another in the same empty directory without colliding, and every generated package includes `<pkg>.mem.*` marshaling helpers (`alloc_bytes`, `alloc_str`, `alloc_zeroed`, `read_bytes`, `read_cstr`) to safely move data between Blood and guest memory.
 
 ### 1. Single-header C library with no build system (QOI)
 
-Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as one or two files with no build system to wrap. Because `qoi.h` is header-only, you create a three-line `.c` file that turns on `QOI_IMPLEMENTATION` (and `QOI_NO_STDIO` to keep it pure), list `"layouts": ["qoi.h"]` so `c2blood` generates exact struct field offsets (`qoi.code.layout.*`), and skip `c2blood import` altogether.
+Many small C libraries (`qoi`, `stb_*`, `miniz`, `yyjson`) ship as a single `.h` file with no `.c` files and no `Makefile`. Because all of the C code inside `qoi.h` is guarded behind `#ifdef QOI_IMPLEMENTATION`, you point `c2blood import` directly at `qoi.h` and pass `-D QOI_IMPLEMENTATION` (plus `-D QOI_NO_STDIO` to leave out optional file I/O). `c2blood` automatically generates the `.c` stub, copies `LICENSE`, extracts C struct field offsets (`qoi.code.layout.*`), writes `recipe.json`, and creates `packages/qoi/package.blood` with `caps: []`:
 
 ```sh
 git clone --depth 1 https://github.com/phoboslab/qoi.git upstream/qoi
-mkdir -p ports/qoi/src
-cp upstream/qoi/qoi.h upstream/qoi/LICENSE ports/qoi/src/
 
-cat <<'EOF' > ports/qoi/src/qoi_impl.c
-#define QOI_IMPLEMENTATION
-#define QOI_NO_STDIO
-#include "qoi.h"
-EOF
+c2blood import ./upstream/qoi/qoi.h \
+  --name qoi \
+  -D QOI_IMPLEMENTATION \
+  -D QOI_NO_STDIO \
+  --exports qoi_encode,qoi_decode \
+  --dest ./packages/qoi
 
-cat <<'EOF' > ports/qoi/recipe.json
-{
-  "package": "qoi",
-  "files": ["qoi.h", "qoi_impl.c", "LICENSE"],
-  "units": [{ "path": "qoi_impl.c" }],
-  "exports": ["qoi_encode", "qoi_decode"],
-  "layouts": ["qoi.h"],
-  "notices": ["LICENSE"],
-  "runtime": ["core"]
-}
-EOF
-
-c2blood analyze ./ports/qoi --suggest
 c2blood build ./ports/qoi --dest ./packages/qoi
-c2blood scaffold ./ports/qoi --dest ./packages/qoi
 ```
 
-`c2blood build` creates `packages/qoi/package.blood` (with `caps: []`) and `packages/qoi/generated/`. `c2blood scaffold` writes a reference template at `packages/qoi/api.scaffold.blood` showing the exact C signatures and struct constants (`size_qoi_desc`, `qoi_desc_width`, etc.). Because Blood compiles every `.blood` file in a package directory, remove or rename `api.scaffold.blood` once you write `packages/qoi/api.blood`:
-
-```sh
-rm packages/qoi/api.scaffold.blood
-```
+*(If you want to inspect the generated C function signatures and struct layout constants before writing `api.blood`, run `c2blood scaffold ./ports/qoi --dest ./packages/qoi` to view `packages/qoi/api.scaffold.blood`, then delete or rename it so Blood does not compile two wrappers in the same package. For a plain folder of `.c` files with no build system, pass the folder directly: `c2blood import ./upstream/mylib --name mylib --dest ./packages/mylib`.)*
 
 Write `packages/qoi/api.blood` with a Blood wrapper and an inline test:
 
@@ -218,46 +196,28 @@ Verify that `generated/` is fresh and run the Blood test:
 c2blood test ./ports/qoi --dest ./packages/qoi
 ```
 
-### 2. `Makefile` C library with build capture and pure runtime modules (cJSON)
+### 2. `Makefile` C library with automatic build recording and runtime discovery (cJSON)
 
-When an upstream repository already has a `Makefile`, wrap `make` with `c2blood-cc` and `c2blood-ar` so `c2blood import` extracts the exact C files, headers, and flags automatically. Two real-world details show up immediately here:
+When an upstream repository already has a `Makefile`, pass `--run "make ..."` to `c2blood import`. `c2blood` runs the build, watches which `.c` files and flags go into `libcjson.a`, and generates `ports/cjson/recipe.json` automatically. Two common real-world details happen here:
 
-- Upstream `Makefile`s routinely pass flags like `-fPIC` or `-O2` that alter C preprocessor macros (`__PIC__`, `__OPTIMIZE__`). Strict import rejects those by default so nothing changes silently; pass `--allow-unverified` to accept them while inspecting the port.
-- `cJSON` calls standard math and `sscanf` functions (`fabs`, `isnan`, `isinf`, `sscanf`), which live in optional pure runtime modules. Running `c2blood analyze --suggest` catches them automatically and prints the exact `"runtime"` array to put in `recipe.json`—still with zero OS permissions (`caps: []`).
+- Upstream `Makefile`s routinely pass flags like `-fPIC` or `-fstack-protector-strong` that alter C preprocessor macros. Strict import rejects those by default so nothing changes silently; pass `--allow-unverified` to accept them.
+- `cJSON` calls `fabs`, `isnan`, `isinf`, and `sscanf`, which live in optional pure runtime modules. `c2blood import` detects them automatically and enables `"math"` and `"scan"` in `recipe.json` while keeping `caps: []` (zero OS permissions).
 
 ```sh
 git clone --depth 1 https://github.com/DaveGamble/cJSON.git upstream/cjson
 
-# Run the real Makefile while recording every compile and archive step into ./cap-cjson
-C2BLOOD_CAPTURE_DIR="$PWD/cap-cjson" make -C upstream/cjson CC=c2blood-cc AR=c2blood-ar libcjson.a
-
-# Turn the capture into ports/cjson/recipe.json and initialize packages/cjson/package.blood
-c2blood import \
-  --capture ./cap-cjson \
+c2blood import ./upstream/cjson \
   --name cjson \
+  --run "make libcjson.a" \
   --target libcjson.a \
-  --recipe ./ports/cjson \
-  --dest ./packages/cjson \
   --exports cJSON_Parse,cJSON_PrintUnformatted,cJSON_Delete \
-  --allow-unverified
+  --allow-unverified \
+  --dest ./packages/cjson
 
-# Ask c2blood which runtime modules are missing
-c2blood analyze ./ports/cjson --suggest
-```
-
-`analyze --suggest` reports 4 unresolved calls (`__isinfd`, `__isnand`, `fabs`, `sscanf`) and prints:
-
-```text
-Add runtime module(s) ["math", "scan"] -> "runtime": ["core", "text", "math", "scan"]
-```
-
-Update `"runtime"` in `ports/cjson/recipe.json` to `["core", "text", "math", "scan"]`, then build:
-
-```sh
 c2blood build ./ports/cjson --dest ./packages/cjson
 ```
 
-Write `packages/cjson/api.blood` (note that `cJSON_Parse` and `cJSON_PrintUnformatted` work on NUL-terminated C strings, which `cjson.mem.alloc_str` and `cjson.mem.read_cstr` handle safely):
+Write `packages/cjson/api.blood` (`cjson.mem.alloc_str` and `cjson.mem.read_cstr` handle NUL-terminated C strings safely):
 
 ```blood
 namespace cjson
@@ -300,32 +260,20 @@ c2blood test ./ports/cjson --dest ./packages/cjson
 
 ### 3. Multi-file `./configure` library with a generated header, kept zero-permission (zlib)
 
-Larger C libraries run `./configure` (or CMake/Meson) to generate headers before compiling many `.c` files into one static library. Here, `zlib`'s `./configure --static` generates `zconf.h`, and `make` compiles 15 `.c` files into `libz.a`. Passing `AR=c2blood-ar ARFLAGS=rcs` on `make` ensures macOS uses `c2blood-ar` instead of `libtool` so `--target libz.a` works identically on macOS and Linux.
+Larger C libraries run `./configure` (or CMake/Meson) to generate platform headers before compiling many `.c` files into one static library. Here, `zlib`'s `./configure --static` generates `zconf.h`, and `make libz.a` compiles 15 `.c` files. Four of those files (`gz*.c`) are an optional `.gz` file-I/O wrapper; passing `--exclude "gz*.c"` drops them during import so the remaining 11 compression files build as a strictly zero-permission (`caps: []`) package:
 
 ```sh
 git clone --depth 1 https://github.com/madler/zlib.git upstream/zlib
-(cd upstream/zlib && ./configure --static)
 
-C2BLOOD_CAPTURE_DIR="$PWD/cap-zlib" \
-  make -C upstream/zlib CC=c2blood-cc AR=c2blood-ar ARFLAGS=rcs libz.a
-
-c2blood import \
-  --capture ./cap-zlib \
+c2blood import ./upstream/zlib \
   --name zlib \
+  --run "./configure --static && make libz.a" \
   --target libz.a \
-  --recipe ./ports/zlib \
-  --dest ./packages/zlib \
+  --exclude "gz*.c" \
   --exports compress2,uncompress,compressBound \
-  --allow-unverified
+  --allow-unverified \
+  --dest ./packages/zlib
 
-c2blood analyze ./ports/zlib --suggest
-```
-
-`c2blood import` stages the generated `zconf.h` and all 15 `.c` files automatically. When `analyze --suggest` runs, it shows that all 11 core compression files resolve cleanly with zero OS permissions—only the 4 optional `.gz` file-wrapper files (`gzclose.c`, `gzlib.c`, `gzread.c`, `gzwrite.c`) call POSIX `open`/`read`/`write`/`close`.
-
-To keep `zlib` strictly zero-permission (`caps: []`) for in-memory compression, remove those four `gz*.c` entries from `"units"` in `ports/zlib/recipe.json`, then build:
-
-```sh
 c2blood build ./ports/zlib --dest ./packages/zlib
 ```
 
@@ -401,45 +349,25 @@ test "zlib roundtrip in pure Blood" {
 c2blood test ./ports/zlib --dest ./packages/zlib
 ```
 
-*Using CMake or Meson instead of `./configure`?* The capture workflow is identical: configure a static library build (`C2BLOOD_CAPTURE_DIR="$PWD/cap" CC=c2blood-cc AR=c2blood-ar cmake -S upstream/foo -B build-foo -DBUILD_SHARED_LIBS=OFF && cmake --build build-foo`) and run `c2blood import --capture ./cap ...`. Any headers generated inside `build-foo/` are automatically isolated under `ports/<name>/src/__generated/`. If you already have a `compile_commands.json` file, you can also pass it directly (`c2blood import build-foo/compile_commands.json --name foo --dest ./packages/foo`).
+*Using CMake or Meson instead of `./configure`?* Pass the build command to `--run` the same way: `c2blood import ./upstream/foo --name foo --run "cmake -S . -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build" --target libfoo.a --dest ./packages/foo`. Any headers generated inside `build/` are isolated automatically. If you already have a `compile_commands.json` file, pass it directly: `c2blood import build/compile_commands.json --name foo --dest ./packages/foo`.
 
 ### 4. Opting into real OS permissions for disk I/O (zlib `.gz` files)
 
-Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. If you want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), `c2blood` and Blood require three explicit opt-ins so OS access never sneaks in silently:
+Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you *do* want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`). `c2blood import` writes the matching `caps: [.Fs]` into `packages/zlib_fs/package.blood`, and Blood requires your wrapper functions to declare `needs { std.sys.Fs }` (calling `vm.finalize()` on exit so host-owned file handles always close cleanly).
 
-1. Enable the matching `os_*` runtime module in `recipe.json` (here, `"os_fs"`).
-2. Declare the matching permission in `package.blood` (here, `caps: [.Fs]`). If an existing `package.blood` still says `caps: []`, `c2blood build` will refuse to compile until you add `.Fs`.
-3. Mark the Blood wrapper functions with `needs { std.sys.Fs }` (and call `vm.finalize()` on exit so host-owned file handles always close deterministically).
-
-Reusing the `./cap-zlib` capture from Example 3—this time keeping all 15 units including `gz*.c`—import a second package named `zlib_fs` exporting `gzopen`, `gzwrite`, `gzread`, and `gzclose`:
+Using the already-configured `upstream/zlib` checkout from Example 3—this time keeping all 15 files including `gz*.c` and defining `-D NO_STRERROR` (which `zlib` uses when `strerror` is omitted):
 
 ```sh
-c2blood import \
-  --capture ./cap-zlib \
+c2blood import ./upstream/zlib \
   --name zlib_fs \
+  --run "make -B libz.a" \
   --target libz.a \
-  --recipe ./ports/zlib_fs \
-  --dest ./packages/zlib_fs \
+  --runtime os_fs \
+  -D NO_STRERROR \
   --exports gzopen,gzwrite,gzread,gzclose \
-  --allow-unverified
-```
+  --allow-unverified \
+  --dest ./packages/zlib_fs
 
-Edit `ports/zlib_fs/recipe.json` to enable `"os_fs"` and define `NO_STRERROR` (which `zlib`'s `gzread.c` uses when `strerror` is omitted):
-
-- Set `"runtime": ["core", "text", "os_fs"]`
-- Append `{ "op": "define", "name": "NO_STRERROR" }` to `"macro_ops"`
-
-Grant filesystem permission in `packages/zlib_fs/package.blood` and build:
-
-```blood
-Package {
-    name: "zlib_fs"
-    version: "0.1.0"
-    caps: [.Fs]
-}
-```
-
-```sh
 c2blood build ./ports/zlib_fs --dest ./packages/zlib_fs
 ```
 
@@ -556,7 +484,7 @@ If a differential comparison ever fails, the test runner shrinks the failure dow
 
 ## Documentation and license
 
-- [docs/porting.md](docs/porting.md) — complete porting walkthrough (`c2blood-cc`/`c2blood-ar`, `import`, `schema: 2` manifests, `oracle.json`, and `tools/repro.py`)
+- [docs/porting.md](docs/porting.md) — complete porting walkthrough (`c2blood import`, `schema: 2` manifests, `oracle.json`, and `tools/repro.py`)
 - [docs/compatibility.md](docs/compatibility.md) — frozen `v1.0` compatibility contract, capability matrix, fault codes, and exclusion list
 - [docs/production-spec.md](docs/production-spec.md) — canonical engineering specification across milestones `v0.2` through `v1.0` and post-`v1.0` plans
 - [docs/upstream-blood-watch.md](docs/upstream-blood-watch.md) — upstream Blood feature requests (shared atomic memory, range locks, SIMD, Blood-Clang)

@@ -53,18 +53,21 @@ priv enum Subcmd {
         /// Emit machine-readable JSON envelope
         json: bool = false
     },
-    /// Import a compile_commands.json or c2blood-cc/c2blood-ar capture directory into a schema-2 recipe
+    /// Import C sources, a header-only library, a build command, or a compile database into a recipe
     Import {
-        /// Path to compile_commands.json or capture session directory
-        @cli.Command(positional: true, value_name: "DB")
+        /// Path to a C project directory, .c/.h file, or compile_commands.json
+        @cli.Command(positional: true, value_name: "INPUT")
         db_path: Option<str>
-        /// Capture session directory created by c2blood-cc / c2blood-ar
-        @cli.Command(value_name: "DIR")
+        /// Pre-recorded build capture directory (advanced)
+        @cli.Command(hidden: true, value_name: "DIR")
         capture: Option<str>
+        /// Run a build command inside INPUT (e.g. "make libfoo.a") and record compiled files automatically
+        @cli.Command(long: "run", value_name: "CMD")
+        run_cmd: Option<str>
         /// Package name (lowercase identifier)
         @cli.Command(value_name: "NAME")
         name: str
-        /// Source root directory (default: inferred common ancestor of C sources)
+        /// Source root directory (default: inferred from input)
         @cli.Command(value_name: "DIR")
         root: Option<str>
         /// Recipe output directory (default: ports/NAME)
@@ -73,12 +76,24 @@ priv enum Subcmd {
         /// Package destination directory (optional; initializes package.blood if missing)
         @cli.Command(value_name: "DIR")
         dest: Option<str>
-        /// Comma-separated C symbol names to require in recipe exports
+        /// Comma-separated C symbol names to require in recipe exports (default: auto-detected)
         @cli.Command(value_name: "LIST")
         exports: Option<str>
-        /// Final link/archive target name or path to select from a capture session
+        /// Final library or archive target name to select from a captured build (e.g. libfoo.a)
         @cli.Command(value_name: "TARGET")
         target: Option<str>
+        /// Define a C preprocessor macro (NAME or NAME=VALUE; repeatable)
+        @cli.Command(short: "D", long: "define", value_name: "NAME[=VAL]")
+        define: Vec<str>
+        /// Exclude C source files matching a glob pattern (repeatable, e.g. "tests/*")
+        @cli.Command(value_name: "GLOB")
+        exclude: Vec<str>
+        /// Header file(s) to generate Blood struct layout constants from (repeatable)
+        @cli.Command(value_name: "HEADER")
+        layout: Vec<str>
+        /// Enable extra runtime module(s), including opt-in OS modules like os_fs (repeatable)
+        @cli.Command(value_name: "MODULE")
+        runtime: Vec<str>
         /// Multi-variant policy ('strict' or 'first'; 'first' marks import unverified)
         @cli.Command(value_name: "MODE")
         variant: Option<str>
@@ -121,6 +136,8 @@ priv enum Subcmd {
         no_cache: bool = false
         /// Classify unresolved symbols and suggest runtime modules, units, and exports
         suggest: bool = false
+        /// Apply suggested pure runtime modules directly to recipe.json (implies --suggest)
+        apply: bool = false
         /// Emit machine-readable JSON envelope
         json: bool = false
         /// Recipe names or paths to analyze
@@ -742,7 +759,7 @@ pub fn classify_error(msg: str) -> (str, str) {
         "E_MACRO_BUDGET", "E_TARGET_PROFILE", "E_ABI_MISMATCH",
         "E_AMBIGUOUS_VARIANT", "E_RESPONSE_FILE", "E_UNSUPPORTED_FLAG",
         "E_UNSUPPORTED_LANGUAGE", "E_SCHEMA", "E_RECIPE", "E_UNSAFE_PATH",
-        "E_USAGE", "E_EXPORT", "E_SOURCE", "E_PIN"
+        "E_USAGE", "E_EXPORT", "E_SOURCE", "E_PIN", "E_BUILD"
     ]
     for kc in known_codes {
         if msg.contains(kc) { return (kc.clone(), msg.clone()) }
@@ -1130,13 +1147,15 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
             }
         }
         .Import {
-            db_path, capture, name, root, recipe, dest, exports, target,
+            db_path, capture, run_cmd, name, root, recipe, dest, exports, target,
+            define, exclude, layout, runtime,
             variant, generated_root, allow_unverified, macro_recovery, recover, force, ..
         } => {
             let (mr_mode, mr_names) = parse_macro_recovery_cli(macro_recovery, recover)?
             let req = ImportRequest {
                 db_path: db_path.clone(),
                 capture_dir: capture.clone(),
+                run_cmd: run_cmd.clone(),
                 name: name.clone(),
                 root: root.clone(),
                 recipe: recipe.clone(),
@@ -1148,6 +1167,10 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                 allow_unverified,
                 macro_recovery: mr_mode,
                 recover_macros: mr_names,
+                defines: define.clone(),
+                excludes: exclude.clone(),
+                layouts: layout.clone(),
+                runtimes: runtime.clone(),
                 force,
                 quiet: json_mode
             }
@@ -1204,19 +1227,36 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                 write_stdout("${json_encode_compact(env)}\n")?
             }
         }
-        .Analyze { source, no_cache, suggest, recipes, .. } => {
+        .Analyze { source, no_cache, suggest, apply, recipes, .. } => {
             let cmode = resolve_cache_mode(no_cache)
-            if suggest {
+            if suggest || apply {
                 require(!recipes.is_empty(), "E_USAGE: analyze requires at least one RECIPE")?
                 if source.is_some() && recipes.len() != 1u64 {
                     fail CliError { msg: "E_USAGE: --source needs a single recipe" }
                 }
-                if json_mode {
-                    let reports: Vec<std.json.Value> = []
-                    for key in recipes {
-                        let r = load_recipe(ws, key, source)?
-                        reports.push(analyze_recipe_suggest(ws, r, cmode, .Quiet)?)
+                let out_mode = if json_mode { DriverOutput.Quiet } else { DriverOutput.Normal }
+                let reports: Vec<std.json.Value> = []
+                for key in recipes {
+                    let r = load_recipe(ws, key, source)?
+                    let rep = analyze_recipe_suggest(ws, r, cmode, out_mode)?
+                    if apply {
+                        let cand_mods: Vec<str> = []
+                        if json_get(rep, "suggested_add_runtime") is .Some(.List { items: sadd }) {
+                            for i in 0u64..sadd.len() {
+                                if sadd.get(i) is .Str { value: m } { cand_mods.push(m.clone()) }
+                            }
+                        }
+                        let (applied, final_mods) = apply_pure_runtime_to_recipe_file(r.file, r.modules, cand_mods)?
+                        if !applied.is_empty() {
+                            let r2 = load_recipe(ws, key, source)?
+                            rep = analyze_recipe_suggest(ws, r2, cmode, out_mode)?
+                        }
+                        rep = json_obj_with_field(rep, "applied_runtime", json_str_list(applied))
+                        rep = json_obj_with_field(rep, "enabled_runtime", json_str_list(final_mods))
                     }
+                    reports.push(rep)
+                }
+                if json_mode {
                     let env = if reports.len() == 1u64 {
                         success_envelope_json(reports[0])
                     } else {
@@ -1224,9 +1264,7 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                     }
                     write_stdout("${json_encode_compact(env)}\n")?
                 } else {
-                    for key in recipes {
-                        let r = load_recipe(ws, key, source)?
-                        let report = analyze_recipe_suggest(ws, r, cmode, .Normal)?
+                    for report in reports {
                         write_stdout(json_encode_pretty(report))?
                     }
                 }

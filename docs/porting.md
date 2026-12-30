@@ -14,31 +14,29 @@ Always port reviewed C sources. Clang, translated guest code, and native compari
 
 Start with `c2blood doctor` to confirm Blood `0.0.26`, Clang, the frozen `wasm32-ilp32-ld64-v1` target profile, and embedded assets are healthy.
 
-### Step 1: Capture the Upstream Build (`c2blood-cc` and `c2blood-ar`)
+### Step 1: Import the Upstream Project (`c2blood import`)
 
-Instead of hand-assembling compiler flags from a complex build system, wrap the upstream project's normal CMake, Meson, Autotools, or Make build with `c2blood-cc` and `c2blood-ar`. When `C2BLOOD_CAPTURE_DIR` is unset, both wrappers transparently `exec` the real compiler or archiver. When `C2BLOOD_CAPTURE_DIR` is set, they execute the real build without mutating its flags (never injecting `-MD`/`-MF` onto the host compile) and atomically record every compile, archive, and link action, SHA-256 snapshots of `@response` files, and isolated `-MM` header dependency files inside the capture directory.
-
-```sh
-export C2BLOOD_CAPTURE_DIR="$PWD/.capture-mylib"
-CC=c2blood-cc AR=c2blood-ar cmake -S ./upstream/mylib -B ./build-mylib
-cmake --build ./build-mylib
-```
-
-Override the underlying compiler or archiver with `C2BLOOD_REAL_CC` or `C2BLOOD_REAL_AR` if needed. If you already have a `compile_commands.json` database and cannot run a capture build, `c2blood import` also accepts `compile_commands.json` directly, though only a complete, verified capture session linked cleanly to a final target earns `trusted_import: true`.
-
-### Step 2: Run Strict Importer v2 (`c2blood import`)
-
-Import the capture session into a `schema: 2` recipe and inspect the structured JSON report:
+Point `c2blood import` directly at your C project—whether it uses a build system (`--run`), a single header-only `.h` file, a plain folder of `.c` files, or an existing `compile_commands.json`:
 
 ```sh
-c2blood import \
-  --capture ./cap-mylib \
+# Build system (Make, ./configure, CMake, Meson): c2blood runs and records the build automatically
+c2blood import ./upstream/mylib \
   --name mylib \
+  --run "cmake -S . -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build" \
   --target libmylib.a \
-  --recipe ./ports/mylib \
   --dest ./packages/mylib \
   --json
+
+# Header-only library (generates the stub .c file, layouts, and recipe.json automatically)
+c2blood import ./upstream/myhdr/myhdr.h --name myhdr -D MYHDR_IMPLEMENTATION --dest ./packages/myhdr
+
+# Plain directory of .c/.h files with no build system
+c2blood import ./upstream/small --name small --exclude "tests/*" --dest ./packages/small
 ```
+
+`c2blood import` automatically detects and enables pure zero-permission runtime modules (`text`, `math`, `scan`, `control`, etc.), copies top-level upstream `LICENSE` files into `"notices"`, and initializes `<dest>/package.blood` (including matching `caps: [...]` when you explicitly pass `--runtime os_*`). Pass `-D NAME[=VAL]` to add preprocessor defines, `--exclude <GLOB>` to omit optional source files, and `--layout <HEADER>` to generate struct offset constants.
+
+*(Advanced: if you need to record a build in a separate CI step before running `import`, the bundled `c2blood-cc` and `c2blood-ar` wrappers can be invoked with `C2BLOOD_CAPTURE_DIR=./cap CC=c2blood-cc AR=c2blood-ar ...` and imported later via `c2blood import --capture ./cap ...`. Override the underlying tools with `C2BLOOD_REAL_CC` or `C2BLOOD_REAL_AR` if needed.)*
 
 Importer v2 enforces four strict soundness checks before writing `recipe.json`:
 
@@ -49,12 +47,12 @@ Importer v2 enforces four strict soundness checks before writing `recipe.json`:
 
 If one source file is compiled with multiple incompatible flag sets, pass `--target <artifact>` so Importer v2 selects the exact variant linked into that archive or library (failing closed with `E_AMBIGUOUS_VARIANT` on unresolved conflicts; `--variant first` is available for exploration and sets `"trusted_import": false`).
 
-### Step 3: Review `recipe.json` (`schema: 2`) and Build
+### Step 2: Review (Optional) and Build
 
-Inspect `./ports/mylib/recipe.json`, add `"exports"`, select required `"runtime"` modules (or run `c2blood analyze --suggest --json` to classify unresolved symbols automatically), and build:
+`c2blood import` already enables missing pure runtime modules and discovers candidate exports automatically. To inspect unresolved symbols or apply pure runtime modules after manual changes, run `c2blood analyze --apply`, then build and scaffold:
 
 ```sh
-c2blood analyze ./ports/mylib --suggest --json
+c2blood analyze ./ports/mylib --apply --json
 c2blood build ./ports/mylib --dest ./packages/mylib --json
 c2blood scaffold ./ports/mylib --dest ./packages/mylib --json
 ```
@@ -68,7 +66,7 @@ When writing your own `api.blood` wrapper, follow these `v1.0` rules:
 - Remember that pointers and `size_t` are `u32` guest offsets. Validate lengths before converting, copy bytes across the boundary with `vm.m.copy_from_slice(...)`, verify returned ranges against `vm.brk` and `vm.fault`, pair each `vm.malloc` with `defer vm.free(p)`, and return owned Blood values (`.to_vec()` or `std.text.from_utf8_slice`). Never read raw OS descriptors from guest memory; in `v1.0`, authoritative OS handles live exclusively on host `Cx.res: HostResources`.
 - Add public headers to `layouts` (or `public_headers` + `"auto_layouts": true`) so `c2blood` emits exact `<namespace>.code.layout` struct sizes, alignments, field offsets, and enum constants instead of hardcoding offsets.
 
-### Step 4: Verify and Run Differential Tests (`oracle.json` or Custom Oracles)
+### Step 3: Verify and Run Differential Tests (`oracle.json` or Custom Oracles)
 
 `c2blood` supports two complementary differential verification paths against native Clang:
 
@@ -91,7 +89,7 @@ c2blood test ./ports/mylib --dest ./packages/mylib --json
 c2blood test --full ./ports/mylib --dest ./packages/mylib --json
 ```
 
-### Step 5: Debug Mismatches with `tools/repro.py`
+### Step 4: Debug Mismatches with `tools/repro.py`
 
 Whenever `Driver` observes a differential mismatch, guest fault, crash, or timeout, it writes a self-contained, owner-only (`0700`/`0600`) **`c2blood-failure-bundle-v1`** directory under `<state>/build/failures/<group>/<id>/`. The driver runs a 3-trial determinism check, binary-searches the shortest failing prefix `k`, tests the single failing record, and when stateful context is required runs bounded order-preserving delta debugging (`ddmin`, up to 200 trials). If a probe crashes mid-buffer, `manifest.json` records `committed_record_count` and `unknown_failing_index: true` alongside the full `batch.bin` rather than guessing an index.
 
