@@ -446,7 +446,7 @@ priv fn G.has_stmt_expr(g: G, n: u32) -> bool {
     false
 }
 
-priv fn G.has_decl(g: G, n: u32) -> bool {
+fn G.has_decl(g: G, n: u32) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     if x.kind == .DeclStmt { return true }
@@ -458,7 +458,64 @@ priv fn G.has_decl(g: G, n: u32) -> bool {
     false
 }
 
-priv fn G.count_gotos(g: G, n: u32, mut counts: Map<u64, u32>) {
+/// Whether `n` contains a declaration that cannot be safely duplicated inside an inlined
+/// cross-arm dispatch tail (type decls, static/extern/cleanup/VLA/volatile/memory-backed locals).
+/// Plain non-addressed scalar register `.Var` declarations are permitted and get fresh Blood names.
+priv fn G.has_unsafe_tail_decl(mut g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Record | .Enum | .Typedef => return true
+        .Var => {
+            if x.has(F_STATIC) || x.has(F_EXTERN) || x.has(F_CLEANUP) { return true }
+            if g.mem_ids.contains(x.id) || g.vla_ids.contains(x.id) { return true }
+            let ts = g.t.text(x.ty)
+            let ds = g.t.text(x.dty)
+            if ts.contains(" at ") || ds.contains(" at ") { return true }
+            if is_vla_type_spelling(ts) || is_vla_type_spelling(ds) { return true }
+            if is_volatile_type(ts) || is_volatile_type(ds) { return true }
+            let ty = g.type_of(n)
+            let q = g.y.at(ty)
+            if q.shape == .Arr || q.shape == .Rec || (g.y.object_quals(ty) & Q_VOLATILE) != 0u8 { return true }
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.has_unsafe_tail_decl(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+fn G.collect_var_decls(g: G, n: u32, mut out: Set<u64>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Var && !x.has(F_STATIC) && !x.has(F_EXTERN) { out.insert(x.id) }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_var_decls(c, mut out)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.refs_disallowed_decl(g: G, n: u32, disallowed: Set<u64>, allowed: Set<u64>) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Ref && (x.to_kind == .Var || x.to_kind == .Parm) {
+        if disallowed.contains(x.to) && !allowed.contains(x.to) && !g.hoisted.contains(x.to) {
+            return true
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.refs_disallowed_decl(c, disallowed, allowed) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+fn G.count_gotos(g: G, n: u32, mut counts: Map<u64, u32>) {
     if n == 0u32 { return }
     let x = g.t.at(n)
     if x.kind == .Goto {
@@ -472,7 +529,7 @@ priv fn G.count_gotos(g: G, n: u32, mut counts: Map<u64, u32>) {
     }
 }
 
-priv fn G.collect_goto_ids(g: G, n: u32, mut out: Vec<u64>) {
+fn G.collect_goto_ids(g: G, n: u32, mut out: Vec<u64>) {
     if n == 0u32 { return }
     let x = g.t.at(n)
     if x.kind == .Goto && !out.contains(x.to) { out.push(x.to) }
@@ -497,7 +554,7 @@ priv fn G.collect_def_labels(g: G, n: u32, mut out: Vec<u64>) {
     }
 }
 
-priv fn G.has_used_label(g: G, n: u32) -> bool {
+fn G.has_used_label(g: G, n: u32) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     if x.kind == .LabelStmt && g.label_used(n) { return true }
@@ -632,7 +689,14 @@ priv fn G.try_fast_dispatch_loop(mut g: G, cond: u32, step: u32, body: u32) -> b
         ends_arm.push(g.list_ends_strict(arms[i].items))
     }
 
-    // Collect candidate small, declaration-free, strictly-ending switch-tail labels.
+    // Collect all local `.Var` declarations anywhere inside switch arms so candidate tails can
+    // never reference an unhoisted local declared outside the tail itself.
+    let switch_arm_decls = Set.new<u64>()
+    for i in 0u64..count {
+        for s in arms[i].items { g.collect_var_decls(s, mut switch_arm_decls) }
+    }
+
+    // Collect candidate small, strictly-ending switch-tail labels (allowing safe register decls).
     let cand_idx: Map<u64, u64> = Map.new<u64, u64>()
     let cand_ids: Vec<u64> = []
     let cand_tails: Vec<Vec<u32>> = []
@@ -665,17 +729,23 @@ priv fn G.try_fast_dispatch_loop(mut g: G, cond: u32, step: u32, body: u32) -> b
                 if u == 0u32 { continue }
                 let uk = g.t.at(u).kind
                 if uk == .Null || uk == .NullStmt { continue }
-                if g.cut(u) || g.entered(u, true) || g.has_decl(u) { ok = false; break }
+                if g.cut(u) || g.entered(u, true) || g.has_unsafe_tail_decl(u) { ok = false; break }
                 w += g.weight(u)
                 tail.push(u)
                 if g.stmt_ends_strict(u) { tail_ends = true; break }
             }
             if !ok || !tail_ends || tail.is_empty() { continue }
+            let tail_decls = Set.new<u64>()
+            for s in tail { g.collect_var_decls(s, mut tail_decls) }
+            let bad_scope = for s in tail {
+                if g.refs_disallowed_decl(s, switch_arm_decls, tail_decls) { break true }
+            } else { false }
+            if bad_scope { continue }
             let tg: Vec<u64> = []
             for s in tail { g.collect_goto_ids(s, mut tg) }
             for id in pos_ids {
                 let uses = total_gotos.lookup(id) ?? 0u32
-                if w <= 80u32 || (uses <= 2u32 && w <= 200u32) {
+                if w <= 80u32 || (uses <= 2u32 && w <= 260u32) || (uses == 1u32 && w <= 500u32) {
                     if !cand_idx.contains(id) {
                         let ci = cand_ids.len()
                         cand_idx.insert(id, ci)
@@ -715,7 +785,7 @@ priv fn G.try_fast_dispatch_loop(mut g: G, cond: u32, step: u32, body: u32) -> b
                     break
                 }
             }
-            if ready && tw <= 260u32 {
+            if ready && tw <= 560u32 {
                 accepted[ci] = true
                 exp_weight[ci] = tw
                 progress = true

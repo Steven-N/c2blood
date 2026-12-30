@@ -1918,33 +1918,24 @@ fn gotostat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails
 @inline @overflow(wrap)
 fn breakstat(mut c: lua.mem.Cx, ls: u32, line: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let bl: u32 = 0
-    let _1: u32 = 0
-    let _3: u32 = 0
-    while true {
-        if _1 <= 0 {
-            let _2 = c.m[0u64..c.mem_len()]
-            // to look for an enclosing loop
-            bl = lua.mem.m_u32(lua.mem.m_u32(ls + 48, _2) + 12, _2)
-            while bl != 0 {
-                if lua.mem.m_u8(bl + 15, _2) != 0 {
-                    // found one?
-                    _1 = 1
-                    _3 = 2
-                    break
-                }
-                bl = lua.mem.m_u32(bl, _2)
-            }
-            if _3 == 1 { break }
-            if _3 == 2 { _3 = 0; continue }
-            c.luaX_syntaxerror(ls, S + 191)?  // "break outside loop"
+    // to look for an enclosing loop
+    bl = c.u32(c.u32(ls + 48) + 12)
+    while bl != 0 {
+        if c.u8(bl + 15) != 0 {
+            // found one?
+            c.set_u8(bl + 15, 2)
+            // signal that block has pending breaks
+            c.luaX_next(ls)?
+            // skip break
+            newgotoentry(mut c, ls, c.u32(ls + 80), line)?
+            return
         }
-        c.set_u8(bl + 15, 2)
-        // signal that block has pending breaks
-        c.luaX_next(ls)?
-        // skip break
-        newgotoentry(mut c, ls, c.u32(ls + 80), line)?
-        break
+        bl = c.u32(bl)
     }
+    c.luaX_syntaxerror(ls, S + 191)?  // "break outside loop"
+    c.set_u8(bl + 15, 2)
+    c.luaX_next(ls)?
+    let _ = newgotoentry(mut c, ls, c.u32(ls + 80), line)?
 }
 
 /// Check whether there is already a label with the given 'name' at

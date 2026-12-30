@@ -5472,3 +5472,195 @@ test "E2.2 IPA-SRA tuple returns, interprocedural nocapture, lazy spill frames, 
         assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
     }
 }
+
+test "E2.3 declaration-bearing cross-arm tails, shadowing/init order, goto cleanup inlining, single-segment loops, and E_UNSUPPORTED fail-closed" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e23-cfg-tails-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+
+        let c_src = "#include <stdint.h>\n"
+        // 1. Dispatch loop with declaration-bearing transitive cross-arm tails, shadowing, and init order.
+        c_src.push("static int step_seq(int *log, int tag) { *log = *log * 10 + tag; return tag; }\n")
+        c_src.push("int vm_tfor_sim(const int *ops, int n, int *log_out) {\n")
+        c_src.push("    int pc = 0, acc = 0, x = 7, log = 0;\n")
+        c_src.push("    for (;;) {\n")
+        c_src.push("        if (pc >= n) break;\n")
+        c_src.push("        int op = ops[pc++];\n")
+        c_src.push("        switch (op) {\n")
+        c_src.push("        case 1: {\n")
+        c_src.push("            int a = step_seq(&log, 1);\n")
+        c_src.push("            acc += a + x;\n")
+        c_src.push("            goto l_mid;\n")
+        c_src.push("        }\n")
+        c_src.push("        case 2:\n")
+        c_src.push("        l_mid: {\n")
+        c_src.push("            int x = step_seq(&log, 2) + 7;\n")
+        c_src.push("            acc += x * 10;\n")
+        c_src.push("            goto l_end;\n")
+        c_src.push("        }\n")
+        c_src.push("        case 3:\n")
+        c_src.push("        l_end: {\n")
+        c_src.push("            int y = step_seq(&log, 3) + x;\n")
+        c_src.push("            acc += y;\n")
+        c_src.push("            break;\n")
+        c_src.push("        }\n")
+        c_src.push("        case 4: {\n")
+        c_src.push("            acc += 1000;\n")
+        c_src.push("            break;\n")
+        c_src.push("        }\n")
+        c_src.push("        default: return -1;\n")
+        c_src.push("        }\n")
+        c_src.push("    }\n")
+        c_src.push("    *log_out = log;\n")
+        c_src.push("    return acc;\n}\n")
+        // 2. Cyclic cross-arm tails and prefix-decl references must remain sound (rejected from inlining).
+        c_src.push("int vm_cycle_and_prefix(int start, int limit) {\n")
+        c_src.push("    int op = start, acc = 0, steps = 0;\n")
+        c_src.push("    while (steps < limit) {\n")
+        c_src.push("        steps++;\n")
+        c_src.push("        switch (op) {\n")
+        c_src.push("        case 1: {\n")
+        c_src.push("        l_a: { int k = 1; acc += k; if (steps >= limit) break; steps++; goto l_b; }\n")
+        c_src.push("        }\n")
+        c_src.push("        case 2: {\n")
+        c_src.push("        l_b: { int k = 2; acc += k; if (steps >= limit) break; steps++; goto l_a; }\n")
+        c_src.push("        }\n")
+        c_src.push("        case 3: {\n")
+        c_src.push("            int pre = 5;\n")
+        c_src.push("            if (limit > 10) goto l_pre;\n")
+        c_src.push("            pre = 9;\n")
+        c_src.push("        l_pre: acc += pre; op = 4; break;\n")
+        c_src.push("        }\n")
+        c_src.push("        default: return acc;\n")
+        c_src.push("        }\n")
+        c_src.push("    }\n")
+        c_src.push("    return acc;\n}\n")
+        // 3. Bounded G.machine goto cleanup inlining (returning + loop break safety + fallthrough + chained).
+        c_src.push("int cleanup_ret(int mode, int *trace) {\n")
+        c_src.push("    int rc = 0;\n")
+        c_src.push("    for (int i = 0; i < 4; i++) {\n")
+        c_src.push("        if (mode == 1 && i == 2) { rc = -10; goto err1; }\n")
+        c_src.push("        if (mode == 2 && i == 1) { rc = -20; goto err2; }\n")
+        c_src.push("        *trace += 1;\n")
+        c_src.push("    }\n")
+        c_src.push("    if (mode == 0) return *trace;\n")
+        c_src.push("    rc = 5;\n")
+        c_src.push("err1:\n")
+        c_src.push("    *trace += 100;\n")
+        c_src.push("err2:\n")
+        c_src.push("    *trace += 1000;\n")
+        c_src.push("    return rc;\n}\n")
+        // 4. Top-level void function with goto done + fall-off cleanup.
+        c_src.push("void cleanup_void(int flag, int *out) {\n")
+        c_src.push("    *out = 1;\n")
+        c_src.push("    if (flag == 1) goto done;\n")
+        c_src.push("    *out += 10;\n")
+        c_src.push("done:\n")
+        c_src.push("    *out += 100;\n}\n")
+        // 5. Late declaration referenced in cleanup label must remain sound.
+        c_src.push("int late_decl_cleanup(int a) {\n")
+        c_src.push("    if (a == 0) goto out;\n")
+        c_src.push("    int y = a * 3;\n")
+        c_src.push("out:\n")
+        c_src.push("    return a ? y : 99;\n}\n")
+        // 6. Single-segment back-edge-to-0 `retry:` loop (including goto from nested loop).
+        c_src.push("int retry_loop(int n) {\n")
+        c_src.push("    int acc = 0, cur = n;\n")
+        c_src.push("retry:\n")
+        c_src.push("    acc += cur;\n")
+        c_src.push("    for (int j = 0; j < 2; j++) {\n")
+        c_src.push("        if (cur > 1 && j == 1) { cur--; goto retry; }\n")
+        c_src.push("    }\n")
+        c_src.push("    return acc;\n}\n")
+
+        let exports = "[\"vm_tfor_sim\",\"vm_cycle_and_prefix\",\"cleanup_ret\",\"cleanup_void\",\"late_decl_cleanup\",\"retry_loop\"]"
+        let r_dir = path_join(work, "r_e23")
+        let p_dir = path_join(work, "p_e23")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        std.sys.write_text(path_join(r_dir, "src/cfg.c"), c_src)?
+        std.sys.write_text(path_join(r_dir, "recipe.json"), "{\"schema\":2,\"package\":\"cfgtest\",\"namespace\":\"cfgtest\",\"files\":[\"cfg.c\"],\"units\":[{\"path\":\"cfg.c\"}],\"exports\":$exports,\"runtime\":[\"core\"]}\n")?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        let gen = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_cfg.blood"))?
+        // 1. vm_tfor_sim: all switch arms inlined inside inner dispatch `match` (no outer arm bounce).
+        let p_vm = gen.find("fn c2m_vm_tfor_sim(") catch { NotFound => { assert false; return } }
+        let p_vm_end = gen.find_from("\n}\n", p_vm) catch { NotFound => gen.len() }
+        let fn_vm = gen[p_vm..p_vm_end]
+        assert fn_vm.contains("1i32 => {") && fn_vm.contains("2i32 => {") && fn_vm.contains("3i32 => {")
+        assert !fn_vm.contains("2i32 => { _") && !fn_vm.contains("3i32 => { _")
+        // 2. cleanup_ret & cleanup_void: G.machine eliminated completely (no `if _N <= 0`).
+        let p_cr = gen.find("fn c2m_cleanup_ret(") catch { NotFound => { assert false; return } }
+        let p_cr_end = gen.find_from("\n}\n", p_cr) catch { NotFound => gen.len() }
+        assert !gen[p_cr..p_cr_end].contains("<= 0 {")
+        let p_cv = gen.find("fn c2m_cleanup_void(") catch { NotFound => { assert false; return } }
+        let p_cv_end = gen.find_from("\n}\n", p_cv) catch { NotFound => gen.len() }
+        assert !gen[p_cv..p_cv_end].contains("<= 0 {")
+        // 3. retry_loop: single-segment back-edge-to-0 specialized (no `<= 0` state variable).
+        let p_rl = gen.find("fn c2m_retry_loop(") catch { NotFound => { assert false; return } }
+        let p_rl_end = gen.find_from("\n}\n", p_rl) catch { NotFound => gen.len() }
+        assert !gen[p_rl..p_rl_end].contains("<= 0 {")
+
+        let t_src = "namespace cfgtest\n"
+        t_src.push("test \"e23 cross-arm tails, shadowing/init order, goto cleanup, and retry loop parity\" {\n")
+        t_src.push("    provide { cfgtest.code.call.All } {\n")
+        t_src.push("        let vm = machine()\n")
+        t_src.push("        let ops = vm.malloc(16u32)\n")
+        t_src.push("        let logp = vm.malloc(4u32)\n")
+        t_src.push("        // ops=[1, 2, 3, 4]:\n")
+        t_src.push("        // op=1: a=1, acc+=8 -> l_mid: x=7+2=9, acc+=90 -> l_end: y=3+7=10, acc+=10 (subtotal 108, log=123)\n")
+        t_src.push("        // op=2: l_mid: x=7+2=9, acc+=90 -> l_end: y=3+7=10, acc+=10 (subtotal 208, log=12323)\n")
+        t_src.push("        // op=3: l_end: y=3+7=10, acc+=10 (subtotal 218, log=123233)\n")
+        t_src.push("        // op=4: acc+=1000 (total 1218, log=123233)\n")
+        t_src.push("        vm.set_i32(ops, 1i32); vm.set_i32(ops + 4u32, 2i32); vm.set_i32(ops + 8u32, 3i32); vm.set_i32(ops + 12u32, 4i32)\n")
+        t_src.push("        assert vm.vm_tfor_sim(ops, 4i32, logp) == 1218i32 && vm.i32(logp) == 123233i32 && !vm.fault\n")
+        t_src.push("        // cyclic tails: steps=4 starting at 1 -> 1+2+1+2 = 6; prefix decl: limit=20 -> pre=5, limit=5 -> pre=9\n")
+        t_src.push("        assert vm.vm_cycle_and_prefix(1i32, 4i32) == 6i32\n")
+        t_src.push("        assert vm.vm_cycle_and_prefix(3i32, 20i32) == 5i32\n")
+        t_src.push("        assert vm.vm_cycle_and_prefix(3i32, 5i32) == 9i32\n")
+        t_src.push("        // cleanup_ret: mode=0 -> ret 4, trace=4; mode=1 -> ret -10, trace=1102; mode=2 -> ret -20, trace=1001; mode=3 -> fallthrough ret 5, trace=1104\n")
+        t_src.push("        let tp = vm.malloc(4u32)\n")
+        t_src.push("        vm.set_i32(tp, 0i32); assert vm.cleanup_ret(0i32, tp) == 4i32 && vm.i32(tp) == 4i32\n")
+        t_src.push("        vm.set_i32(tp, 0i32); assert vm.cleanup_ret(1i32, tp) == -10i32 && vm.i32(tp) == 1102i32\n")
+        t_src.push("        vm.set_i32(tp, 0i32); assert vm.cleanup_ret(2i32, tp) == -20i32 && vm.i32(tp) == 1001i32\n")
+        t_src.push("        vm.set_i32(tp, 0i32); assert vm.cleanup_ret(3i32, tp) == 5i32 && vm.i32(tp) == 1104i32\n")
+        t_src.push("        // cleanup_void: flag=1 -> 101; flag=0 -> 111\n")
+        t_src.push("        vm.cleanup_void(1i32, tp); assert vm.i32(tp) == 101i32\n")
+        t_src.push("        vm.cleanup_void(0i32, tp); assert vm.i32(tp) == 111i32\n")
+        t_src.push("        // late_decl_cleanup: a=0 -> 99; a=4 -> 12\n")
+        t_src.push("        assert vm.late_decl_cleanup(0i32) == 99i32 && vm.late_decl_cleanup(4i32) == 12i32\n")
+        t_src.push("        // retry_loop(5) -> 5+4+3+2+1 = 15\n")
+        t_src.push("        assert vm.retry_loop(5i32) == 15i32 && !vm.fault\n")
+        t_src.push("    }\n}\n")
+        std.sys.write_text(path_join(p_dir, "cfg_test.blood"), t_src)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+
+        // Fail-closed E_UNSUPPORTED checks for VLA, cleanup, and setjmp in flattened CFGs.
+        let bad_cases: Vec<(str, str, str)> = [
+            ("bad_vla", "int f(int n, int op) { for (;;) { switch (op) { case 1: goto l_v; case 2: l_v: { int a[n]; a[0] = 1; return a[0]; } default: return 0; } } }\n", "[\"core\"]"),
+            ("bad_cln", "static void cln(int *p) { *p = 0; }\nint f(int op) { for (;;) { switch (op) { case 1: goto l_c; case 2: l_c: { int x __attribute__((cleanup(cln))) = 1; return x; } default: return 0; } } }\n", "[\"core\"]"),
+            ("bad_sj", "#include <setjmp.h>\nint f(int op) { jmp_buf jb; if (setjmp(jb)) return 1; for (;;) { switch (op) { case 1: goto l_s; case 2: l_s: return 2; default: return 0; } } }\n", "[\"core\",\"control\"]")
+        ]
+        for (tag, src, rt) in bad_cases {
+            let rb = path_join(work, "r_$tag")
+            let pb = path_join(work, "p_$tag")
+            std.sys.Fs.make_dir_all(path_join(rb, "src"))?
+            std.sys.write_text(path_join(rb, "src/b.c"), src)?
+            std.sys.write_text(path_join(rb, "recipe.json"), "{\"schema\":2,\"package\":\"$tag\",\"namespace\":\"$tag\",\"files\":[\"b.c\"],\"units\":[{\"path\":\"b.c\"}],\"exports\":[\"f\"],\"runtime\":$rt}\n")?
+            let (brc, bout, berr) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rb, "--dest", pb, "--no-cache"], work, extra_env)?
+            assert brc != 0u8 && (bout.contains("E_UNSUPPORTED") || berr.contains("E_UNSUPPORTED"))
+        }
+    }
+}

@@ -2155,308 +2155,279 @@ priv fn c2m_LZ4_decompress_generic(src: u32, dst: u32, srcSize: i32, outputSize:
     let offset: u32 = 0
     let token: u32 = 0
     let length: u32 = 0
-    let _1: u32 = 0
-    let _7: u32 = 0
+    // Special cases
+    if lz4.mem.int(outputSize == 0) != 0 {
+        // Empty output buffer
+        if partialDecoding != 0 {
+            return 0
+        }
+        return if srcSize == 1 && lz4.mem.m_u8(ip, c2_m).to_i32() == 0 { 0i32 } else { -1 }
+    }
+    if lz4.mem.int(srcSize == 0) != 0 {
+        return -1
+    }
+    // LZ4_FAST_DEC_LOOP:
+    // designed for modern OoO performance cpus,
+    // where copying reliably 32-bytes is preferable to an unpredictable branch.
+    // note : fast loop may show a regression for some client arm chips.
+    // Fast loop : decode sequences as long as output < oend-FASTLOOP_SAFE_DISTANCE
+    // Main fastloop assertion: We can always wildcopy FASTLOOP_SAFE_DISTANCE
+    // literal length
+    // decode literal length
+    // overflow detection
+    // overflow detection
+    // copy literals
+    // max lit + offset + nextToken
+    // We don't need to check oend, since we check it once for each loop below
+    // Literals can only be <= 14, but hope compilers optimize better when copy by a register size
+    // get offset
+    // overflow check
+    // get matchlength
+    // overflow detection
+    // Fastpath check: skip LZ4_wildCopy32 when true
+    // match starting within external dictionary
+    // match fits entirely within external dictionary : just copy
+    // match stretches into both external dictionary and current block
+    // overlap copy
+    // copy match within block
+    // wildcopy correction
+    // Main Loop : decode remaining sequences where output < FASTLOOP_SAFE_DISTANCE
+    let _3: u32 = 0
     while true {
-        if _1 <= 0 {
-            // Special cases
-            if lz4.mem.int(outputSize == 0) != 0 {
-                // Empty output buffer
-                if partialDecoding != 0 {
-                    return 0
+        let _1: u32 = 0
+        while true {
+            if _1 <= 0 {
+                token = lz4.mem.m_u8({ let _2 = ip; ip += 1; _2 }, c2_m).to_u32()
+                length = token >> 4
+                // literal length
+                // A two-stage shortcut for the most common case:
+                // 1) If the literal length is 0..14, and there is enough space,
+                // enter the shortcut and copy 16 bytes on behalf of the literals
+                // (in the fast mode, only 8 bytes can be safely copied this way).
+                // 2) Further if the match length is 4..18, copy 18 bytes in a similar
+                // manner; but we ensure that there's enough space in the output for
+                // those 18 bytes earlier, upon entering the shortcut (in other words,
+                // there is a combined check for both stages).
+                if length != 15 && (lz4.mem.int(ip < shortiend) & lz4.mem.int(op <= shortoend)) != 0 {
+                    // strictly "less than" on input, to re-enter the loop with at least one byte
+                    // Copy the literals
+                    lz4.mem.m_copy16(op, ip, mut c2_m, mut c2_f)
+                    op += length
+                    ip += length
+                    // The second stage: prepare for match copying, decode full info.
+                    // If it doesn't work out, the info won't be wasted.
+                    length = token & 15
+                    // match length
+                    offset = c2m_LZ4_readLE16(ip, c2_m).to_u32()
+                    ip += 2
+                    match_ = op - offset
+                    // check overflow
+                    // Do not deal with overlapping matches.
+                    if length != 15 && offset >= 8 && (dict == 1 || match_ >= lowPrefix) {
+                        // Copy the match.
+                        lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
+                        lz4.mem.m_copy8(op + 8, match_ + 8, mut c2_m, mut c2_f)
+                        lz4.mem.m_copy2(op + 16, match_ + 16, mut c2_m, mut c2_f)
+                        op += length + 4
+                        // Both stages worked, load the next token.
+                        _3 = 2
+                        break
+                    }
+                    // The second stage didn't work out, but the info is ready.
+                    // Propel it right to the point of match copying.
+                    _1 = 1
+                    continue
                 }
-                return if srcSize == 1 && lz4.mem.m_u8(ip, c2_m).to_i32() == 0 { 0i32 } else { -1 }
-            }
-            if lz4.mem.int(srcSize == 0) != 0 {
-                return -1
-            }
-            // LZ4_FAST_DEC_LOOP:
-            // designed for modern OoO performance cpus,
-            // where copying reliably 32-bytes is preferable to an unpredictable branch.
-            // note : fast loop may show a regression for some client arm chips.
-            // Fast loop : decode sequences as long as output < oend-FASTLOOP_SAFE_DISTANCE
-            // Main fastloop assertion: We can always wildcopy FASTLOOP_SAFE_DISTANCE
-            // literal length
-            // decode literal length
-            // overflow detection
-            // overflow detection
-            // copy literals
-            // max lit + offset + nextToken
-            // We don't need to check oend, since we check it once for each loop below
-            // Literals can only be <= 14, but hope compilers optimize better when copy by a register size
-            // get offset
-            // overflow check
-            // get matchlength
-            // overflow detection
-            // Fastpath check: skip LZ4_wildCopy32 when true
-            // match starting within external dictionary
-            // match fits entirely within external dictionary : just copy
-            // match stretches into both external dictionary and current block
-            // overlap copy
-            // copy match within block
-            // wildcopy correction
-            // Main Loop : decode remaining sequences where output < FASTLOOP_SAFE_DISTANCE
-            let _4: u32 = 0
-            while true {
-                let _2: u32 = 0
-                while true {
-                    if _2 <= 0 {
-                        token = lz4.mem.m_u8({ let _3 = ip; ip += 1; _3 }, c2_m).to_u32()
-                        length = token >> 4
-                        // literal length
-                        // A two-stage shortcut for the most common case:
-                        // 1) If the literal length is 0..14, and there is enough space,
-                        // enter the shortcut and copy 16 bytes on behalf of the literals
-                        // (in the fast mode, only 8 bytes can be safely copied this way).
-                        // 2) Further if the match length is 4..18, copy 18 bytes in a similar
-                        // manner; but we ensure that there's enough space in the output for
-                        // those 18 bytes earlier, upon entering the shortcut (in other words,
-                        // there is a combined check for both stages).
-                        if length != 15 && (lz4.mem.int(ip < shortiend) & lz4.mem.int(op <= shortoend)) != 0 {
-                            // strictly "less than" on input, to re-enter the loop with at least one byte
-                            // Copy the literals
-                            lz4.mem.m_copy16(op, ip, mut c2_m, mut c2_f)
-                            op += length
-                            ip += length
-                            // The second stage: prepare for match copying, decode full info.
-                            // If it doesn't work out, the info won't be wasted.
-                            length = token & 15
-                            // match length
-                            offset = c2m_LZ4_readLE16(ip, c2_m).to_u32()
-                            ip += 2
-                            match_ = op - offset
-                            // check overflow
-                            // Do not deal with overlapping matches.
-                            if length != 15 && offset >= 8 && (dict == 1 || match_ >= lowPrefix) {
-                                // Copy the match.
-                                lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
-                                lz4.mem.m_copy8(op + 8, match_ + 8, mut c2_m, mut c2_f)
-                                lz4.mem.m_copy2(op + 16, match_ + 16, mut c2_m, mut c2_f)
-                                op += length + 4
-                                // Both stages worked, load the next token.
-                                _4 = 2
-                                break
-                            }
-                            // The second stage didn't work out, but the info is ready.
-                            // Propel it right to the point of match copying.
-                            _2 = 1
-                            continue
-                        }
-                        // decode literal length
-                        if length == 15 {
-                            let addl: u32 = { let (_6, _5) = c2r_read_variable_length(ip, iend - 15, 1, c2_m); ip = _5; _6 }
-                            if addl == 4294967295 {
-                                _1 = 1
-                                _7 = 2
-                                break
-                            }
-                            length += addl
-                            if lz4.mem.int(op + length < op) != 0 {
-                                _1 = 1
-                                _7 = 2
-                                break
-                            }
-                            // overflow detection
-                            if lz4.mem.int(ip + length < ip) != 0 {
-                                _1 = 1
-                                _7 = 2
-                                break
-                            }
-                        }
+                // decode literal length
+                if length == 15 {
+                    let addl: u32 = { let (_5, _4) = c2r_read_variable_length(ip, iend - 15, 1, c2_m); ip = _4; _5 }
+                    if addl == 4294967295 {
+                        // overflow detection
                         // overflow detection
                         // copy literals
-                        cpy = op + length
-                        if cpy > oend - 12 || ip + length > iend - 8 {
-                            // We've either hit the input parsing restriction or the output parsing restriction.
-                            // In the normal scenario, decoding a full block, it must be the last sequence,
-                            // otherwise it's an error (invalid input or dimensions).
-                            // In partialDecoding scenario, it's necessary to ensure there is no buffer overflow.
-                            if partialDecoding != 0 {
-                                // Since we are partial decoding we may be in this block because of the output parsing
-                                // restriction, which is not valid since the output buffer is allowed to be undersized.
-                                // Finishing in the middle of a literals segment,
-                                // due to lack of input.
-                                if ip + length > iend {
-                                    length = (iend - ip).to_i32().to_u32()
-                                    cpy = op + length
-                                }
-                                // Finishing in the middle of a literals segment,
-                                // due to lack of output space.
-                                if cpy > oend {
-                                    cpy = oend
-                                    length = (oend - op).to_i32().to_u32()
-                                }
-                            } else {
-                                // We must be on the last sequence (or invalid) because of the parsing limitations
-                                // so check that we exactly consume the input and don't overrun the output buffer.
-                                if ip + length != iend || cpy > oend {
-                                    _1 = 1
-                                    _7 = 2
-                                    break
-                                }
-                            }
-                            lz4.mem.m_copy_dyn(op, ip, length, mut c2_m, mut c2_f)
-                            // supports overlapping memory regions, for in-place decompression scenarios
-                            ip += length
-                            op += length
-                            // Necessarily EOF when !partialDecoding.
-                            // When partialDecoding, it is EOF if we've either
-                            // filled the output buffer or
-                            // can't proceed with reading an offset for following match.
-                            if partialDecoding == 0 || cpy == oend || ip >= iend - 2 {
-                                _4 = 1
-                                break
-                            }
-                        } else {
-                            c2m_LZ4_wildCopy8(op, ip, cpy, mut c2_m, mut c2_f)
-                            // can overwrite up to 8 bytes beyond cpy
-                            ip += length
-                            op = cpy
-                        }
+                        // We've either hit the input parsing restriction or the output parsing restriction.
+                        // In the normal scenario, decoding a full block, it must be the last sequence,
+                        // otherwise it's an error (invalid input or dimensions).
+                        // In partialDecoding scenario, it's necessary to ensure there is no buffer overflow.
+                        // Since we are partial decoding we may be in this block because of the output parsing
+                        // restriction, which is not valid since the output buffer is allowed to be undersized.
+                        // Finishing in the middle of a literals segment,
+                        // due to lack of input.
+                        // Finishing in the middle of a literals segment,
+                        // due to lack of output space.
+                        // We must be on the last sequence (or invalid) because of the parsing limitations
+                        // so check that we exactly consume the input and don't overrun the output buffer.
+                        // supports overlapping memory regions, for in-place decompression scenarios
+                        // Necessarily EOF when !partialDecoding.
+                        // When partialDecoding, it is EOF if we've either
+                        // filled the output buffer or
+                        // can't proceed with reading an offset for following match.
+                        // can overwrite up to 8 bytes beyond cpy
                         // get offset
-                        offset = c2m_LZ4_readLE16(ip, c2_m).to_u32()
-                        ip += 2
-                        match_ = op - offset
                         // get matchlength
-                        length = token & 15
-                    }
-                    if length == 15 {
-                        let addl_2: u32 = { let (_9, _8) = c2r_read_variable_length(ip, iend - 5 + 1, 0, c2_m); ip = _8; _9 }
-                        if addl_2 == 4294967295 {
-                            _1 = 1
-                            _7 = 2
-                            break
-                        }
-                        length += addl_2
-                        if lz4.mem.int(op + length < op) != 0 {
-                            _1 = 1
-                            _7 = 2
-                            break
-                        }
-                    }
-                    // overflow detection
-                    length += 4
-                    if checkOffset != 0 && lz4.mem.int(match_ + dictSize < lowPrefix) != 0 {
-                        _1 = 1
-                        _7 = 2
-                        break
-                    }
-                    // Error : offset outside buffers
-                    // match starting within external dictionary
-                    if dict == 2 && match_ < lowPrefix {
-                        if lz4.mem.int(op + length > oend - 5) != 0 {
-                            if partialDecoding != 0 {
-                                length = if length < (oend - op).to_i32().to_u32() { length } else { (oend - op).to_i32().to_u32() }
-                            } else {
-                                _1 = 1
-                                _7 = 2
-                                break
-                            }
-                        }
+                        // overflow detection
+                        // Error : offset outside buffers
+                        // match starting within external dictionary
                         // doesn't respect parsing restriction
-                        if length <= (lowPrefix - match_).to_i32().to_u32() {
-                            // match fits entirely within external dictionary : just copy
-                            lz4.mem.m_copy_dyn(op, dictEnd - (lowPrefix - match_).to_i32().to_u32(), length, mut c2_m, mut c2_f)
-                            op += length
-                        } else {
-                            // match stretches into both external dictionary and current block
-                            let copySize: u32 = (lowPrefix - match_).to_i32().to_u32()
-                            let restSize: u32 = length - copySize
-                            lz4.mem.m_copy_dyn(op, dictEnd - copySize, copySize, mut c2_m, mut c2_f)
-                            op += copySize
-                            if restSize > (op - lowPrefix).to_i32().to_u32() {
-                                // overlap copy
-                                let endOfMatch: u32 = op + restSize
-                                let copyFrom: u32 = lowPrefix
-                                while op < endOfMatch {
-                                    lz4.mem.m_set_u8({ let _10 = op; op += 1; _10 }, lz4.mem.m_u8({ let _11 = copyFrom; copyFrom += 1; _11 }, c2_m), mut c2_m, mut c2_f)
-                                }
-                            } else {
-                                lz4.mem.m_copy_dyn(op, lowPrefix, restSize, mut c2_m, mut c2_f)
-                                op += restSize
-                            }
-                        }
-                        _4 = 2
-                        break
-                    }
-                    // copy match within block
-                    cpy = op + length
-                    // partialDecoding : may end anywhere within the block
-                    if partialDecoding != 0 && cpy > oend - 12 {
-                        let mlen: u32 = if length < (oend - op).to_i32().to_u32() { length } else { (oend - op).to_i32().to_u32() }
-                        let matchEnd: u32 = match_ + mlen
-                        let copyEnd: u32 = op + mlen
-                        if matchEnd > op {
-                            // overlap copy
-                            while op < copyEnd {
-                                lz4.mem.m_set_u8({ let _12 = op; op += 1; _12 }, lz4.mem.m_u8({ let _13 = match_; match_ += 1; _13 }, c2_m), mut c2_m, mut c2_f)
-                            }
-                        } else {
-                            let _ = lz4.mem.m_copy_dyn(op, match_, mlen, mut c2_m, mut c2_f)
-                        }
-                        op = copyEnd
-                        if op == oend {
-                            _4 = 1
-                            break
-                        }
-                        _4 = 2
-                        break
-                    }
-                    if lz4.mem.int(offset < 8) != 0 {
-                        c2m_LZ4_write32(op, 0, mut c2_m, mut c2_f)
+                        // match fits entirely within external dictionary : just copy
+                        // match stretches into both external dictionary and current block
+                        // overlap copy
+                        // copy match within block
+                        // partialDecoding : may end anywhere within the block
+                        // overlap copy
                         // silence msan warning when offset==0
-                        lz4.mem.m_set_u8(op, lz4.mem.m_u8(match_, c2_m), mut c2_m, mut c2_f)
-                        lz4.mem.m_set_u8(op + 1, lz4.mem.m_u8(match_ + 1, c2_m), mut c2_m, mut c2_f)
-                        lz4.mem.m_set_u8(op + 2, lz4.mem.m_u8(match_ + 2, c2_m), mut c2_m, mut c2_f)
-                        lz4.mem.m_set_u8(op + 3, lz4.mem.m_u8(match_ + 3, c2_m), mut c2_m, mut c2_f)
-                        match_ += lz4.mem.m_u32(S + offset * 4 + 16, c2_m)
-                        lz4.mem.m_copy4(op + 4, match_, mut c2_m, mut c2_f)
-                        match_ -= lz4.mem.m_i32(S + offset * 4 + 48, c2_m).to_u32()
-                    } else {
-                        lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
-                        match_ += 8
-                    }
-                    op += 8
-                    if lz4.mem.int(cpy > oend - 12) != 0 {
-                        let oCopyLimit: u32 = oend - 7
-                        if cpy > oend - 5 {
-                            _1 = 1
-                            _7 = 2
-                            break
-                        }
                         // Error : last LASTLITERALS bytes must be literals (uncompressed)
-                        if op < oCopyLimit {
-                            c2m_LZ4_wildCopy8(op, match_, oCopyLimit, mut c2_m, mut c2_f)
-                            match_ += (oCopyLimit - op).to_i32().to_u32()
-                            op = oCopyLimit
+                        // wildcopy correction
+                        // end of decoding
+                        // Nb of output bytes decoded
+                        // Overflow error detected
+                        return -(ip - src).to_i32() - 1
+                    }
+                    length += addl
+                    if lz4.mem.int(op + length < op) != 0 {
+                        return -(ip - src).to_i32() - 1
+                    }
+                    if lz4.mem.int(ip + length < ip) != 0 {
+                        return -(ip - src).to_i32() - 1
+                    }
+                }
+                cpy = op + length
+                if cpy > oend - 12 || ip + length > iend - 8 {
+                    if partialDecoding != 0 {
+                        if ip + length > iend {
+                            length = (iend - ip).to_i32().to_u32()
+                            cpy = op + length
                         }
-                        while op < cpy {
-                            lz4.mem.m_set_u8({ let _14 = op; op += 1; _14 }, lz4.mem.m_u8({ let _15 = match_; match_ += 1; _15 }, c2_m), mut c2_m, mut c2_f)
+                        if cpy > oend {
+                            cpy = oend
+                            length = (oend - op).to_i32().to_u32()
                         }
                     } else {
-                        lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
-                        if length > 16 {
-                            c2m_LZ4_wildCopy8(op + 8, match_ + 8, cpy, mut c2_m, mut c2_f)
+                        if ip + length != iend || cpy > oend {
+                            return -(ip - src).to_i32() - 1
                         }
                     }
+                    lz4.mem.m_copy_dyn(op, ip, length, mut c2_m, mut c2_f)
+                    ip += length
+                    op += length
+                    if partialDecoding == 0 || cpy == oend || ip >= iend - 2 {
+                        _3 = 1
+                        break
+                    }
+                } else {
+                    c2m_LZ4_wildCopy8(op, ip, cpy, mut c2_m, mut c2_f)
+                    ip += length
                     op = cpy
+                }
+                offset = c2m_LZ4_readLE16(ip, c2_m).to_u32()
+                ip += 2
+                match_ = op - offset
+                length = token & 15
+            }
+            if length == 15 {
+                let addl_2: u32 = { let (_7, _6) = c2r_read_variable_length(ip, iend - 5 + 1, 0, c2_m); ip = _6; _7 }
+                if addl_2 == 4294967295 {
+                    return -(ip - src).to_i32() - 1
+                }
+                length += addl_2
+                if lz4.mem.int(op + length < op) != 0 {
+                    return -(ip - src).to_i32() - 1
+                }
+            }
+            length += 4
+            if checkOffset != 0 && lz4.mem.int(match_ + dictSize < lowPrefix) != 0 {
+                return -(ip - src).to_i32() - 1
+            }
+            if dict == 2 && match_ < lowPrefix {
+                if lz4.mem.int(op + length > oend - 5) != 0 {
+                    if partialDecoding != 0 {
+                        length = if length < (oend - op).to_i32().to_u32() { length } else { (oend - op).to_i32().to_u32() }
+                    } else {
+                        return -(ip - src).to_i32() - 1
+                    }
+                }
+                if length <= (lowPrefix - match_).to_i32().to_u32() {
+                    lz4.mem.m_copy_dyn(op, dictEnd - (lowPrefix - match_).to_i32().to_u32(), length, mut c2_m, mut c2_f)
+                    op += length
+                } else {
+                    let copySize: u32 = (lowPrefix - match_).to_i32().to_u32()
+                    let restSize: u32 = length - copySize
+                    lz4.mem.m_copy_dyn(op, dictEnd - copySize, copySize, mut c2_m, mut c2_f)
+                    op += copySize
+                    if restSize > (op - lowPrefix).to_i32().to_u32() {
+                        let endOfMatch: u32 = op + restSize
+                        let copyFrom: u32 = lowPrefix
+                        while op < endOfMatch {
+                            lz4.mem.m_set_u8({ let _8 = op; op += 1; _8 }, lz4.mem.m_u8({ let _9 = copyFrom; copyFrom += 1; _9 }, c2_m), mut c2_m, mut c2_f)
+                        }
+                    } else {
+                        lz4.mem.m_copy_dyn(op, lowPrefix, restSize, mut c2_m, mut c2_f)
+                        op += restSize
+                    }
+                }
+                _3 = 2
+                break
+            }
+            cpy = op + length
+            if partialDecoding != 0 && cpy > oend - 12 {
+                let mlen: u32 = if length < (oend - op).to_i32().to_u32() { length } else { (oend - op).to_i32().to_u32() }
+                let matchEnd: u32 = match_ + mlen
+                let copyEnd: u32 = op + mlen
+                if matchEnd > op {
+                    while op < copyEnd {
+                        lz4.mem.m_set_u8({ let _10 = op; op += 1; _10 }, lz4.mem.m_u8({ let _11 = match_; match_ += 1; _11 }, c2_m), mut c2_m, mut c2_f)
+                    }
+                } else {
+                    let _ = lz4.mem.m_copy_dyn(op, match_, mlen, mut c2_m, mut c2_f)
+                }
+                op = copyEnd
+                if op == oend {
+                    _3 = 1
                     break
                 }
-                if _4 == 1 { break }
-                if _4 == 2 { _4 = 0; continue }
-                if _7 != 0 { break }
+                _3 = 2
+                break
             }
-            if _7 == 1 { break }
-            if _7 == 2 { _7 = 0; continue }
-            // wildcopy correction
-            // end of decoding
-            return (op - dst).to_i32()
+            if lz4.mem.int(offset < 8) != 0 {
+                c2m_LZ4_write32(op, 0, mut c2_m, mut c2_f)
+                lz4.mem.m_set_u8(op, lz4.mem.m_u8(match_, c2_m), mut c2_m, mut c2_f)
+                lz4.mem.m_set_u8(op + 1, lz4.mem.m_u8(match_ + 1, c2_m), mut c2_m, mut c2_f)
+                lz4.mem.m_set_u8(op + 2, lz4.mem.m_u8(match_ + 2, c2_m), mut c2_m, mut c2_f)
+                lz4.mem.m_set_u8(op + 3, lz4.mem.m_u8(match_ + 3, c2_m), mut c2_m, mut c2_f)
+                match_ += lz4.mem.m_u32(S + offset * 4 + 16, c2_m)
+                lz4.mem.m_copy4(op + 4, match_, mut c2_m, mut c2_f)
+                match_ -= lz4.mem.m_i32(S + offset * 4 + 48, c2_m).to_u32()
+            } else {
+                lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
+                match_ += 8
+            }
+            op += 8
+            if lz4.mem.int(cpy > oend - 12) != 0 {
+                let oCopyLimit: u32 = oend - 7
+                if cpy > oend - 5 {
+                    return -(ip - src).to_i32() - 1
+                }
+                if op < oCopyLimit {
+                    c2m_LZ4_wildCopy8(op, match_, oCopyLimit, mut c2_m, mut c2_f)
+                    match_ += (oCopyLimit - op).to_i32().to_u32()
+                    op = oCopyLimit
+                }
+                while op < cpy {
+                    lz4.mem.m_set_u8({ let _12 = op; op += 1; _12 }, lz4.mem.m_u8({ let _13 = match_; match_ += 1; _13 }, c2_m), mut c2_m, mut c2_f)
+                }
+            } else {
+                lz4.mem.m_copy8(op, match_, mut c2_m, mut c2_f)
+                if length > 16 {
+                    c2m_LZ4_wildCopy8(op + 8, match_ + 8, cpy, mut c2_m, mut c2_f)
+                }
+            }
+            op = cpy
+            break
         }
-        // Nb of output bytes decoded
-        // Overflow error detected
-        return -(ip - src).to_i32() - 1
+        if _3 == 1 { break }
+        if _3 == 2 { _3 = 0; continue }
     }
-    0
+    return (op - dst).to_i32()
 }
 @inline(always) @overflow(wrap)
 fn LZ4_decompress_generic(mut c: lz4.mem.Cx, src: u32, dst: u32, srcSize: i32, outputSize: i32, partialDecoding: u32, dict: u32, lowPrefix: u32, dictStart: u32, dictSize: u32) -> i32 needs { lz4.mem.World } {

@@ -226,18 +226,210 @@ fn G.jump(mut g: G, k: u64, on: bool) {
 
 fn G.is_label(g: G, n: u32) -> bool { g.t.at(n).kind == .LabelStmt }
 
+/// Strict return/fatal/goto termination (rejects `break`/`continue` so inlining inside loops stays exact).
+priv fn G.stmt_ends_exit(mut g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Return | .Goto => true
+        .Compound => {
+            let ended = false
+            for s in g.children(n) {
+                if g.has_used_label(s) { ended = false }
+                if !ended && g.stmt_ends_exit(s) { ended = true }
+            }
+            ended
+        }
+        .If => {
+            if g.has_used_label(n) { return false }
+            let q = g.constant(x.child)
+            let yes = g.t.at(x.child).next
+            if q is .Some(v) {
+                if v != 0i64 { return g.stmt_ends_exit(yes) }
+                return x.has(F_ELSE) && g.stmt_ends_exit(g.t.at(yes).next)
+            }
+            x.has(F_ELSE) && g.stmt_ends_exit(yes) && g.stmt_ends_exit(g.t.at(yes).next)
+        }
+        .Attributed | .LabelStmt => { let k = g.last_child(n); k != 0u32 && g.stmt_ends_exit(k) }
+        .Call => is_fatal_call(g.callee(n))
+        _ => false
+    }
+}
+
+priv fn G.refs_any_unhoisted(g: G, n: u32, ids: Set<u64>) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Ref && (x.to_kind == .Var || x.to_kind == .Parm) {
+        if ids.contains(x.to) && !g.hoisted.contains(x.to) { return true }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.refs_any_unhoisted(c, ids) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
 /// Statements one after another. `tail` says that a `break` only has to fall out of the end.
 pub fn G.list(mut g: G, items: Vec<u32>, from: u64) {
-    let i = from
-    while i < items.len() {
-        if g.is_label(items[i]) && g.label_live(items[i]) {
-            let first = g.declaration_prefix(items, from)
-            g.machine(items, first)
-            return
-        }
-        i += 1u64
+    g.list_impl(items, from, false)
+}
+
+/// Top-level function body statement list (`top_void` permits void fall-off tail inlining).
+pub fn G.list_body(mut g: G, items: Vec<u32>, top_void: bool) {
+    g.list_impl(items, 0u64, top_void)
+}
+
+priv fn G.list_impl(mut g: G, items: Vec<u32>, from: u64, top_void: bool) {
+    let has_live = for idx in from..items.len() {
+        if g.is_label(items[idx]) && g.label_live(items[idx]) { break true }
+    } else { false }
+    if !has_live {
+        g.run(items, from, items.len())
+        return
     }
-    g.run(items, from, items.len())
+
+    // Bounded, acyclic, declaration-free, return/fatal/void-exit `goto cleanup` tail inlining.
+    let added_ids: Vec<u64> = []
+    let prev_tails_len = g.inline_label_tails.len()
+    if !g.has_leap && !g.has_cleanup && !g.has_vla {
+        let decl_end = from
+        while decl_end < items.len() && g.t.at(items[decl_end]).kind == .DeclStmt { decl_end += 1u64 }
+        let late_decls = Set.new<u64>()
+        for idx in decl_end..items.len() { g.collect_var_decls(items[idx], mut late_decls) }
+        let local_gotos = Map.new<u64, u32>()
+        for idx in from..items.len() { g.count_gotos(items[idx], mut local_gotos) }
+
+        let cand_idx = Map.new<u64, u64>()
+        let cand_ids: Vec<u64> = []
+        let cand_tails: Vec<Vec<u32>> = []
+        let cand_weights: Vec<u32> = []
+        let cand_gotos: Vec<Vec<u64>> = []
+        let cand_void: Vec<bool> = []
+
+        for pos in from..items.len() {
+            let cur = items[pos]
+            if !g.is_label(cur) || !g.label_live(cur) { continue }
+            let pos_ids: Vec<u64> = []
+            while cur != 0u32 && g.is_label(cur) {
+                if g.label_live(cur) {
+                    let lid = g.label_id(cur)
+                    let loc = local_gotos.lookup(lid) ?? 0u32
+                    let tot = g.label_goto_count.lookup(lid) ?? 0u32
+                    if loc > 0u32 && loc == tot && !g.inline_label_idx.contains(lid) { pos_ids.push(lid) }
+                }
+                cur = g.last_child(cur)
+            }
+            if pos_ids.is_empty() { continue }
+            let tail: Vec<u32> = []
+            let w: u32 = 0u32
+            let ok = true
+            let tail_ends = false
+            let is_void_falloff = false
+            for j in pos..items.len() {
+                let u = if j == pos { cur } else { items[j] }
+                while u != 0u32 && g.is_label(u) { u = g.last_child(u) }
+                if u == 0u32 { continue }
+                let uk = g.t.at(u).kind
+                if uk == .Null || uk == .NullStmt { continue }
+                if g.cut(u) || g.entered(u, true) || g.has_decl(u) ||
+                    g.breaks(u, false) || g.breaks(u, true) ||
+                    g.refs_any_unhoisted(u, late_decls) {
+                    ok = false
+                    break
+                }
+                w += g.weight(u)
+                tail.push(u)
+                if g.stmt_ends_exit(u) { tail_ends = true; break }
+            }
+            if ok && !tail_ends && top_void {
+                tail_ends = true
+                is_void_falloff = true
+            }
+            if !ok || !tail_ends { continue }
+            let tg: Vec<u64> = []
+            for s in tail { g.collect_goto_ids(s, mut tg) }
+            for id in pos_ids {
+                let uses = local_gotos.lookup(id) ?? 0u32
+                if w <= 80u32 || (uses <= 2u32 && w <= 200u32) {
+                    if !cand_idx.contains(id) {
+                        let ci = cand_ids.len()
+                        cand_idx.insert(id, ci)
+                        cand_ids.push(id)
+                        let tcopy: Vec<u32> = []
+                        for s in tail { tcopy.push(s) }
+                        cand_tails.push(move tcopy)
+                        cand_weights.push(w)
+                        let gcopy: Vec<u64> = []
+                        for tid in tg { gcopy.push(tid) }
+                        cand_gotos.push(move gcopy)
+                        cand_void.push(is_void_falloff)
+                    }
+                }
+            }
+        }
+
+        let accepted: Vec<bool> = []
+        let exp_weight: Vec<u32> = []
+        for _ in 0u64..cand_ids.len() { accepted.push(false); exp_weight.push(0u32) }
+        let progress = true
+        while progress {
+            progress = false
+            for ci in 0u64..cand_ids.len() {
+                if accepted[ci] { continue }
+                let ready = true
+                let tw = cand_weights[ci]
+                for tid in cand_gotos[ci] {
+                    if cand_idx.lookup(tid) is .Some(tci) {
+                        if !accepted[tci] { ready = false; break }
+                        tw += exp_weight[tci]
+                    } else {
+                        ready = false
+                        break
+                    }
+                }
+                if ready && tw <= 260u32 {
+                    accepted[ci] = true
+                    exp_weight[ci] = tw
+                    progress = true
+                }
+            }
+        }
+
+        for ci in 0u64..cand_ids.len() {
+            if !accepted[ci] { continue }
+            let id = cand_ids[ci]
+            let tidx = g.inline_label_tails.len()
+            let tcopy: Vec<u32> = []
+            for s in cand_tails[ci] { tcopy.push(s) }
+            g.inline_label_tails.push(move tcopy)
+            g.inline_label_idx.insert(id, tidx)
+            g.inline_label_from_list.insert(id)
+            if cand_void[ci] { g.inline_label_void_ret.insert(id) }
+            g.elided_labels.insert(id)
+            added_ids.push(id)
+        }
+    }
+
+    let still_live = for idx in from..items.len() {
+        if g.is_label(items[idx]) && g.label_live(items[idx]) { break true }
+    } else { false }
+    if still_live {
+        let first = g.declaration_prefix(items, from)
+        g.machine(items, first)
+    } else {
+        g.run(items, from, items.len())
+    }
+
+    if !added_ids.is_empty() {
+        for id in added_ids {
+            let _ = g.inline_label_idx.remove(id)
+            let _ = g.inline_label_from_list.remove(id)
+            let _ = g.inline_label_void_ret.remove(id)
+            let _ = g.elided_labels.remove(id)
+        }
+        g.inline_label_tails.truncate(prev_tails_len)
+    }
 }
 
 // Code before the first non-declaration cannot be jumped into.
@@ -499,9 +691,9 @@ fn G.tail_ok(mut g: G, items: Vec<u32>, from: u64) -> bool {
 /// Statements with labels between them: each stretch runs when the place to go on is at or before it.
 fn G.machine(mut g: G, items: Vec<u32>, from: u64) {
     for i in from..items.len() { g.hoist(items[i]) }
-    let at = g.fresh()
     let flat: Vec<u32> = []
     let starts: Vec<u64> = [0u64]
+    let lab_segs: Vec<(u64, u64)> = []
     let k = g.frames.len()
     for i in from..items.len() {
         let n = items[i]
@@ -510,12 +702,48 @@ fn G.machine(mut g: G, items: Vec<u32>, from: u64) {
             if g.label_live(n) {
                 if starts[starts.len() - 1u64] != flat.len() || starts.len() == 1u64 { starts.push(flat.len()) }
                 let id = g.label_id(n)
-                g.labels.insert(id, (k, (starts.len() - 1u64).to_u32()))
+                let seg = starts.len() - 1u64
+                g.labels.insert(id, (k, seg.to_u32()))
+                lab_segs.push((id, seg))
             }
             n = g.last_child(n)
         }
         if n != 0u32 { flat.push(n) }
     }
+    let first_real = flat.len()
+    let last_real_end = 0u64
+    for i in 0u64..flat.len() {
+        let fk = g.t.at(flat[i]).kind
+        if fk != .Null && fk != .NullStmt {
+            if first_real == flat.len() { first_real = i }
+            last_real_end = i + 1u64
+        }
+    }
+    let single_seg = first_real < last_real_end && starts.len() >= 2u64 && (
+        for s in 1u64..starts.len() {
+            if starts[s] > first_real && starts[s] < last_real_end { break false }
+        } else { true }
+    )
+    if single_seg {
+        // Every live label sits either at the loop head (continue) or after the last real stmt (break):
+        // drop the `_at` state variable and all `if _at <= s` guards completely.
+        for (id, seg) in lab_segs {
+            let mode: u32 = if starts[seg] <= first_real { 1u32 } else { 2u32 }
+            g.labels.insert(id, (k, mode))
+        }
+        g.label_vars_insert(k, "")
+        let old_brk = g.brk
+        let old_cont = g.cont
+        if g.brk is .Tail { g.brk = .Loop { k } }
+        let before = g.open_loop("")
+        g.run(flat, 0u64, flat.len())
+        if !g.ends(flat[last_real_end - 1u64]) { g.line("break") }
+        g.close_loop(move before, "true")
+        g.brk = old_brk
+        g.cont = old_cont
+        return
+    }
+    let at = g.fresh()
     g.label_vars_insert(k, at)
     g.line("let $at: u32 = 0")
     let old_brk = g.brk
@@ -1178,15 +1406,31 @@ pub fn G.stmt(mut g: G, n: u32) {
             if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
                 let tail: Vec<u32> = []
                 for s in g.inline_label_tails[idx] { tail.push(s) }
+                let decl_ids: Vec<u64> = []
+                for s in tail { g.collect_unhoisted_var_ids(s, mut decl_ids) }
+                let saved: Vec<(u64, Option<Local>)> = []
+                for did in decl_ids {
+                    saved.push((did, g.locals.get_cloned(did)))
+                    let _ = g.locals.remove(did)
+                }
                 let old_brk = g.brk
                 let old_cont = g.cont
                 g.inlining_labels.push(x.to)
-                g.brk = g.dispatch_brk
-                g.cont = g.dispatch_cont
+                if g.in_dispatch && !g.inline_label_from_list.contains(x.to) {
+                    g.brk = g.dispatch_brk
+                    g.cont = g.dispatch_cont
+                } else {
+                    g.brk = .Nowhere
+                    g.cont = .Nowhere
+                }
                 g.list(tail, 0u64)
+                if g.inline_label_void_ret.contains(x.to) { g.give(0u32) }
                 let _ = g.inlining_labels.pop() ?? 0u64
                 g.brk = old_brk
                 g.cont = old_cont
+                for (did, prev) in saved {
+                    if prev is .Some(loc) { g.locals.insert(did, loc.clone()) } else { let _ = g.locals.remove(did) }
+                }
                 return
             }
             let l = g.labels.lookup(x.to)
@@ -1194,8 +1438,12 @@ pub fn G.stmt(mut g: G, n: u32) {
                 let (k, seg) = where
                 if seg == 0u32 || k >= g.frames.len() { g.trouble(n, "goto into a block"); g.note_direct_throw(); g.line("c.unreachable()?"); g.give(0u32); return }
                 let at = g.label_at.lookup(k) ?? "_none"
-                g.line("$at = $seg")
-                g.jump(k, true)
+                if at.is_empty() {
+                    g.jump(k, seg == 1u32)
+                } else {
+                    g.line("$at = $seg")
+                    g.jump(k, true)
+                }
             } else { g.trouble(n, "goto"); }
         }
         .Return => g.give(x.child)
@@ -1502,6 +1750,21 @@ fn G.pattern(mut g: G, a: Arm, ty: u32) -> str {
 // Declarations inside functions
 // ---------------------------------------------------------------------------
 
+/// Collects non-hoisted local `.Var` decl IDs inside `n` so each expansion of a declaration-bearing
+/// inlined tail allocates fresh collision-free Blood names without clobbering sibling copies.
+priv fn G.collect_unhoisted_var_ids(g: G, n: u32, mut out: Vec<u64>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Var && !x.has(F_STATIC) && !x.has(F_EXTERN) && !g.hoisted.contains(x.id) {
+        if !out.contains(x.id) { out.push(x.id) }
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_unhoisted_var_ids(c, mut out)
+        c = g.t.at(c).next
+    }
+}
+
 /// Gives a local variable its name and place.
 pub fn G.declare(mut g: G, n: u32) {
     let v = g.t.at(n)
@@ -1515,7 +1778,7 @@ pub fn G.declare(mut g: G, n: u32) {
     let off: u32 = 0u32
     let _ = off
     g.locals.insert(v.id, Local { original: v.name, name, ty, mem, off: 0u32 })
-    g.local_ids.push(v.id)
+    if !g.local_ids.contains(v.id) { g.local_ids.push(v.id) }
 }
 
 /// `let name = fp + off` for a variable that lives in memory.

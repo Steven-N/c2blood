@@ -2798,6 +2798,8 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     g.dispatch_cont = .Nowhere
     g.inline_label_idx = Map.new<u64, u64>()
     g.inline_label_tails = []
+    g.inline_label_from_list = Set.new<u64>()
+    g.inline_label_void_ret = Set.new<u64>()
     g.elided_labels = Set.new<u64>()
     g.inlining_labels = []
     g.local_ids = []
@@ -2931,7 +2933,13 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     if q.variadic { params.push(", va: u32") }
     g.allow_lazy_spill = !g.has_frame && !g.has_leap && !g.has_alloca && !g.has_vla && !g.has_cleanup &&
         !q.variadic && !g.body_needs_persistent_frame(body)
-    if g.tangled(body) { g.flatten(body) } else { let kids = g.children(body); g.list(kids, 0u64) }
+    if g.tangled(body) {
+        g.flatten(body)
+    } else {
+        let kids = g.children(body)
+        let top_void = g.y.at(g.ret).shape == .Void && !g.ret_struct && g.sra_active_names.is_empty()
+        g.list_body(kids, top_void)
+    }
     g.validate_scoped_jumps(body)
     g.hoist_mem = false
     g.hoist_ro = false
