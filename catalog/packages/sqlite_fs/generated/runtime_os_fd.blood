@@ -4,20 +4,15 @@
 namespace sqlite_fs.mem
 
 // ============================================================================
-// Shared guest file descriptor table in RT_LO (64 slots, 0xba00..0xc3ff)
+// Host-owned POSIX file descriptor table & unified dispatch (`Cx.res`)
 // ============================================================================
 //
-// RT_LO 0xba00..0xc3ff:
-//   0xba00..0xba03  lazy init flag (registers stdin/stdout/stderr in slots 0..2)
-//   0xba10..0xc20f  64 x 32-byte fd table entries:
-//                     +0  kind: u32    (0=unused, 1=file, 2=stdin, 3=stdout, 4=stderr, 5=socket)
-//                     +4  raw_fd: i32  (host descriptor via std.os.into_raw / from_raw)
-//                     +8  offset: u64  (logical byte offset for sequential read/write/lseek)
-//                     +16 flags: u32   (guest open flags + OS_FD_HOST_APPEND)
-//                     +20 reserved: u32
-//                     +24 reserved: u64
+// Authoritative per-FD slots (`HostFdSlot`) and shared Open File Descriptions
+// (`HostOfd`) live strictly on `Cx.res` (`runtime/host_res.blood`). Guest
+// `RT_OS_FD` (`[0xba00, 0xc400)`) is retired and NEVER read for descriptors or
+// metadata.
 
-pub const OS_FD_MAX: u32 = 64u32
+pub const OS_FD_MAX: u32 = HOST_FD_MAX
 
 pub const OS_FD_NONE: u32 = 0u32
 pub const OS_FD_FILE: u32 = 1u32
@@ -40,6 +35,7 @@ pub const OS_O_EXCL: u32 = 0x0800u32
 pub const OS_O_CLOEXEC: u32 = 0x1000000u32
 
 // fcntl commands matching include/fcntl.h (macOS values).
+priv const OS_F_DUPFD: i32 = 0i32
 priv const OS_F_GETFD: i32 = 1i32
 priv const OS_F_SETFD: i32 = 2i32
 priv const OS_F_GETFL: i32 = 3i32
@@ -47,6 +43,7 @@ priv const OS_F_SETFL: i32 = 4i32
 priv const OS_F_GETLK: i32 = 7i32
 priv const OS_F_SETLK: i32 = 8i32
 priv const OS_F_SETLKW: i32 = 9i32
+priv const OS_F_DUPFD_CLOEXEC: i32 = 67i32
 priv const OS_F_OFD_SETLK: i32 = 90i32
 priv const OS_F_OFD_SETLKW: i32 = 91i32
 priv const OS_F_OFD_GETLK: i32 = 92i32
@@ -66,131 +63,202 @@ priv const FLOCK_OFF_WHENCE: u32 = 22u32
 /// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
 pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
 
-priv const OS_FD_READY: u32 = 0xba00u32
-priv const OS_FD_TABLE: u32 = 0xba10u32
-priv const OS_FD_STRIDE: u32 = 32u32
-
-priv const FD_OFF_KIND: u32 = 0u32
-priv const FD_OFF_RAW: u32 = 4u32
-priv const FD_OFF_POS: u32 = 8u32
-priv const FD_OFF_FLAGS: u32 = 16u32
-
-@overflow(wrap) priv fn os_fd_slot_addr(fd: i32) -> u32 {
-    if fd < 0i32 { return 0u32 }
-    let idx = fd.to_u32()
-    if idx >= OS_FD_MAX { return 0u32 }
-    OS_FD_TABLE + idx * OS_FD_STRIDE
-}
-
-@overflow(wrap) priv fn os_fd_set_slot(mut c: Cx, slot: u32, kind: u32, raw_fd: i32, off: u64, flags: u32) {
-    c.set_u32(slot + FD_OFF_KIND, kind)
-    c.set_i32(slot + FD_OFF_RAW, raw_fd)
-    c.set_u64(slot + FD_OFF_POS, off)
-    c.set_u32(slot + FD_OFF_FLAGS, flags)
-}
-
-@overflow(wrap) pub fn os_fd_ensure(mut c: Cx) {
-    if c.u32(OS_FD_READY) != 0u32 { return }
-    c.set_u32(OS_FD_READY, 1u32)
-    fill(mut c, OS_FD_TABLE, 0u8, OS_FD_MAX * OS_FD_STRIDE)
-    os_fd_set_slot(mut c, OS_FD_TABLE, OS_FD_STDIN, 0i32, 0u64, OS_O_RDONLY)
-    os_fd_set_slot(mut c, OS_FD_TABLE + OS_FD_STRIDE, OS_FD_STDOUT, 1i32, 0u64, OS_O_WRONLY)
-    os_fd_set_slot(mut c, OS_FD_TABLE + 2u32 * OS_FD_STRIDE, OS_FD_STDERR, 2i32, 0u64, OS_O_WRONLY)
-}
-
-@overflow(wrap) pub fn os_fd_alloc(mut c: Cx, kind: u32, raw_fd: i32, flags: u32) -> i32 {
-    os_fd_ensure(mut c)
-    for i in 0u32..OS_FD_MAX {
-        let slot = OS_FD_TABLE + i * OS_FD_STRIDE
-        if c.u32(slot + FD_OFF_KIND) == OS_FD_NONE {
-            os_fd_set_slot(mut c, slot, kind, raw_fd, 0u64, flags)
-            return i.to_i32()
-        }
+priv fn fd_kind_to_u32(kind: FdKind) -> u32 {
+    match kind {
+        .None => OS_FD_NONE
+        .File => OS_FD_FILE
+        .Stdin => OS_FD_STDIN
+        .Stdout => OS_FD_STDOUT
+        .Stderr => OS_FD_STDERR
+        .Socket => OS_FD_SOCKET
     }
-    -1i32
+}
+
+pub fn os_fd_ensure(mut c: Cx) {
+    c.res.ensure_init()
+}
+
+pub fn os_fd_alloc_file(mut c: Cx, raw_fd: i32, status_flags: u32, cloexec: bool) -> i32 {
+    c.res.ensure_init()
+    match c.res.alloc_open(.File, raw_fd, status_flags & ~OS_O_CLOEXEC, cloexec, .Fs, HOST_NO_IDX) {
+        .Some(fd) => fd
+        .None => -1i32
+    }
+}
+
+pub fn os_fd_alloc_sock(mut c: Cx, raw_fd: i32, status_flags: u32, cloexec: bool, sock_idx: u32) -> i32 {
+    c.res.ensure_init()
+    match c.res.alloc_open(.Socket, raw_fd, status_flags & ~OS_O_CLOEXEC, cloexec, .Net, sock_idx) {
+        .Some(fd) => fd
+        .None => -1i32
+    }
 }
 
 pub fn os_fd_kind(mut c: Cx, fd: i32) -> u32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return OS_FD_NONE }
-    c.u32(slot + FD_OFF_KIND)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => fd_kind_to_u32(c.res.ofds[oidx.to_u64()].kind)
+        .None => OS_FD_NONE
+    }
 }
 
 pub fn os_fd_raw(mut c: Cx, fd: i32) -> i32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return -1i32 }
-    c.i32(slot + FD_OFF_RAW)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].raw_fd
+        .None => -1i32
+    }
 }
 
 pub fn os_fd_set_raw(mut c: Cx, fd: i32, raw_fd: i32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_i32(slot + FD_OFF_RAW, raw_fd)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].raw_fd = raw_fd
+    }
 }
 
 pub fn os_fd_offset(mut c: Cx, fd: i32) -> u64 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return 0u64 }
-    c.u64(slot + FD_OFF_POS)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].offset
+        .None => 0u64
+    }
 }
 
 pub fn os_fd_set_offset(mut c: Cx, fd: i32, off: u64) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_u64(slot + FD_OFF_POS, off)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].offset = off
+    }
 }
 
 pub fn os_fd_flags(mut c: Cx, fd: i32) -> u32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return 0u32 }
-    c.u32(slot + FD_OFF_FLAGS)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].status_flags
+        .None => 0u32
+    }
 }
 
 pub fn os_fd_set_flags(mut c: Cx, fd: i32, flags: u32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_u32(slot + FD_OFF_FLAGS, flags)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].status_flags = flags & ~OS_O_CLOEXEC
+    }
 }
 
-pub fn os_fd_clear(mut c: Cx, fd: i32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    os_fd_set_slot(mut c, slot, OS_FD_NONE, -1i32, 0u64, 0u32)
+pub fn os_fd_set_cloexec(mut c: Cx, fd: i32, on: bool) {
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd).is_none() { return }
+    c.res.fds[fd.to_u64()].cloexec = on
 }
 
-/// Borrows a host `std.os.Fd` from a raw descriptor stored in the guest fd table.
-/// Caller MUST return it via `os_fd_release` (or close it via the owning filesystem or network module).
+/// Drops an uncommitted single-reference FD+OFD pair during allocation rollback
+/// (caller handles closing any raw host descriptor directly).
+pub fn os_fd_rollback(mut c: Cx, fd: i32) {
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { return }
+    c.res.fds[fd.to_u64()] = HostFdSlot.empty()
+    let ou = oidx.to_u64()
+    if c.res.ofds[ou].refcount > 1u32 {
+        c.res.ofds[ou].refcount -= 1u32
+        return
+    }
+    if !c.res.ofds[ou].borrowed {
+        let sidx = c.res.ofds[ou].sock_idx
+        if sidx < HOST_FD_MAX { c.res.clear_sock(sidx) }
+        c.res.ofds[ou] = HostOfd.empty()
+    } else {
+        c.res.ofds[ou].refcount = 0u32
+    }
+}
+
+/// Borrows a host `std.os.Fd` solely from an authoritative raw descriptor on `Cx.res`.
+/// Caller MUST return it via `os_fd_release` (or close it via the pinned provider).
 @inline pub fn os_fd_borrow(raw: i32) -> std.os.Fd { std.os.from_raw(raw) }
 
 /// Releases a borrowed `std.os.Fd` back to its raw descriptor without closing it.
 @inline pub fn os_fd_release(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
 
 // ============================================================================
+// Exact single-close & unconditional `host_close_all` teardown
+// ============================================================================
+
+priv fn os_fd_close_internal(mut c: Cx, fd: i32, report_err: bool) -> i32 needs { FsCaps, SockCaps } {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(fd) else {
+        if report_err { c.set_errno(EBADF) }
+        return -1i32
+    }
+    c.res.fds[fd.to_u64()] = HostFdSlot.empty()
+
+    let oidx = ofde_idx.to_u64()
+    if !c.res.ofds[oidx].live { return 0i32 }
+    if c.res.ofds[oidx].refcount > 1u32 {
+        c.res.ofds[oidx].refcount -= 1u32
+        return 0i32
+    }
+    let ofd = c.res.ofds[oidx]
+    if ofd.borrowed {
+        // Borrowed host stdin/stdout/stderr: NEVER close raw_fd on host.
+        c.res.ofds[oidx].refcount = 0u32
+        return 0i32
+    }
+    let sock_idx = ofd.sock_idx
+    if sock_idx < HOST_FD_MAX {
+        c.res.clear_sock(sock_idx)
+    }
+    c.res.ofds[oidx] = HostOfd.empty()
+    if ofd.raw_fd < 0i32 { return 0i32 }
+    match ofd.provider {
+        .Fs => if report_err { os_fs_close_raw(mut c, ofd.raw_fd) } else { os_fs_close_raw_quiet(ofd.raw_fd); 0i32 }
+        .Net => { os_net_close_raw(ofd.raw_fd); 0i32 }
+        .None | .BorrowedStd => 0i32
+    }
+}
+
+/// Unconditionally closes every live unborrowed host descriptor once through its
+/// pinned `HandleProvider`, leaving borrowed host stdin/stdout/stderr untouched.
+/// Idempotent across repeated calls (`_Exit`, `Cx.finalize`, constructor failures).
+pub fn host_close_all(mut c: Cx) needs { FsCaps, SockCaps } {
+    if !c.res.ready { return }
+    for oidx in 0u64..c.res.ofds.len() {
+        let ofd = c.res.ofds[oidx]
+        if !ofd.live || ofd.borrowed { continue }
+        let sock_idx = ofd.sock_idx
+        if sock_idx < HOST_FD_MAX {
+            c.res.clear_sock(sock_idx)
+        }
+        c.res.ofds[oidx] = HostOfd.empty()
+        if ofd.raw_fd >= 0i32 {
+            match ofd.provider {
+                .Fs => os_fs_close_raw_quiet(ofd.raw_fd)
+                .Net => os_net_close_raw(ofd.raw_fd)
+                .None | .BorrowedStd => {}
+            }
+        }
+    }
+    for fidx in 0u64..c.res.fds.len() {
+        let slot = c.res.fds[fidx]
+        if !slot.live { continue }
+        let oidx = slot.ofde_idx.to_u64()
+        if oidx >= c.res.ofds.len() || !c.res.ofds[oidx].live {
+            c.res.fds[fidx] = HostFdSlot.empty()
+        }
+    }
+    for sidx in 0u64..c.res.socks.len() {
+        if c.res.socks[sidx].live {
+            c.res.clear_sock(sidx.to_u32())
+        }
+    }
+}
+
+// ============================================================================
 // Unified POSIX descriptor dispatch (`os_fs` <-> `os_net` seam)
 // ============================================================================
 
 pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
-        c.set_errno(EBADF)
-        return -1i32
-    }
-    if kind == OS_FD_SOCKET {
-        return os_sock_close(mut c, fd)
-    }
-    if kind == OS_FD_FILE {
-        return os_fs_close_fd(mut c, fd)
-    }
-    os_fd_clear(mut c, fd)
-    0i32
+    os_fd_close_internal(mut c, fd, true)
 }
 
 @overflow(wrap) pub fn Cx.read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps, SockCaps } {
@@ -234,39 +302,51 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
 }
 
 @overflow(wrap) pub fn Cx.fcntl(mut c: Cx, fd: i32, cmd: i32, va: u32) -> i32 needs { FsCaps, SockCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(fd) else {
         c.set_errno(EBADF)
         return -1i32
     }
-    let flags = os_fd_flags(mut c, fd)
+    let fidx = fd.to_u64()
+    let oidx = ofde_idx.to_u64()
+
+    if cmd == OS_F_DUPFD || cmd == OS_F_DUPFD_CLOEXEC {
+        let minfd = if va != 0u32 { c.i32(va) } else { 0i32 }
+        if minfd < 0i32 || minfd.to_u32() >= HOST_FD_MAX {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        let ce = cmd == OS_F_DUPFD_CLOEXEC
+        return match c.res.alloc_fd(ofde_idx, minfd.to_u32(), ce) {
+            .Some(nfd) => nfd
+            .None => { c.set_errno(EMFILE); -1i32 }
+        }
+    }
     if cmd == OS_F_GETFD {
-        return if (flags & OS_O_CLOEXEC) != 0u32 { OS_FD_CLOEXEC } else { 0i32 }
+        return if c.res.fds[fidx].cloexec { OS_FD_CLOEXEC } else { 0i32 }
     }
     if cmd == OS_F_SETFD {
         let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
-        let on = (arg & OS_FD_CLOEXEC) != 0i32
-        let next = if on { flags | OS_O_CLOEXEC } else { flags & ~OS_O_CLOEXEC }
-        os_fd_set_flags(mut c, fd, next)
-        if kind == OS_FD_SOCKET { os_sock_set_cloexec(mut c, fd, on) }
+        c.res.fds[fidx].cloexec = (arg & OS_FD_CLOEXEC) != 0i32
         return 0i32
     }
+    let ofd = c.res.ofds[oidx]
     if cmd == OS_F_GETFL {
-        if kind == OS_FD_SOCKET {
-            return (OS_O_RDWR | (flags & OS_O_NONBLOCK)).to_i32()
+        if ofd.kind == .Socket {
+            return (OS_O_RDWR | (ofd.status_flags & OS_O_NONBLOCK)).to_i32()
         }
-        return (flags & (OS_O_ACCMODE | OS_O_NONBLOCK | OS_O_APPEND)).to_i32()
+        return (ofd.status_flags & (OS_O_ACCMODE | OS_O_NONBLOCK | OS_O_APPEND)).to_i32()
     }
     if cmd == OS_F_SETFL {
         let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
         let uarg = arg.to_u32()
         let nb = (uarg & OS_O_NONBLOCK) != 0u32
-        if kind == OS_FD_SOCKET {
+        if ofd.kind == .Socket {
             return os_sock_set_nonblocking(mut c, fd, nb)
         }
-        let keep = flags & ~(OS_O_NONBLOCK | OS_O_APPEND)
+        let keep = ofd.status_flags & ~(OS_O_NONBLOCK | OS_O_APPEND)
         let set_bits = uarg & (OS_O_NONBLOCK | OS_O_APPEND)
-        os_fd_set_flags(mut c, fd, keep | set_bits)
+        c.res.ofds[oidx].status_flags = keep | set_bits
         return 0i32
     }
     if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
@@ -298,7 +378,7 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
             return -1i32
         }
         // POSIX.1-2024 F_OFD_SETLK: requires regular file descriptor and l_pid == 0.
-        if kind != OS_FD_FILE || l_pid != 0i32 {
+        if ofd.kind != .File || l_pid != 0i32 {
             c.set_errno(EINVAL)
             return -1i32
         }
@@ -308,21 +388,35 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
     -1i32
 }
 
-pub fn Cx.dup(mut c: Cx, fd: i32) -> i32 {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
+pub fn Cx.dup(mut c: Cx, oldfd: i32) -> i32 {
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(oldfd).is_none() {
         c.set_errno(EBADF)
         return -1i32
     }
-    if kind == OS_FD_STDIN || kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
-        let flags = os_fd_flags(mut c, fd) & ~OS_O_CLOEXEC
-        let nfd = os_fd_alloc(mut c, kind, os_fd_raw(mut c, fd), flags)
-        if nfd < 0i32 {
-            c.set_errno(EMFILE)
-            return -1i32
-        }
-        return nfd
+    match c.res.dup_fd(oldfd, 0u32, false) {
+        .Some(nfd) => nfd
+        .None => { c.set_errno(EMFILE); -1i32 }
     }
-    c.set_errno(ENOSYS)
-    -1i32
+}
+
+pub fn Cx.dup2(mut c: Cx, oldfd: i32, newfd: i32) -> i32 needs { FsCaps, SockCaps } {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(oldfd) else {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if newfd < 0i32 || newfd.to_u32() >= HOST_FD_MAX {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if oldfd == newfd { return newfd }
+    if c.res.fds[newfd.to_u64()].live {
+        let _ = os_fd_close_internal(mut c, newfd, false)
+    }
+    if !c.res.bind_fd_to_ofd(newfd, ofde_idx, false) {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    newfd
 }

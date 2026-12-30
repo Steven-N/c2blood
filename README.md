@@ -1,32 +1,32 @@
 # c2blood
 
-Compile C libraries into pure [Blood](https://github.com/anomalyco/blood) packages, with no FFI and no C libraries to link or ship.
+Compile C11 and GNU11 libraries into pure [Blood](https://github.com/anomalyco/blood) packages, with no foreign function interface (FFI) and no C libraries to link or ship.
 
 ## Try it
 
-The translated packages are already checked in, so the examples build and run offline without downloading any C source:
+The translated catalog packages are already checked in, so the examples build and run offline without downloading any C source:
 
 ```sh
 ./c2blood job
 ```
 
-This builds [catalog/examples/job](catalog/examples/job/main.blood), which uses four translated libraries together in one binary: `cjson` parses a job spec, `lua` runs a script with a Blood callback, `qoi` encodes a generated RGBA image, and `lz4` streams it through checksummed frames before decoding and checking every pixel:
+This builds [catalog/examples/job](catalog/examples/job/main.blood), combining four translated C libraries in one Blood binary: `cjson` parses a job specification, `lua` runs a script with a pure Blood callback, `qoi` encodes a generated RGBA image, and `lz4` streams it through checksummed frames before decoding and checking every pixel:
 
 ```text
 320x192 RGBA, Lua seed 131. 245760 bytes -> QOI 92886 -> LZ4 frame 34336. Pixels and metadata verified.
 ```
 
-For a smaller single-library example (raw LZ4 blocks), run `./c2blood demo`. To build `job` in a clean temporary workspace, run its tests, and verify that the binary links only standard OS runtime libraries (`/usr/lib/libSystem.B.dylib` on macOS):
+For a smaller single-library example (raw LZ4 blocks), run `./c2blood demo`. To build `job` in an isolated temporary workspace, run its tests, and confirm the final binary links only standard OS runtime libraries (`/usr/lib/libSystem.B.dylib` on macOS):
 
 ```sh
 ./c2blood consumer job cjson lua qoi lz4
 ```
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang (tested with Apple Clang 17.0.0 on macOS 15.4.1 Apple Silicon; Linux x86_64 and Linux arm64 are also configured in [CI](.github/workflows/ci.yml)), and system `otool` (macOS) or `ldd` (Linux). You can install a prebuilt standalone binary via [install.sh](install.sh) or build one from a checkout with `./c2blood install` (`--dir DIR`); standalone binaries embed the runtime, headers, notices, and stdlib-only oracle harness. On first run inside a checkout, `./c2blood` compiles the Blood CLI into `.local/bin/c2blood`. Both modes find `blood` on `PATH` or `~/.blood/bin` (override with `C2BLOOD_BLOOD` and `C2BLOOD_CLANG`); state defaults to `.local/` in a checkout or `$XDG_CACHE_HOME/c2blood` (`~/.cache/c2blood`) in standalone mode, and `C2BLOOD_STATE` overrides the state directory in either mode. Python 3.9+ (stdlib only) is only needed for native differential oracle tests (`"oracle"` in `recipe.json` or repo `tools/check_*.py`) and benchmarks.
+**Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.26`, Clang (tested with Apple Clang 17.0.0 on macOS arm64; Linux x86_64 and Linux arm64 run in [CI](.github/workflows/ci.yml)), and system `otool` (macOS) or `ldd` (Linux). Python 3.9+ (standard library only) is needed only for build capture wrappers (`c2blood-cc`, `c2blood-ar`), native differential oracle tests, failure-bundle replay (`tools/repro.py`), declarative oracle generation (`tools/oracle_gen.py`), and benchmarks. On first run inside a checkout, `./c2blood` compiles the Blood CLI into `.local/bin/c2blood`. Both checkout and standalone installs find `blood` on `PATH` or `~/.blood/bin` (override with `C2BLOOD_BLOOD` and `C2BLOOD_CLANG`); state defaults to `.local/` in a checkout or `$XDG_CACHE_HOME/c2blood` (`~/.cache/c2blood`) in standalone mode, overridable via `C2BLOOD_STATE`.
 
 ## Included packages
 
-Each package in [catalog/packages](catalog/packages) is self-contained — generated Blood code, global data, runtime, and a handwritten wrapper:
+Each package in [catalog/packages](catalog/packages) is self-contained with generated Blood code, relocated static data, selected runtime modules, notices, and a handwritten Blood wrapper:
 
 | Package | Upstream | Provides | Example |
 | --- | --- | --- | --- |
@@ -35,10 +35,10 @@ Each package in [catalog/packages](catalog/packages) is self-contained — gener
 | [cjson](catalog/packages/cjson) | cJSON 1.7.19 | Ordered JSON tree parser and serializer | [tree](catalog/examples/tree) |
 | [lua](catalog/packages/lua) | Lua 5.5.1 (20 C files + adapter) | Embedded VM, coroutines, and pure Blood callbacks | [script](catalog/examples/script) |
 | [atlas](catalog/packages/atlas) | `stb_rect_pack` 1.02 | 2D skyline rectangle packing (`BottomLeft`, `BestFit`) | [sprites](catalog/examples/sprites) |
-| [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K-line source + in-memory adapter, all translated to Blood) | Zero-permission in-memory SQL engine (FTS5, R-Tree, math functions, JSON/JSONB, window functions, `serialize`/`from_bytes`, streaming `Stmt`, memory caps) | [sql](catalog/examples/sql) |
-| [sqlite_fs](catalog/packages/sqlite_fs) | SQLite 3.55.0 (276K-line source + crash-safe disk VFS, all translated to Blood) | Disk-backed SQL engine with real `.db` files, real system clock/randomness, FTS5/R-Tree/math, streaming `Stmt`, and rollback-journal crash recovery (`caps: [.Clock, .Fs, .Random]`) | [sql_disk](catalog/examples/sql_disk) |
+| [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K-line source + in-memory adapter) | Zero-permission (`caps: []`) in-memory SQL engine (FTS5, R-Tree, math, JSON/JSONB, window functions, `serialize`/`from_bytes`, streaming `Stmt`, memory caps) | [sql](catalog/examples/sql) |
+| [sqlite_fs](catalog/packages/sqlite_fs) | SQLite 3.55.0 (276K-line source + disk VFS) | Disk-backed SQL engine with real `.db` files, real system clock/randomness, FTS5/R-Tree/math, streaming `Stmt`, and rollback-journal crash recovery (`caps: [.Clock, .Fs, .Random]`) | [sql_disk](catalog/examples/sql_disk) |
 
-To use one in your own Blood workspace, copy its directory from [catalog/packages](catalog/packages) (keeping `generated/`, the wrapper files, and the notices together) and add a path dependency in `package.blood`:
+To use a package in your own Blood workspace, copy its directory from [catalog/packages](catalog/packages) (keeping `generated/`, the wrapper files, and notices together) and declare a path dependency in `package.blood`:
 
 ```blood
 Package {
@@ -52,7 +52,7 @@ Package {
 }
 ```
 
-From calling code, translated libraries behave like normal Blood modules with owned values and typed errors (from [catalog/examples/image/main.blood](catalog/examples/image/main.blood)):
+From calling Blood code, translated libraries behave like normal modules returning owned values and typed errors (from [catalog/examples/image/main.blood](catalog/examples/image/main.blood)):
 
 ```blood
 let image = qoi.encode(desc, rgb)?
@@ -61,46 +61,48 @@ let restored = lz4.decompress(compressed, image.len())?
 let decoded = qoi.decode(restored)?
 ```
 
-## How it works
+## How `c2blood` v1.0 works
 
-The CLI, C-to-Blood compiler ([compiler/](compiler)), and in-memory C runtime ([runtime/](runtime)) are all written in Blood.
+The CLI, C-to-Blood compiler ([compiler/](compiler)), and modular C runtime ([runtime/](runtime)) are all written in Blood.
 
-When you build a recipe, `c2blood` stages the listed C files (extracting and SHA-256-verifying upstream `.tar.gz` archives directly in Blood) and invokes Clang with `c2blood`'s freestanding [include/](include) headers and a `wasm32-unknown-unknown` target. That target is only used to get a predictable 32-bit little-endian ABI independent of the host OS; Clang dumps a JSON AST and never emits WebAssembly.
+When building a recipe, `c2blood` stages the listed C files (extracting and SHA-256-verifying upstream `.tar.gz` archives directly in Blood) and invokes Clang against freestanding [include/](include) headers under the frozen **`wasm32-ilp32-ld64-v1`** target profile (`-target wasm32-unknown-unknown -Xclang -mlong-double-64`). That synthetic target provides one predictable 32-bit little-endian layout (32-bit `int`, `long`, and pointers; 64-bit `long long`; full 8-byte IEEE-754 binary64 `long double`) across all POSIX hosts; Clang dumps a JSON abstract syntax tree and never emits WebAssembly.
 
-The compiler reads the JSON AST, translates each C file into readable Blood source (`generated/code_unit_*.blood`), checks cross-file types and signatures, packs global data and relocations into an embedded byte image (`generated/image.blood`), and emits `<namespace>.code.layout` constants for C struct sizes, alignments, field offsets, and enums declared in the recipe. `c2blood` then type-checks the candidate package with `blood` before atomically swapping `generated/` into place.
+Each translation unit lowers to readable Blood source (`generated/code_unit_*.blood`) backed by strict **`unit-cache-v2`** incremental caching (including post-staging virtual file system inventories and pruning pass keys). The **`link-v2`** linker resolves strong and weak definitions, function and variable aliases, priority-ordered static constructors and destructors, and cross-file structural C types, packs read-only and writable static data into `generated/image.blood`, emits `<namespace>.code.layout` (and optional `c2gen.macros`) constants, checks the candidate package with `blood`, and atomically swaps `generated/` into place.
 
-Because translated C code still expects pointers, a stack, `malloc`/`free`, and a subset of libc, each generated package bundles the [runtime](runtime) modules it selects (`core`, plus optional `text`, `scan`, `math`, `sort`, and `control`). Every live instance gets its own 32-bit flat byte-vector address space with an 8 MiB stack, a fresh copy of its global data, a slab/TLSF allocator, and a package-scoped function-pointer dispatch table. Multiple translated libraries coexist in one binary without colliding, and mixing one package's context or dispatch table with another's is a compile-time error. Handwritten Blood files sit at the package root (outside `generated/`) to validate inputs, copy bytes across the guest boundary, and turn C-side failures into typed Blood errors.
+Every live guest instance runs inside its own 32-bit flat byte-vector address space (`Cx`) with a configurable shadow stack (8 MiB default via `stack_size` in `recipe.json` `schema: 2`), a segregated-fit (TLSF) and slab heap allocator, package-scoped function-pointer dispatch with always-on WebAssembly-style calling-shape checks, and a curated subset of 21 runtime modules. Pure packages default to zero OS permissions (`caps: []`) and include optional pure modules (`text`, `scan`, `math`, `sort`, `control`, `capture`, `stdio`, `time`, `wchar`, `st_pthread`), a zero-cap static `dl` registry, and qualified `musl 1.2.6` `fnmatch` and `getopt` units. Opt-in OS modules wire standard C calls directly onto Blood `0.0.26`'s capability-checked `std.sys` services (`os_clock`, `os_random`, `os_env`, `os_fs` with POSIX.1-2024 Open File Description `F_OFD_SETLK` byte-range locks, `os_net`, `os_stdio`, and `.Process`-only `os_process`).
+
+For memory and lifecycle safety, `v1.0` provides opt-in `debug_safety` (trapping writes to the null guard page and semantic `const` read-only static data before modifying any byte), `alloc_canary` (authoritative host-side `AllocMeta` tracking with 24-byte redzone and guard trailers), `alloc_quarantine` (host-owned first-in, first-out quarantine delaying freed-memory reuse), structured `FaultInfo` inspection via `Context.fault()` across 13 `FAULT_*` codes (`0..12`), host-controlled terminal state (`Cx.is_terminal()` / `Cx.finalize()`), and host-owned `HostResources` on `Cx` separating per-descriptor slots from shared Open File Descriptions so guest memory corruption cannot forge or leak host OS handles.
 
 ## Install and port your own libraries
 
-Install a prebuilt standalone `c2blood` binary (macOS arm64, Linux x86_64, Linux arm64 — verifies `SHA256SUMS` and installs to `~/.local/bin/c2blood`; pass `--from-dir DIR` for air-gapped installs):
+Install a prebuilt standalone binary (macOS arm64, Linux x86_64, Linux arm64 — verifies `SHA256SUMS` and installs `c2blood`, `c2blood-cc`, and `c2blood-ar` into `~/.local/bin`; pass `--from-dir DIR` for air-gapped installs):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Steven-N/c2blood/main/install.sh | sh
 ```
 
-Or build and install a standalone binary from a repository checkout (bundles the compiler, runtime, freestanding C headers, notices, and stdlib-only oracle harness into one executable; override destination with `--dir DIR`):
+Or build and install from a repository checkout (embeds the split runtime, header, musl, wrapper, and oracle harness assets into one standalone executable; override destination with `--dir DIR`):
 
 ```sh
 ./c2blood install
 ```
 
-Then, from any Blood workspace (no `c2blood` checkout required):
+From any Blood workspace, capture an existing C build with `c2blood-cc` and `c2blood-ar`, import it strictly into a `schema: 2` recipe, and build, scaffold, verify, and test the resulting package. Every subcommand accepts `--json` for machine-readable single-line JSON envelopes:
 
 ```sh
-c2blood doctor                                  # verify blood, clang, linkage tool, and bundled assets
-c2blood init mylib                              # create starter recipe and package wrapper
-c2blood import build/compile_commands.json --name mylib  # import recipe from CMake/Meson/Bear
-c2blood analyze ./ports/mylib --suggest         # diagnose missing runtime modules or C files
-c2blood build ./ports/mylib --dest ./packages/mylib
-c2blood scaffold ./ports/mylib --dest ./packages/mylib   # generate starter Blood wrapper
-c2blood test ./ports/mylib --dest ./packages/mylib
+c2blood doctor --json                                   # verify blood 0.0.26, clang, target profile, and bundled assets
+C2BLOOD_CAPTURE_DIR=./cap CC=c2blood-cc AR=c2blood-ar make
+c2blood import --capture ./cap --name mylib --target libmylib.a --json
+c2blood analyze ./ports/mylib --suggest --json          # classify unresolved symbols and suggest runtime modules
+c2blood build ./ports/mylib --dest ./packages/mylib --json
+c2blood scaffold ./ports/mylib --dest ./packages/mylib  # generate starter Blood wrapper (api.scaffold.blood)
 c2blood verify ./ports/mylib --dest ./packages/mylib
+c2blood test ./ports/mylib --dest ./packages/mylib
 ```
 
-`init` creates a starter recipe under `./ports/mylib` and a Blood package wrapper under `./packages/mylib` (override either path with `--recipe` and `--dest`). External recipes can include a sibling `sources.lock.json` for pinned upstream tarballs (downloaded via `c2blood fetch`) and an optional `"oracle": "oracle/check_mylib.py"` script in `recipe.json` to run native Clang vs Blood differential tests directly via `c2blood test` using the standalone binary's bundled harness. Subsequent `build --dest` runs preserve your handwritten files and atomically swap only `generated/`. Shell completions are available via `c2blood --completions bash|zsh|fish`.
+`c2blood import` also accepts a `compile_commands.json` database when a capture session is unavailable, validates target ABI assumptions across every distinct preprocessing context, isolates captured build-generated files under `src/__generated/`, and supports opt-in Clang integer-constant macro recovery (`--macro-recovery explicit --recover NAME,...`). Subsequent `build --dest` runs preserve your handwritten Blood files and atomically swap only `generated/`. Shell completions are available via `c2blood --completions bash|zsh|fish`.
 
-To exercise the same loop inside this repository with no downloads, run it on the tiny local [answer](recipes/answer/recipe.json) recipe:
+To exercise the local loop inside this repository without network access, run it on [recipes/answer/recipe.json](recipes/answer/recipe.json):
 
 ```sh
 ./c2blood analyze answer   # translate, link, and print symbol and static-data summary
@@ -109,7 +111,7 @@ To exercise the same loop inside this repository with no downloads, run it on th
 ./c2blood verify answer    # check installed generated/ against a fresh build byte-for-byte
 ```
 
-A port is driven by a `recipe.json` manifest. Here is [recipes/qoi/recipe.json](recipes/qoi/recipe.json) in full:
+A port is driven by a `recipe.json` manifest (`schema: 1` remains supported alongside `schema: 2`). Here is [recipes/qoi/recipe.json](recipes/qoi/recipe.json) in full:
 
 ```json
 {
@@ -126,11 +128,11 @@ A port is driven by a `recipe.json` manifest. Here is [recipes/qoi/recipe.json](
 }
 ```
 
-See [docs/porting.md](docs/porting.md) for the full porting walkthrough, manifest reference, and native test oracle setup.
+See [docs/porting.md](docs/porting.md) for the complete `v1.0` capture, import, `schema: 2` manifest, `oracle.json`, and `tools/repro.py` debugging guide.
 
 ### Upstream catalog and version trials
 
-`fetch` is the only command that touches the network. It downloads missing archives from [sources.lock.json](sources.lock.json) over HTTPS and checks their SHA-256 digests. For an offline build, place each archive at `.local/inputs/<lock-key>.tar.gz` first; existing files are always rehashed.
+`fetch` is the only command that touches the network. It downloads missing archives from [sources.lock.json](sources.lock.json) over HTTPS and verifies SHA-256 digests. For offline builds, place each archive at `.local/inputs/<lock-key>.tar.gz` first; existing files are always rehashed.
 
 ```sh
 ./c2blood fetch --all
@@ -148,7 +150,7 @@ To test a different pinned upstream version in an isolated trial without modifyi
 
 ## Verification and performance
 
-All six upstream catalog packages are compared against native Clang (`-O3` and `-O1 -fsanitize=undefined,float-cast-overflow`) with **0 mismatches**, including **113,008 official `sqllogictest` queries** (5,905,378 typed cells across 28 test suites) for SQLite 3.55.0. In [CI](.github/workflows/ci.yml), push and tag runs execute UBSan/ASan native oracles (`./ci sanitized`, `C2BLOOD_UBSAN=1`), the pinned `sqllogictest` corpus (`./ci slt`), and an alternate-pin SQLite upgrade trial (`./ci sqlite-upgrade`) on macOS arm64 and Linux x86_64. The suite also checks 201/220 public `c-testsuite` programs (19 documented exclusions), 2,048 generated C programs on 3 inputs each, 20 standalone fixtures, 11 ABI checks, 97 strict CLI/compiler negative checks, and a 16,384-cycle five-library stress test.
+All upstream catalog packages are compared against native Clang (`-O3` and isolated AddressSanitizer and UndefinedBehaviorSanitizer `-O1 -fsanitize=address,undefined` builds) over the little-endian **`C2R2`** binary wire protocol with **0 mismatches**, including **113,008 official `sqllogictest` queries** (5,905,378 typed cells across 28 test suites) for SQLite 3.55.0. Differential failures automatically capture reproducible `c2blood-failure-bundle-v1` bundles with determinism verification and bounded stateful delta debugging (`ddmin`), validated and replayed via `python3 -B tools/repro.py <bundle>`. Declarative `oracle.json` boundary harnesses are validated and generated by `python3 -B tools/oracle_gen.py`. Conformance coverage is gated by a non-shrinking ledger (`tests/corpus_ledger.json`), compiler and runtime genericity is verified by `python3 -B tools/audit_genericity.py`, and offline standalone installation parity is rehearsed by `python3 -B tools/release.py --rehearse`.
 
 Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, medians of 7–9 trials):
 
@@ -158,46 +160,40 @@ Measured on Apple Silicon (macOS 15.4.1, native `clang -O3` vs `blood --opt 3`, 
 | LZ4 `records64k` (enc / dec) | 2,273 / 8,749 MiB/s | 1,518 / 8,061 MiB/s | Guest buffers (public API: 1,502 / 7,335) |
 | LZ4 `random64k` (enc / dec) | 34,009 / 61,381 MiB/s | 18,364 / 94,395 MiB/s | Guest buffers (public API: 11,295 / 16,966) |
 | LZ4 `mixed256k` (enc / dec) | 27,561 / 53,665 MiB/s | 14,139 / 31,033 MiB/s | Guest buffers (public API: 11,655 / 20,645) |
-| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`, with FTS5/R-Tree/math enabled) | 35.4 ms | 61.7 ms (1.74×) | 3.82 MiB pure Blood binary (zero OS permissions); `1.39×` across 113,008 `sqllogictest` queries |
+| SQLite 3.55.0 compute suite (20k rows, indexes, joins, windows, CTE, JSON, `VACUUM`, with FTS5/R-Tree/math) | 35.4 ms | 61.7 ms (1.74×) | 3.82 MiB pure Blood binary (`caps: []`); `1.39×` across 113,008 `sqllogictest` queries |
 | 4-library `job` (320×192 RGBA) | — | 0.78 ms steady-state | 6.4 MiB peak RSS across 5 guests, 884 KiB binary |
-| Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; pass `--no-cache` to bypass) |
+| Lua (21 C files) rebuild | — | 1.23 s cold / 0.61 s 1-unit edit | 4-worker parallel + per-unit cache (`47.7 ms` units wall on 1-unit edit; `--no-cache` bypasses) |
 
-Throughput ratios depend heavily on compressibility and buffer-copy overhead (roughly 0.51×–1.54× of native on preallocated LZ4 guest buffers), so don't extrapolate one codec benchmark to general C code. Full tables, optimization notes, and the offline release rehearsal procedure are in [REPORT.md](REPORT.md).
+Throughput ratios vary widely with workload compressibility and buffer-copy overhead (roughly 0.51×–1.54× of native on preallocated LZ4 guest buffers), so treat codec benchmarks as data points rather than a universal speed ratio. Full tables and procedures are in [REPORT.md](REPORT.md).
 
 ```sh
-./ci smoke                # compiler, ABI, catalog packages, and isolated example builds (.local/smoke.json)
-./ci full                 # adds conformance, negative checks, full corpora, stress, and update trials
-./ci sanitized            # runs catalog + sqlite_fs native oracles under UBSan/ASan (C2BLOOD_UBSAN=1)
-./ci slt                  # runs the pinned 113,008-query sqllogictest differential corpus
-./c2blood bench blocks    # native vs Blood LZ4 block throughput
-./c2blood bench job       # four-package composed job timings and RSS
-./c2blood bench build     # 21-unit Lua regeneration timing
+./ci smoke                                 # compiler, ABI, catalog packages, and isolated example builds
+./ci full                                  # adds conformance, negative checks, full corpora, stress, and update trials
+./ci sanitized                             # catalog + sqlite_fs native oracles under UBSan/ASan (C2BLOOD_UBSAN=1)
+./ci slt                                   # pinned 113,008-query sqllogictest differential corpus
+python3 -B tools/audit_genericity.py       # verify zero library-specific compiler/runtime branches and doc hygiene
+python3 -B tools/release.py --rehearse     # offline standalone install.sh --from-dir rehearsal and parity gate
 ```
 
-## What c2blood can and cannot do today
+## What `c2blood` v1.0 can and cannot do
 
-### What works well today
-- **Pure computation C libraries (C99/C11/C17):** Parsers, codecs, compression, image/audio processing, layout engines, scripting VMs, and embedded databases translate into 100% pure Blood source with no C libraries linked into the final binary.
-- **Zero OS permissions by default, opt-in OS modules when needed:** Pure packages request an empty Blood capability list (`caps: []`) and include optional pure in-memory `stdio` (`FILE*`/`stderr`/`fmemopen`/`open_memstream`), UTC calendar `time`, `wchar`, and single-threaded `st_pthread` mutex/rwlock/once/key modules. When a library genuinely needs OS services, opt-in runtime modules (`os_clock`, `os_random`, `os_env`, `os_fs`, `os_net`, `os_stdio`) wire standard C calls directly onto Blood's capability-checked `std.sys` services—including real disk-backed `.db` files in [catalog/packages/sqlite_fs](catalog/packages/sqlite_fs) and capability-gated POSIX networking (`os_net` with `caps: [.Net]` for TCP/UDP IPv4/IPv6, Unix domain sockets, `poll`/`select`, and DNS).
-- **Real-world C features:** Multi-file projects, pointers, structs, unions, packed bit-fields, function pointers, variadic functions (`va_arg`), `setjmp`/`longjmp` error recovery, reachability-scoped validation and optional export dead-code elimination (`prune_unexported`), opt-in single-threaded C11 `<stdatomic.h>` / `_Atomic` / read-modify-write / compare-and-swap (`single_threaded_atomics`), heap allocation with optional memory caps and opt-in compact/growable memory (`compact_memory`), plus opt-in `debug_safety` (null-page write trap + heap poisoning) and `step_budget` loop limits.
-- **Porting workflow and external differential testing:** `c2blood import` reads `compile_commands.json` from CMake/Meson/Bear, `c2blood analyze --suggest` recommends missing runtime modules or C files, `c2blood scaffold` generates starter Blood wrappers, `c2blood doctor` checks toolchain health, and external recipes can declare `"oracle": "oracle/check_mylib.py"` to run native Clang vs Blood differential tests directly from a standalone installed binary.
-- **Multiple libraries side-by-side:** Each translated package gets its own isolated memory space and function table, so several ported C libraries can run in the same Blood program without symbol or state collisions.
+The frozen boundary between supported `v1.0` capabilities and explicit exclusions is summarized below and specified completely in [docs/compatibility.md](docs/compatibility.md).
 
-### What does not work today
-- **Single-threaded only:** No concurrent multi-threaded OS threads (`pthread_create` fails closed in `st_pthread`), no thread-local storage across threads, and no multi-process SQLite write-ahead log (WAL) shared-memory locking. Single-threaded `single_threaded_atomics` and `st_pthread` are explicitly for single-threaded execution only.
-- **Partial OS surface:** Opt-in OS modules cover common files, directories, file locking, console I/O, TCP/UDP/Unix sockets, DNS/`poll`/`select`, real clocks, randomness, and `getenv`, but do not implement processes (`fork`/`exec`/`system`), OS signals, `mmap`, terminal `termios`, or dynamic library loading (`dlopen`).
-- **Unsupported language and hardware features:** No C++, inline CPU assembly, CPU SIMD intrinsics, computed `goto`, weak symbols, `long double` arithmetic, or `__int128`. Unsupported constructs that are reachable from your code fail strictly at compile time; see [docs/compatibility.md](docs/compatibility.md).
-- **32-bit guest memory model:** Instances use a 32-bit address space (up to ~4 GiB per instance). Default builds reserve ~4 GiB of virtual address space for maximum speed (resident RAM stays small); set `"compact_memory": true` in `recipe.json` to start at 16 MiB and grow on demand when holding many simultaneous instances.
-- **Not a hostile-code sandbox:** Even with opt-in `debug_safety` and `step_budget`, translated C memory is a flat array without per-object bounds proofs. Only translate reviewed C code and bound untrusted inputs in your Blood wrapper.
-- **Platform coverage:** Local verification and benchmarks were run on macOS 15.4.1 (Apple Silicon). Linux x86_64 and Linux arm64 are wired into [CI](.github/workflows/ci.yml); Windows CLI/tooling is untested.
+| Area | Supported in `v1.0` | Not Supported in `v1.0` (Fails Closed) |
+| --- | --- | --- |
+| C language & linking | C99/C11/C17 and GNU99/GNU11/GNU17; full 8-byte IEEE-754 binary64 `long double`; `link-v2` weak/strong symbols, aliases, priority constructors/destructors, and cross-file structural type checks; always-on indirect call-shape checks; `__attribute__((cleanup))`; activation-scoped `setjmp`/`longjmp`; generation-checked scoped variable-length arrays (VLAs) and `alloca`; `R1` compiler memory barrier (`asm [volatile]("" ::: "memory")`); opt-in `single_threaded_atomics`. | C++, `_Complex`, `__int128`, SIMD vector types/intrinsics, computed `goto` (`&&label`), `weakref`, `R2`–`R15` inline assembly, multidimensional VLAs, `sigsetjmp`/`siglongjmp`, and unsound ABI flags (`-funsigned-char`, `-fshort-enums`, `-fpack-struct*`). |
+| Runtime & OS modules | 21 modular units: zero-cap pure core, text, scan, math, sort, control, in-memory stdio, UTC time, wchar, single-threaded `st_pthread`, compile-time static `dl`, qualified `musl 1.2.6` `fnmatch` and `getopt`, plus capability-gated `os_clock`, `os_random`, `os_env`, `os_fs` (`flock` + `F_OFD_SETLK`), `os_net`, `os_stdio`, and `.Process`-only `os_process` (`getpid`, `system`). | Multi-threaded OS `pthreads` and shared memory (tracked in RFC #1), writable shared host `mmap`, `fork`/`vfork`/`exec*`/`posix_spawn`, streaming `popen` (deferred post-v1.0), live host OS signals, native `.so`/`.dylib`/`.dll` loading, classic POSIX `F_GETLK`/`F_SETLK`/`F_SETLKW`, and blocking/query/to-EOF OFD locks (tracked in RFC #2). |
+| Safety, isolation & platforms | Semantic `const` read-only protection and null-page trapping (`debug_safety`), authoritative `AllocMeta` canaries (`alloc_canary`) and FIFO quarantine (`alloc_quarantine`), `FaultInfo` / `Context.fault()`, host-controlled terminal state, host-owned `HostResources` FD/OFD isolation on `Cx`, and Tier-1 POSIX hosts (macOS arm64, Linux x86_64, Linux arm64). | Per-object memory bounds proofs (not a hostile-code sandbox), 64-bit guest address spaces (guest is 32-bit ILP32 — 32-bit `int`, `long`, and pointers — up to ~4 GiB per instance; use `compact_memory: true` to start at 16 MiB), and Windows host CLI/tooling preview (deferred post-v1.0). |
 
 ## Documentation and license
 
-- [docs/porting.md](docs/porting.md) — porting a new C library, manifest reference, and native differential tests
-- [docs/compatibility.md](docs/compatibility.md) — public package interfaces, target ABI, and C language boundaries
-- [docs/frontend-ir.md](docs/frontend-ir.md) — `Frontend` contract and normalized `Tree` IR specification
-- [docs/troubleshooting.md](docs/troubleshooting.md) — diagnostics and recovery
-- [REPORT.md](REPORT.md) — full verification ledger, benchmarks, and release procedure
+- [docs/compatibility.md](docs/compatibility.md) — frozen `v1.0` compatibility contract, capability matrix, fault codes, and published exclusion ledger
+- [docs/porting.md](docs/porting.md) — full `v1.0` porting walkthrough (`c2blood-cc`/`c2blood-ar`, Importer v2, `schema: 2` manifests, `oracle.json`, and `tools/repro.py`)
+- [docs/production-spec.md](docs/production-spec.md) — canonical engineering specification across milestones `v0.2` through `v1.0` and post-v1.0 plans
+- [docs/upstream-blood-watch.md](docs/upstream-blood-watch.md) — permanent upstream Blood tracking lane (RFCs #1–#3 and compiler scaling watch entries)
+- [docs/frontend-ir.md](docs/frontend-ir.md) — `Frontend` seam contract and normalized `Tree` IR specification
+- [docs/troubleshooting.md](docs/troubleshooting.md) — common diagnostics and recovery steps
+- [REPORT.md](REPORT.md) — verification ledger, benchmarks, and release procedure
 - [PROVENANCE.md](PROVENANCE.md) — source provenance, licensing details, and upstream notices
 
-`c2blood` itself (compiler, runtime, headers, driver, and fixtures) is [MIT licensed](LICENSE). The optional `sort` and `scan` runtime modules retain their [BSD-3-Clause notices](notices/BSD-3-Clause-UCB.txt). Translated upstream C libraries keep their own licenses, which are copied into each package's `generated/` directory.
+`c2blood` itself (compiler, runtime, freestanding headers, driver, and fixtures) is [MIT licensed](LICENSE). The optional `sort` and `scan` modules retain their [BSD-3-Clause notice](notices/BSD-3-Clause-UCB.txt), and the optional `fnmatch` and `getopt` modules retain their [musl 1.2.6 notice](notices/musl.txt). Translated upstream C libraries keep their own licenses copied into each package's `generated/` directory.

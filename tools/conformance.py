@@ -351,6 +351,17 @@ def build_cases(builder, recipe, out):
     return output_for(recipe, out)
 
 
+def _find_cx_signature(pkg, unit_file, method_name):
+    for rel in ("code_bind.blood", unit_file):
+        p = pkg / "generated" / rel
+        if not p.is_file():
+            continue
+        for line in p.read_text().splitlines():
+            if f".Cx.{method_name}(" in line:
+                return line
+    raise Problem(f"missing generated signature for .Cx.{method_name} in {pkg}")
+
+
 def public(builder, native=True):
     ledger = check_ledger(require_archives=True)
     admitted = ledger["admitted_paths"]["ctests"]
@@ -369,8 +380,7 @@ def public(builder, native=True):
         lines, expected = [], []
         for n, path in files.items():
             unit = f"unit_c{n}"
-            code = (pkg / f"generated/code_{unit}.blood").read_text()
-            signature = next(line for line in code.splitlines() if f".Cx.{unit}_main(" in line)
+            signature = _find_cx_signature(pkg, f"code_{unit}.blood", f"{unit}_main")
             suffix = "?" if " fails " in signature else ""
             lines.append(f'            {n} => vm.{unit}_main(){suffix}')
             expected.append((src / (path + ".expected")).read_bytes())
@@ -444,8 +454,7 @@ def generated(builder, indices=None):
         require(len(expected) == len(indices) * len(SALTS) * 4, "wrong native result length")
         compare("native-optimization", SEED, indices, sanitized, expected)
         pkg = build_cases(builder, recipe, root.name + "/package")
-        code = (pkg / "generated/code_unit_entry.blood").read_text()
-        signature = next(line for line in code.splitlines() if ".Cx.run_all(" in line)
+        signature = _find_cx_signature(pkg, "code_unit_entry.blood", "run_all")
         suffix = "?" if " fails " in signature else ""
         (pkg / "exercise.blood").write_text("""namespace ctestgen
 pub fn execute(salt: u32) -> Vec<u8> fails { ctestgen.mem.Thrown } {

@@ -1529,10 +1529,13 @@ def run_host_reference(src_dir: Path, probe: dict, suites):
 
 
 def _fn_fails(pkg: Path, unit_stem: str, fn_name: str) -> bool:
-    code = (pkg / "generated" / f"code_unit_{unit_stem}.blood").read_text()
-    for line in code.splitlines():
-        if f".{fn_name}(" in line and "pub fn " in line:
-            return " fails " in line
+    for rel in ("code_bind.blood", f"code_unit_{unit_stem}.blood"):
+        p = pkg / "generated" / rel
+        if not p.is_file():
+            continue
+        for line in p.read_text().splitlines():
+            if "pub fn " in line and (f".Cx.{fn_name}(" in line or f" {fn_name}(" in line):
+                return " fails " in line
     return False
 
 

@@ -220,8 +220,9 @@ priv const DIR_STRUCT_SIZE: u32 = 304u32
     }
 
     let raw = std.os.into_raw(move h)
-    let stored_flags = uflags | (if host_append { OS_FD_HOST_APPEND } else { 0u32 })
-    let fd = os_fd_alloc(mut c, OS_FD_FILE, raw, stored_flags)
+    let cloexec = (uflags & OS_O_CLOEXEC) != 0u32
+    let stored_flags = (uflags & ~OS_O_CLOEXEC) | (if host_append { OS_FD_HOST_APPEND } else { 0u32 })
+    let fd = os_fd_alloc_file(mut c, raw, stored_flags, cloexec)
     if fd < 0i32 {
         let h_close = os_fd_borrow(raw)
         std.sys.Fs.close_quiet(move h_close)
@@ -244,9 +245,8 @@ pub fn Cx.creat(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
     os_open_mode(mut c, path, (OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC).to_i32(), mode.to_u32())
 }
 
-pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
-    let raw = os_fd_raw(mut c, fd)
-    os_fd_clear(mut c, fd)
+pub fn os_fs_close_raw(mut c: Cx, raw: i32) -> i32 needs { FsCaps } {
+    if raw < 0i32 { return 0i32 }
     let h = os_fd_borrow(raw)
     try {
         std.sys.Fs.close(move h)?
@@ -257,6 +257,12 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
             -1i32
         }
     }
+}
+
+pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
+    if raw < 0i32 { return }
+    let h = os_fd_borrow(raw)
+    std.sys.Fs.close_quiet(move h)
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +377,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), 0x7fffffffu64)
         let start = buf.to_u64()

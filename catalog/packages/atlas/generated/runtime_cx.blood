@@ -166,7 +166,7 @@ pub struct Cx {
     /// Authoritative allocator metadata and FIFO quarantine queue (active when canaries/quarantine enabled).
     pub alloc_meta: Map<u32, AllocMeta> = Map.new<u32, AllocMeta>()
     pub quarantine: Vec<u32> = []
-    /// Host-owned resource tables (non-linear; expanded in v1.0).
+    /// Host-owned resource tables (non-linear; authoritative v1.0 FD/OFD/socket isolation).
     pub res: HostResources = HostResources.new()
 }
 
@@ -185,7 +185,8 @@ pub struct Cx {
 }
 
 /// Idempotently runs guest teardown (`atexit` handlers and destructors when `control` is staged)
-/// and unconditionally closes unborrowed host resources even if guest teardown throws.
+/// and unconditionally closes unborrowed host resources even if guest teardown throws or the
+/// machine has already faulted.
 pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
     if c.finalized || c.finalizing != 0u8 { return }
     defer {
@@ -193,7 +194,26 @@ pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
         c.finalizing = 0u8
         host_close_all(mut c)
     }
+    if c.fault || c.exited { return }
     control_run_atexit_and_dtors(mut c)?
+}
+
+/// Returns `true` iff `c.res` holds no live unborrowed host handles, so restoring
+/// a guest memory snapshot cannot orphan or alias live host descriptors.
+@inline pub fn Cx.can_restore_snapshot(c: Cx) -> bool {
+    !c.res.has_live_unborrowed()
+}
+
+/// Restores a guest memory snapshot into `c.m[0..snap.len()]`, failing closed
+/// (returning `false` without mutating guest memory) if any unborrowed host
+/// descriptor is live on `c.res`, if `snap` is empty, or if `snap` exceeds backing memory.
+/// Snapshots never serialize or restore live raw host handles (`c.res` stays untouched).
+pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
+    if !c.can_restore_snapshot() { return false }
+    let n = snap.len()
+    if n == 0u64 || n > c.mem_len() { return false }
+    c.m.copy_from_slice(0u64, snap, 0u64, n)
+    true
 }
 
 /// Centralized write barrier preflighting null-page, read-only static bounds, and dynamic backing bounds.

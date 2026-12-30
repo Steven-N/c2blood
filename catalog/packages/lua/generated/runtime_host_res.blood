@@ -4,15 +4,378 @@
 namespace lua.mem
 
 // ============================================================================
-// Host-owned resource container stored directly on `Cx` (non-linear)
+// Host-owned resource isolation stored directly on `Cx` (non-linear)
 // ============================================================================
 //
-// Expanded in v1.0 to own per-FD slots, shared Open File Descriptions, and
-// socket state independently from guest-writable `RT_LO` memory. Must never
-// contain `linear` fields so `Cx` stays non-linear.
+// Authoritative per-FD slots (`HostFdSlot`), shared Open File Descriptions
+// (`HostOfd`), and socket state (`HostSockSlot` + parallel host-owned Unix
+// path strings) live strictly on host `Cx.res` — never inside `struct Host`
+// and never read from guest-writable `RT_LO` memory. Must never contain
+// `linear` fields so `Cx` stays non-linear.
+
+pub const HOST_FD_MAX: u32 = 64u32
+pub const HOST_NO_IDX: u32 = 0xffffffffu32
+
+@derive(Copy, Eq)
+pub enum FdKind { None, File, Stdin, Stdout, Stderr, Socket }
+
+@derive(Copy, Eq)
+pub enum HandleProvider { None, BorrowedStd, Fs, Net }
+
+@derive(Copy)
+pub struct HostFdSlot {
+    pub live: bool
+    pub cloexec: bool            // strictly per-FD (independent across dup)
+    pub ofde_idx: u32            // index into HostResources.ofds (0..63)
+    pub gen: u32
+}
+
+@derive(Copy)
+pub struct HostOfd {
+    pub live: bool
+    pub kind: FdKind
+    pub raw_fd: i32              // authoritative host descriptor; NEVER read from guest memory
+    pub offset: u64              // shared file offset across dup'd FDs
+    pub status_flags: u32        // shared O_NONBLOCK / O_APPEND / access mode
+    pub refcount: u32            // live HostFdSlot count; close raw_fd iff refcount == 0
+    pub borrowed: bool           // true for host stdin/stdout/stderr; never closed by guest
+    pub provider: HandleProvider // pins responsible service provider over handle lifetime
+    pub sock_idx: u32            // optional index into HostResources.socks (or HOST_NO_IDX)
+}
+
+@derive(Copy)
+pub struct HostSockSlot {
+    pub live: bool
+    pub fd_idx: u32
+    pub state: u32
+    pub flags: u32
+    pub gen: u32
+    pub domain: u32
+    pub stype: u32
+    pub proto: u32
+    pub peer_sock_idx: u32
+    pub last_error: i32
+    pub sndbuf: i32
+    pub rcvbuf: i32
+    pub backlog: i32
+    pub local_port: u16
+    pub peer_port: u16
+    pub local_scope: u32
+    pub peer_scope: u32
+    pub local_ip_lo: u64
+    pub local_ip_hi: u64
+    pub peer_ip_lo: u64
+    pub peer_ip_hi: u64
+    pub linger_on: i32
+    pub linger_sec: i32
+}
 
 pub struct HostResources {
     pub ready: bool = false
+    pub gai_ready: bool = false
+    pub fds: Vec<HostFdSlot> = []
+    pub ofds: Vec<HostOfd> = []
+    pub socks: Vec<HostSockSlot> = []
+    pub sock_local_paths: Vec<str> = []
+    pub sock_peer_paths: Vec<str> = []
+    pub next_gen: u32 = 1u32
 }
 
-pub fn HostResources.new() -> HostResources { HostResources {} }
+pub fn HostFdSlot.empty() -> HostFdSlot {
+    HostFdSlot { live: false, cloexec: false, ofde_idx: HOST_NO_IDX, gen: 0u32 }
+}
+
+pub fn HostOfd.empty() -> HostOfd {
+    HostOfd {
+        live: false,
+        kind: .None,
+        raw_fd: -1i32,
+        offset: 0u64,
+        status_flags: 0u32,
+        refcount: 0u32,
+        borrowed: false,
+        provider: .None,
+        sock_idx: HOST_NO_IDX
+    }
+}
+
+pub fn HostSockSlot.empty() -> HostSockSlot {
+    HostSockSlot {
+        live: false,
+        fd_idx: HOST_NO_IDX,
+        state: 6u32,
+        flags: 0u32,
+        gen: 0u32,
+        domain: 0u32,
+        stype: 0u32,
+        proto: 0u32,
+        peer_sock_idx: HOST_NO_IDX,
+        last_error: 0i32,
+        sndbuf: 65536i32,
+        rcvbuf: 65536i32,
+        backlog: 0i32,
+        local_port: 0u16,
+        peer_port: 0u16,
+        local_scope: 0u32,
+        peer_scope: 0u32,
+        local_ip_lo: 0u64,
+        local_ip_hi: 0u64,
+        peer_ip_lo: 0u64,
+        peer_ip_hi: 0u64,
+        linger_on: 0i32,
+        linger_sec: 0i32
+    }
+}
+
+pub fn HostResources.new() -> HostResources {
+    let r = HostResources {}
+    r.ensure_init()
+    r
+}
+
+pub fn HostResources.ensure_init(mut r: HostResources) {
+    if r.ready && r.fds.len() == HOST_FD_MAX.to_u64() &&
+        r.ofds.len() == HOST_FD_MAX.to_u64() &&
+        r.socks.len() == HOST_FD_MAX.to_u64() &&
+        r.sock_local_paths.len() == HOST_FD_MAX.to_u64() &&
+        r.sock_peer_paths.len() == HOST_FD_MAX.to_u64() {
+        return
+    }
+    let cap = HOST_FD_MAX.to_u64()
+    let fds = Vec.with_capacity<HostFdSlot>(cap)
+    let ofds = Vec.with_capacity<HostOfd>(cap)
+    let socks = Vec.with_capacity<HostSockSlot>(cap)
+    let sock_local_paths = Vec.with_capacity<str>(cap)
+    let sock_peer_paths = Vec.with_capacity<str>(cap)
+    for _ in 0u32..HOST_FD_MAX {
+        fds.push(HostFdSlot.empty())
+        ofds.push(HostOfd.empty())
+        socks.push(HostSockSlot.empty())
+        sock_local_paths.push("")
+        sock_peer_paths.push("")
+    }
+    // Pre-register borrowed host stdin(0), stdout(1), stderr(2); never closed by guest.
+    ofds[0u64] = HostOfd {
+        live: true, kind: .Stdin, raw_fd: 0i32, offset: 0u64, status_flags: 0x0000u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    ofds[1u64] = HostOfd {
+        live: true, kind: .Stdout, raw_fd: 1i32, offset: 0u64, status_flags: 0x0001u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    ofds[2u64] = HostOfd {
+        live: true, kind: .Stderr, raw_fd: 2i32, offset: 0u64, status_flags: 0x0001u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    fds[0u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 0u32, gen: 1u32 }
+    fds[1u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 1u32, gen: 2u32 }
+    fds[2u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 2u32, gen: 3u32 }
+    r.ready = true
+    r.gai_ready = false
+    r.fds = move fds
+    r.ofds = move ofds
+    r.socks = move socks
+    r.sock_local_paths = move sock_local_paths
+    r.sock_peer_paths = move sock_peer_paths
+    r.next_gen = 4u32
+}
+
+@overflow(wrap) pub fn HostResources.bump_gen(mut r: HostResources) -> u32 {
+    let g = r.next_gen
+    let next = g + 1u32
+    r.next_gen = if next == 0u32 { 1u32 } else { next }
+    g
+}
+
+/// Returns `true` iff any live unborrowed host descriptor is currently owned by `r`.
+pub fn HostResources.has_live_unborrowed(r: HostResources) -> bool {
+    for ofd in r.ofds {
+        if ofd.live && !ofd.borrowed { return true }
+    }
+    false
+}
+
+/// Counts live unborrowed Open File Descriptions currently owned by `r`.
+pub fn HostResources.live_unborrowed_count(r: HostResources) -> u32 {
+    let n = 0u32
+    for ofd in r.ofds {
+        if ofd.live && !ofd.borrowed { n += 1u32 }
+    }
+    n
+}
+
+/// Resolves an opaque guest descriptor index (`0..63`) to its live `HostOfd` index.
+pub fn HostResources.lookup_ofde_idx(r: HostResources, fd: i32) -> Option<u32> {
+    if fd < 0i32 { return .None }
+    let idx = fd.to_u64()
+    if idx >= r.fds.len() { return .None }
+    let slot = r.fds[idx]
+    if !slot.live { return .None }
+    let oidx = slot.ofde_idx.to_u64()
+    if oidx >= r.ofds.len() || !r.ofds[oidx].live { return .None }
+    .Some(slot.ofde_idx)
+}
+
+/// Allocates a free `HostOfd` slot (initial `refcount == 0`).
+pub fn HostResources.alloc_ofd(
+    mut r: HostResources,
+    kind: FdKind,
+    raw_fd: i32,
+    status_flags: u32,
+    borrowed: bool,
+    provider: HandleProvider,
+    sock_idx: u32
+) -> Option<u32> {
+    r.ensure_init()
+    for i in 0u32..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.ofds[iu].live {
+            r.ofds[iu] = HostOfd {
+                live: true,
+                kind,
+                raw_fd,
+                offset: 0u64,
+                status_flags,
+                refcount: 0u32,
+                borrowed,
+                provider,
+                sock_idx
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocates the lowest free `HostFdSlot >= min_fd` targeting `ofde_idx` and increments `ofde.refcount`.
+pub fn HostResources.alloc_fd(
+    mut r: HostResources,
+    ofde_idx: u32,
+    min_fd: u32,
+    cloexec: bool
+) -> Option<i32> {
+    r.ensure_init()
+    if min_fd >= HOST_FD_MAX || ofde_idx >= HOST_FD_MAX { return .None }
+    let oidx = ofde_idx.to_u64()
+    if !r.ofds[oidx].live { return .None }
+    for i in min_fd..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.fds[iu].live {
+            let gen = r.bump_gen()
+            r.fds[iu] = HostFdSlot { live: true, cloexec, ofde_idx, gen }
+            r.ofds[oidx].refcount += 1u32
+            return .Some(i.to_i32())
+        }
+    }
+    .None
+}
+
+/// Atomically allocates both a new `HostOfd` and the lowest free `HostFdSlot`.
+pub fn HostResources.alloc_open(
+    mut r: HostResources,
+    kind: FdKind,
+    raw_fd: i32,
+    status_flags: u32,
+    cloexec: bool,
+    provider: HandleProvider,
+    sock_idx: u32
+) -> Option<i32> {
+    r.ensure_init()
+    let .Some(oidx) = r.alloc_ofd(kind, raw_fd, status_flags, false, provider, sock_idx) else {
+        return .None
+    }
+    match r.alloc_fd(oidx, 0u32, cloexec) {
+        .Some(fd) => .Some(fd)
+        .None => {
+            r.ofds[oidx.to_u64()] = HostOfd.empty()
+            .None
+        }
+    }
+}
+
+/// Allocates the lowest free `HostFdSlot >= min_fd` referencing `oldfd`'s Open File Description.
+pub fn HostResources.dup_fd(
+    mut r: HostResources,
+    oldfd: i32,
+    min_fd: u32,
+    cloexec: bool
+) -> Option<i32> {
+    r.ensure_init()
+    let .Some(oidx) = r.lookup_ofde_idx(oldfd) else { return .None }
+    r.alloc_fd(oidx, min_fd, cloexec)
+}
+
+/// Binds an unoccupied target `newfd` (`0..63`) to `ofde_idx` (used by `dup2` after closing `newfd`).
+pub fn HostResources.bind_fd_to_ofd(
+    mut r: HostResources,
+    newfd: i32,
+    ofde_idx: u32,
+    cloexec: bool
+) -> bool {
+    r.ensure_init()
+    if newfd < 0i32 || newfd.to_u32() >= HOST_FD_MAX || ofde_idx >= HOST_FD_MAX { return false }
+    let fidx = newfd.to_u64()
+    let oidx = ofde_idx.to_u64()
+    if r.fds[fidx].live || !r.ofds[oidx].live { return false }
+    let gen = r.bump_gen()
+    r.fds[fidx] = HostFdSlot { live: true, cloexec, ofde_idx, gen }
+    r.ofds[oidx].refcount += 1u32
+    true
+}
+
+/// Allocates a free host-owned socket slot (`0..63`) and clears its parallel Unix paths.
+pub fn HostResources.alloc_sock(
+    mut r: HostResources,
+    fd_idx: u32,
+    domain: u32,
+    stype: u32,
+    proto: u32,
+    state: u32,
+    flags: u32
+) -> Option<u32> {
+    r.ensure_init()
+    for i in 0u32..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.socks[iu].live {
+            let gen = r.bump_gen()
+            r.socks[iu] = HostSockSlot {
+                live: true,
+                fd_idx,
+                state,
+                flags,
+                gen,
+                domain,
+                stype,
+                proto,
+                peer_sock_idx: HOST_NO_IDX,
+                last_error: 0i32,
+                sndbuf: 65536i32,
+                rcvbuf: 65536i32,
+                backlog: 0i32,
+                local_port: 0u16,
+                peer_port: 0u16,
+                local_scope: 0u32,
+                peer_scope: 0u32,
+                local_ip_lo: 0u64,
+                local_ip_hi: 0u64,
+                peer_ip_lo: 0u64,
+                peer_ip_hi: 0u64,
+                linger_on: 0i32,
+                linger_sec: 0i32
+            }
+            r.sock_local_paths[iu] = ""
+            r.sock_peer_paths[iu] = ""
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Clears a host-owned socket slot and its parallel Unix paths.
+pub fn HostResources.clear_sock(mut r: HostResources, sock_idx: u32) {
+    if sock_idx >= HOST_FD_MAX { return }
+    let iu = sock_idx.to_u64()
+    if iu < r.socks.len() { r.socks[iu] = HostSockSlot.empty() }
+    if iu < r.sock_local_paths.len() { r.sock_local_paths[iu] = "" }
+    if iu < r.sock_peer_paths.len() { r.sock_peer_paths[iu] = "" }
+}

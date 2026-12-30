@@ -1791,7 +1791,7 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
     c._Exit(status)?
 }
 
-@cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } {
+@cold pub fn Cx._Exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
     c.exited = true
     c.exit_status = status
     c.finalized = true
@@ -1808,7 +1808,7 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
     c.exc_data = 0u32
     fail Thrown {}
 }
-@cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { c._Exit(status)? }
+@cold pub fn Cx._exit(mut c: Cx, status: i32) needs { World } fails { Thrown } { c._Exit(status)? }
 
 /// Returns the exit status if guest code terminated via `exit` or `_Exit`.
 /// Authoritatively reads host-controlled `Cx` fields rather than guest-writable memory.
@@ -2148,7 +2148,7 @@ pub struct Cx {
     /// Authoritative allocator metadata and FIFO quarantine queue (active when canaries/quarantine enabled).
     pub alloc_meta: Map<u32, AllocMeta> = Map.new<u32, AllocMeta>()
     pub quarantine: Vec<u32> = []
-    /// Host-owned resource tables (non-linear; expanded in v1.0).
+    /// Host-owned resource tables (non-linear; authoritative v1.0 FD/OFD/socket isolation).
     pub res: HostResources = HostResources.new()
 }
 
@@ -2167,7 +2167,8 @@ pub struct Cx {
 }
 
 /// Idempotently runs guest teardown (`atexit` handlers and destructors when `control` is staged)
-/// and unconditionally closes unborrowed host resources even if guest teardown throws.
+/// and unconditionally closes unborrowed host resources even if guest teardown throws or the
+/// machine has already faulted.
 pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
     if c.finalized || c.finalizing != 0u8 { return }
     defer {
@@ -2175,7 +2176,26 @@ pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
         c.finalizing = 0u8
         host_close_all(mut c)
     }
+    if c.fault || c.exited { return }
     control_run_atexit_and_dtors(mut c)?
+}
+
+/// Returns `true` iff `c.res` holds no live unborrowed host handles, so restoring
+/// a guest memory snapshot cannot orphan or alias live host descriptors.
+@inline pub fn Cx.can_restore_snapshot(c: Cx) -> bool {
+    !c.res.has_live_unborrowed()
+}
+
+/// Restores a guest memory snapshot into `c.m[0..snap.len()]`, failing closed
+/// (returning `false` without mutating guest memory) if any unborrowed host
+/// descriptor is live on `c.res`, if `snap` is empty, or if `snap` exceeds backing memory.
+/// Snapshots never serialize or restore live raw host handles (`c.res` stays untouched).
+pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
+    if !c.can_restore_snapshot() { return false }
+    let n = snap.len()
+    if n == 0u64 || n > c.mem_len() { return false }
+    c.m.copy_from_slice(0u64, snap, 0u64, n)
+    true
 }
 
 /// Centralized write barrier preflighting null-page, read-only static bounds, and dynamic backing bounds.
@@ -3682,18 +3702,381 @@ pub fn host_close_all(mut c: Cx) {
 namespace rt
 
 // ============================================================================
-// Host-owned resource container stored directly on `Cx` (non-linear)
+// Host-owned resource isolation stored directly on `Cx` (non-linear)
 // ============================================================================
 //
-// Expanded in v1.0 to own per-FD slots, shared Open File Descriptions, and
-// socket state independently from guest-writable `RT_LO` memory. Must never
-// contain `linear` fields so `Cx` stays non-linear.
+// Authoritative per-FD slots (`HostFdSlot`), shared Open File Descriptions
+// (`HostOfd`), and socket state (`HostSockSlot` + parallel host-owned Unix
+// path strings) live strictly on host `Cx.res` — never inside `struct Host`
+// and never read from guest-writable `RT_LO` memory. Must never contain
+// `linear` fields so `Cx` stays non-linear.
+
+pub const HOST_FD_MAX: u32 = 64u32
+pub const HOST_NO_IDX: u32 = 0xffffffffu32
+
+@derive(Copy, Eq)
+pub enum FdKind { None, File, Stdin, Stdout, Stderr, Socket }
+
+@derive(Copy, Eq)
+pub enum HandleProvider { None, BorrowedStd, Fs, Net }
+
+@derive(Copy)
+pub struct HostFdSlot {
+    pub live: bool
+    pub cloexec: bool            // strictly per-FD (independent across dup)
+    pub ofde_idx: u32            // index into HostResources.ofds (0..63)
+    pub gen: u32
+}
+
+@derive(Copy)
+pub struct HostOfd {
+    pub live: bool
+    pub kind: FdKind
+    pub raw_fd: i32              // authoritative host descriptor; NEVER read from guest memory
+    pub offset: u64              // shared file offset across dup'd FDs
+    pub status_flags: u32        // shared O_NONBLOCK / O_APPEND / access mode
+    pub refcount: u32            // live HostFdSlot count; close raw_fd iff refcount == 0
+    pub borrowed: bool           // true for host stdin/stdout/stderr; never closed by guest
+    pub provider: HandleProvider // pins responsible service provider over handle lifetime
+    pub sock_idx: u32            // optional index into HostResources.socks (or HOST_NO_IDX)
+}
+
+@derive(Copy)
+pub struct HostSockSlot {
+    pub live: bool
+    pub fd_idx: u32
+    pub state: u32
+    pub flags: u32
+    pub gen: u32
+    pub domain: u32
+    pub stype: u32
+    pub proto: u32
+    pub peer_sock_idx: u32
+    pub last_error: i32
+    pub sndbuf: i32
+    pub rcvbuf: i32
+    pub backlog: i32
+    pub local_port: u16
+    pub peer_port: u16
+    pub local_scope: u32
+    pub peer_scope: u32
+    pub local_ip_lo: u64
+    pub local_ip_hi: u64
+    pub peer_ip_lo: u64
+    pub peer_ip_hi: u64
+    pub linger_on: i32
+    pub linger_sec: i32
+}
 
 pub struct HostResources {
     pub ready: bool = false
+    pub gai_ready: bool = false
+    pub fds: Vec<HostFdSlot> = []
+    pub ofds: Vec<HostOfd> = []
+    pub socks: Vec<HostSockSlot> = []
+    pub sock_local_paths: Vec<str> = []
+    pub sock_peer_paths: Vec<str> = []
+    pub next_gen: u32 = 1u32
 }
 
-pub fn HostResources.new() -> HostResources { HostResources {} }
+pub fn HostFdSlot.empty() -> HostFdSlot {
+    HostFdSlot { live: false, cloexec: false, ofde_idx: HOST_NO_IDX, gen: 0u32 }
+}
+
+pub fn HostOfd.empty() -> HostOfd {
+    HostOfd {
+        live: false,
+        kind: .None,
+        raw_fd: -1i32,
+        offset: 0u64,
+        status_flags: 0u32,
+        refcount: 0u32,
+        borrowed: false,
+        provider: .None,
+        sock_idx: HOST_NO_IDX
+    }
+}
+
+pub fn HostSockSlot.empty() -> HostSockSlot {
+    HostSockSlot {
+        live: false,
+        fd_idx: HOST_NO_IDX,
+        state: 6u32,
+        flags: 0u32,
+        gen: 0u32,
+        domain: 0u32,
+        stype: 0u32,
+        proto: 0u32,
+        peer_sock_idx: HOST_NO_IDX,
+        last_error: 0i32,
+        sndbuf: 65536i32,
+        rcvbuf: 65536i32,
+        backlog: 0i32,
+        local_port: 0u16,
+        peer_port: 0u16,
+        local_scope: 0u32,
+        peer_scope: 0u32,
+        local_ip_lo: 0u64,
+        local_ip_hi: 0u64,
+        peer_ip_lo: 0u64,
+        peer_ip_hi: 0u64,
+        linger_on: 0i32,
+        linger_sec: 0i32
+    }
+}
+
+pub fn HostResources.new() -> HostResources {
+    let r = HostResources {}
+    r.ensure_init()
+    r
+}
+
+pub fn HostResources.ensure_init(mut r: HostResources) {
+    if r.ready && r.fds.len() == HOST_FD_MAX.to_u64() &&
+        r.ofds.len() == HOST_FD_MAX.to_u64() &&
+        r.socks.len() == HOST_FD_MAX.to_u64() &&
+        r.sock_local_paths.len() == HOST_FD_MAX.to_u64() &&
+        r.sock_peer_paths.len() == HOST_FD_MAX.to_u64() {
+        return
+    }
+    let cap = HOST_FD_MAX.to_u64()
+    let fds = Vec.with_capacity<HostFdSlot>(cap)
+    let ofds = Vec.with_capacity<HostOfd>(cap)
+    let socks = Vec.with_capacity<HostSockSlot>(cap)
+    let sock_local_paths = Vec.with_capacity<str>(cap)
+    let sock_peer_paths = Vec.with_capacity<str>(cap)
+    for _ in 0u32..HOST_FD_MAX {
+        fds.push(HostFdSlot.empty())
+        ofds.push(HostOfd.empty())
+        socks.push(HostSockSlot.empty())
+        sock_local_paths.push("")
+        sock_peer_paths.push("")
+    }
+    // Pre-register borrowed host stdin(0), stdout(1), stderr(2); never closed by guest.
+    ofds[0u64] = HostOfd {
+        live: true, kind: .Stdin, raw_fd: 0i32, offset: 0u64, status_flags: 0x0000u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    ofds[1u64] = HostOfd {
+        live: true, kind: .Stdout, raw_fd: 1i32, offset: 0u64, status_flags: 0x0001u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    ofds[2u64] = HostOfd {
+        live: true, kind: .Stderr, raw_fd: 2i32, offset: 0u64, status_flags: 0x0001u32,
+        refcount: 1u32, borrowed: true, provider: .BorrowedStd, sock_idx: HOST_NO_IDX
+    }
+    fds[0u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 0u32, gen: 1u32 }
+    fds[1u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 1u32, gen: 2u32 }
+    fds[2u64] = HostFdSlot { live: true, cloexec: false, ofde_idx: 2u32, gen: 3u32 }
+    r.ready = true
+    r.gai_ready = false
+    r.fds = move fds
+    r.ofds = move ofds
+    r.socks = move socks
+    r.sock_local_paths = move sock_local_paths
+    r.sock_peer_paths = move sock_peer_paths
+    r.next_gen = 4u32
+}
+
+@overflow(wrap) pub fn HostResources.bump_gen(mut r: HostResources) -> u32 {
+    let g = r.next_gen
+    let next = g + 1u32
+    r.next_gen = if next == 0u32 { 1u32 } else { next }
+    g
+}
+
+/// Returns `true` iff any live unborrowed host descriptor is currently owned by `r`.
+pub fn HostResources.has_live_unborrowed(r: HostResources) -> bool {
+    for ofd in r.ofds {
+        if ofd.live && !ofd.borrowed { return true }
+    }
+    false
+}
+
+/// Counts live unborrowed Open File Descriptions currently owned by `r`.
+pub fn HostResources.live_unborrowed_count(r: HostResources) -> u32 {
+    let n = 0u32
+    for ofd in r.ofds {
+        if ofd.live && !ofd.borrowed { n += 1u32 }
+    }
+    n
+}
+
+/// Resolves an opaque guest descriptor index (`0..63`) to its live `HostOfd` index.
+pub fn HostResources.lookup_ofde_idx(r: HostResources, fd: i32) -> Option<u32> {
+    if fd < 0i32 { return .None }
+    let idx = fd.to_u64()
+    if idx >= r.fds.len() { return .None }
+    let slot = r.fds[idx]
+    if !slot.live { return .None }
+    let oidx = slot.ofde_idx.to_u64()
+    if oidx >= r.ofds.len() || !r.ofds[oidx].live { return .None }
+    .Some(slot.ofde_idx)
+}
+
+/// Allocates a free `HostOfd` slot (initial `refcount == 0`).
+pub fn HostResources.alloc_ofd(
+    mut r: HostResources,
+    kind: FdKind,
+    raw_fd: i32,
+    status_flags: u32,
+    borrowed: bool,
+    provider: HandleProvider,
+    sock_idx: u32
+) -> Option<u32> {
+    r.ensure_init()
+    for i in 0u32..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.ofds[iu].live {
+            r.ofds[iu] = HostOfd {
+                live: true,
+                kind,
+                raw_fd,
+                offset: 0u64,
+                status_flags,
+                refcount: 0u32,
+                borrowed,
+                provider,
+                sock_idx
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocates the lowest free `HostFdSlot >= min_fd` targeting `ofde_idx` and increments `ofde.refcount`.
+pub fn HostResources.alloc_fd(
+    mut r: HostResources,
+    ofde_idx: u32,
+    min_fd: u32,
+    cloexec: bool
+) -> Option<i32> {
+    r.ensure_init()
+    if min_fd >= HOST_FD_MAX || ofde_idx >= HOST_FD_MAX { return .None }
+    let oidx = ofde_idx.to_u64()
+    if !r.ofds[oidx].live { return .None }
+    for i in min_fd..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.fds[iu].live {
+            let gen = r.bump_gen()
+            r.fds[iu] = HostFdSlot { live: true, cloexec, ofde_idx, gen }
+            r.ofds[oidx].refcount += 1u32
+            return .Some(i.to_i32())
+        }
+    }
+    .None
+}
+
+/// Atomically allocates both a new `HostOfd` and the lowest free `HostFdSlot`.
+pub fn HostResources.alloc_open(
+    mut r: HostResources,
+    kind: FdKind,
+    raw_fd: i32,
+    status_flags: u32,
+    cloexec: bool,
+    provider: HandleProvider,
+    sock_idx: u32
+) -> Option<i32> {
+    r.ensure_init()
+    let .Some(oidx) = r.alloc_ofd(kind, raw_fd, status_flags, false, provider, sock_idx) else {
+        return .None
+    }
+    match r.alloc_fd(oidx, 0u32, cloexec) {
+        .Some(fd) => .Some(fd)
+        .None => {
+            r.ofds[oidx.to_u64()] = HostOfd.empty()
+            .None
+        }
+    }
+}
+
+/// Allocates the lowest free `HostFdSlot >= min_fd` referencing `oldfd`'s Open File Description.
+pub fn HostResources.dup_fd(
+    mut r: HostResources,
+    oldfd: i32,
+    min_fd: u32,
+    cloexec: bool
+) -> Option<i32> {
+    r.ensure_init()
+    let .Some(oidx) = r.lookup_ofde_idx(oldfd) else { return .None }
+    r.alloc_fd(oidx, min_fd, cloexec)
+}
+
+/// Binds an unoccupied target `newfd` (`0..63`) to `ofde_idx` (used by `dup2` after closing `newfd`).
+pub fn HostResources.bind_fd_to_ofd(
+    mut r: HostResources,
+    newfd: i32,
+    ofde_idx: u32,
+    cloexec: bool
+) -> bool {
+    r.ensure_init()
+    if newfd < 0i32 || newfd.to_u32() >= HOST_FD_MAX || ofde_idx >= HOST_FD_MAX { return false }
+    let fidx = newfd.to_u64()
+    let oidx = ofde_idx.to_u64()
+    if r.fds[fidx].live || !r.ofds[oidx].live { return false }
+    let gen = r.bump_gen()
+    r.fds[fidx] = HostFdSlot { live: true, cloexec, ofde_idx, gen }
+    r.ofds[oidx].refcount += 1u32
+    true
+}
+
+/// Allocates a free host-owned socket slot (`0..63`) and clears its parallel Unix paths.
+pub fn HostResources.alloc_sock(
+    mut r: HostResources,
+    fd_idx: u32,
+    domain: u32,
+    stype: u32,
+    proto: u32,
+    state: u32,
+    flags: u32
+) -> Option<u32> {
+    r.ensure_init()
+    for i in 0u32..HOST_FD_MAX {
+        let iu = i.to_u64()
+        if !r.socks[iu].live {
+            let gen = r.bump_gen()
+            r.socks[iu] = HostSockSlot {
+                live: true,
+                fd_idx,
+                state,
+                flags,
+                gen,
+                domain,
+                stype,
+                proto,
+                peer_sock_idx: HOST_NO_IDX,
+                last_error: 0i32,
+                sndbuf: 65536i32,
+                rcvbuf: 65536i32,
+                backlog: 0i32,
+                local_port: 0u16,
+                peer_port: 0u16,
+                local_scope: 0u32,
+                peer_scope: 0u32,
+                local_ip_lo: 0u64,
+                local_ip_hi: 0u64,
+                peer_ip_lo: 0u64,
+                peer_ip_hi: 0u64,
+                linger_on: 0i32,
+                linger_sec: 0i32
+            }
+            r.sock_local_paths[iu] = ""
+            r.sock_peer_paths[iu] = ""
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Clears a host-owned socket slot and its parallel Unix paths.
+pub fn HostResources.clear_sock(mut r: HostResources, sock_idx: u32) {
+    if sock_idx >= HOST_FD_MAX { return }
+    let iu = sock_idx.to_u64()
+    if iu < r.socks.len() { r.socks[iu] = HostSockSlot.empty() }
+    if iu < r.sock_local_paths.len() { r.sock_local_paths[iu] = "" }
+    if iu < r.sock_peer_paths.len() { r.sock_peer_paths[iu] = "" }
+}
 "#)
         "marshal.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -4255,7 +4638,8 @@ pub const RT_ALLOC_HI: u32 = 0x4000u32
 pub const RT_DIGITS_LO: u32 = 0x4000u32
 pub const RT_DIGITS_HI: u32 = 0x5000u32
 
-// os_net socket table and DNS scratch (8,192 bytes)
+// os_net DNS/ntoa guest C string buffers (0x5010..0x507f, 0x6900..0x6fff);
+// legacy socket table [0x5100, 0x6900) retired as non-authoritative under v1.0 HostResources (8,192 bytes)
 pub const RT_NET_LO: u32 = 0x5000u32
 pub const RT_NET_HI: u32 = 0x7000u32
 
@@ -4303,7 +4687,7 @@ pub const RT_OS_CLOCK_HI: u32 = 0x9a00u32
 pub const RT_OS_ENV_LO: u32 = 0x9a00u32
 pub const RT_OS_ENV_HI: u32 = 0xba00u32
 
-// os_fd guest descriptor table (2,560 bytes)
+// os_fd retired non-authoritative guest reservation under v1.0 HostResources (2,560 bytes)
 pub const RT_OS_FD_LO: u32 = 0xba00u32
 pub const RT_OS_FD_HI: u32 = 0xc400u32
 
@@ -5843,26 +6227,27 @@ priv const OS_ENV_NAME_MAX: u32 = 4096u32
     dst
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_1(name: str) -> Option<str> {
+    match name {
         "os_fd.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
 namespace rt
 
 // ============================================================================
-// Shared guest file descriptor table in RT_LO (64 slots, 0xba00..0xc3ff)
+// Host-owned POSIX file descriptor table & unified dispatch (`Cx.res`)
 // ============================================================================
 //
-// RT_LO 0xba00..0xc3ff:
-//   0xba00..0xba03  lazy init flag (registers stdin/stdout/stderr in slots 0..2)
-//   0xba10..0xc20f  64 x 32-byte fd table entries:
-//                     +0  kind: u32    (0=unused, 1=file, 2=stdin, 3=stdout, 4=stderr, 5=socket)
-//                     +4  raw_fd: i32  (host descriptor via std.os.into_raw / from_raw)
-//                     +8  offset: u64  (logical byte offset for sequential read/write/lseek)
-//                     +16 flags: u32   (guest open flags + OS_FD_HOST_APPEND)
-//                     +20 reserved: u32
-//                     +24 reserved: u64
+// Authoritative per-FD slots (`HostFdSlot`) and shared Open File Descriptions
+// (`HostOfd`) live strictly on `Cx.res` (`runtime/host_res.blood`). Guest
+// `RT_OS_FD` (`[0xba00, 0xc400)`) is retired and NEVER read for descriptors or
+// metadata.
 
-pub const OS_FD_MAX: u32 = 64u32
+pub const OS_FD_MAX: u32 = HOST_FD_MAX
 
 pub const OS_FD_NONE: u32 = 0u32
 pub const OS_FD_FILE: u32 = 1u32
@@ -5885,6 +6270,7 @@ pub const OS_O_EXCL: u32 = 0x0800u32
 pub const OS_O_CLOEXEC: u32 = 0x1000000u32
 
 // fcntl commands matching include/fcntl.h (macOS values).
+priv const OS_F_DUPFD: i32 = 0i32
 priv const OS_F_GETFD: i32 = 1i32
 priv const OS_F_SETFD: i32 = 2i32
 priv const OS_F_GETFL: i32 = 3i32
@@ -5892,6 +6278,7 @@ priv const OS_F_SETFL: i32 = 4i32
 priv const OS_F_GETLK: i32 = 7i32
 priv const OS_F_SETLK: i32 = 8i32
 priv const OS_F_SETLKW: i32 = 9i32
+priv const OS_F_DUPFD_CLOEXEC: i32 = 67i32
 priv const OS_F_OFD_SETLK: i32 = 90i32
 priv const OS_F_OFD_SETLKW: i32 = 91i32
 priv const OS_F_OFD_GETLK: i32 = 92i32
@@ -5911,131 +6298,202 @@ priv const FLOCK_OFF_WHENCE: u32 = 22u32
 /// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
 pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
 
-priv const OS_FD_READY: u32 = 0xba00u32
-priv const OS_FD_TABLE: u32 = 0xba10u32
-priv const OS_FD_STRIDE: u32 = 32u32
-
-priv const FD_OFF_KIND: u32 = 0u32
-priv const FD_OFF_RAW: u32 = 4u32
-priv const FD_OFF_POS: u32 = 8u32
-priv const FD_OFF_FLAGS: u32 = 16u32
-
-@overflow(wrap) priv fn os_fd_slot_addr(fd: i32) -> u32 {
-    if fd < 0i32 { return 0u32 }
-    let idx = fd.to_u32()
-    if idx >= OS_FD_MAX { return 0u32 }
-    OS_FD_TABLE + idx * OS_FD_STRIDE
-}
-
-@overflow(wrap) priv fn os_fd_set_slot(mut c: Cx, slot: u32, kind: u32, raw_fd: i32, off: u64, flags: u32) {
-    c.set_u32(slot + FD_OFF_KIND, kind)
-    c.set_i32(slot + FD_OFF_RAW, raw_fd)
-    c.set_u64(slot + FD_OFF_POS, off)
-    c.set_u32(slot + FD_OFF_FLAGS, flags)
-}
-
-@overflow(wrap) pub fn os_fd_ensure(mut c: Cx) {
-    if c.u32(OS_FD_READY) != 0u32 { return }
-    c.set_u32(OS_FD_READY, 1u32)
-    fill(mut c, OS_FD_TABLE, 0u8, OS_FD_MAX * OS_FD_STRIDE)
-    os_fd_set_slot(mut c, OS_FD_TABLE, OS_FD_STDIN, 0i32, 0u64, OS_O_RDONLY)
-    os_fd_set_slot(mut c, OS_FD_TABLE + OS_FD_STRIDE, OS_FD_STDOUT, 1i32, 0u64, OS_O_WRONLY)
-    os_fd_set_slot(mut c, OS_FD_TABLE + 2u32 * OS_FD_STRIDE, OS_FD_STDERR, 2i32, 0u64, OS_O_WRONLY)
-}
-
-@overflow(wrap) pub fn os_fd_alloc(mut c: Cx, kind: u32, raw_fd: i32, flags: u32) -> i32 {
-    os_fd_ensure(mut c)
-    for i in 0u32..OS_FD_MAX {
-        let slot = OS_FD_TABLE + i * OS_FD_STRIDE
-        if c.u32(slot + FD_OFF_KIND) == OS_FD_NONE {
-            os_fd_set_slot(mut c, slot, kind, raw_fd, 0u64, flags)
-            return i.to_i32()
-        }
+priv fn fd_kind_to_u32(kind: FdKind) -> u32 {
+    match kind {
+        .None => OS_FD_NONE
+        .File => OS_FD_FILE
+        .Stdin => OS_FD_STDIN
+        .Stdout => OS_FD_STDOUT
+        .Stderr => OS_FD_STDERR
+        .Socket => OS_FD_SOCKET
     }
-    -1i32
+}
+
+pub fn os_fd_ensure(mut c: Cx) {
+    c.res.ensure_init()
+}
+
+pub fn os_fd_alloc_file(mut c: Cx, raw_fd: i32, status_flags: u32, cloexec: bool) -> i32 {
+    c.res.ensure_init()
+    match c.res.alloc_open(.File, raw_fd, status_flags & ~OS_O_CLOEXEC, cloexec, .Fs, HOST_NO_IDX) {
+        .Some(fd) => fd
+        .None => -1i32
+    }
+}
+
+pub fn os_fd_alloc_sock(mut c: Cx, raw_fd: i32, status_flags: u32, cloexec: bool, sock_idx: u32) -> i32 {
+    c.res.ensure_init()
+    match c.res.alloc_open(.Socket, raw_fd, status_flags & ~OS_O_CLOEXEC, cloexec, .Net, sock_idx) {
+        .Some(fd) => fd
+        .None => -1i32
+    }
 }
 
 pub fn os_fd_kind(mut c: Cx, fd: i32) -> u32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return OS_FD_NONE }
-    c.u32(slot + FD_OFF_KIND)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => fd_kind_to_u32(c.res.ofds[oidx.to_u64()].kind)
+        .None => OS_FD_NONE
+    }
 }
 
 pub fn os_fd_raw(mut c: Cx, fd: i32) -> i32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return -1i32 }
-    c.i32(slot + FD_OFF_RAW)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].raw_fd
+        .None => -1i32
+    }
 }
 
 pub fn os_fd_set_raw(mut c: Cx, fd: i32, raw_fd: i32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_i32(slot + FD_OFF_RAW, raw_fd)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].raw_fd = raw_fd
+    }
 }
 
 pub fn os_fd_offset(mut c: Cx, fd: i32) -> u64 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return 0u64 }
-    c.u64(slot + FD_OFF_POS)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].offset
+        .None => 0u64
+    }
 }
 
 pub fn os_fd_set_offset(mut c: Cx, fd: i32, off: u64) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_u64(slot + FD_OFF_POS, off)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].offset = off
+    }
 }
 
 pub fn os_fd_flags(mut c: Cx, fd: i32) -> u32 {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return 0u32 }
-    c.u32(slot + FD_OFF_FLAGS)
+    c.res.ensure_init()
+    match c.res.lookup_ofde_idx(fd) {
+        .Some(oidx) => c.res.ofds[oidx.to_u64()].status_flags
+        .None => 0u32
+    }
 }
 
 pub fn os_fd_set_flags(mut c: Cx, fd: i32, flags: u32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    c.set_u32(slot + FD_OFF_FLAGS, flags)
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd) is .Some(oidx) {
+        c.res.ofds[oidx.to_u64()].status_flags = flags & ~OS_O_CLOEXEC
+    }
 }
 
-pub fn os_fd_clear(mut c: Cx, fd: i32) {
-    os_fd_ensure(mut c)
-    let slot = os_fd_slot_addr(fd)
-    if slot == 0u32 { return }
-    os_fd_set_slot(mut c, slot, OS_FD_NONE, -1i32, 0u64, 0u32)
+pub fn os_fd_set_cloexec(mut c: Cx, fd: i32, on: bool) {
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(fd).is_none() { return }
+    c.res.fds[fd.to_u64()].cloexec = on
 }
 
-/// Borrows a host `std.os.Fd` from a raw descriptor stored in the guest fd table.
-/// Caller MUST return it via `os_fd_release` (or close it via the owning filesystem or network module).
+/// Drops an uncommitted single-reference FD+OFD pair during allocation rollback
+/// (caller handles closing any raw host descriptor directly).
+pub fn os_fd_rollback(mut c: Cx, fd: i32) {
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { return }
+    c.res.fds[fd.to_u64()] = HostFdSlot.empty()
+    let ou = oidx.to_u64()
+    if c.res.ofds[ou].refcount > 1u32 {
+        c.res.ofds[ou].refcount -= 1u32
+        return
+    }
+    if !c.res.ofds[ou].borrowed {
+        let sidx = c.res.ofds[ou].sock_idx
+        if sidx < HOST_FD_MAX { c.res.clear_sock(sidx) }
+        c.res.ofds[ou] = HostOfd.empty()
+    } else {
+        c.res.ofds[ou].refcount = 0u32
+    }
+}
+
+/// Borrows a host `std.os.Fd` solely from an authoritative raw descriptor on `Cx.res`.
+/// Caller MUST return it via `os_fd_release` (or close it via the pinned provider).
 @inline pub fn os_fd_borrow(raw: i32) -> std.os.Fd { std.os.from_raw(raw) }
 
 /// Releases a borrowed `std.os.Fd` back to its raw descriptor without closing it.
 @inline pub fn os_fd_release(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
 
 // ============================================================================
+// Exact single-close & unconditional `host_close_all` teardown
+// ============================================================================
+
+priv fn os_fd_close_internal(mut c: Cx, fd: i32, report_err: bool) -> i32 needs { FsCaps, SockCaps } {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(fd) else {
+        if report_err { c.set_errno(EBADF) }
+        return -1i32
+    }
+    c.res.fds[fd.to_u64()] = HostFdSlot.empty()
+
+    let oidx = ofde_idx.to_u64()
+    if !c.res.ofds[oidx].live { return 0i32 }
+    if c.res.ofds[oidx].refcount > 1u32 {
+        c.res.ofds[oidx].refcount -= 1u32
+        return 0i32
+    }
+    let ofd = c.res.ofds[oidx]
+    if ofd.borrowed {
+        // Borrowed host stdin/stdout/stderr: NEVER close raw_fd on host.
+        c.res.ofds[oidx].refcount = 0u32
+        return 0i32
+    }
+    let sock_idx = ofd.sock_idx
+    if sock_idx < HOST_FD_MAX {
+        c.res.clear_sock(sock_idx)
+    }
+    c.res.ofds[oidx] = HostOfd.empty()
+    if ofd.raw_fd < 0i32 { return 0i32 }
+    match ofd.provider {
+        .Fs => if report_err { os_fs_close_raw(mut c, ofd.raw_fd) } else { os_fs_close_raw_quiet(ofd.raw_fd); 0i32 }
+        .Net => { os_net_close_raw(ofd.raw_fd); 0i32 }
+        .None | .BorrowedStd => 0i32
+    }
+}
+
+/// Unconditionally closes every live unborrowed host descriptor once through its
+/// pinned `HandleProvider`, leaving borrowed host stdin/stdout/stderr untouched.
+/// Idempotent across repeated calls (`_Exit`, `Cx.finalize`, constructor failures).
+pub fn host_close_all(mut c: Cx) needs { FsCaps, SockCaps } {
+    if !c.res.ready { return }
+    for oidx in 0u64..c.res.ofds.len() {
+        let ofd = c.res.ofds[oidx]
+        if !ofd.live || ofd.borrowed { continue }
+        let sock_idx = ofd.sock_idx
+        if sock_idx < HOST_FD_MAX {
+            c.res.clear_sock(sock_idx)
+        }
+        c.res.ofds[oidx] = HostOfd.empty()
+        if ofd.raw_fd >= 0i32 {
+            match ofd.provider {
+                .Fs => os_fs_close_raw_quiet(ofd.raw_fd)
+                .Net => os_net_close_raw(ofd.raw_fd)
+                .None | .BorrowedStd => {}
+            }
+        }
+    }
+    for fidx in 0u64..c.res.fds.len() {
+        let slot = c.res.fds[fidx]
+        if !slot.live { continue }
+        let oidx = slot.ofde_idx.to_u64()
+        if oidx >= c.res.ofds.len() || !c.res.ofds[oidx].live {
+            c.res.fds[fidx] = HostFdSlot.empty()
+        }
+    }
+    for sidx in 0u64..c.res.socks.len() {
+        if c.res.socks[sidx].live {
+            c.res.clear_sock(sidx.to_u32())
+        }
+    }
+}
+
+// ============================================================================
 // Unified POSIX descriptor dispatch (`os_fs` <-> `os_net` seam)
 // ============================================================================
 
 pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
-        c.set_errno(EBADF)
-        return -1i32
-    }
-    if kind == OS_FD_SOCKET {
-        return os_sock_close(mut c, fd)
-    }
-    if kind == OS_FD_FILE {
-        return os_fs_close_fd(mut c, fd)
-    }
-    os_fd_clear(mut c, fd)
-    0i32
+    os_fd_close_internal(mut c, fd, true)
 }
 
 @overflow(wrap) pub fn Cx.read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps, SockCaps } {
@@ -6079,39 +6537,51 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
 }
 
 @overflow(wrap) pub fn Cx.fcntl(mut c: Cx, fd: i32, cmd: i32, va: u32) -> i32 needs { FsCaps, SockCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(fd) else {
         c.set_errno(EBADF)
         return -1i32
     }
-    let flags = os_fd_flags(mut c, fd)
+    let fidx = fd.to_u64()
+    let oidx = ofde_idx.to_u64()
+
+    if cmd == OS_F_DUPFD || cmd == OS_F_DUPFD_CLOEXEC {
+        let minfd = if va != 0u32 { c.i32(va) } else { 0i32 }
+        if minfd < 0i32 || minfd.to_u32() >= HOST_FD_MAX {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        let ce = cmd == OS_F_DUPFD_CLOEXEC
+        return match c.res.alloc_fd(ofde_idx, minfd.to_u32(), ce) {
+            .Some(nfd) => nfd
+            .None => { c.set_errno(EMFILE); -1i32 }
+        }
+    }
     if cmd == OS_F_GETFD {
-        return if (flags & OS_O_CLOEXEC) != 0u32 { OS_FD_CLOEXEC } else { 0i32 }
+        return if c.res.fds[fidx].cloexec { OS_FD_CLOEXEC } else { 0i32 }
     }
     if cmd == OS_F_SETFD {
         let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
-        let on = (arg & OS_FD_CLOEXEC) != 0i32
-        let next = if on { flags | OS_O_CLOEXEC } else { flags & ~OS_O_CLOEXEC }
-        os_fd_set_flags(mut c, fd, next)
-        if kind == OS_FD_SOCKET { os_sock_set_cloexec(mut c, fd, on) }
+        c.res.fds[fidx].cloexec = (arg & OS_FD_CLOEXEC) != 0i32
         return 0i32
     }
+    let ofd = c.res.ofds[oidx]
     if cmd == OS_F_GETFL {
-        if kind == OS_FD_SOCKET {
-            return (OS_O_RDWR | (flags & OS_O_NONBLOCK)).to_i32()
+        if ofd.kind == .Socket {
+            return (OS_O_RDWR | (ofd.status_flags & OS_O_NONBLOCK)).to_i32()
         }
-        return (flags & (OS_O_ACCMODE | OS_O_NONBLOCK | OS_O_APPEND)).to_i32()
+        return (ofd.status_flags & (OS_O_ACCMODE | OS_O_NONBLOCK | OS_O_APPEND)).to_i32()
     }
     if cmd == OS_F_SETFL {
         let arg = if va != 0u32 { c.i32(va) } else { 0i32 }
         let uarg = arg.to_u32()
         let nb = (uarg & OS_O_NONBLOCK) != 0u32
-        if kind == OS_FD_SOCKET {
+        if ofd.kind == .Socket {
             return os_sock_set_nonblocking(mut c, fd, nb)
         }
-        let keep = flags & ~(OS_O_NONBLOCK | OS_O_APPEND)
+        let keep = ofd.status_flags & ~(OS_O_NONBLOCK | OS_O_APPEND)
         let set_bits = uarg & (OS_O_NONBLOCK | OS_O_APPEND)
-        os_fd_set_flags(mut c, fd, keep | set_bits)
+        c.res.ofds[oidx].status_flags = keep | set_bits
         return 0i32
     }
     if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
@@ -6143,7 +6613,7 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
             return -1i32
         }
         // POSIX.1-2024 F_OFD_SETLK: requires regular file descriptor and l_pid == 0.
-        if kind != OS_FD_FILE || l_pid != 0i32 {
+        if ofd.kind != .File || l_pid != 0i32 {
             c.set_errno(EINVAL)
             return -1i32
         }
@@ -6153,31 +6623,39 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
     -1i32
 }
 
-pub fn Cx.dup(mut c: Cx, fd: i32) -> i32 {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
+pub fn Cx.dup(mut c: Cx, oldfd: i32) -> i32 {
+    c.res.ensure_init()
+    if c.res.lookup_ofde_idx(oldfd).is_none() {
         c.set_errno(EBADF)
         return -1i32
     }
-    if kind == OS_FD_STDIN || kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
-        let flags = os_fd_flags(mut c, fd) & ~OS_O_CLOEXEC
-        let nfd = os_fd_alloc(mut c, kind, os_fd_raw(mut c, fd), flags)
-        if nfd < 0i32 {
-            c.set_errno(EMFILE)
-            return -1i32
-        }
-        return nfd
-    }
-    c.set_errno(ENOSYS)
-    -1i32
-}
-"#)
-        _ => .None
+    match c.res.dup_fd(oldfd, 0u32, false) {
+        .Some(nfd) => nfd
+        .None => { c.set_errno(EMFILE); -1i32 }
     }
 }
 
-priv fn embedded_runtime_part_1(name: str) -> Option<str> {
-    match name {
+pub fn Cx.dup2(mut c: Cx, oldfd: i32, newfd: i32) -> i32 needs { FsCaps, SockCaps } {
+    c.res.ensure_init()
+    let .Some(ofde_idx) = c.res.lookup_ofde_idx(oldfd) else {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if newfd < 0i32 || newfd.to_u32() >= HOST_FD_MAX {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    if oldfd == newfd { return newfd }
+    if c.res.fds[newfd.to_u64()].live {
+        let _ = os_fd_close_internal(mut c, newfd, false)
+    }
+    if !c.res.bind_fd_to_ofd(newfd, ofde_idx, false) {
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    newfd
+}
+"#)
         "os_fs.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -6400,8 +6878,9 @@ priv const DIR_STRUCT_SIZE: u32 = 304u32
     }
 
     let raw = std.os.into_raw(move h)
-    let stored_flags = uflags | (if host_append { OS_FD_HOST_APPEND } else { 0u32 })
-    let fd = os_fd_alloc(mut c, OS_FD_FILE, raw, stored_flags)
+    let cloexec = (uflags & OS_O_CLOEXEC) != 0u32
+    let stored_flags = (uflags & ~OS_O_CLOEXEC) | (if host_append { OS_FD_HOST_APPEND } else { 0u32 })
+    let fd = os_fd_alloc_file(mut c, raw, stored_flags, cloexec)
     if fd < 0i32 {
         let h_close = os_fd_borrow(raw)
         std.sys.Fs.close_quiet(move h_close)
@@ -6424,9 +6903,8 @@ pub fn Cx.creat(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
     os_open_mode(mut c, path, (OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC).to_i32(), mode.to_u32())
 }
 
-pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
-    let raw = os_fd_raw(mut c, fd)
-    os_fd_clear(mut c, fd)
+pub fn os_fs_close_raw(mut c: Cx, raw: i32) -> i32 needs { FsCaps } {
+    if raw < 0i32 { return 0i32 }
     let h = os_fd_borrow(raw)
     try {
         std.sys.Fs.close(move h)?
@@ -6437,6 +6915,12 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
             -1i32
         }
     }
+}
+
+pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
+    if raw < 0i32 { return }
+    let h = os_fd_borrow(raw)
+    std.sys.Fs.close_quiet(move h)
 }
 
 // ---------------------------------------------------------------------------
@@ -6551,7 +7035,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), 0x7fffffffu64)
         let start = buf.to_u64()
@@ -7144,23 +7628,24 @@ pub bundle FsCaps = { std.sys.Net }
 
 priv const OS_STUB_S_IFCHR: u16 = 0o020000u16
 
-pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
-    os_fd_clear(mut c, fd)
+pub fn os_fs_close_raw(mut c: Cx, raw: i32) -> i32 needs { FsCaps } {
+    let _ = c
+    let _ = raw
     0i32
 }
 
+pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
+    let _ = raw
+}
+
 pub fn os_fs_read_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
-    let _ = fd
-    let _ = buf
-    let _ = count
+    let _ = (fd, buf, count)
     c.set_errno(EBADF)
     -1i32
 }
 
 pub fn os_fs_write_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
-    let _ = fd
-    let _ = buf
-    let _ = count
+    let _ = (fd, buf, count)
     c.set_errno(EBADF)
     -1i32
 }
@@ -7203,41 +7688,20 @@ namespace rt
 // Depends only on `core` + `os_fd`. Zero capability leakage into `os_fs`-only
 // or pure packages via the `SockCaps` bundle seam.
 //
-// RT_LO 0x5000..0x6fff (8192 bytes):
-//   0x5000..0x5003  lazy init flag (clears socket table & builds gai_strerror strings)
+// Authoritative socket state (`HostSockSlot`), Unix paths (`sock_local_paths`,
+// `sock_peer_paths`), and raw host descriptors (`HostOfd.raw_fd`) live strictly
+// on host `Cx.res` (`runtime/host_res.blood`). Guest `RT_NET` (`0x5000..0x6fff`)
+// holds ONLY guest-visible C string return buffers:
 //   0x5010..0x5027  static buffer for `inet_ntoa` (24 bytes)
 //   0x5040..0x507f  16 x u32 pointer table for `gai_strerror` codes 0..15
-//   0x5100..0x68ff  64 x 96-byte socket state entries (indexed by guest fd 0..63)
+//   0x5100..0x68ff  RETIRED non-authoritative guest reservation (never read/written)
 //   0x6900..0x6fff  static C strings for `gai_strerror`
 
 pub bundle SockCaps = { std.sys.Net }
 
-priv const OS_NET_READY: u32 = 0x5000u32
 priv const OS_NET_NTOA_BUF: u32 = 0x5010u32
 priv const OS_NET_GAI_PTRS: u32 = 0x5040u32
-priv const OS_NET_TABLE: u32 = 0x5100u32
-priv const OS_NET_STRIDE: u32 = 96u32
 priv const OS_NET_GAI_STRS: u32 = 0x6900u32
-
-// Socket table entry field offsets (96 bytes per slot).
-priv const SK_FAMILY: u32 = 0u32
-priv const SK_TYPE: u32 = 4u32
-priv const SK_PROTO: u32 = 8u32
-priv const SK_STATE: u32 = 12u32
-priv const SK_FLAGS: u32 = 16u32
-priv const SK_ERROR: u32 = 20u32
-priv const SK_SNDBUF: u32 = 24u32
-priv const SK_RCVBUF: u32 = 28u32
-priv const SK_LPORT: u32 = 32u32
-priv const SK_PPORT: u32 = 34u32
-priv const SK_LSCOPE: u32 = 36u32
-priv const SK_PSCOPE: u32 = 40u32
-priv const SK_LIP: u32 = 44u32
-priv const SK_PIP: u32 = 60u32
-priv const SK_ULOCAL: u32 = 76u32
-priv const SK_UPEER: u32 = 80u32
-priv const SK_LINGER_ON: u32 = 84u32
-priv const SK_LINGER_SEC: u32 = 88u32
 
 // Socket lifecycle states (wasi-libc lazy-realization state machine).
 priv const SOCK_ST_UNBOUND: u32 = 0u32
@@ -7246,11 +7710,9 @@ priv const SOCK_ST_CONNECTING: u32 = 2u32
 priv const SOCK_ST_CONNECTED: u32 = 3u32
 priv const SOCK_ST_CONNECT_FAILED: u32 = 4u32
 priv const SOCK_ST_LISTENING: u32 = 5u32
-priv const SOCK_ST_CLOSED: u32 = 6u32
 
-// Socket flags bitmask.
+// Socket flags bitmask (shared per Open File Description; `cloexec` lives per-FD on HostFdSlot).
 priv const SF_NONBLOCK: u32 = 0x0001u32
-priv const SF_CLOEXEC: u32 = 0x0002u32
 priv const SF_REUSEADDR: u32 = 0x0004u32
 priv const SF_REUSEPORT: u32 = 0x0008u32
 priv const SF_V6ONLY: u32 = 0x0010u32
@@ -7301,8 +7763,6 @@ priv const OS_SO_PROTOCOL: i32 = 0x1024i32
 priv const OS_IPV6_V6ONLY: i32 = 27i32
 priv const OS_TCP_NODELAY: i32 = 1i32
 
-priv const OS_MSG_OOB: i32 = 0x1i32
-priv const OS_MSG_PEEK: i32 = 0x2i32
 priv const OS_MSG_WAITALL: i32 = 0x40i32
 priv const OS_MSG_DONTWAIT: i32 = 0x80i32
 priv const OS_MSG_NOSIGNAL: i32 = 0x80000i32
@@ -7314,24 +7774,17 @@ priv const OS_SHUT_RDWR: i32 = 2i32
 priv const OS_AI_PASSIVE: i32 = 0x00000001i32
 priv const OS_AI_CANONNAME: i32 = 0x00000002i32
 priv const OS_AI_NUMERICHOST: i32 = 0x00000004i32
-priv const OS_AI_ALL: i32 = 0x00000100i32
-priv const OS_AI_ADDRCONFIG: i32 = 0x00000400i32
-priv const OS_AI_V4MAPPED: i32 = 0x00000800i32
 priv const OS_AI_NUMERICSERV: i32 = 0x00001000i32
 priv const OS_AI_VALID_MASK: i32 = 0x00001d07i32
 
-priv const OS_EAI_ADDRFAMILY: i32 = 1i32
 priv const OS_EAI_AGAIN: i32 = 2i32
 priv const OS_EAI_BADFLAGS: i32 = 3i32
 priv const OS_EAI_FAIL: i32 = 4i32
 priv const OS_EAI_FAMILY: i32 = 5i32
 priv const OS_EAI_MEMORY: i32 = 6i32
-priv const OS_EAI_NODATA: i32 = 7i32
 priv const OS_EAI_NONAME: i32 = 8i32
 priv const OS_EAI_SERVICE: i32 = 9i32
 priv const OS_EAI_SOCKTYPE: i32 = 10i32
-priv const OS_EAI_SYSTEM: i32 = 11i32
-priv const OS_EAI_BADHINTS: i32 = 12i32
 priv const OS_EAI_PROTOCOL: i32 = 13i32
 priv const OS_EAI_OVERFLOW: i32 = 14i32
 
@@ -7361,7 +7814,7 @@ priv const OS_NET_IO_CHUNK: u64 = 262144u64
 priv const OS_NET_DGRAM_CHUNK: u64 = 65536u64
 
 // ---------------------------------------------------------------------------
-// Initialization and socket slot helpers
+// GAI static string init & host-owned socket slot resolution
 // ---------------------------------------------------------------------------
 
 @overflow(wrap) priv fn os_net_put_gai_str(mut c: Cx, code: u32, cur: u32, s: str) -> u32 {
@@ -7373,14 +7826,10 @@ priv const OS_NET_DGRAM_CHUNK: u64 = 65536u64
     cur + n + 1u32
 }
 
-@overflow(wrap) priv fn os_net_ensure(mut c: Cx) {
-    os_fd_ensure(mut c)
-    if c.u32(OS_NET_READY) != 0u32 { return }
-    c.set_u32(OS_NET_READY, 1u32)
-    fill(mut c, OS_NET_TABLE, 0u8, OS_FD_MAX * OS_NET_STRIDE)
-    for i in 0u32..OS_FD_MAX {
-        c.set_u32(OS_NET_TABLE + i * OS_NET_STRIDE + SK_STATE, SOCK_ST_CLOSED)
-    }
+@overflow(wrap) priv fn os_net_ensure_gai(mut c: Cx) {
+    c.res.ensure_init()
+    if c.res.gai_ready { return }
+    c.res.gai_ready = true
     let cur = OS_NET_GAI_STRS
     cur = os_net_put_gai_str(mut c, 0u32, cur, "Success")
     cur = os_net_put_gai_str(mut c, 1u32, cur, "Address family for nodename not supported")
@@ -7400,41 +7849,24 @@ priv const OS_NET_DGRAM_CHUNK: u64 = 65536u64
     let _ = os_net_put_gai_str(mut c, 15u32, cur, "Unknown error")
 }
 
-@overflow(wrap) priv fn os_sock_slot(mut c: Cx, fd: i32) -> u32 {
-    os_net_ensure(mut c)
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE {
+/// Resolves guest `fd` strictly via `c.res.fds[fd]` -> `c.res.ofds[ofde_idx]` -> `c.res.socks[sock_idx]`.
+priv fn os_sock_resolve(mut c: Cx, fd: i32) -> Option<(u32, u32)> {
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else {
         c.set_errno(EBADF)
-        return 0u32
+        return .None
     }
-    if kind != OS_FD_SOCKET {
+    let ofd = c.res.ofds[oidx.to_u64()]
+    if ofd.kind != .Socket {
         c.set_errno(ENOTSOCK)
-        return 0u32
+        return .None
     }
-    OS_NET_TABLE + fd.to_u32() * OS_NET_STRIDE
-}
-
-@overflow(wrap) priv fn os_sock_init_slot(
-    mut c: Cx,
-    fd: i32,
-    family: i32,
-    socktype: i32,
-    protocol: i32,
-    state: u32,
-    flags: u32
-) -> u32 {
-    os_net_ensure(mut c)
-    let slot = OS_NET_TABLE + fd.to_u32() * OS_NET_STRIDE
-    fill(mut c, slot, 0u8, OS_NET_STRIDE)
-    c.set_i32(slot + SK_FAMILY, family)
-    c.set_i32(slot + SK_TYPE, socktype)
-    c.set_i32(slot + SK_PROTO, protocol)
-    c.set_u32(slot + SK_STATE, state)
-    c.set_u32(slot + SK_FLAGS, flags)
-    c.set_i32(slot + SK_ERROR, 0i32)
-    c.set_i32(slot + SK_SNDBUF, 65536i32)
-    c.set_i32(slot + SK_RCVBUF, 65536i32)
-    slot
+    let sidx = ofd.sock_idx
+    if sidx >= HOST_FD_MAX || !c.res.socks[sidx.to_u64()].live {
+        c.set_errno(EBADF)
+        return .None
+    }
+    .Some((oidx, sidx))
 }
 
 @inline @overflow(wrap) priv fn os_bswap16(x: u16) -> u16 {
@@ -7446,6 +7878,14 @@ priv const OS_NET_DGRAM_CHUNK: u64 = 65536u64
     ((x & 0x0000ff00u32) << 8u32) |
     ((x & 0x00ff0000u32) >> 8u32) |
     ((x & 0xff000000u32) >> 24u32)
+}
+
+@inline @overflow(wrap) priv fn pack_u64_le(bs: [u8], off: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..n {
+        v = v | (bs[off + i].to_u64() << (i * 8u64))
+    }
+    v
 }
 
 @overflow(wrap) priv fn os_net_read_cstr_opt(mut c: Cx, p: u32, max_len: u64) -> Option<str> {
@@ -7462,40 +7902,61 @@ priv const OS_NET_DGRAM_CHUNK: u64 = 65536u64
     }
 }
 
-priv fn os_slot_store_addr(mut c: Cx, slot: u32, is_peer: bool, addr: std.sys.SocketAddr) {
-    let ip_off = if is_peer { slot + SK_PIP } else { slot + SK_LIP }
-    let port_off = if is_peer { slot + SK_PPORT } else { slot + SK_LPORT }
-    let scope_off = if is_peer { slot + SK_PSCOPE } else { slot + SK_LSCOPE }
-    let flag_bit = if is_peer { SF_HAS_PEER } else { SF_HAS_LOCAL }
-    fill(mut c, ip_off, 0u8, 16u32)
+priv fn os_slot_store_addr(mut c: Cx, sidx: u32, is_peer: bool, addr: std.sys.SocketAddr) {
+    let su = sidx.to_u64()
+    let lo = 0u64
+    let hi = 0u64
+    let port = 0u16
+    let scope = 0u32
     match addr {
-        .V4 { ip, port } => {
+        .V4 { ip, port: p } => {
             let octs = ip.octets()
-            for i in 0u32..4u32 { c.set_u8(ip_off + i, octs[i.to_u64()]) }
-            c.set_u16(port_off, port)
-            c.set_u32(scope_off, 0u32)
+            lo = pack_u64_le(octs[0u64..4u64], 0u64, 4u64)
+            port = p
         }
-        .V6 { ip, port, scope_id } => {
+        .V6 { ip, port: p, scope_id } => {
             let bs = ip.octets()
-            for i in 0u32..16u32 { c.set_u8(ip_off + i, bs[i.to_u64()]) }
-            c.set_u16(port_off, port)
-            c.set_u32(scope_off, scope_id)
+            lo = pack_u64_le(bs[0u64..16u64], 0u64, 8u64)
+            hi = pack_u64_le(bs[0u64..16u64], 8u64, 8u64)
+            port = p
+            scope = scope_id
         }
     }
-    c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | flag_bit)
+    if is_peer {
+        c.res.socks[su].peer_ip_lo = lo
+        c.res.socks[su].peer_ip_hi = hi
+        c.res.socks[su].peer_port = port
+        c.res.socks[su].peer_scope = scope
+        c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_PEER
+    } else {
+        c.res.socks[su].local_ip_lo = lo
+        c.res.socks[su].local_ip_hi = hi
+        c.res.socks[su].local_port = port
+        c.res.socks[su].local_scope = scope
+        c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_LOCAL
+    }
 }
 
-priv fn os_slot_load_addr(c: Cx, slot: u32, is_peer: bool) -> std.sys.SocketAddr {
-    let fam = c.i32(slot + SK_FAMILY)
-    let ip_off = if is_peer { slot + SK_PIP } else { slot + SK_LIP }
-    let port = c.u16(if is_peer { slot + SK_PPORT } else { slot + SK_LPORT })
-    if fam == OS_AF_INET6 {
+priv fn os_slot_load_addr(c: Cx, sidx: u32, is_peer: bool) -> std.sys.SocketAddr {
+    let sk = c.res.socks[sidx.to_u64()]
+    let lo = if is_peer { sk.peer_ip_lo } else { sk.local_ip_lo }
+    let hi = if is_peer { sk.peer_ip_hi } else { sk.local_ip_hi }
+    let port = if is_peer { sk.peer_port } else { sk.local_port }
+    if sk.domain.to_i32() == OS_AF_INET6 {
         let bs: [u8; 16] = [0u8; 16]
-        for i in 0u32..16u32 { bs[i.to_u64()] = c.u8(ip_off + i) }
-        let scope = c.u32(if is_peer { slot + SK_PSCOPE } else { slot + SK_LSCOPE })
+        for i in 0u64..8u64 {
+            bs[i] = ((lo >> (i * 8u64)) & 0xffu64).to_u8()
+            bs[8u64 + i] = ((hi >> (i * 8u64)) & 0xffu64).to_u8()
+        }
+        let scope = if is_peer { sk.peer_scope } else { sk.local_scope }
         return std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(bs), port, scope)
     }
-    let octs: [u8; 4] = [c.u8(ip_off), c.u8(ip_off + 1u32), c.u8(ip_off + 2u32), c.u8(ip_off + 3u32)]
+    let octs: [u8; 4] = [
+        (lo & 0xffu64).to_u8(),
+        ((lo >> 8u64) & 0xffu64).to_u8(),
+        ((lo >> 16u64) & 0xffu64).to_u8(),
+        ((lo >> 24u64) & 0xffu64).to_u8()
+    ]
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), port)
 }
 
@@ -7557,7 +8018,7 @@ priv fn os_slot_load_addr(c: Cx, slot: u32, is_peer: bool) -> std.sys.SocketAddr
     addr: std.sys.SocketAddr
 ) -> bool {
     if out == 0u32 || outlen_ptr == 0u32 { return true }
-    if out < RT_LO || outlen_ptr < RT_LO || !fits(c, outlen_ptr, 4u32) {
+    if out < RT_LO || outlen_ptr < RT_LO || !fits(c, outlen_ptr, 4u32) || !c.write_ok(outlen_ptr, 4u32) {
         c.set_errno(EFAULT)
         return false
     }
@@ -7590,7 +8051,7 @@ priv fn os_slot_load_addr(c: Cx, slot: u32, is_peer: bool) -> std.sys.SocketAddr
     }
     let copy_n = std.num.min(avail, full_len)
     if copy_n > 0u32 {
-        if !fits(c, out, copy_n) { c.set_errno(EFAULT); return false }
+        if !fits(c, out, copy_n) || !c.write_ok(out, copy_n) { c.set_errno(EFAULT); return false }
         if !put_bytes(mut c, out, tmp[0u64..copy_n.to_u64()]) { c.set_errno(EFAULT); return false }
     }
     c.set_u32(outlen_ptr, full_len)
@@ -7601,10 +8062,10 @@ priv fn os_slot_load_addr(c: Cx, slot: u32, is_peer: bool) -> std.sys.SocketAddr
     mut c: Cx,
     out: u32,
     outlen_ptr: u32,
-    path_ptr: u32
+    path: str
 ) -> bool {
     if out == 0u32 || outlen_ptr == 0u32 { return true }
-    if out < RT_LO || outlen_ptr < RT_LO || !fits(c, outlen_ptr, 4u32) {
+    if out < RT_LO || outlen_ptr < RT_LO || !fits(c, outlen_ptr, 4u32) || !c.write_ok(outlen_ptr, 4u32) {
         c.set_errno(EFAULT)
         return false
     }
@@ -7613,45 +8074,45 @@ priv fn os_slot_load_addr(c: Cx, slot: u32, is_peer: bool) -> std.sys.SocketAddr
     tmp[0] = (OS_AF_UNIX & 0xffi32).to_u8()
     tmp[1] = 0u8
     let full_len = 2u32
-    if path_ptr != 0u32 {
-        let n = 0u32
-        while n + 1u32 < OS_SUN_PATH_MAX {
-            let b = c.u8(path_ptr + n)
-            if b == 0u8 { break }
-            tmp[(2u32 + n).to_u64()] = b
-            n += 1u32
+    if !path.is_empty() {
+        let raw = std.bytes.of_str(path)
+        let n = std.num.min(raw.len(), (OS_SUN_PATH_MAX - 1u32).to_u64()).to_u32()
+        for i in 0u32..n {
+            tmp[(2u32 + i).to_u64()] = raw.view_of()[i.to_u64()]
         }
         tmp[(2u32 + n).to_u64()] = 0u8
         full_len = 2u32 + n + 1u32
     }
     let copy_n = std.num.min(avail, full_len)
     if copy_n > 0u32 {
-        if !fits(c, out, copy_n) { c.set_errno(EFAULT); return false }
+        if !fits(c, out, copy_n) || !c.write_ok(out, copy_n) { c.set_errno(EFAULT); return false }
         if !put_bytes(mut c, out, tmp[0u64..copy_n.to_u64()]) { c.set_errno(EFAULT); return false }
     }
     c.set_u32(outlen_ptr, full_len)
     true
 }
 
-priv fn os_sock_refresh_local_port(mut c: Cx, fd: i32, slot: u32) needs { std.sys.Net } {
-    if (c.u32(slot + SK_FLAGS) & SF_HAS_HOST_FD) == 0u32 { return }
-    let fam = c.i32(slot + SK_FAMILY)
+priv fn os_sock_refresh_local_port(mut c: Cx, oidx: u32, sidx: u32) needs { std.sys.Net } {
+    let su = sidx.to_u64()
+    if (c.res.socks[su].flags & SF_HAS_HOST_FD) == 0u32 { return }
+    let fam = c.res.socks[su].domain.to_i32()
     if fam != OS_AF_INET && fam != OS_AF_INET6 { return }
-    let raw = os_fd_raw(mut c, fd)
+    let raw = c.res.ofds[oidx.to_u64()].raw_fd
     if raw < 0i32 { return }
     let h = os_fd_borrow(raw)
     let r = try { std.sys.Net.local_port(h)? }
     os_fd_release(move h)
     if r is .Ok(port) {
-        c.set_u16(slot + SK_LPORT, port)
-        c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_LOCAL)
+        c.res.socks[su].local_port = port
+        c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_LOCAL
     }
 }
 
-priv fn os_sock_ensure_udp_host(mut c: Cx, fd: i32, slot: u32) -> bool needs { std.sys.Net } {
-    let flags = c.u32(slot + SK_FLAGS)
+priv fn os_sock_ensure_udp_host(mut c: Cx, oidx: u32, sidx: u32) -> bool needs { std.sys.Net } {
+    let su = sidx.to_u64()
+    let flags = c.res.socks[su].flags
     if (flags & SF_HAS_HOST_FD) != 0u32 { return true }
-    let fam = c.i32(slot + SK_FAMILY)
+    let fam = c.res.socks[su].domain.to_i32()
     let ip_fam = if fam == OS_AF_INET6 { std.sys.IpFamily.V6 } else { std.sys.IpFamily.V4 }
     let created = try { std.sys.Net.socket(ip_fam, std.sys.SockKind.Datagram)? }
     let h = match move created {
@@ -7674,16 +8135,17 @@ priv fn os_sock_ensure_udp_host(mut c: Cx, fd: i32, slot: u32) -> bool needs { s
         let _ = bc
     }
     let raw = std.os.into_raw(move h)
-    os_fd_set_raw(mut c, fd, raw)
-    c.set_u32(slot + SK_FLAGS, flags | SF_HAS_HOST_FD)
+    c.res.ofds[oidx.to_u64()].raw_fd = raw
+    c.res.socks[su].flags = flags | SF_HAS_HOST_FD
     true
 }
 
 /// Probes a `SOCK_ST_CONNECTING` socket via `Poll.wait(..., 0)` + `Net.connect_finish`.
-priv fn os_sock_try_finish_connect(mut c: Cx, fd: i32, slot: u32) needs { std.sys.Net, std.sys.Poll } {
-    if c.u32(slot + SK_STATE) != SOCK_ST_CONNECTING { return }
-    if (c.u32(slot + SK_FLAGS) & SF_HAS_HOST_FD) == 0u32 { return }
-    let raw = os_fd_raw(mut c, fd)
+priv fn os_sock_try_finish_connect(mut c: Cx, oidx: u32, sidx: u32) needs { std.sys.Net, std.sys.Poll } {
+    let su = sidx.to_u64()
+    if c.res.socks[su].state != SOCK_ST_CONNECTING { return }
+    if (c.res.socks[su].flags & SF_HAS_HOST_FD) == 0u32 { return }
+    let raw = c.res.ofds[oidx.to_u64()].raw_fd
     if raw < 0i32 { return }
     let opened = try { std.sys.Poll.open()? }
     let .Ok(p) = opened else { return }
@@ -7706,15 +8168,15 @@ priv fn os_sock_try_finish_connect(mut c: Cx, fd: i32, slot: u32) needs { std.sy
     os_fd_release(move h)
     match fin {
         .Ok(_) => {
-            c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-            c.set_i32(slot + SK_ERROR, 0i32)
-            os_sock_refresh_local_port(mut c, fd, slot)
+            c.res.socks[su].state = SOCK_ST_CONNECTED
+            c.res.socks[su].last_error = 0i32
+            os_sock_refresh_local_port(mut c, oidx, sidx)
         }
         .Err(e) => {
             let code = errno_from_io(e)
             if e.kind is .WouldBlock || code == EINPROGRESS { return }
-            c.set_i32(slot + SK_ERROR, code)
-            c.set_u32(slot + SK_STATE, SOCK_ST_CONNECT_FAILED)
+            c.res.socks[su].last_error = code
+            c.res.socks[su].state = SOCK_ST_CONNECT_FAILED
         }
     }
 }
@@ -7723,25 +8185,10 @@ priv fn os_sock_try_finish_connect(mut c: Cx, fd: i32, slot: u32) needs { std.sy
 // Unified `os_fd` hooks (`SockCaps = { std.sys.Net }`)
 // ---------------------------------------------------------------------------
 
-pub fn os_sock_close(mut c: Cx, fd: i32) -> i32 needs { SockCaps } {
-    os_net_ensure(mut c)
-    let slot = OS_NET_TABLE + fd.to_u32() * OS_NET_STRIDE
-    let flags = c.u32(slot + SK_FLAGS)
-    if (flags & SF_HAS_HOST_FD) != 0u32 {
-        let raw = os_fd_raw(mut c, fd)
-        if raw >= 0i32 {
-            let h = os_fd_borrow(raw)
-            std.sys.Net.close_quiet(move h)
-        }
-    }
-    let ulocal = c.u32(slot + SK_ULOCAL)
-    if ulocal != 0u32 { c.free(ulocal) }
-    let upeer = c.u32(slot + SK_UPEER)
-    if upeer != 0u32 { c.free(upeer) }
-    fill(mut c, slot, 0u8, OS_NET_STRIDE)
-    c.set_u32(slot + SK_STATE, SOCK_ST_CLOSED)
-    os_fd_clear(mut c, fd)
-    0i32
+pub fn os_net_close_raw(raw: i32) needs { SockCaps } {
+    if raw < 0i32 { return }
+    let h = os_fd_borrow(raw)
+    std.sys.Net.close_quiet(move h)
 }
 
 priv fn os_set_nb_quiet(h: std.os.Fd, on: bool) needs { std.sys.Net } {
@@ -7766,11 +8213,12 @@ pub fn os_sock_write(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { So
 }
 
 pub fn os_sock_set_nonblocking(mut c: Cx, fd: i32, on: bool) -> i32 needs { SockCaps } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
-    let flags = c.u32(slot + SK_FLAGS)
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
+    let ou = oidx.to_u64()
+    let flags = c.res.socks[su].flags
     if (flags & SF_HAS_HOST_FD) != 0u32 {
-        let raw = os_fd_raw(mut c, fd)
+        let raw = c.res.ofds[ou].raw_fd
         if raw >= 0i32 {
             let h = os_fd_borrow(raw)
             let r = try { std.sys.Net.set_nonblocking(h, on)? }
@@ -7781,19 +8229,10 @@ pub fn os_sock_set_nonblocking(mut c: Cx, fd: i32, on: bool) -> i32 needs { Sock
             }
         }
     }
-    let next_sf = if on { flags | SF_NONBLOCK } else { flags & ~SF_NONBLOCK }
-    c.set_u32(slot + SK_FLAGS, next_sf)
-    let fdf = os_fd_flags(mut c, fd)
-    os_fd_set_flags(mut c, fd, if on { fdf | OS_O_NONBLOCK } else { fdf & ~OS_O_NONBLOCK })
+    c.res.socks[su].flags = if on { flags | SF_NONBLOCK } else { flags & ~SF_NONBLOCK }
+    let fdf = c.res.ofds[ou].status_flags
+    c.res.ofds[ou].status_flags = if on { fdf | OS_O_NONBLOCK } else { fdf & ~OS_O_NONBLOCK }
     0i32
-}
-
-pub fn os_sock_set_cloexec(mut c: Cx, fd: i32, on: bool) {
-    os_net_ensure(mut c)
-    if fd < 0i32 || fd.to_u32() >= OS_FD_MAX { return }
-    let slot = OS_NET_TABLE + fd.to_u32() * OS_NET_STRIDE
-    let flags = c.u32(slot + SK_FLAGS)
-    c.set_u32(slot + SK_FLAGS, if on { flags | SF_CLOEXEC } else { flags & ~SF_CLOEXEC })
 }
 
 // ---------------------------------------------------------------------------
@@ -7801,7 +8240,7 @@ pub fn os_sock_set_cloexec(mut c: Cx, fd: i32, on: bool) {
 // ---------------------------------------------------------------------------
 
 pub fn Cx.socket(mut c: Cx, domain: i32, socktype: i32, protocol: i32) -> i32 {
-    os_net_ensure(mut c)
+    c.res.ensure_init()
     if domain != OS_AF_INET && domain != OS_AF_INET6 && domain != OS_AF_UNIX {
         c.set_errno(EAFNOSUPPORT)
         return -1i32
@@ -7842,23 +8281,32 @@ pub fn Cx.socket(mut c: Cx, domain: i32, socktype: i32, protocol: i32) -> i32 {
         eff_proto = OS_IPPROTO_UDP
     }
 
-    let fd_flags = OS_O_RDWR |
-        (if nonblock { OS_O_NONBLOCK } else { 0u32 }) |
-        (if cloexec { OS_O_CLOEXEC } else { 0u32 })
-    let fd = os_fd_alloc(mut c, OS_FD_SOCKET, -1i32, fd_flags)
-    if fd < 0i32 {
+    let sk_flags = if nonblock { SF_NONBLOCK } else { 0u32 }
+    let .Some(sidx) = c.res.alloc_sock(
+        0u32,
+        domain.to_u32(),
+        base_type.to_u32(),
+        eff_proto.to_u32(),
+        SOCK_ST_UNBOUND,
+        sk_flags
+    ) else {
         c.set_errno(EMFILE)
         return -1i32
     }
-    let sk_flags = (if nonblock { SF_NONBLOCK } else { 0u32 }) |
-        (if cloexec { SF_CLOEXEC } else { 0u32 })
-    let _ = os_sock_init_slot(mut c, fd, domain, base_type, eff_proto, SOCK_ST_UNBOUND, sk_flags)
+    let fd_flags = OS_O_RDWR | (if nonblock { OS_O_NONBLOCK } else { 0u32 })
+    let fd = os_fd_alloc_sock(mut c, -1i32, fd_flags, cloexec, sidx)
+    if fd < 0i32 {
+        c.res.clear_sock(sidx)
+        c.set_errno(EMFILE)
+        return -1i32
+    }
+    c.res.socks[sidx.to_u64()].fd_idx = fd.to_u32()
     fd
 }
 
 @overflow(wrap) pub fn Cx.socketpair(mut c: Cx, domain: i32, socktype: i32, protocol: i32, sv: u32) -> i32 needs { std.sys.Unix, std.sys.Net } {
-    os_net_ensure(mut c)
-    if sv == 0u32 || sv < RT_LO || !fits(c, sv, 8u32) {
+    c.res.ensure_init()
+    if sv == 0u32 || sv < RT_LO || !fits(c, sv, 8u32) || !c.write_ok(sv, 8u32) {
         c.set_errno(EFAULT)
         return -1i32
     }
@@ -7895,62 +8343,68 @@ pub fn Cx.socket(mut c: Cx, domain: i32, socktype: i32, protocol: i32) -> i32 {
         }
     }
 
-    let fd_flags = OS_O_RDWR |
-        (if nonblock { OS_O_NONBLOCK } else { 0u32 }) |
-        (if cloexec { OS_O_CLOEXEC } else { 0u32 })
-    let fd0 = os_fd_alloc(mut c, OS_FD_SOCKET, r0, fd_flags)
-    if fd0 < 0i32 {
-        let c0 = os_fd_borrow(r0)
-        std.sys.Net.close_quiet(move c0)
-        let c1 = os_fd_borrow(r1)
-        std.sys.Net.close_quiet(move c1)
+    let sk_flags = SF_HAS_HOST_FD | SF_UNIX_PAIR | (if nonblock { SF_NONBLOCK } else { 0u32 })
+    let .Some(s0) = c.res.alloc_sock(0u32, OS_AF_UNIX.to_u32(), OS_SOCK_STREAM.to_u32(), 0u32, SOCK_ST_CONNECTED, sk_flags) else {
+        os_net_close_raw(r0)
+        os_net_close_raw(r1)
         c.set_errno(EMFILE)
         return -1i32
     }
-    let fd1 = os_fd_alloc(mut c, OS_FD_SOCKET, r1, fd_flags)
+    let fd_flags = OS_O_RDWR | (if nonblock { OS_O_NONBLOCK } else { 0u32 })
+    let fd0 = os_fd_alloc_sock(mut c, r0, fd_flags, cloexec, s0)
+    if fd0 < 0i32 {
+        c.res.clear_sock(s0)
+        os_net_close_raw(r0)
+        os_net_close_raw(r1)
+        c.set_errno(EMFILE)
+        return -1i32
+    }
+    let .Some(s1) = c.res.alloc_sock(0u32, OS_AF_UNIX.to_u32(), OS_SOCK_STREAM.to_u32(), 0u32, SOCK_ST_CONNECTED, sk_flags) else {
+        os_fd_rollback(mut c, fd0)
+        os_net_close_raw(r0)
+        os_net_close_raw(r1)
+        c.set_errno(EMFILE)
+        return -1i32
+    }
+    let fd1 = os_fd_alloc_sock(mut c, r1, fd_flags, cloexec, s1)
     if fd1 < 0i32 {
-        os_fd_clear(mut c, fd0)
-        let c0 = os_fd_borrow(r0)
-        std.sys.Net.close_quiet(move c0)
-        let c1 = os_fd_borrow(r1)
-        std.sys.Net.close_quiet(move c1)
+        c.res.clear_sock(s1)
+        os_fd_rollback(mut c, fd0)
+        os_net_close_raw(r0)
+        os_net_close_raw(r1)
         c.set_errno(EMFILE)
         return -1i32
     }
 
-    let sk_flags = SF_HAS_HOST_FD | SF_UNIX_PAIR |
-        (if nonblock { SF_NONBLOCK } else { 0u32 }) |
-        (if cloexec { SF_CLOEXEC } else { 0u32 })
-    let _ = os_sock_init_slot(mut c, fd0, OS_AF_UNIX, OS_SOCK_STREAM, 0i32, SOCK_ST_CONNECTED, sk_flags)
-    let _ = os_sock_init_slot(mut c, fd1, OS_AF_UNIX, OS_SOCK_STREAM, 0i32, SOCK_ST_CONNECTED, sk_flags)
+    c.res.socks[s0.to_u64()].fd_idx = fd0.to_u32()
+    c.res.socks[s1.to_u64()].fd_idx = fd1.to_u32()
+    c.res.socks[s0.to_u64()].peer_sock_idx = s1
+    c.res.socks[s1.to_u64()].peer_sock_idx = s0
     c.set_i32(sv, fd0)
     c.set_i32(sv + 4u32, fd1)
     0i32
 }
 
 pub fn Cx.bind(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
-    if c.u32(slot + SK_STATE) != SOCK_ST_UNBOUND {
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
+    if c.res.socks[su].state != SOCK_ST_UNBOUND {
         c.set_errno(EINVAL)
         return -1i32
     }
-    let fam = c.i32(slot + SK_FAMILY)
-    let stype = c.i32(slot + SK_TYPE)
+    let fam = c.res.socks[su].domain.to_i32()
+    let stype = c.res.socks[su].stype.to_i32()
     if fam == OS_AF_UNIX {
         let .Some(path) = os_decode_unix_sockaddr(mut c, addr, addrlen) else { return -1i32 }
-        let .Some(p) = alloc_str(mut c, path) else { c.set_errno(ENOMEM); return -1i32 }
-        let old = c.u32(slot + SK_ULOCAL)
-        if old != 0u32 { c.free(old) }
-        c.set_u32(slot + SK_ULOCAL, p)
-        c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_LOCAL)
-        c.set_u32(slot + SK_STATE, SOCK_ST_BOUND)
+        c.res.sock_local_paths[su] = path
+        c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_LOCAL
+        c.res.socks[su].state = SOCK_ST_BOUND
         return 0i32
     }
     let .Some(sa) = os_decode_ip_sockaddr(mut c, fam, addr, addrlen) else { return -1i32 }
     if stype == OS_SOCK_DGRAM {
-        if !os_sock_ensure_udp_host(mut c, fd, slot) { return -1i32 }
-        let raw = os_fd_raw(mut c, fd)
+        if !os_sock_ensure_udp_host(mut c, oidx, sidx) { return -1i32 }
+        let raw = c.res.ofds[oidx.to_u64()].raw_fd
         let h = os_fd_borrow(raw)
         let br = try { std.sys.Net.bind(h, sa)? }
         os_fd_release(move h)
@@ -7958,43 +8412,39 @@ pub fn Cx.bind(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { std.s
             c.set_errno(errno_from_io(e))
             return -1i32
         }
-        os_slot_store_addr(mut c, slot, false, sa)
-        os_sock_refresh_local_port(mut c, fd, slot)
-        c.set_u32(slot + SK_STATE, SOCK_ST_BOUND)
+        os_slot_store_addr(mut c, sidx, false, sa)
+        os_sock_refresh_local_port(mut c, oidx, sidx)
+        c.res.socks[su].state = SOCK_ST_BOUND
         return 0i32
     }
     // TCP: defer host listener creation to `listen()` so `setsockopt` before/after `bind` applies.
-    os_slot_store_addr(mut c, slot, false, sa)
-    c.set_u32(slot + SK_STATE, SOCK_ST_BOUND)
+    os_slot_store_addr(mut c, sidx, false, sa)
+    c.res.socks[su].state = SOCK_ST_BOUND
     0i32
 }
 
 pub fn Cx.listen(mut c: Cx, fd: i32, backlog: i32) -> i32 needs { std.sys.Net, std.sys.Unix } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
-    let stype = c.i32(slot + SK_TYPE)
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
+    let stype = c.res.socks[su].stype.to_i32()
     if stype != OS_SOCK_STREAM {
         c.set_errno(EOPNOTSUPP)
         return -1i32
     }
-    let st = c.u32(slot + SK_STATE)
+    let st = c.res.socks[su].state
     if st == SOCK_ST_LISTENING { return 0i32 }
     if st != SOCK_ST_BOUND && st != SOCK_ST_UNBOUND {
         c.set_errno(EINVAL)
         return -1i32
     }
     let eff_backlog = if backlog <= 0i32 { 128i32 } else { backlog }
-    let fam = c.i32(slot + SK_FAMILY)
-    let flags = c.u32(slot + SK_FLAGS)
+    let fam = c.res.socks[su].domain.to_i32()
+    let flags = c.res.socks[su].flags
 
     if fam == OS_AF_UNIX {
-        let path_ptr = c.u32(slot + SK_ULOCAL)
-        if path_ptr == 0u32 {
+        let path = c.res.sock_local_paths[su].clone()
+        if path.is_empty() {
             c.set_errno(EDESTADDRREQ)
-            return -1i32
-        }
-        let .Some(path) = os_net_read_cstr_opt(mut c, path_ptr, 256u64) else {
-            c.set_errno(EINVAL)
             return -1i32
         }
         let res = try { std.sys.Unix.listen(path, eff_backlog)? }
@@ -8014,14 +8464,15 @@ pub fn Cx.listen(mut c: Cx, fd: i32, backlog: i32) -> i32 needs { std.sys.Net, s
             }
         }
         let raw = std.os.into_raw(move h)
-        os_fd_set_raw(mut c, fd, raw)
-        c.set_u32(slot + SK_FLAGS, flags | SF_HAS_HOST_FD)
-        c.set_u32(slot + SK_STATE, SOCK_ST_LISTENING)
+        c.res.ofds[oidx.to_u64()].raw_fd = raw
+        c.res.socks[su].backlog = eff_backlog
+        c.res.socks[su].flags = flags | SF_HAS_HOST_FD
+        c.res.socks[su].state = SOCK_ST_LISTENING
         return 0i32
     }
 
     let bind_addr = if (flags & SF_HAS_LOCAL) != 0u32 {
-        os_slot_load_addr(c, slot, false)
+        os_slot_load_addr(c, sidx, false)
     } else if fam == OS_AF_INET6 {
         std.sys.SocketAddr.unspecified_v6(0u16)
     } else {
@@ -8055,35 +8506,36 @@ pub fn Cx.listen(mut c: Cx, fd: i32, backlog: i32) -> i32 needs { std.sys.Net, s
         }
     }
     let raw = std.os.into_raw(move h)
-    os_fd_set_raw(mut c, fd, raw)
-    os_slot_store_addr(mut c, slot, false, bind_addr)
-    c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_HOST_FD)
-    c.set_u32(slot + SK_STATE, SOCK_ST_LISTENING)
-    os_sock_refresh_local_port(mut c, fd, slot)
+    c.res.ofds[oidx.to_u64()].raw_fd = raw
+    os_slot_store_addr(mut c, sidx, false, bind_addr)
+    c.res.socks[su].backlog = eff_backlog
+    c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_HOST_FD
+    c.res.socks[su].state = SOCK_ST_LISTENING
+    os_sock_refresh_local_port(mut c, oidx, sidx)
     0i32
 }
 
 pub fn Cx.accept4(mut c: Cx, fd: i32, addr: u32, addrlen: u32, aflags: i32) -> i32 needs { std.sys.Net, std.sys.Unix } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if (aflags & ~(OS_SOCK_NONBLOCK | OS_SOCK_CLOEXEC)) != 0i32 {
         c.set_errno(EINVAL)
         return -1i32
     }
-    let stype = c.i32(slot + SK_TYPE)
+    let su = sidx.to_u64()
+    let stype = c.res.socks[su].stype.to_i32()
     if stype != OS_SOCK_STREAM {
         c.set_errno(EOPNOTSUPP)
         return -1i32
     }
-    if c.u32(slot + SK_STATE) != SOCK_ST_LISTENING || (c.u32(slot + SK_FLAGS) & SF_HAS_HOST_FD) == 0u32 {
+    if c.res.socks[su].state != SOCK_ST_LISTENING || (c.res.socks[su].flags & SF_HAS_HOST_FD) == 0u32 {
         c.set_errno(EINVAL)
         return -1i32
     }
-    let fam = c.i32(slot + SK_FAMILY)
-    let proto = c.i32(slot + SK_PROTO)
+    let fam = c.res.socks[su].domain.to_i32()
+    let proto = c.res.socks[su].proto.to_i32()
     let want_nb = (aflags & OS_SOCK_NONBLOCK) != 0i32
     let want_ce = (aflags & OS_SOCK_CLOEXEC) != 0i32
-    let raw_l = os_fd_raw(mut c, fd)
+    let raw_l = c.res.ofds[oidx.to_u64()].raw_fd
 
     let lh = os_fd_borrow(raw_l)
     let acc = if fam == OS_AF_UNIX {
@@ -8109,38 +8561,37 @@ pub fn Cx.accept4(mut c: Cx, fd: i32, addr: u32, addrlen: u32, aflags: i32) -> i
         return -1i32
     }
     let raw_c = std.os.into_raw(move ch)
-    let fd_flags = OS_O_RDWR |
-        (if want_nb { OS_O_NONBLOCK } else { 0u32 }) |
-        (if want_ce { OS_O_CLOEXEC } else { 0u32 })
-    let nfd = os_fd_alloc(mut c, OS_FD_SOCKET, raw_c, fd_flags)
-    if nfd < 0i32 {
-        let close_h = os_fd_borrow(raw_c)
-        std.sys.Net.close_quiet(move close_h)
+    let sk_flags = SF_HAS_HOST_FD | (if want_nb { SF_NONBLOCK } else { 0u32 })
+    let .Some(nsidx) = c.res.alloc_sock(0u32, fam.to_u32(), stype.to_u32(), proto.to_u32(), SOCK_ST_CONNECTED, sk_flags) else {
+        os_net_close_raw(raw_c)
         c.set_errno(EMFILE)
         return -1i32
     }
-    let sk_flags = SF_HAS_HOST_FD |
-        (if want_nb { SF_NONBLOCK } else { 0u32 }) |
-        (if want_ce { SF_CLOEXEC } else { 0u32 })
-    let nslot = os_sock_init_slot(mut c, nfd, fam, stype, proto, SOCK_ST_CONNECTED, sk_flags)
+    let fd_flags = OS_O_RDWR | (if want_nb { OS_O_NONBLOCK } else { 0u32 })
+    let nfd = os_fd_alloc_sock(mut c, raw_c, fd_flags, want_ce, nsidx)
+    if nfd < 0i32 {
+        c.res.clear_sock(nsidx)
+        os_net_close_raw(raw_c)
+        c.set_errno(EMFILE)
+        return -1i32
+    }
+    let nsu = nsidx.to_u64()
+    c.res.socks[nsu].fd_idx = nfd.to_u32()
+    let noidx = c.res.fds[nfd.to_u64()].ofde_idx
 
     if fam == OS_AF_UNIX {
-        let lpath = c.u32(slot + SK_ULOCAL)
-        if lpath != 0u32 {
-            if os_net_read_cstr_opt(mut c, lpath, 256u64) is .Some(s) {
-                if alloc_str(mut c, s) is .Some(copy_p) {
-                    c.set_u32(nslot + SK_ULOCAL, copy_p)
-                    c.set_u32(nslot + SK_FLAGS, c.u32(nslot + SK_FLAGS) | SF_HAS_LOCAL)
-                }
-            }
+        let lpath = c.res.sock_local_paths[su].clone()
+        if !lpath.is_empty() {
+            c.res.sock_local_paths[nsu] = lpath
+            c.res.socks[nsu].flags = c.res.socks[nsu].flags | SF_HAS_LOCAL
         }
         if addr != 0u32 && addrlen != 0u32 {
-            let _ = os_write_unix_sockaddr_trunc(mut c, addr, addrlen, 0u32)
+            let _ = os_write_unix_sockaddr_trunc(mut c, addr, addrlen, "")
         }
     } else {
-        let laddr = os_slot_load_addr(c, slot, false)
-        os_slot_store_addr(mut c, nslot, false, laddr)
-        os_sock_refresh_local_port(mut c, nfd, nslot)
+        let laddr = os_slot_load_addr(c, sidx, false)
+        os_slot_store_addr(mut c, nsidx, false, laddr)
+        os_sock_refresh_local_port(mut c, noidx, nsidx)
         if addr != 0u32 && addrlen != 0u32 {
             let fallback = if fam == OS_AF_INET6 {
                 std.sys.SocketAddr.unspecified_v6(0u16)
@@ -8158,20 +8609,21 @@ pub fn Cx.accept(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { std
 }
 
 pub fn Cx.connect(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { std.sys.Net, std.sys.Unix } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
-    let fam = c.i32(slot + SK_FAMILY)
-    let stype = c.i32(slot + SK_TYPE)
-    let st = c.u32(slot + SK_STATE)
-    let flags = c.u32(slot + SK_FLAGS)
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
+    let ou = oidx.to_u64()
+    let fam = c.res.socks[su].domain.to_i32()
+    let stype = c.res.socks[su].stype.to_i32()
+    let st = c.res.socks[su].state
+    let flags = c.res.socks[su].flags
 
     if stype == OS_SOCK_STREAM {
         if st == SOCK_ST_CONNECTED { c.set_errno(EISCONN); return -1i32 }
         if st == SOCK_ST_CONNECTING { c.set_errno(EALREADY); return -1i32 }
         if st == SOCK_ST_LISTENING { c.set_errno(EOPNOTSUPP); return -1i32 }
         if st == SOCK_ST_CONNECT_FAILED {
-            let err = c.i32(slot + SK_ERROR)
-            c.set_i32(slot + SK_ERROR, 0i32)
+            let err = c.res.socks[su].last_error
+            c.res.socks[su].last_error = 0i32
             c.set_errno(if err != 0i32 { err } else { EINVAL })
             return -1i32
         }
@@ -8196,22 +8648,18 @@ pub fn Cx.connect(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { st
             }
         }
         let raw = std.os.into_raw(move h)
-        os_fd_set_raw(mut c, fd, raw)
-        if alloc_str(mut c, path) is .Some(p) {
-            let old = c.u32(slot + SK_UPEER)
-            if old != 0u32 { c.free(old) }
-            c.set_u32(slot + SK_UPEER, p)
-        }
-        c.set_u32(slot + SK_FLAGS, flags | SF_HAS_HOST_FD | SF_HAS_PEER)
-        c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-        c.set_i32(slot + SK_ERROR, 0i32)
+        c.res.ofds[ou].raw_fd = raw
+        c.res.sock_peer_paths[su] = path
+        c.res.socks[su].flags = flags | SF_HAS_HOST_FD | SF_HAS_PEER
+        c.res.socks[su].state = SOCK_ST_CONNECTED
+        c.res.socks[su].last_error = 0i32
         return 0i32
     }
 
     let .Some(target) = os_decode_ip_sockaddr(mut c, fam, addr, addrlen) else { return -1i32 }
     if stype == OS_SOCK_DGRAM {
-        if !os_sock_ensure_udp_host(mut c, fd, slot) { return -1i32 }
-        let raw = os_fd_raw(mut c, fd)
+        if !os_sock_ensure_udp_host(mut c, oidx, sidx) { return -1i32 }
+        let raw = c.res.ofds[ou].raw_fd
         let h = os_fd_borrow(raw)
         let r = try { std.sys.Net.connect_fd(h, target)? }
         os_fd_release(move h)
@@ -8219,43 +8667,43 @@ pub fn Cx.connect(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { st
             c.set_errno(errno_from_io(e))
             return -1i32
         }
-        os_slot_store_addr(mut c, slot, true, target)
-        os_sock_refresh_local_port(mut c, fd, slot)
-        c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-        c.set_i32(slot + SK_ERROR, 0i32)
+        os_slot_store_addr(mut c, sidx, true, target)
+        os_sock_refresh_local_port(mut c, oidx, sidx)
+        c.res.socks[su].state = SOCK_ST_CONNECTED
+        c.res.socks[su].last_error = 0i32
         return 0i32
     }
 
     // TCP stream connect.
-    os_slot_store_addr(mut c, slot, true, target)
+    os_slot_store_addr(mut c, sidx, true, target)
     if (flags & SF_NONBLOCK) != 0u32 {
         match move (try { std.sys.Net.connect_start(target)? }) {
             .Ok(.Connected { fd: h }) => {
                 let nb = try { std.sys.Net.set_nonblocking(h, true)? }
                 let _ = nb
                 let raw = std.os.into_raw(move h)
-                os_fd_set_raw(mut c, fd, raw)
-                c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_HOST_FD)
-                c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-                c.set_i32(slot + SK_ERROR, 0i32)
-                os_sock_refresh_local_port(mut c, fd, slot)
+                c.res.ofds[ou].raw_fd = raw
+                c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_HOST_FD
+                c.res.socks[su].state = SOCK_ST_CONNECTED
+                c.res.socks[su].last_error = 0i32
+                os_sock_refresh_local_port(mut c, oidx, sidx)
                 return 0i32
             }
             .Ok(.InProgress { fd: h }) => {
                 let nb = try { std.sys.Net.set_nonblocking(h, true)? }
                 let _ = nb
                 let raw = std.os.into_raw(move h)
-                os_fd_set_raw(mut c, fd, raw)
-                c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_HOST_FD)
-                c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTING)
-                c.set_i32(slot + SK_ERROR, 0i32)
+                c.res.ofds[ou].raw_fd = raw
+                c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_HOST_FD
+                c.res.socks[su].state = SOCK_ST_CONNECTING
+                c.res.socks[su].last_error = 0i32
                 c.set_errno(EINPROGRESS)
                 return -1i32
             }
             .Err(e) => {
                 let code = errno_from_io(e)
-                c.set_i32(slot + SK_ERROR, code)
-                c.set_u32(slot + SK_STATE, SOCK_ST_CONNECT_FAILED)
+                c.res.socks[su].last_error = code
+                c.res.socks[su].state = SOCK_ST_CONNECT_FAILED
                 c.set_errno(code)
                 return -1i32
             }
@@ -8266,11 +8714,11 @@ pub fn Cx.connect(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { st
     match move res {
         .Ok(h) => {
             let raw = std.os.into_raw(move h)
-            os_fd_set_raw(mut c, fd, raw)
-            c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_HAS_HOST_FD)
-            c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-            c.set_i32(slot + SK_ERROR, 0i32)
-            os_sock_refresh_local_port(mut c, fd, slot)
+            c.res.ofds[ou].raw_fd = raw
+            c.res.socks[su].flags = c.res.socks[su].flags | SF_HAS_HOST_FD
+            c.res.socks[su].state = SOCK_ST_CONNECTED
+            c.res.socks[su].last_error = 0i32
+            os_sock_refresh_local_port(mut c, oidx, sidx)
             0i32
         }
         .Err(e) => {
@@ -8281,20 +8729,20 @@ pub fn Cx.connect(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { st
 }
 
 pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if how != OS_SHUT_RD && how != OS_SHUT_WR && how != OS_SHUT_RDWR {
         c.set_errno(EINVAL)
         return -1i32
     }
-    let st = c.u32(slot + SK_STATE)
-    let flags = c.u32(slot + SK_FLAGS)
+    let su = sidx.to_u64()
+    let st = c.res.socks[su].state
+    let flags = c.res.socks[su].flags
     if st != SOCK_ST_CONNECTED || (flags & SF_HAS_HOST_FD) == 0u32 {
         c.set_errno(ENOTCONN)
         return -1i32
     }
     if how == OS_SHUT_WR || how == OS_SHUT_RDWR {
-        let raw = os_fd_raw(mut c, fd)
+        let raw = c.res.ofds[oidx.to_u64()].raw_fd
         let h = os_fd_borrow(raw)
         let r = try { std.sys.Net.shutdown_write(h)? }
         os_fd_release(move h)
@@ -8310,7 +8758,7 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     if how == OS_SHUT_RD || how == OS_SHUT_RDWR {
         flags = flags | SF_SHUT_RD
     }
-    c.set_u32(slot + SK_FLAGS, flags)
+    c.res.socks[su].flags = flags
     0i32
 }
 
@@ -8319,21 +8767,21 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
 // ---------------------------------------------------------------------------
 
 @overflow(wrap) pub fn Cx.send(mut c: Cx, fd: i32, buf: u32, len: u32, mflags: i32) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if (mflags & ~(OS_MSG_DONTWAIT | OS_MSG_NOSIGNAL)) != 0i32 {
         c.set_errno(EOPNOTSUPP)
         return -1i32
     }
-    let flags = c.u32(slot + SK_FLAGS)
+    let su = sidx.to_u64()
+    let flags = c.res.socks[su].flags
     if (flags & SF_SHUT_WR) != 0u32 {
         c.set_errno(EPIPE)
         return -1i32
     }
-    let st = c.u32(slot + SK_STATE)
+    let st = c.res.socks[su].state
     if st == SOCK_ST_CONNECT_FAILED {
-        let err = c.i32(slot + SK_ERROR)
-        c.set_i32(slot + SK_ERROR, 0i32)
+        let err = c.res.socks[su].last_error
+        c.res.socks[su].last_error = 0i32
         c.set_errno(if err != 0i32 { err } else { ECONNREFUSED })
         return -1i32
     }
@@ -8355,8 +8803,8 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
         return -1i32
     }
 
-    let raw = os_fd_raw(mut c, fd)
-    let stype = c.i32(slot + SK_TYPE)
+    let raw = c.res.ofds[oidx.to_u64()].raw_fd
+    let stype = c.res.socks[su].stype.to_i32()
     let temp_nb = (mflags & OS_MSG_DONTWAIT) != 0i32 && (flags & SF_NONBLOCK) == 0u32
     let start = buf.to_u64()
     let max_chunk = if stype == OS_SOCK_DGRAM { OS_NET_DGRAM_CHUNK } else { OS_NET_IO_CHUNK }
@@ -8384,27 +8832,27 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     addrlen: u32
 ) -> i32 needs { std.sys.Net } {
     if dest_addr == 0u32 { return c.send(fd, buf, len, mflags) }
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if (mflags & ~(OS_MSG_DONTWAIT | OS_MSG_NOSIGNAL)) != 0i32 {
         c.set_errno(EOPNOTSUPP)
         return -1i32
     }
-    let stype = c.i32(slot + SK_TYPE)
+    let su = sidx.to_u64()
+    let stype = c.res.socks[su].stype.to_i32()
     if stype == OS_SOCK_STREAM {
         return c.send(fd, buf, len, mflags)
     }
-    let fam = c.i32(slot + SK_FAMILY)
+    let fam = c.res.socks[su].domain.to_i32()
     let .Some(target) = os_decode_ip_sockaddr(mut c, fam, dest_addr, addrlen) else { return -1i32 }
-    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len) || !c.write_ok(buf, len)) {
+    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len)) {
         c.set_errno(EFAULT)
         return -1i32
     }
-    if !os_sock_ensure_udp_host(mut c, fd, slot) { return -1i32 }
+    if !os_sock_ensure_udp_host(mut c, oidx, sidx) { return -1i32 }
 
-    let flags = c.u32(slot + SK_FLAGS)
+    let flags = c.res.socks[su].flags
     let temp_nb = (mflags & OS_MSG_DONTWAIT) != 0i32 && (flags & SF_NONBLOCK) == 0u32
-    let raw = os_fd_raw(mut c, fd)
+    let raw = c.res.ofds[oidx.to_u64()].raw_fd
     let want = std.num.min(len.to_u64(), OS_NET_DGRAM_CHUNK)
     let start = buf.to_u64()
     let h = os_fd_borrow(raw)
@@ -8419,8 +8867,8 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     os_fd_release(move h)
     match r {
         .Ok(sent) => {
-            if (c.u32(slot + SK_FLAGS) & SF_HAS_LOCAL) == 0u32 {
-                os_sock_refresh_local_port(mut c, fd, slot)
+            if (c.res.socks[su].flags & SF_HAS_LOCAL) == 0u32 {
+                os_sock_refresh_local_port(mut c, oidx, sidx)
             }
             sent.to_i32()
         }
@@ -8437,18 +8885,18 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     src_addr: u32,
     addrlen: u32
 ) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if (mflags & ~(OS_MSG_DONTWAIT | OS_MSG_WAITALL)) != 0i32 {
         c.set_errno(EOPNOTSUPP)
         return -1i32
     }
-    let flags = c.u32(slot + SK_FLAGS)
+    let su = sidx.to_u64()
+    let flags = c.res.socks[su].flags
     if (flags & SF_SHUT_RD) != 0u32 { return 0i32 }
-    let st = c.u32(slot + SK_STATE)
+    let st = c.res.socks[su].state
     if st == SOCK_ST_CONNECT_FAILED {
-        let err = c.i32(slot + SK_ERROR)
-        c.set_i32(slot + SK_ERROR, 0i32)
+        let err = c.res.socks[su].last_error
+        c.res.socks[su].last_error = 0i32
         c.set_errno(if err != 0i32 { err } else { ECONNREFUSED })
         return -1i32
     }
@@ -8457,12 +8905,12 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
         return -1i32
     }
 
-    let stype = c.i32(slot + SK_TYPE)
+    let stype = c.res.socks[su].stype.to_i32()
     let temp_nb = (mflags & OS_MSG_DONTWAIT) != 0i32 && (flags & SF_NONBLOCK) == 0u32
 
     if stype == OS_SOCK_DGRAM {
-        if !os_sock_ensure_udp_host(mut c, fd, slot) { return -1i32 }
-        let raw = os_fd_raw(mut c, fd)
+        if !os_sock_ensure_udp_host(mut c, oidx, sidx) { return -1i32 }
+        let raw = c.res.ofds[oidx.to_u64()].raw_fd
         let want = std.num.min(len.to_u64(), OS_NET_DGRAM_CHUNK)
         let cap = if want == 0u64 { 1u64 } else { want }
         let tmp = std.bytes.Bytes.with_capacity(std.num.min(cap, 4096u64))
@@ -8501,7 +8949,7 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     }
     if len == 0u32 { return 0i32 }
 
-    let raw = os_fd_raw(mut c, fd)
+    let raw = c.res.ofds[oidx.to_u64()].raw_fd
     let want = std.num.min(len.to_u64(), OS_NET_IO_CHUNK)
     let waitall = (mflags & OS_MSG_WAITALL) != 0i32 && (flags & SF_NONBLOCK) == 0u32 && (mflags & OS_MSG_DONTWAIT) == 0i32
     let tmp = std.bytes.Bytes.with_capacity(std.num.min(want, 65536u64))
@@ -8534,12 +8982,13 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     }
 
     if src_addr != 0u32 && addrlen != 0u32 {
-        let fam = c.i32(slot + SK_FAMILY)
+        let fam = c.res.socks[su].domain.to_i32()
         if (flags & SF_HAS_PEER) != 0u32 {
             if fam == OS_AF_UNIX {
-                let _ = os_write_unix_sockaddr_trunc(mut c, src_addr, addrlen, c.u32(slot + SK_UPEER))
+                let ppath = c.res.sock_peer_paths[su].clone()
+                let _ = os_write_unix_sockaddr_trunc(mut c, src_addr, addrlen, ppath)
             } else {
-                let _ = os_write_ip_sockaddr_trunc(mut c, src_addr, addrlen, os_slot_load_addr(c, slot, true))
+                let _ = os_write_ip_sockaddr_trunc(mut c, src_addr, addrlen, os_slot_load_addr(c, sidx, true))
             }
         } else if addrlen >= RT_LO && fits(c, addrlen, 4u32) {
             c.set_u32(addrlen, 0u32)
@@ -8627,16 +9076,17 @@ pub fn Cx.recv(mut c: Cx, fd: i32, buf: u32, len: u32, mflags: i32) -> i32 needs
 // ---------------------------------------------------------------------------
 
 pub fn Cx.getsockname(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if addr == 0u32 || addrlen == 0u32 { c.set_errno(EFAULT); return -1i32 }
-    let fam = c.i32(slot + SK_FAMILY)
+    let su = sidx.to_u64()
+    let fam = c.res.socks[su].domain.to_i32()
     if fam == OS_AF_UNIX {
-        return if os_write_unix_sockaddr_trunc(mut c, addr, addrlen, c.u32(slot + SK_ULOCAL)) { 0i32 } else { -1i32 }
+        let lpath = c.res.sock_local_paths[su].clone()
+        return if os_write_unix_sockaddr_trunc(mut c, addr, addrlen, lpath) { 0i32 } else { -1i32 }
     }
-    os_sock_refresh_local_port(mut c, fd, slot)
-    let sa = if (c.u32(slot + SK_FLAGS) & SF_HAS_LOCAL) != 0u32 {
-        os_slot_load_addr(c, slot, false)
+    os_sock_refresh_local_port(mut c, oidx, sidx)
+    let sa = if (c.res.socks[su].flags & SF_HAS_LOCAL) != 0u32 {
+        os_slot_load_addr(c, sidx, false)
     } else if fam == OS_AF_INET6 {
         std.sys.SocketAddr.unspecified_v6(0u16)
     } else {
@@ -8646,19 +9096,20 @@ pub fn Cx.getsockname(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 needs 
 }
 
 pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((_, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if addr == 0u32 || addrlen == 0u32 { c.set_errno(EFAULT); return -1i32 }
-    if c.u32(slot + SK_STATE) != SOCK_ST_CONNECTED {
+    let su = sidx.to_u64()
+    if c.res.socks[su].state != SOCK_ST_CONNECTED {
         c.set_errno(ENOTCONN)
         return -1i32
     }
-    let fam = c.i32(slot + SK_FAMILY)
+    let fam = c.res.socks[su].domain.to_i32()
     if fam == OS_AF_UNIX {
-        return if os_write_unix_sockaddr_trunc(mut c, addr, addrlen, c.u32(slot + SK_UPEER)) { 0i32 } else { -1i32 }
+        let ppath = c.res.sock_peer_paths[su].clone()
+        return if os_write_unix_sockaddr_trunc(mut c, addr, addrlen, ppath) { 0i32 } else { -1i32 }
     }
-    let sa = if (c.u32(slot + SK_FLAGS) & SF_HAS_PEER) != 0u32 {
-        os_slot_load_addr(c, slot, true)
+    let sa = if (c.res.socks[su].flags & SF_HAS_PEER) != 0u32 {
+        os_slot_load_addr(c, sidx, true)
     } else if fam == OS_AF_INET6 {
         std.sys.SocketAddr.unspecified_v6(0u16)
     } else {
@@ -8772,7 +9223,6 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
 
 /// Guest ABI passes `struct in_addr` by address (`u32`).
 @overflow(wrap) pub fn Cx.inet_ntoa(mut c: Cx, in_addr_ptr: u32) -> u32 {
-    os_net_ensure(mut c)
     let octs: [u8; 4] = [
         c.u8(in_addr_ptr), c.u8(in_addr_ptr + 1u32),
         c.u8(in_addr_ptr + 2u32), c.u8(in_addr_ptr + 3u32)
@@ -8789,14 +9239,15 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
 // Socket options & ioctl: setsockopt, getsockopt, ioctl
 // ---------------------------------------------------------------------------
 
-@overflow(wrap) priv fn os_opt_set_flag(mut c: Cx, slot: u32, bit: u32, optval: u32, optlen: u32) -> i32 {
+@overflow(wrap) priv fn os_opt_set_flag(mut c: Cx, sidx: u32, bit: u32, optval: u32, optlen: u32) -> i32 {
     if optval == 0u32 || optval < RT_LO || optlen < 4u32 || !fits(c, optval, 4u32) {
         c.set_errno(EINVAL)
         return -1i32
     }
     let v = c.i32(optval) != 0i32
-    let flags = c.u32(slot + SK_FLAGS)
-    c.set_u32(slot + SK_FLAGS, if v { flags | bit } else { flags & ~bit })
+    let su = sidx.to_u64()
+    let flags = c.res.socks[su].flags
+    c.res.socks[su].flags = if v { flags | bit } else { flags & ~bit }
     0i32
 }
 
@@ -8807,7 +9258,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     }
     let avail = c.u32(optlen_ptr)
     if avail < 4u32 { c.set_errno(EINVAL); return -1i32 }
-    if !fits(c, optval, 4u32) { c.set_errno(EFAULT); return -1i32 }
+    if !fits(c, optval, 4u32) || !c.write_ok(optval, 4u32) { c.set_errno(EFAULT); return -1i32 }
     c.set_i32(optval, val)
     c.set_u32(optlen_ptr, 4u32)
     0i32
@@ -8821,18 +9272,18 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     optval: u32,
     optlen: u32
 ) -> i32 needs { std.sys.Net } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
     if level == OS_SOL_SOCKET {
-        if optname == OS_SO_REUSEADDR { return os_opt_set_flag(mut c, slot, SF_REUSEADDR, optval, optlen) }
-        if optname == OS_SO_REUSEPORT { return os_opt_set_flag(mut c, slot, SF_REUSEPORT, optval, optlen) }
-        if optname == OS_SO_KEEPALIVE { return os_opt_set_flag(mut c, slot, SF_KEEPALIVE, optval, optlen) }
-        if optname == OS_SO_NOSIGPIPE { return os_opt_set_flag(mut c, slot, SF_NOSIGPIPE, optval, optlen) }
+        if optname == OS_SO_REUSEADDR { return os_opt_set_flag(mut c, sidx, SF_REUSEADDR, optval, optlen) }
+        if optname == OS_SO_REUSEPORT { return os_opt_set_flag(mut c, sidx, SF_REUSEPORT, optval, optlen) }
+        if optname == OS_SO_KEEPALIVE { return os_opt_set_flag(mut c, sidx, SF_KEEPALIVE, optval, optlen) }
+        if optname == OS_SO_NOSIGPIPE { return os_opt_set_flag(mut c, sidx, SF_NOSIGPIPE, optval, optlen) }
         if optname == OS_SO_BROADCAST {
-            if os_opt_set_flag(mut c, slot, SF_BROADCAST, optval, optlen) < 0i32 { return -1i32 }
-            let on = (c.u32(slot + SK_FLAGS) & SF_BROADCAST) != 0u32
-            if (c.u32(slot + SK_FLAGS) & SF_HAS_HOST_FD) != 0u32 {
-                let raw = os_fd_raw(mut c, fd)
+            if os_opt_set_flag(mut c, sidx, SF_BROADCAST, optval, optlen) < 0i32 { return -1i32 }
+            let on = (c.res.socks[su].flags & SF_BROADCAST) != 0u32
+            if (c.res.socks[su].flags & SF_HAS_HOST_FD) != 0u32 {
+                let raw = c.res.ofds[oidx.to_u64()].raw_fd
                 if raw >= 0i32 {
                     let h = os_fd_borrow(raw)
                     let r = try { std.sys.Net.set_broadcast(h, on)? }
@@ -8849,35 +9300,35 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
             if optval == 0u32 || optval < RT_LO || optlen < 4u32 || !fits(c, optval, 4u32) { c.set_errno(EINVAL); return -1i32 }
             let v = c.i32(optval)
             if v <= 0i32 { c.set_errno(EINVAL); return -1i32 }
-            c.set_i32(slot + SK_SNDBUF, v)
+            c.res.socks[su].sndbuf = v
             return 0i32
         }
         if optname == OS_SO_RCVBUF {
             if optval == 0u32 || optval < RT_LO || optlen < 4u32 || !fits(c, optval, 4u32) { c.set_errno(EINVAL); return -1i32 }
             let v = c.i32(optval)
             if v <= 0i32 { c.set_errno(EINVAL); return -1i32 }
-            c.set_i32(slot + SK_RCVBUF, v)
+            c.res.socks[su].rcvbuf = v
             return 0i32
         }
         if optname == OS_SO_LINGER {
             if optval == 0u32 || optval < RT_LO || optlen < 8u32 || !fits(c, optval, 8u32) { c.set_errno(EINVAL); return -1i32 }
-            c.set_i32(slot + SK_LINGER_ON, c.i32(optval))
-            c.set_i32(slot + SK_LINGER_SEC, c.i32(optval + 4u32))
+            c.res.socks[su].linger_on = c.i32(optval)
+            c.res.socks[su].linger_sec = c.i32(optval + 4u32)
             return 0i32
         }
         c.set_errno(ENOPROTOOPT)
         return -1i32
     }
     if level == OS_IPPROTO_TCP {
-        if optname == OS_TCP_NODELAY { return os_opt_set_flag(mut c, slot, SF_NODELAY, optval, optlen) }
+        if optname == OS_TCP_NODELAY { return os_opt_set_flag(mut c, sidx, SF_NODELAY, optval, optlen) }
         c.set_errno(ENOPROTOOPT)
         return -1i32
     }
     if level == OS_IPPROTO_IPV6 {
         if optname == OS_IPV6_V6ONLY {
-            if c.i32(slot + SK_FAMILY) != OS_AF_INET6 { c.set_errno(ENOPROTOOPT); return -1i32 }
-            if os_opt_set_flag(mut c, slot, SF_V6ONLY, optval, optlen) < 0i32 { return -1i32 }
-            c.set_u32(slot + SK_FLAGS, c.u32(slot + SK_FLAGS) | SF_V6ONLY_SET)
+            if c.res.socks[su].domain.to_i32() != OS_AF_INET6 { c.set_errno(ENOPROTOOPT); return -1i32 }
+            if os_opt_set_flag(mut c, sidx, SF_V6ONLY, optval, optlen) < 0i32 { return -1i32 }
+            c.res.socks[su].flags = c.res.socks[su].flags | SF_V6ONLY_SET
             return 0i32
         }
         c.set_errno(ENOPROTOOPT)
@@ -8899,56 +9350,58 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     optval: u32,
     optlen_ptr: u32
 ) -> i32 needs { std.sys.Net, std.sys.Poll } {
-    let slot = os_sock_slot(mut c, fd)
-    if slot == 0u32 { return -1i32 }
-    let flags = c.u32(slot + SK_FLAGS)
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
+    let su = sidx.to_u64()
     if level == OS_SOL_SOCKET {
         if optname == OS_SO_ERROR {
-            if c.u32(slot + SK_STATE) == SOCK_ST_CONNECTING {
-                os_sock_try_finish_connect(mut c, fd, slot)
+            if c.res.socks[su].state == SOCK_ST_CONNECTING {
+                os_sock_try_finish_connect(mut c, oidx, sidx)
             }
-            let err = c.i32(slot + SK_ERROR)
-            c.set_i32(slot + SK_ERROR, 0i32)
+            let err = c.res.socks[su].last_error
+            c.res.socks[su].last_error = 0i32
             return os_opt_write_i32(mut c, optval, optlen_ptr, err)
         }
-        if optname == OS_SO_TYPE { return os_opt_write_i32(mut c, optval, optlen_ptr, c.i32(slot + SK_TYPE)) }
-        if optname == OS_SO_DOMAIN { return os_opt_write_i32(mut c, optval, optlen_ptr, c.i32(slot + SK_FAMILY)) }
-        if optname == OS_SO_PROTOCOL { return os_opt_write_i32(mut c, optval, optlen_ptr, c.i32(slot + SK_PROTO)) }
+        let sk = c.res.socks[su]
+        let flags = sk.flags
+        if optname == OS_SO_TYPE { return os_opt_write_i32(mut c, optval, optlen_ptr, sk.stype.to_i32()) }
+        if optname == OS_SO_DOMAIN { return os_opt_write_i32(mut c, optval, optlen_ptr, sk.domain.to_i32()) }
+        if optname == OS_SO_PROTOCOL { return os_opt_write_i32(mut c, optval, optlen_ptr, sk.proto.to_i32()) }
         if optname == OS_SO_ACCEPTCONN {
-            return os_opt_write_i32(mut c, optval, optlen_ptr, if c.u32(slot + SK_STATE) == SOCK_ST_LISTENING { 1i32 } else { 0i32 })
+            return os_opt_write_i32(mut c, optval, optlen_ptr, if sk.state == SOCK_ST_LISTENING { 1i32 } else { 0i32 })
         }
         if optname == OS_SO_REUSEADDR { return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_REUSEADDR) != 0u32 { 1i32 } else { 0i32 }) }
         if optname == OS_SO_REUSEPORT { return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_REUSEPORT) != 0u32 { 1i32 } else { 0i32 }) }
         if optname == OS_SO_KEEPALIVE { return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_KEEPALIVE) != 0u32 { 1i32 } else { 0i32 }) }
         if optname == OS_SO_NOSIGPIPE { return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_NOSIGPIPE) != 0u32 { 1i32 } else { 0i32 }) }
         if optname == OS_SO_BROADCAST { return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_BROADCAST) != 0u32 { 1i32 } else { 0i32 }) }
-        if optname == OS_SO_SNDBUF { return os_opt_write_i32(mut c, optval, optlen_ptr, c.i32(slot + SK_SNDBUF)) }
-        if optname == OS_SO_RCVBUF { return os_opt_write_i32(mut c, optval, optlen_ptr, c.i32(slot + SK_RCVBUF)) }
+        if optname == OS_SO_SNDBUF { return os_opt_write_i32(mut c, optval, optlen_ptr, sk.sndbuf) }
+        if optname == OS_SO_RCVBUF { return os_opt_write_i32(mut c, optval, optlen_ptr, sk.rcvbuf) }
         if optname == OS_SO_LINGER {
             if optval == 0u32 || optlen_ptr == 0u32 || optval < RT_LO || optlen_ptr < RT_LO || !fits(c, optlen_ptr, 4u32) {
                 c.set_errno(EFAULT)
                 return -1i32
             }
             if c.u32(optlen_ptr) < 8u32 { c.set_errno(EINVAL); return -1i32 }
-            if !fits(c, optval, 8u32) { c.set_errno(EFAULT); return -1i32 }
-            c.set_i32(optval, c.i32(slot + SK_LINGER_ON))
-            c.set_i32(optval + 4u32, c.i32(slot + SK_LINGER_SEC))
+            if !fits(c, optval, 8u32) || !c.write_ok(optval, 8u32) { c.set_errno(EFAULT); return -1i32 }
+            c.set_i32(optval, sk.linger_on)
+            c.set_i32(optval + 4u32, sk.linger_sec)
             c.set_u32(optlen_ptr, 8u32)
             return 0i32
         }
         c.set_errno(ENOPROTOOPT)
         return -1i32
     }
+    let sk = c.res.socks[su]
     if level == OS_IPPROTO_TCP {
         if optname == OS_TCP_NODELAY {
-            return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_NODELAY) != 0u32 { 1i32 } else { 0i32 })
+            return os_opt_write_i32(mut c, optval, optlen_ptr, if (sk.flags & SF_NODELAY) != 0u32 { 1i32 } else { 0i32 })
         }
         c.set_errno(ENOPROTOOPT)
         return -1i32
     }
     if level == OS_IPPROTO_IPV6 {
-        if optname == OS_IPV6_V6ONLY && c.i32(slot + SK_FAMILY) == OS_AF_INET6 {
-            return os_opt_write_i32(mut c, optval, optlen_ptr, if (flags & SF_V6ONLY) != 0u32 { 1i32 } else { 0i32 })
+        if optname == OS_IPV6_V6ONLY && sk.domain.to_i32() == OS_AF_INET6 {
+            return os_opt_write_i32(mut c, optval, optlen_ptr, if (sk.flags & SF_V6ONLY) != 0u32 { 1i32 } else { 0i32 })
         }
         c.set_errno(ENOPROTOOPT)
         return -1i32
@@ -8961,20 +9414,18 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
     if req == OS_FIOCLEX {
-        os_fd_set_flags(mut c, fd, os_fd_flags(mut c, fd) | OS_O_CLOEXEC)
-        if kind == OS_FD_SOCKET { os_sock_set_cloexec(mut c, fd, true) }
+        os_fd_set_cloexec(mut c, fd, true)
         return 0i32
     }
     if req == OS_FIONCLEX {
-        os_fd_set_flags(mut c, fd, os_fd_flags(mut c, fd) & ~OS_O_CLOEXEC)
-        if kind == OS_FD_SOCKET { os_sock_set_cloexec(mut c, fd, false) }
+        os_fd_set_cloexec(mut c, fd, false)
         return 0i32
     }
     if kind != OS_FD_SOCKET {
         c.set_errno(ENOTTY)
         return -1i32
     }
-    let slot = OS_NET_TABLE + fd.to_u32() * OS_NET_STRIDE
+    let .Some((oidx, sidx)) = os_sock_resolve(mut c, fd) else { return -1i32 }
     if req == OS_FIONBIO {
         let argp = if va != 0u32 { c.u32(va) } else { 0u32 }
         if argp == 0u32 || argp < RT_LO || !fits(c, argp, 4u32) { c.set_errno(EFAULT); return -1i32 }
@@ -8982,12 +9433,12 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     }
     if req == OS_FIONREAD {
         let argp = if va != 0u32 { c.u32(va) } else { 0u32 }
-        if argp == 0u32 || argp < RT_LO || !fits(c, argp, 4u32) { c.set_errno(EFAULT); return -1i32 }
-        if (c.u32(slot + SK_FLAGS) & SF_HAS_HOST_FD) == 0u32 {
+        if argp == 0u32 || argp < RT_LO || !fits(c, argp, 4u32) || !c.write_ok(argp, 4u32) { c.set_errno(EFAULT); return -1i32 }
+        if (c.res.socks[sidx.to_u64()].flags & SF_HAS_HOST_FD) == 0u32 {
             c.set_i32(argp, 0i32)
             return 0i32
         }
-        let raw = os_fd_raw(mut c, fd)
+        let raw = c.res.ofds[oidx.to_u64()].raw_fd
         let h = os_fd_borrow(raw)
         let r = try { std.sys.Net.readable(h)? }
         os_fd_release(move h)
@@ -9101,7 +9552,7 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
 }
 
 @overflow(wrap) pub fn Cx.gai_strerror(mut c: Cx, ecode: i32) -> u32 {
-    os_net_ensure(mut c)
+    os_net_ensure_gai(mut c)
     let idx = if ecode >= 0i32 && ecode <= 14i32 { ecode.to_u32() } else { 15u32 }
     c.u32(OS_NET_GAI_PTRS + idx * 4u32)
 }
@@ -9113,7 +9564,6 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
     hints: u32,
     res_ptr: u32
 ) -> i32 needs { std.sys.Dns } {
-    os_net_ensure(mut c)
     if res_ptr == 0u32 || res_ptr < RT_LO || !fits(c, res_ptr, 4u32) {
         return OS_EAI_FAIL
     }
@@ -9280,7 +9730,8 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
 
 @derive(Copy) priv struct OsPollItem {
     idx: u32
-    guest_fd: i32
+    ofde_idx: u32
+    sock_idx: u32
     raw_fd: i32
     events: i16
     connecting: bool
@@ -9293,7 +9744,7 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
     mut out_revents: Vec<i16>,
     timeout_ms: i32
 ) -> i32 needs { std.sys.Net, std.sys.Poll } {
-    os_net_ensure(mut c)
+    c.res.ensure_init()
     let n = guest_fds.len()
     let items: Vec<OsPollItem> = []
     let immediate = 0i32
@@ -9306,45 +9757,50 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
         let ev = req_events[i]
         out_revents[i] = 0i16
         if gfd < 0i32 { continue }
-        let kind = os_fd_kind(mut c, gfd)
-        if kind == OS_FD_NONE {
+        let .Some(oidx) = c.res.lookup_ofde_idx(gfd) else {
             out_revents[i] = OS_POLLNVAL
             immediate += 1i32
             continue
         }
-        if kind != OS_FD_SOCKET {
+        let ofd = c.res.ofds[oidx.to_u64()]
+        if ofd.kind != .Socket {
             let rev = ev & (OS_POLLIN | OS_POLLRDNORM | OS_POLLOUT)
             out_revents[i] = rev
             if rev != 0i16 { immediate += 1i32 }
             continue
         }
-        let slot = OS_NET_TABLE + gfd.to_u32() * OS_NET_STRIDE
-        let st = c.u32(slot + SK_STATE)
-        let flags = c.u32(slot + SK_FLAGS)
-        if st == SOCK_ST_CONNECT_FAILED {
+        let sidx = ofd.sock_idx
+        if sidx >= HOST_FD_MAX || !c.res.socks[sidx.to_u64()].live {
+            out_revents[i] = OS_POLLNVAL
+            immediate += 1i32
+            continue
+        }
+        let sk = c.res.socks[sidx.to_u64()]
+        if sk.state == SOCK_ST_CONNECT_FAILED {
             let rev = (ev & write_mask) | OS_POLLERR
             out_revents[i] = rev
             immediate += 1i32
             continue
         }
-        if (flags & SF_HAS_HOST_FD) == 0u32 {
+        if (sk.flags & SF_HAS_HOST_FD) == 0u32 {
             // Unbound / not-yet-realized socket: cannot wait on host fd.
             continue
         }
-        let raw = os_fd_raw(mut c, gfd)
+        let raw = ofd.raw_fd
         if raw < 0i32 {
             out_revents[i] = OS_POLLNVAL
             immediate += 1i32
             continue
         }
-        let want_any = (ev & (read_mask | write_mask)) != 0i16 || st == SOCK_ST_CONNECTING
+        let want_any = (ev & (read_mask | write_mask)) != 0i16 || sk.state == SOCK_ST_CONNECTING
         if want_any {
             items.push(OsPollItem {
                 idx: i.to_u32(),
-                guest_fd: gfd,
+                ofde_idx: oidx,
+                sock_idx: sidx,
                 raw_fd: raw,
                 events: ev,
-                connecting: st == SOCK_ST_CONNECTING
+                connecting: sk.state == SOCK_ST_CONNECTING
             })
         }
     }
@@ -9429,17 +9885,17 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
         let raw = uniq_raw[tok]
         for item in items {
             if item.raw_fd != raw { continue }
-            let slot = OS_NET_TABLE + item.guest_fd.to_u32() * OS_NET_STRIDE
-            let st = c.u32(slot + SK_STATE)
+            let su = item.sock_idx.to_u64()
+            let st = c.res.socks[su].state
             if st == SOCK_ST_CONNECTING && (ev.writable || ev.error || ev.hangup) {
                 let h = os_fd_borrow(raw)
                 let fin = try { std.sys.Net.connect_finish(h)? }
                 os_fd_release(move h)
                 match fin {
                     .Ok(_) => {
-                        c.set_u32(slot + SK_STATE, SOCK_ST_CONNECTED)
-                        c.set_i32(slot + SK_ERROR, 0i32)
-                        os_sock_refresh_local_port(mut c, item.guest_fd, slot)
+                        c.res.socks[su].state = SOCK_ST_CONNECTED
+                        c.res.socks[su].last_error = 0i32
+                        os_sock_refresh_local_port(mut c, item.ofde_idx, item.sock_idx)
                         let rev: i16 = item.events & write_mask
                         if ev.readable { rev = rev | (item.events & read_mask) }
                         out_revents[item.idx.to_u64()] = out_revents[item.idx.to_u64()] | rev
@@ -9447,13 +9903,17 @@ priv fn os_parse_port_str(svc: str, numeric_only: bool) -> Result<u16, i32> {
                     .Err(e) => {
                         let code = errno_from_io(e)
                         if e.kind is .WouldBlock || code == EINPROGRESS { continue }
-                        c.set_i32(slot + SK_ERROR, code)
-                        c.set_u32(slot + SK_STATE, SOCK_ST_CONNECT_FAILED)
+                        c.res.socks[su].last_error = code
+                        c.res.socks[su].state = SOCK_ST_CONNECT_FAILED
                         let rev: i16 = (item.events & write_mask) | OS_POLLERR
                         if ev.hangup { rev = rev | OS_POLLHUP }
                         out_revents[item.idx.to_u64()] = out_revents[item.idx.to_u64()] | rev
                     }
                 }
+            } else if st == SOCK_ST_CONNECT_FAILED {
+                let rev: i16 = (item.events & write_mask) | OS_POLLERR
+                if ev.hangup { rev = rev | OS_POLLHUP }
+                out_revents[item.idx.to_u64()] = out_revents[item.idx.to_u64()] | rev
             } else {
                 let rev: i16 = 0i16
                 if ev.readable { rev = rev | (item.events & read_mask) }
@@ -9608,46 +10068,32 @@ namespace rt
 
 pub bundle SockCaps = { std.sys.Fs }
 
-pub fn os_sock_close(mut c: Cx, fd: i32) -> i32 needs { SockCaps } {
-    let _ = fd
-    c.set_errno(ENOTSOCK)
-    -1i32
+pub fn os_net_close_raw(raw: i32) needs { SockCaps } {
+    let _ = raw
 }
 
 pub fn os_sock_read(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { SockCaps } {
-    let _ = fd
-    let _ = buf
-    let _ = count
+    let _ = (fd, buf, count)
     c.set_errno(ENOTSOCK)
     -1i32
 }
 
 pub fn os_sock_write(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { SockCaps } {
-    let _ = fd
-    let _ = buf
-    let _ = count
+    let _ = (fd, buf, count)
     c.set_errno(ENOTSOCK)
     -1i32
 }
 
 pub fn os_sock_fstat(mut c: Cx, fd: i32, out: u32) -> i32 needs { SockCaps } {
-    let _ = fd
-    let _ = out
+    let _ = (fd, out)
     c.set_errno(ENOTSOCK)
     -1i32
 }
 
 pub fn os_sock_set_nonblocking(mut c: Cx, fd: i32, on: bool) -> i32 needs { SockCaps } {
-    let _ = fd
-    let _ = on
+    let _ = (fd, on)
     c.set_errno(ENOTSOCK)
     -1i32
-}
-
-pub fn os_sock_set_cloexec(mut c: Cx, fd: i32, on: bool) {
-    let _ = c
-    let _ = fd
-    let _ = on
 }
 "#)
         "os_process.blood" => .Some(r#"// c2blood
@@ -12461,6 +12907,12 @@ pub fn Cx.pthread_setspecific(mut c: Cx, key: u32, val: u32) -> i32 {
     0i32
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_2(name: str) -> Option<str> {
+    match name {
         "stdio.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -13297,12 +13749,6 @@ pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = resolve_file(mut c, fp); 0i32 }
 pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 "#)
-        _ => .None
-    }
-}
-
-priv fn embedded_runtime_part_2(name: str) -> Option<str> {
-    match name {
         "strings.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 

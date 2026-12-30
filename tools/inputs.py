@@ -343,7 +343,8 @@ def resolve_runtime_plan(modules):
         stubs.append("os_fs_stub.blood")
     if "stdio" in seen_files or "os_stdio" in seen_files or "os_process" in seen_files:
         stubs.append("popen_stub.blood")
-    stubs.append("host_close_stub.blood")
+    if "os_fd" not in seen_files:
+        stubs.append("host_close_stub.blood")
     if "control" not in seen_files:
         stubs.append("control_fini_stub.blood")
     sorted_svcs = sorted(services)
