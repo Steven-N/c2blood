@@ -386,7 +386,21 @@ pub fn c_file_defines_symbols(text: str, need_fns: Set<str>, need_vars: Set<str>
             i += 1u64
             continue
         }
-        if b == '(' { paren_depth += 1i64; i += 1u64; continue }
+        if b == '(' {
+            if brace_depth == 0i64 && paren_depth == 0i64 && !stmt_has_static && !stmt_has_extern && !stmt_has_typedef {
+                if match_paren_fn_name(text, i) is .Some((pname, after_rp)) {
+                    if !is_c_non_export_keyword(pname) && !pname.starts_with("__") &&
+                        is_valid_ident(pname) && lookahead_fn_def(text, after_rp) {
+                        found.insert(pname.clone())
+                        i = after_rp
+                        continue
+                    }
+                }
+            }
+            paren_depth += 1i64
+            i += 1u64
+            continue
+        }
         if b == ')' { if paren_depth > 0i64 { paren_depth -= 1i64 }; i += 1u64; continue }
         if b == ';' && brace_depth == 0i64 {
             stmt_has_static = false
@@ -401,7 +415,14 @@ pub fn c_file_defines_symbols(text: str, need_fns: Set<str>, need_vars: Set<str>
             if brace_depth == 0i64 && paren_depth == 0i64 {
                 let tok = text[start..i]
                 if tok == "static" { stmt_has_static = true; continue }
-                if tok == "extern" { stmt_has_extern = true; continue }
+                if tok == "extern" {
+                    if skip_extern_c_open(text, i) is .Some(after_brace) {
+                        i = after_brace
+                        continue
+                    }
+                    stmt_has_extern = true
+                    continue
+                }
                 if tok == "typedef" { stmt_has_typedef = true; continue }
                 if !stmt_has_static && !stmt_has_extern && !stmt_has_typedef {
                     if need_fns.contains(tok) && lookahead_fn_def(text, i) {
@@ -983,6 +1004,884 @@ pub fn apply_pure_runtime_to_recipe_file(
     (added, plan.modules)
 }
 
+// ============================================================================
+// Automatic onboarding helpers (build-config hints, blocker diagnosis, export discovery)
+// ============================================================================
+
+/// Inspects `src_root` for common C build-system files and returns actionable onboarding hints.
+pub fn detect_build_config_hints(src_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let hints: Vec<str> = []
+    if !is_dir_nofollow(src_root) { return hints }
+    if is_file_nofollow(path_join(src_root, "compile_commands.json")) {
+        hints.push("Found compile_commands.json: pass it directly to `c2blood import <dir>/compile_commands.json` to reuse exact compiler flags and units.")
+    }
+    if is_file_nofollow(path_join(src_root, "CMakeLists.txt")) {
+        hints.push("Found CMakeLists.txt: generate compile_commands.json (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) and import it, or capture a build with `--run \"<build cmd>\"`.")
+    }
+    if is_file_nofollow(path_join(src_root, "meson.build")) {
+        hints.push("Found meson.build: configure with `meson setup` and import `build/compile_commands.json`.")
+    }
+    if is_file_nofollow(path_join(src_root, "configure")) ||
+        is_file_nofollow(path_join(src_root, "configure.ac")) ||
+        is_file_nofollow(path_join(src_root, "auto.def")) {
+        hints.push("Found configure script: run upstream configure or import via `--run \"<build cmd>\"` to capture exact feature macros (`-D...`) and include paths (`-I...`).")
+    }
+    if is_file_nofollow(path_join(src_root, "Makefile")) ||
+        is_file_nofollow(path_join(src_root, "makefile")) ||
+        is_file_nofollow(path_join(src_root, "GNUmakefile")) {
+        hints.push("Found Makefile: import via `--run \"make\"` to capture exact compiler flags (`-D...`, `-I...`) and target source files.")
+    }
+    hints
+}
+
+priv fn is_non_goal_platform_header(hdr: str) -> bool {
+    match hdr {
+        "sys/mman.h" | "sys/epoll.h" | "sys/event.h" | "sys/inotify.h" | "sys/ptrace.h" |
+        "sys/shm.h" | "sys/ipc.h" | "sys/mount.h" | "sys/syscall.h" | "sys/utsname.h" |
+        "sys/resource.h" | "sys/wait.h" | "windows.h" | "winsock2.h" | "ws2tcpip.h" |
+        "io.h" | "process.h" | "execinfo.h" | "ucontext.h" | "termios.h" | "syslog.h" |
+        "grp.h" | "pwd.h" => true
+        _ => false
+    }
+}
+
+priv fn parse_file_line_prefix(raw: str) -> Option<(str, u64)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let start_scan: u64 = if s.len() >= 3u64 && s.byte(1u64) == ':' && (s.byte(2u64) == '\\' || s.byte(2u64) == '/') {
+        3u64
+    } else {
+        0u64
+    }
+    let c1 = s.find_from(":", start_scan) catch { NotFound => { return .None } }
+    if c1 == 0u64 || c1 + 1u64 >= s.len() { return .None }
+    let file = s[0u64..c1].trim()
+    if file.is_empty() || file.contains(" ") { return .None }
+    let j = c1 + 1u64
+    let num: u64 = 0u64
+    let digits: u64 = 0u64
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) {
+        num = num * 10u64 + (s.byte(j) - '0').to_u64()
+        digits += 1u64
+        j += 1u64
+    }
+    if digits == 0u64 || num == 0u64 { return .None }
+    if j < s.len() && s.byte(j) != ':' && s.byte(j) != ',' { return .None }
+    .Some((file, num))
+}
+
+priv fn normalize_ws_single(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_ws = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_ws { out.push_byte(' '); prev_ws = true }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Walks `file_hint` up to `target_line` (joining `\`-continuations) and returns the innermost
+/// active C preprocessor `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` guard enclosing `target_line`.
+pub fn extract_enclosing_preprocessor_guard(src_root: str, file_hint: str, target_line: u64) -> str needs { std.sys.Fs } {
+    if file_hint.is_empty() || target_line == 0u64 { return "" }
+    let cleaned = if file_hint.starts_with("./") { file_hint[2u64..file_hint.len()].clone() } else { file_hint.clone() }
+    let full = if cleaned.starts_with("/") { cleaned } else { path_join(src_root, cleaned) }
+    let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind != .File || st.len > 16u64 * 1024u64 * 1024u64 { return "" }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return "" }
+    }
+    let lines = text.lines()
+    let stack: Vec<str> = []
+    let li: u64 = 0u64
+    let n = lines.len()
+    while li < n {
+        let line_no = li + 1u64
+        if line_no >= target_line { break }
+        let cur = lines[li].trim_end()
+        li += 1u64
+        let joined = cur.clone()
+        while joined.ends_with("\\") && li < n {
+            let trimmed_bs = joined[0u64..joined.len() - 1u64].trim_end()
+            joined = "$trimmed_bs ${lines[li].trim()}"
+            li += 1u64
+        }
+        let t = joined.trim_start()
+        if !t.starts_with("#") { continue }
+        let after_hash = t[1u64..t.len()].trim_start()
+        if after_hash.starts_with("ifdef ") || after_hash.starts_with("ifdef\t") ||
+            after_hash.starts_with("ifndef ") || after_hash.starts_with("ifndef\t") ||
+            after_hash.starts_with("if ") || after_hash.starts_with("if\t") ||
+            after_hash.starts_with("if(") {
+            stack.push("#${normalize_ws_single(after_hash)}")
+        } else if after_hash.starts_with("elif ") || after_hash.starts_with("elif\t") || after_hash.starts_with("elif(") {
+            if !stack.is_empty() {
+                let top_idx = stack.len() - 1u64
+                stack[top_idx] = "#${normalize_ws_single(after_hash)}"
+            }
+        } else if after_hash == "else" || after_hash.starts_with("else ") || after_hash.starts_with("else\t") || after_hash.starts_with("else/") {
+            if !stack.is_empty() {
+                let top_idx = stack.len() - 1u64
+                let prev = stack[top_idx].clone()
+                stack[top_idx] = "#else (negation of $prev)"
+            }
+        } else if after_hash == "endif" || after_hash.starts_with("endif ") || after_hash.starts_with("endif\t") || after_hash.starts_with("endif/") {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1u64)
+            }
+        }
+    }
+    if stack.is_empty() { return "" }
+    stack[stack.len() - 1u64].clone()
+}
+
+priv fn blocker_json(kind: str, file: str, line: u64, detail: str, guard: str, suggestion: str) -> std.json.Value {
+    json_obj([
+        ("kind", std.json.Value.Str { value: kind.clone() }),
+        ("file", std.json.Value.Str { value: file.clone() }),
+        ("line", std.json.Value.from_i64(line.to_i64())),
+        ("detail", std.json.Value.Str { value: detail.clone() }),
+        ("preprocessor_guard", std.json.Value.Str { value: guard.clone() }),
+        ("suggestion", std.json.Value.Str { value: suggestion.clone() })
+    ])
+}
+
+priv fn line_defines_macro(line: str, macro_name: str) -> bool {
+    let t = line.trim_start()
+    if !t.starts_with("#") { return false }
+    let after_h = t[1u64..t.len()].trim_start()
+    if !after_h.starts_with("define") || after_h.len() <= 6u64 { return false }
+    if after_h.byte(6u64) != ' ' && after_h.byte(6u64) != '\t' { return false }
+    let rest = after_h[6u64..after_h.len()].trim_start()
+    if !rest.starts_with(macro_name) { return false }
+    rest.len() == macro_name.len() || !is_c_ident_byte(rest.byte(macro_name.len()))
+}
+
+priv fn line_local_include(line: str) -> str {
+    let t = line.trim_start()
+    if !t.starts_with("#") { return "" }
+    let after_h = t[1u64..t.len()].trim_start()
+    if !after_h.starts_with("include") || after_h.len() <= 7u64 { return "" }
+    let rest = after_h[7u64..after_h.len()].trim_start()
+    if !rest.starts_with("\"") { return "" }
+    let end_q = rest.find_from("\"", 1u64) catch { NotFound => { return "" } }
+    if end_q > 1u64 { rest[1u64..end_q].clone() } else { "" }
+}
+
+priv fn file_defines_macro(src_root: str, rel_file: str, macro_name: str) -> bool needs { std.sys.Fs } {
+    let full = path_join(src_root, rel_file)
+    let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { return false } }
+    if st.kind != .File || st.len > 4u64 * 1024u64 * 1024u64 { return false }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
+    }
+    for l in text.lines() {
+        if line_defines_macro(l, macro_name) { return true }
+    }
+    false
+}
+
+/// If `target_line` in `file_hint` starts with a macro invocation `IDENT ...` whose active
+/// `#define IDENT` (directly or via a guarded `#include "..."`) lives earlier in the same file
+/// inside a `#if` guard, returns that enclosing guard.
+priv fn extract_macro_def_guard(src_root: str, file_hint: str, target_line: u64) -> str needs { std.sys.Fs } {
+    if file_hint.is_empty() || target_line == 0u64 { return "" }
+    let cleaned = if file_hint.starts_with("./") { file_hint[2u64..file_hint.len()].clone() } else { file_hint.clone() }
+    let full = if cleaned.starts_with("/") { cleaned.clone() } else { path_join(src_root, cleaned) }
+    let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind != .File || st.len > 16u64 * 1024u64 * 1024u64 { return "" }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return "" }
+    }
+    let lines = text.lines()
+    if target_line > lines.len() { return "" }
+    let src_l = lines[target_line - 1u64].trim_start()
+    let i = 0u64
+    while i < src_l.len() && is_c_ident_byte(src_l.byte(i)) { i += 1u64 }
+    if i == 0u64 { return "" }
+    let macro_name = src_l[0u64..i]
+    if is_c_non_export_keyword(macro_name) { return "" }
+    let best_line: u64 = 0u64
+    let best_label = ""
+    let li: u64 = 0u64
+    while li + 1u64 < target_line && li < lines.len() {
+        let l = lines[li]
+        if line_defines_macro(l, macro_name) {
+            best_line = li + 1u64
+            best_label = "#define $macro_name"
+        } else {
+            let inc = line_local_include(l)
+            if !inc.is_empty() && file_defines_macro(src_root, inc, macro_name) {
+                best_line = li + 1u64
+                best_label = "#include \"$inc\" (#define $macro_name)"
+            }
+        }
+        li += 1u64
+    }
+    if best_line == 0u64 { return "" }
+    let g = extract_enclosing_preprocessor_guard(src_root, file_hint, best_line)
+    if g.is_empty() { "" } else { "$file_hint:$best_line ($best_label): $g" }
+}
+
+priv fn find_guard_with_includes(src_root: str, fp: str, ln: u64, inc_stack: Vec<(str, u64)>) -> str needs { std.sys.Fs } {
+    let g1 = extract_enclosing_preprocessor_guard(src_root, fp, ln)
+    if !g1.is_empty() { return g1 }
+    let idx = inc_stack.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (ifp, iln) = inc_stack[idx]
+        let g2 = extract_enclosing_preprocessor_guard(src_root, ifp, iln)
+        if !g2.is_empty() { return "$ifp:$iln: $g2" }
+    }
+    extract_macro_def_guard(src_root, fp, ln)
+}
+
+priv fn extract_quoted_header(line: str) -> str {
+    let q1 = line.find("'") catch { NotFound => { return "" } }
+    let q2 = line.find_from("'", q1 + 1u64) catch { NotFound => { return "" } }
+    if q2 > q1 + 1u64 { line[q1 + 1u64..q2].clone() } else { "" }
+}
+
+/// Parses Clang preprocessing or `c2blood unit` translation failures into structured,
+/// actionable onboarding blockers with exact enclosing `#if` guards when present.
+pub fn diagnose_import_blocker(err_msg: str, src_root: str, recipe_dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let inc_stack: Vec<(str, u64)> = []
+    let first_diag_line = ""
+    let first_file = ""
+    let first_line: u64 = 0u64
+
+    for raw in err_msg.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("In file included from ") {
+            let rest = trimmed[22u64..trimmed.len()].trim()
+            if parse_file_line_prefix(rest) is .Some((ifp, iln)) {
+                inc_stack.push((ifp, iln))
+            }
+            continue
+        }
+        if trimmed.starts_with("from ") {
+            let rest = trimmed[5u64..trimmed.len()].trim()
+            if parse_file_line_prefix(rest) is .Some((ifp, iln)) {
+                inc_stack.push((ifp, iln))
+            }
+            continue
+        }
+        let loc = parse_file_line_prefix(trimmed)
+        let fpath = match loc { .Some((f, _)) => f.clone(), .None => "" }
+        let lno = match loc { .Some((_, ln)) => ln, .None => 0u64 }
+        if first_diag_line.is_empty() && !trimmed.starts_with("c2blood:") && !trimmed.ends_with("exited 1") && !trimmed.starts_with("error:") {
+            if trimmed.contains("error:") || loc.is_some() {
+                first_diag_line = trimmed.clone()
+                first_file = fpath.clone()
+                first_line = lno
+            }
+        }
+        if trimmed.contains("file not found") {
+            let hdr = extract_quoted_header(trimmed)
+            if !hdr.is_empty() {
+                let guard = find_guard_with_includes(src_root, fpath, lno, inc_stack)
+                let (kind, sugg) = if is_non_goal_platform_header(hdr) {
+                    (
+                        "unsupported_platform_header",
+                        "Header <$hdr> is a host/OS facility outside c2blood's portable target. If optional, pass the library's own feature-selection -D flags (see preprocessor_guard) via `--define` or recipe.json \"defines\", or import via `--run`; do not stub unsupported OS APIs."
+                    )
+                } else if hdr == "threads.h" {
+                    (
+                        "unsupported_threading_header",
+                        "Multi-threaded C execution is unsupported in c2blood's single-threaded VM. Check whether the project offers a single-threaded build macro (see preprocessor_guard)."
+                    )
+                } else {
+                    (
+                        "missing_include_header",
+                        "Header <$hdr> was not found on the include path. Add its directory to recipe.json \"includes\" / \"flags\" (`-I...`), or import from compile_commands.json / `--run`."
+                    )
+                }
+                let key = "$kind:$hdr:$fpath:$lno"
+                if seen.insert(key) && out.len() < 8u64 {
+                    out.push(blocker_json(kind, fpath, lno, "missing header <$hdr>", guard, sugg))
+                }
+                inc_stack = []
+                continue
+            }
+        }
+        if trimmed.contains("computed goto") || trimmed.contains("address of a label") ||
+            trimmed.contains("AddrLabel") || trimmed.contains("IndirectGoto") {
+            let key = "computed_goto:$fpath"
+            if seen.insert(key) && out.len() < 8u64 {
+                let guard = find_guard_with_includes(src_root, fpath, lno, inc_stack)
+                out.push(blocker_json(
+                    "computed_goto_extension",
+                    fpath,
+                    lno,
+                    "GNU computed goto (&&label) is unsupported",
+                    guard,
+                    "Check preprocessor_guard for a macro that selects standard C `switch` dispatch and pass it explicitly via `--define NAME=0` or recipe.json \"defines\"."
+                ))
+            }
+            inc_stack = []
+            continue
+        }
+        if trimmed.contains("single_threaded_atomics") ||
+            ((trimmed.contains("_Atomic") || trimmed.contains("__atomic_") || trimmed.contains("__sync_")) &&
+             (trimmed.contains("E_UNSUPPORTED") || trimmed.contains("unsupported"))) {
+            let guard = find_guard_with_includes(src_root, fpath, lno, inc_stack)
+            let key = "atomics:$fpath:$lno"
+            if seen.insert(key) && out.len() < 8u64 {
+                out.push(blocker_json(
+                    "atomic_opt_in_required",
+                    fpath,
+                    lno,
+                    "C11/GNU scalar atomics require explicit single-threaded opt-in",
+                    guard,
+                    "Re-run import with `--single-threaded-atomics` or set `\"single_threaded_atomics\": true` in recipe.json if single-threaded VM semantics are acceptable."
+                ))
+            }
+            inc_stack = []
+            continue
+        }
+        if trimmed.contains("inline assembly") || (trimmed.contains("Asm") && trimmed.contains("unsupported")) {
+            let guard = find_guard_with_includes(src_root, fpath, lno, inc_stack)
+            let key = "asm:$fpath:$lno"
+            if seen.insert(key) && out.len() < 8u64 {
+                out.push(blocker_json(
+                    "unsupported_inline_asm",
+                    fpath,
+                    lno,
+                    "inline assembly is not translated",
+                    guard,
+                    "Check preprocessor_guard for a portable C fallback macro and pass it explicitly via `--define` or recipe.json \"defines\"."
+                ))
+            }
+            inc_stack = []
+            continue
+        }
+    }
+
+    if out.is_empty() {
+        let detail = if !first_diag_line.is_empty() {
+            first_diag_line
+        } else {
+            let fallback = ""
+            for raw in err_msg.lines() {
+                let t = raw.trim()
+                if !t.is_empty() { fallback = t; break }
+            }
+            fallback
+        }
+        if !detail.is_empty() {
+            let guard = extract_enclosing_preprocessor_guard(src_root, first_file, first_line)
+            out.push(blocker_json(
+                "compile_or_translate_error",
+                first_file,
+                first_line,
+                detail,
+                guard,
+                "Inspect the failure with `c2blood analyze $recipe_dir --suggest` after adjusting recipe flags/defines/units."
+            ))
+        }
+    }
+    out
+}
+
+/// Converts remaining unresolved OS runtime / missing-unit / external-symbol findings from
+/// `analyze_recipe_suggest` into structured blockers (filtering out symbols resolved by `auto_added`).
+pub fn blockers_from_suggest_report(
+    srep: std.json.Value,
+    current_modules: Vec<str>
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let active = Set.new<str>()
+    for m in current_modules { active.insert(m.clone()) }
+
+    if json_get(srep, "suggested_add_runtime") is .Some(.List { items: sadd }) {
+        let os_mods: Vec<str> = []
+        let all_caps: Vec<str> = []
+        let cap_seen = Set.new<str>()
+        for i in 0u64..sadd.len() {
+            if sadd.get(i) is .Str { value: m } {
+                if active.contains(m) { continue }
+                os_mods.push(m.clone())
+                if runtime_module_spec(m) is .Some(spec) {
+                    for c in spec.caps {
+                        if cap_seen.insert(c.clone()) { all_caps.push(c.clone()) }
+                    }
+                }
+            }
+        }
+        if !os_mods.is_empty() {
+            let caps_note = if all_caps.is_empty() { "none" } else { std.text.join(all_caps, ", ") }
+            out.push(blocker_json(
+                "opt_in_os_runtime",
+                "",
+                0u64,
+                "requires opt-in runtime module(s): ${std.text.join(os_mods, ", ")} (capabilities: $caps_note)",
+                "",
+                "c2blood never auto-enables OS capabilities. Re-run with `--runtime ${std.text.join(os_mods, ",")}` (or add them to recipe.json \"runtime\") if granting these host permissions is intended."
+            ))
+        }
+    }
+    if json_get(srep, "missing_units") is .Some(.List { items: mu }) && mu.len() > 0u64 {
+        let files: Vec<str> = []
+        let seen_f = Set.new<str>()
+        for i in 0u64..mu.len() {
+            if json_get(mu.get(i), "candidate_files") is .Some(.List { items: cfs }) {
+                for j in 0u64..cfs.len() {
+                    if cfs.get(j) is .Str { value: cf } {
+                        if seen_f.insert(cf.clone()) { files.push(cf.clone()) }
+                    }
+                }
+            }
+        }
+        if !files.is_empty() {
+            files.sort()
+            out.push(blocker_json(
+                "missing_source_unit",
+                "",
+                0u64,
+                "unresolved symbols defined in uncompiled C file(s): ${std.text.join(files, ", ")}",
+                "",
+                "Add the missing C file(s) to recipe.json \"units\" and \"files\"."
+            ))
+        }
+    }
+    if json_get(srep, "external_or_os") is .Some(.List { items: exts }) && exts.len() > 0u64 {
+        let syms: Vec<str> = []
+        let cap_n = std.num.min<u64>(exts.len(), 8u64)
+        for i in 0u64..cap_n {
+            if json_get(exts.get(i), "symbol") is .Some(.Str { value: s }) {
+                syms.push(s.clone())
+            }
+        }
+        let more = if exts.len() > cap_n { " (+${exts.len() - cap_n} more)" } else { "" }
+        out.push(blocker_json(
+            "unresolved_external_symbol",
+            "",
+            0u64,
+            "${exts.len()} unresolved external/OS symbol(s): ${std.text.join(syms, ", ")}$more",
+            "",
+            "Supply the project's feature-selection defines, extra C adapter/VFS units, or host Blood bindings (see `c2blood analyze <recipe> --suggest`)."
+        ))
+    }
+    out
+}
+
+priv fn is_c_non_export_keyword(tok: str) -> bool {
+    match tok {
+        "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default" | "return" |
+        "sizeof" | "_Alignof" | "alignof" | "typeof" | "__typeof__" | "__typeof" |
+        "__attribute__" | "__attribute" | "__extension__" | "__asm__" | "__asm" | "asm" |
+        "_Static_assert" | "static_assert" | "struct" | "union" | "enum" | "typedef" |
+        "extern" | "static" | "inline" | "__inline" | "__inline__" | "const" | "volatile" |
+        "restrict" | "void" | "char" | "short" | "int" | "long" | "float" | "double" |
+        "signed" | "unsigned" | "_Bool" | "bool" | "main" => true
+        _ => false
+    }
+}
+
+/// If `text[pos..]` starts with `"C" {` (an `extern "C" {` C++ linkage wrapper), returns the
+/// byte offset immediately past `{` so header/source scanners keep declarations at brace depth 0.
+priv fn skip_extern_c_open(text: str, pos: u64) -> Option<u64> {
+    let i = skip_ws_comments(text, pos)
+    if i + 3u64 > text.len() { return .None }
+    if text[i..i + 3u64] != "\"C\"" { return .None }
+    let j = skip_ws_comments(text, i + 3u64)
+    if j < text.len() && text.byte(j) == '{' {
+        return .Some(j + 1u64)
+    }
+    .None
+}
+
+/// Recognizes ISO C parenthesized function declarators `(fn_name) (...)` (excluding `(*ptr)`).
+/// Returns `.Some((fn_name, pos_after_rparen))` when `text[pos]` is `(` wrapping a single identifier.
+priv fn match_paren_fn_name(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if pos >= n || text.byte(pos) != '(' { return .None }
+    let i = skip_ws_comments(text, pos + 1u64)
+    if i >= n { return .None }
+    let b = text.byte(i)
+    if !(std.text.is_ascii_alpha(b) || b == '_') { return .None }
+    let start = i
+    while i < n && is_c_ident_byte(text.byte(i)) { i += 1u64 }
+    let name = text[start..i]
+    let j = skip_ws_comments(text, i)
+    if j < n && text.byte(j) == ')' {
+        return .Some((name.clone(), j + 1u64))
+    }
+    .None
+}
+
+/// Scans a C source file at brace depth 0 for non-static/non-extern/non-typedef public function definitions.
+pub fn c_file_all_public_fn_defs(text: str) -> Vec<str> {
+    let found = Set.new<str>()
+    let n = text.len()
+    let i = 0u64
+    let brace_depth = 0i64
+    let paren_depth = 0i64
+    let pp_braces: Vec<i64> = []
+    let stmt_has_static = false
+    let stmt_has_extern = false
+    let stmt_has_typedef = false
+    let at_line_start = true
+
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' { at_line_start = true; i += 1u64; continue }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1u64; continue }
+        if at_line_start && b == '#' {
+            let pp_start = i + 1u64
+            while i < n {
+                if text.byte(i) == '\\' && i + 1u64 < n && text.byte(i + 1u64) == '\n' { i += 2u64; continue }
+                if text.byte(i) == '\n' { break }
+                i += 1u64
+            }
+            let kw_raw = text[pp_start..i].trim_start()
+            if kw_raw.starts_with("if ") || kw_raw.starts_with("if\t") || kw_raw.starts_with("if(") ||
+                kw_raw.starts_with("ifdef ") || kw_raw.starts_with("ifdef\t") ||
+                kw_raw.starts_with("ifndef ") || kw_raw.starts_with("ifndef\t") {
+                pp_braces.push(brace_depth)
+            } else if kw_raw.starts_with("elif ") || kw_raw.starts_with("elif\t") || kw_raw.starts_with("elif(") ||
+                kw_raw == "else" || kw_raw.starts_with("else ") || kw_raw.starts_with("else\t") || kw_raw.starts_with("else/") {
+                if !pp_braces.is_empty() {
+                    brace_depth = pp_braces[pp_braces.len() - 1u64]
+                }
+            } else if kw_raw == "endif" || kw_raw.starts_with("endif ") || kw_raw.starts_with("endif\t") || kw_raw.starts_with("endif/") {
+                if !pp_braces.is_empty() {
+                    pp_braces.truncate(pp_braces.len() - 1u64)
+                }
+            }
+            continue
+        }
+        at_line_start = false
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n { i += 1u64 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if b == '{' { brace_depth += 1i64; i += 1u64; continue }
+        if b == '}' {
+            if brace_depth > 0i64 { brace_depth -= 1i64 }
+            if brace_depth == 0i64 {
+                stmt_has_static = false
+                stmt_has_extern = false
+                stmt_has_typedef = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '(' {
+            if brace_depth == 0i64 && paren_depth == 0i64 && !stmt_has_static && !stmt_has_extern && !stmt_has_typedef {
+                if match_paren_fn_name(text, i) is .Some((pname, after_rp)) {
+                    if !is_c_non_export_keyword(pname) && !pname.starts_with("__") &&
+                        is_valid_ident(pname) && lookahead_fn_def(text, after_rp) {
+                        found.insert(pname.clone())
+                        i = after_rp
+                        continue
+                    }
+                }
+            }
+            paren_depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == ')' { if paren_depth > 0i64 { paren_depth -= 1i64 }; i += 1u64; continue }
+        if b == ';' && brace_depth == 0i64 {
+            stmt_has_static = false
+            stmt_has_extern = false
+            stmt_has_typedef = false
+            i += 1u64
+            continue
+        }
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_c_ident_byte(text.byte(i)) { i += 1u64 }
+            if brace_depth == 0i64 && paren_depth == 0i64 {
+                let tok = text[start..i]
+                if tok == "static" { stmt_has_static = true; continue }
+                if tok == "extern" {
+                    if skip_extern_c_open(text, i) is .Some(after_brace) {
+                        i = after_brace
+                        continue
+                    }
+                    stmt_has_extern = true
+                    continue
+                }
+                if tok == "typedef" { stmt_has_typedef = true; continue }
+                if !stmt_has_static && !stmt_has_extern && !stmt_has_typedef &&
+                    !is_c_non_export_keyword(tok) && !tok.starts_with("__") &&
+                    is_valid_ident(tok) && lookahead_fn_def(text, i) {
+                    found.insert(tok.clone())
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for s in found.items_view() { out.push(s.clone()) }
+    out.sort()
+    out
+}
+
+/// Returns true if `text[pos..]` begins with `( ... )` followed by optional trailing attributes and `;`.
+priv fn lookahead_fn_decl(text: str, pos: u64) -> bool {
+    let n = text.len()
+    let i = skip_ws_comments(text, pos)
+    if i >= n || text.byte(i) != '(' { return false }
+    let depth = 1i64
+    i += 1u64
+    while i < n && depth > 0i64 {
+        let b = text.byte(i)
+        if b == '(' { depth += 1i64; i += 1u64 }
+        else if b == ')' { depth -= 1i64; i += 1u64 }
+        else if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n { i += 1u64 }
+                else if c == q { break }
+            }
+        } else if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    if depth != 0i64 { return false }
+    // Allow trailing macros/attributes like `__attribute__((...))` before `;`.
+    let steps: u64 = 0u64
+    while steps < 8u64 {
+        i = skip_ws_comments(text, i)
+        if i >= n { return false }
+        let b = text.byte(i)
+        if b == ';' { return true }
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            while i < n && is_c_ident_byte(text.byte(i)) { i += 1u64 }
+            steps += 1u64
+            continue
+        }
+        if b == '(' {
+            let ad = 1i64
+            i += 1u64
+            while i < n && ad > 0i64 {
+                if text.byte(i) == '(' { ad += 1i64 }
+                else if text.byte(i) == ')' { ad -= 1i64 }
+                i += 1u64
+            }
+            steps += 1u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+/// Scans a C header file at brace depth 0 for non-static/non-typedef function prototypes.
+pub fn c_header_public_fn_decls(text: str) -> Vec<str> {
+    let found = Set.new<str>()
+    let n = text.len()
+    let i = 0u64
+    let brace_depth = 0i64
+    let paren_depth = 0i64
+    let pp_braces: Vec<i64> = []
+    let stmt_has_static = false
+    let stmt_has_typedef = false
+    let at_line_start = true
+
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' { at_line_start = true; i += 1u64; continue }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1u64; continue }
+        if at_line_start && b == '#' {
+            let pp_start = i + 1u64
+            while i < n {
+                if text.byte(i) == '\\' && i + 1u64 < n && text.byte(i + 1u64) == '\n' { i += 2u64; continue }
+                if text.byte(i) == '\n' { break }
+                i += 1u64
+            }
+            let kw_raw = text[pp_start..i].trim_start()
+            if kw_raw.starts_with("if ") || kw_raw.starts_with("if\t") || kw_raw.starts_with("if(") ||
+                kw_raw.starts_with("ifdef ") || kw_raw.starts_with("ifdef\t") ||
+                kw_raw.starts_with("ifndef ") || kw_raw.starts_with("ifndef\t") {
+                pp_braces.push(brace_depth)
+            } else if kw_raw.starts_with("elif ") || kw_raw.starts_with("elif\t") || kw_raw.starts_with("elif(") ||
+                kw_raw == "else" || kw_raw.starts_with("else ") || kw_raw.starts_with("else\t") || kw_raw.starts_with("else/") {
+                if !pp_braces.is_empty() {
+                    brace_depth = pp_braces[pp_braces.len() - 1u64]
+                }
+            } else if kw_raw == "endif" || kw_raw.starts_with("endif ") || kw_raw.starts_with("endif\t") || kw_raw.starts_with("endif/") {
+                if !pp_braces.is_empty() {
+                    pp_braces.truncate(pp_braces.len() - 1u64)
+                }
+            }
+            continue
+        }
+        at_line_start = false
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                i += 1u64
+                if c == '\\' && i < n { i += 1u64 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if b == '{' { brace_depth += 1i64; i += 1u64; continue }
+        if b == '}' {
+            if brace_depth > 0i64 { brace_depth -= 1i64 }
+            if brace_depth == 0i64 {
+                stmt_has_static = false
+                stmt_has_typedef = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '(' {
+            if brace_depth == 0i64 && paren_depth == 0i64 && !stmt_has_static && !stmt_has_typedef {
+                if match_paren_fn_name(text, i) is .Some((pname, after_rp)) {
+                    if !is_c_non_export_keyword(pname) && !pname.starts_with("__") &&
+                        is_valid_ident(pname) && lookahead_fn_decl(text, after_rp) {
+                        found.insert(pname.clone())
+                        i = after_rp
+                        continue
+                    }
+                }
+            }
+            paren_depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == ')' { if paren_depth > 0i64 { paren_depth -= 1i64 }; i += 1u64; continue }
+        if b == ';' && brace_depth == 0i64 {
+            stmt_has_static = false
+            stmt_has_typedef = false
+            i += 1u64
+            continue
+        }
+        if std.text.is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_c_ident_byte(text.byte(i)) { i += 1u64 }
+            if brace_depth == 0i64 && paren_depth == 0i64 {
+                let tok = text[start..i]
+                if tok == "static" { stmt_has_static = true; continue }
+                if tok == "extern" {
+                    if skip_extern_c_open(text, i) is .Some(after_brace) {
+                        i = after_brace
+                        continue
+                    }
+                    continue
+                }
+                if tok == "typedef" { stmt_has_typedef = true; continue }
+                if !stmt_has_static && !stmt_has_typedef &&
+                    !is_c_non_export_keyword(tok) && !tok.starts_with("__") &&
+                    is_valid_ident(tok) && lookahead_fn_decl(text, i) {
+                    found.insert(tok.clone())
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for s in found.items_view() { out.push(s.clone()) }
+    out.sort()
+    out
+}
+
+/// Discovers public C exports directly from imported headers & units when full translation
+/// is blocked (preferring `header_decls ∩ unit_defs` to filter internal helpers cleanly).
+pub fn discover_public_exports_fallback(
+    src_root: str,
+    unit_paths: Vec<str>,
+    header_paths: Vec<str>
+) -> Vec<str> needs { std.sys.Fs } {
+    let unit_defs = Set.new<str>()
+    for up in unit_paths {
+        let full = path_join(src_root, up)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        if st.kind != .File || st.len > 16u64 * 1024u64 * 1024u64 { continue }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+        }
+        let defs = c_file_all_public_fn_defs(text)
+        for sym in defs {
+            unit_defs.insert(sym.clone())
+        }
+    }
+    let hdr_decls = Set.new<str>()
+    for hp in header_paths {
+        let full = path_join(src_root, hp)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        if st.kind != .File || st.len > 4u64 * 1024u64 * 1024u64 { continue }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { continue }
+        }
+        let decls = c_header_public_fn_decls(text)
+        for sym in decls {
+            hdr_decls.insert(sym.clone())
+        }
+    }
+    let both: Vec<str> = []
+    for sym in unit_defs.items_view() {
+        if hdr_decls.contains(sym) { both.push(sym.clone()) }
+    }
+    if !both.is_empty() {
+        both.sort()
+        return both
+    }
+    let clean: Vec<str> = []
+    let all: Vec<str> = []
+    for sym in unit_defs.items_view() {
+        all.push(sym.clone())
+        if !sym.starts_with("_") { clean.push(sym.clone()) }
+    }
+    if !clean.is_empty() {
+        clean.sort()
+        return clean
+    }
+    all.sort()
+    all
+}
+
 test "parse_unresolved_from_linker extracts functions, globals, and callbacks" {
     let err = "a.c:10:5: unresolved function sin\na.c:12:3: unresolved global stderr\nb.c:4:1: unresolved callback cmp_fn\n"
     let got = parse_unresolved_from_linker(err)
@@ -1018,4 +1917,33 @@ test "c_file_defines_symbols distinguishes definitions from prototypes and stati
     assert !found.contains("proto_fn")
     assert !found.contains("hidden_fn")
     assert !found.contains("ext_var")
+}
+
+test "public export discovery intersects header declarations and C definitions cleanly" {
+    let hdr = "#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef int (*cb_t)(int);\nextern int api_init(int n);\nAPI_EXPORT void api_run(const char *s) __attribute__((nonnull(1)));\nstatic inline int hdr_inline(void) { return 0; }\n#ifdef __cplusplus\n}\n#endif\n"
+    let src = "static int internal_helper(void) { return 1; }\nint private_unlisted(void) { return 2; }\nint api_init(int n) { return n + internal_helper(); }\nAPI_EXPORT void api_run(const char *s) { (void)s; }\nint main(void) { return 0; }\n"
+    let hdecls = c_header_public_fn_decls(hdr)
+    let cdefs = c_file_all_public_fn_defs(src)
+    assert hdecls.contains("api_init") && hdecls.contains("api_run")
+    assert !hdecls.contains("cb_t") && !hdecls.contains("hdr_inline")
+    assert cdefs.contains("api_init") && cdefs.contains("api_run") && cdefs.contains("private_unlisted")
+    assert !cdefs.contains("internal_helper") && !cdefs.contains("main")
+}
+
+test "diagnose_import_blocker extracts enclosing preprocessor guard and classifies platform headers" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/c2blood_w4_guard_test"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let sample = "#if (!defined(FOO_OMIT_MMAP) || \\\n    FOO_MAX_MMAP > 0)\n#include <sys/mman.h>\n#endif\n"
+        std.sys.Fs.write(path_join(tmp, "demo.c"), std.bytes.of_str(sample))?
+        let err = "demo.c:3:10: fatal error: 'sys/mman.h' file not found\n"
+        let blockers = diagnose_import_blocker(err, tmp, "ports/demo")
+        assert blockers.len() == 1u64
+        let b = blockers[0]
+        assert json_str_field(b, "kind", "") == "unsupported_platform_header"
+        let guard = json_str_field(b, "preprocessor_guard", "")
+        assert guard.contains("FOO_OMIT_MMAP") && guard.contains("FOO_MAX_MMAP > 0")
+    }
 }

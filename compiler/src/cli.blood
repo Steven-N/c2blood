@@ -1047,8 +1047,43 @@ priv fn format_import_summary(res: std.json.Value, recipe_opt: Option<str>, dest
     if unverified {
         out.push_str("  Warning:      marked unverified due to C compiler flags or ABI differences (run with --json for details)\n")
     }
+    let has_blockers = false
+    if json_get(res, "blockers") is .Some(.List { items: bitems }) && bitems.len() > 0u64 {
+        has_blockers = true
+        out.push_str("\nBlockers before building (${bitems.len()}):\n")
+        for i in 0u64..bitems.len() {
+            let b = bitems.get(i)
+            let bfile = json_str_field(b, "file", "")
+            let bline = match json_get(b, "line") {
+                .Some(v) => v.as_i64() ?? 0i64
+                .None => 0i64
+            }
+            let bdetail = json_str_field(b, "detail", "")
+            let bguard = json_str_field(b, "preprocessor_guard", "")
+            let bsugg = json_str_field(b, "suggestion", "")
+            let loc_s = if !bfile.is_empty() && bline > 0i64 { "$bfile:$bline: " } else if !bfile.is_empty() { "$bfile: " } else { "" }
+            out.push_str("  - $loc_s$bdetail\n")
+            if !bguard.is_empty() {
+                out.push_str("    guard:      $bguard\n")
+            }
+            if !bsugg.is_empty() {
+                out.push_str("    action:     $bsugg\n")
+            }
+        }
+    }
+    let build_hints = json_str_list_field(res, "build_config_hints")
+    if !build_hints.is_empty() && (has_blockers || json_str_field(res, "source_mode", "") == "directory") {
+        out.push_str("\nBuild configuration detected:\n")
+        for h in build_hints {
+            out.push_str("  - $h\n")
+        }
+    }
     out.push_str("\nWhat to do next:\n")
-    if placeholder {
+    if has_blockers {
+        out.push_str("  1. Resolve the blocker(s) listed above (update $recipe_label/recipe.json or re-run `c2blood import` with explicit flags).\n")
+        out.push_str("  2. Translate the C code and generate starter files:\n")
+        out.push_str("       c2blood build $recipe_label --dest $dest_label\n")
+    } else if placeholder {
         out.push_str("  1. Set \"exports\" in $recipe_label/recipe.json (run `c2blood analyze $recipe_label --suggest` to list candidates).\n")
         out.push_str("  2. Translate the C code and generate starter files:\n")
         out.push_str("       c2blood build $recipe_label --dest $dest_label\n")

@@ -4576,14 +4576,21 @@ pub fn import_project(
 
     save_json(recipe_file, json_obj(recipe_fields))?
 
-    // 8b. Auto-detect missing pure runtime modules (never auto-enabling OS capabilities)
-    //     and populate candidate exports when `--exports` was omitted.
+    // 8b. Auto-detect missing pure runtime modules (never auto-enabling OS capabilities),
+    //     populate candidate exports when `--exports` was omitted, and surface actionable
+    //     diagnostics + build-system hints whenever translation or linking is blocked.
     let auto_added_runtime: Vec<str> = []
+    let build_config_hints = detect_build_config_hints(src_root)
+    let blockers: Vec<std.json.Value> = []
+    let suggest_err: Option<str> = .None
     let suggest_opt: Option<std.json.Value> = try {
         let loaded = load_recipe(ws, recipe_dir, .None)?
         .Some(analyze_recipe_suggest(ws, loaded, .Enabled, .Quiet)?)
     } catch {
-        CliError { .. } => .None
+        CliError { msg } => {
+            suggest_err = .Some(msg)
+            .None
+        }
     }
     if suggest_opt is .Some(srep) {
         let recipe_changed = false
@@ -4629,6 +4636,21 @@ pub fn import_project(
         }
         if recipe_changed {
             save_json(recipe_file, doc)?
+        }
+        blockers = blockers_from_suggest_report(srep, plan.modules)
+    } else if suggest_err is .Some(emsg) {
+        blockers = diagnose_import_blocker(emsg, final_src, recipe_dir)
+        if exports_placeholder {
+            let fallback_exps = discover_public_exports_fallback(final_src, all_unit_paths, headers)
+            if !fallback_exps.is_empty() {
+                let doc = read_json_file(recipe_file)?
+                exports_list = fallback_exps
+                exports_placeholder = false
+                doc = json_obj_with_field(doc, "exports", json_str_list(exports_list))
+                save_json(recipe_file, doc)?
+                add_unique_str(mut notes, mut note_seen,
+                    "discovered ${exports_list.len()} public export(s) from C headers/sources while translation is blocked; resolve blockers before running c2blood build")
+            }
         }
     }
 
@@ -4787,6 +4809,8 @@ pub fn import_project(
         ("package_caps", json_str_list(plan.caps)),
         ("exports", json_str_list(exports_list)),
         ("exports_placeholder", std.json.Value.Bool { value: exports_placeholder }),
+        ("blockers", json_arr(blockers)),
+        ("build_config_hints", json_str_list(build_config_hints)),
         ("notes", json_str_list(notes)),
         ("next_steps", json_str_list(next_steps))
     ])
