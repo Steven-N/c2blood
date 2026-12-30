@@ -2791,6 +2791,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     g.label_goto_count = Map.new<u64, u32>()
     g.hoist_local_labels = Set.new<u64>()
     g.words = Set.new<u64>()
+    g.native_arrays = Map.new<u64, NativeArr>()
     g.hoisted = Set.new<u64>()
     g.settled = Set.new<u64>()
     g.fn_body = 0u32
@@ -2838,6 +2839,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     }
     g.has_leap = g.contains_setjmp(body)
     g.scan(body)
+    g.analyze_native_arrays(k, body)
     for c in g.children(n) {
         let p = g.t.at(c)
         if p.kind != .Parm { continue }
@@ -5434,6 +5436,780 @@ priv fn write_structural_sig(
         .Bad => {
             bad = true
             out.push_byte('?')
+        }
+    }
+}
+
+/// Extracts a constant integer literal string for a promoted native array element.
+priv fn G.native_arr_elem_const(mut g: G, na: NativeArr, n: u32) -> Option<str> {
+    if n == 0u32 { return .Some(if na.is_word { "0u32" } else { typed_zero(g.y, na.elem_ty) }) }
+    let x = g.t.at(g.bare(n))
+    if x.kind == .ImplicitInit {
+        return .Some(if na.is_word { "0u32" } else { typed_zero(g.y, na.elem_ty) })
+    }
+    if na.is_word {
+        if g.try_word_init(na.elem_ty, n, 0u32) is .Some(w) { return .Some("${w}u32") }
+        return .None
+    }
+    let eq = g.y.at(na.elem_ty)
+    match eq.shape {
+        .Bool => {
+            if g.constant(n) is .Some(v) { return .Some(if v != 0i64 { "true" } else { "false" }) }
+            .None
+        }
+        .Int | .Ptr => {
+            if g.constant(n) is .Some(v) {
+                let lit = g.lit(v, na.elem_ty)
+                if na.elem_bt == "i8" || na.elem_bt == "i16" || na.elem_bt == "i32" || na.elem_bt == "i64" ||
+                    na.elem_bt == "u8" || na.elem_bt == "u16" || na.elem_bt == "u32" || na.elem_bt == "u64" {
+                    if lit.s.contains("(") || lit.s.ends_with(na.elem_bt) { return .Some(lit.s) }
+                    return .Some("${lit.s}${na.elem_bt}")
+                }
+                return .Some(lit.s)
+            }
+            .None
+        }
+        .Float => {
+            if g.float_constant(n) is .Some(fv) {
+                if fv == 0.0f64 { return .Some("0.0${na.elem_bt}") }
+                return .None
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Evaluates a constant initializer for a promoted native Blood `[T; N]` local array.
+pub fn G.try_native_arr_init_expr(mut g: G, na: NativeArr, init: u32) -> Option<str> {
+    let z = if na.is_word { "0u32" } else { typed_zero(g.y, na.elem_ty) }
+    if init == 0u32 { return .Some("[$z; ${na.count}]") }
+    let x = g.t.at(g.bare(init))
+    if x.kind == .ImplicitInit { return .Some("[$z; ${na.count}]") }
+    if x.kind != .InitList { return .None }
+    let c = x.child
+    if x.has(F_FILLER) {
+        if c == 0u32 { return .Some("[$z; ${na.count}]") }
+        let filler = g.native_arr_elem_const(na, c)
+        if filler is .None || (filler ?? "") != z { return .None }
+        c = g.t.at(c).next
+    }
+    let vals: Vec<str> = []
+    let all_zero = true
+    while c != 0u32 && vals.len() < na.count.to_u64() {
+        let .Some(ev) = g.native_arr_elem_const(na, c) else { return .None }
+        if ev != z { all_zero = false }
+        vals.push(move ev)
+        c = g.t.at(c).next
+    }
+    if all_zero { return .Some("[$z; ${na.count}]") }
+    if na.count > 64u32 { return .None }
+    while vals.len() < na.count.to_u64() { vals.push(z.clone()) }
+    .Some("[${std.text.join(vals, ", ")}]")
+}
+
+/// Unwraps pointer-decay/paren (and optional `BitCast` for `memset`) to a local variable `Ref` id.
+priv fn G.unwrap_arr_ref(g: G, n: u32, allow_bitcast: bool) -> u64 {
+    let k = g.bare(n)
+    let saw_decay = false
+    while true {
+        let x = g.t.at(k)
+        if x.kind == .Implicit || x.kind == .Cast {
+            let kd = g.t.raw(x.val)
+            if kd == b"ArrayToPointerDecay" {
+                saw_decay = true
+                k = g.bare(x.child)
+                continue
+            }
+            if kd == b"NoOp" || (allow_bitcast && kd == b"BitCast") {
+                k = g.bare(x.child)
+                continue
+            }
+        }
+        break
+    }
+    if !saw_decay { return 0u64 }
+    let rx = g.t.at(k)
+    if rx.kind == .Ref && rx.to_kind == .Var { rx.to } else { 0u64 }
+}
+
+/// Matches `memset(arr, const_byte, sizeof(arr))` for a candidate or promoted `NativeArr`.
+pub fn G.match_arr_memset_in(
+    mut g: G,
+    arrs: Map<u64, NativeArr>,
+    a0: u32,
+    a1: u32,
+    a2: u32
+) -> Option<(u64, str)> {
+    if arrs.is_empty() { return .None }
+    let id = g.unwrap_arr_ref(a0, true)
+    if id == 0u64 { return .None }
+    let .Some(na) = arrs.get_view(id) else { return .None }
+    let .Some(nv) = g.constant(a2) else { return .None }
+    if nv != na.count.to_i64() * na.elem_size.to_i64() { return .None }
+    let .Some(bv) = g.constant(a1) else { return .None }
+    let byte = bv.to_u64() & 0xffu64
+    if byte == 0u64 {
+        let z = if na.is_word { "0u32" } else { typed_zero(g.y, na.elem_ty) }
+        return .Some((id, "[$z; ${na.count}]"))
+    }
+    if na.is_word || na.elem_bt == "u32" {
+        let w = byte | (byte << 8u64) | (byte << 16u64) | (byte << 24u64)
+        return .Some((id, "[${w}u32; ${na.count}]"))
+    }
+    if na.elem_bt == "u8" {
+        return .Some((id, "[${byte}u8; ${na.count}]"))
+    }
+    if na.elem_bt == "i8" {
+        let sv = byte.to_u8().to_i8()
+        return .Some((id, "[${sv}i8; ${na.count}]"))
+    }
+    .None
+}
+
+priv fn G.collect_native_arr_cands(mut g: G, n: u32, mut has_local_type: bool, mut cands: Map<u64, NativeArr>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Record || x.kind == .Typedef || x.kind == .Enum {
+        has_local_type = true
+        return
+    }
+    if x.kind == .Var && !x.has(F_STATIC) && !x.has(F_EXTERN) && !x.has(F_CLEANUP) {
+        let ty_s = g.t.text(x.ty)
+        let dty_s = g.t.text(x.dty)
+        if !has_local_type && !ty_s.contains(" at ") && !dty_s.contains(" at ") &&
+            (ty_s.contains("[") || dty_s.contains("[")) &&
+            !is_vla_type_spelling(ty_s) && !is_vla_type_spelling(dty_s) {
+            let vol = is_volatile_type(ty_s) || is_volatile_type(dty_s)
+            let atom = is_atomic_type(ty_s) || is_atomic_type(dty_s)
+            if !vol && !atom {
+                let ty = g.type_of(n)
+                let q = g.y.at(ty)
+                if q.shape == .Arr && q.count >= 1u32 && q.count <= 256u32 {
+                    let sz = g.y.size(g.t, ty)
+                    let elem_ty = q.of
+                    let esz = g.y.size(g.t, elem_ty)
+                    if sz > 0u32 && esz > 0u32 && sz == q.count * esz && (g.y.object_quals(elem_ty) & Q_VOLATILE) == 0u8 {
+                        let eq = g.y.at(elem_ty)
+                        let eligible = false
+                        let is_word = false
+                        let elem_bt = ""
+                        if eq.shape == .Rec && esz == 4u32 && g.word_record(elem_ty) {
+                            eligible = true
+                            is_word = true
+                            elem_bt = "u32"
+                        } else if (eq.shape == .Int || eq.shape == .Ptr || eq.shape == .Float || eq.shape == .Bool) &&
+                            (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) {
+                            eligible = true
+                            elem_bt = g.y.blood(elem_ty)
+                        }
+                        if eligible {
+                            let na = NativeArr { elem_ty, elem_bt, elem_size: esz, count: q.count, is_word }
+                            let init = g.initializer(n)
+                            if g.try_native_arr_init_expr(na, init) is .Some(_) {
+                                cands.insert(x.id, move na)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_native_arr_cands(c, mut has_local_type, mut cands)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.unwrap_scalar_ref(g: G, n: u32) -> u64 {
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"LValueToRValue" || kd == b"NoOp" || kd == b"IntegralCast" {
+            k = g.bare(g.t.at(k).child)
+            continue
+        }
+        break
+    }
+    let x = g.t.at(k)
+    if x.kind == .Ref && (x.to_kind == .Var || x.to_kind == .Parm) { x.to } else { 0u64 }
+}
+
+priv fn G.node_mutates_id(g: G, n: u32, id: u64) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") {
+        if g.base_ref(x.child) == id { return true }
+    } else if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if (op == b"++" || op == b"--" || op == b"&") && g.base_ref(x.child) == id { return true }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.node_mutates_id(c, id) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Proves a conservative non-negative upper bound `0 <= val <= ub` for integer expression `n`.
+priv fn G.expr_max_bound(
+    mut g: G,
+    n: u32,
+    var_max: Map<u64, u64>,
+    path_max: Map<u64, u64>
+) -> Option<u64> {
+    if n == 0u32 { return .None }
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind == .Const && x.child != 0u32 {
+        return g.expr_max_bound(x.child, var_max, path_max)
+    }
+    if x.kind == .Int || x.kind == .Char || x.kind == .Const {
+        if g.constant(k) is .Some(v) && v >= 0i64 { return .Some(v.to_u64()) }
+    }
+    let ty = g.type_of(k)
+    let q = g.y.at(ty)
+    let type_ub: Option<u64> = if q.shape == .Bool {
+        .Some(1u64)
+    } else if q.shape == .Int && !q.signed && q.size == 1u32 {
+        .Some(255u64)
+    } else if q.shape == .Int && !q.signed && q.size == 2u32 {
+        .Some(65535u64)
+    } else {
+        .None
+    }
+    if x.kind == .Ref && (x.to_kind == .Var || x.to_kind == .Parm) {
+        let best = type_ub
+        if var_max.lookup(x.to) is .Some(vm) {
+            best = match best { .Some(b) => .Some(std.num.min(b, vm)), .None => .Some(vm) }
+        }
+        if path_max.lookup(x.to) is .Some(pm) {
+            best = match best { .Some(b) => .Some(std.num.min(b, pm)), .None => .Some(pm) }
+        }
+        return best
+    }
+    if x.kind == .Implicit || x.kind == .Cast {
+        let kd = g.t.raw(x.val)
+        if kd == b"LValueToRValue" || kd == b"NoOp" {
+            let inner = g.expr_max_bound(x.child, var_max, path_max)
+            return match (inner, type_ub) {
+                (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+                (.Some(a), .None) => .Some(a)
+                (.None, b) => b
+            }
+        }
+        if kd == b"IntegralCast" {
+            let inner = g.expr_max_bound(x.child, var_max, path_max)
+            if q.shape == .Bool { return .Some(1u64) }
+            if q.shape == .Int && !q.signed {
+                let dmax = if q.size == 1u32 { 255u64 } else if q.size == 2u32 { 65535u64 } else if q.size == 4u32 { 0xffffffffu64 } else { 0xffffffffffffffffu64 }
+                if inner is .Some(ib) { return .Some(std.num.min(ib, dmax)) }
+                return type_ub
+            }
+            if q.shape == .Int && q.signed {
+                let smax = if q.size == 1u32 { 127u64 } else if q.size == 2u32 { 32767u64 } else if q.size == 4u32 { 0x7fffffffu64 } else { 0x7fffffffffffffffu64 }
+                if inner is .Some(ib) && ib <= smax { return .Some(ib) }
+                return .None
+            }
+            return .None
+        }
+        return type_ub
+    }
+    if x.kind == .Binary {
+        let op = g.t.raw(x.val)
+        let l = x.child
+        let r = g.t.at(l).next
+        if op == b"&" {
+            let best = type_ub
+            if g.constant(r) is .Some(rv) && rv >= 0i64 {
+                let m = rv.to_u64()
+                best = match best { .Some(b) => .Some(std.num.min(b, m)), .None => .Some(m) }
+            }
+            if g.constant(l) is .Some(lv) && lv >= 0i64 {
+                let m = lv.to_u64()
+                best = match best { .Some(b) => .Some(std.num.min(b, m)), .None => .Some(m) }
+            }
+            if g.expr_max_bound(l, var_max, path_max) is .Some(lb) {
+                best = match best { .Some(b) => .Some(std.num.min(b, lb)), .None => .Some(lb) }
+            }
+            if g.expr_max_bound(r, var_max, path_max) is .Some(rb) {
+                best = match best { .Some(b) => .Some(std.num.min(b, rb)), .None => .Some(rb) }
+            }
+            return best
+        }
+        if op == b"%" {
+            if g.constant(r) is .Some(rv) && rv > 0i64 {
+                if g.expr_max_bound(l, var_max, path_max) is .Some(lb) {
+                    return .Some(std.num.min(lb, (rv - 1i64).to_u64()))
+                }
+            }
+            return type_ub
+        }
+        if op == b">>" {
+            if g.constant(r) is .Some(rv) && rv >= 0i64 && rv < 64i64 {
+                if g.expr_max_bound(l, var_max, path_max) is .Some(lb) {
+                    return .Some(lb >> rv.to_u64())
+                }
+            }
+            return type_ub
+        }
+        if op == b"+" && q.shape == .Int && q.size >= 4u32 {
+            if g.expr_max_bound(l, var_max, path_max) is .Some(lb) {
+                if g.expr_max_bound(r, var_max, path_max) is .Some(rb) {
+                    if lb <= 0x3fffffffu64 && rb <= 0x3fffffffu64 {
+                        return .Some(lb + rb)
+                    }
+                }
+            }
+            return type_ub
+        }
+        if op == b"*" && q.shape == .Int && q.size >= 4u32 {
+            if g.expr_max_bound(l, var_max, path_max) is .Some(lb) {
+                if g.expr_max_bound(r, var_max, path_max) is .Some(rb) {
+                    if lb <= 65535u64 && rb <= 32767u64 {
+                        return .Some(lb * rb)
+                    }
+                }
+            }
+            return type_ub
+        }
+    }
+    type_ub
+}
+
+priv fn G.collect_scalar_writes(
+    g: G,
+    n: u32,
+    mut writes: Map<u64, Vec<u32>>,
+    mut bad: Set<u64>
+) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Var && !x.has(F_STATIC) && !x.has(F_EXTERN) {
+        if g.mem_ids.contains(x.id) || is_volatile_type(g.t.text(x.ty)) || is_atomic_type(g.t.text(x.ty)) {
+            bad.insert(x.id)
+        } else if x.has(F_INIT) {
+            let k = x.child
+            let init = 0u32
+            while k != 0u32 {
+                let kx = g.t.at(k)
+                if kx.kind != .TypeNode && kx.kind != .Other && kx.kind != .Aligned && kx.kind != .Packed &&
+                    kx.kind != .MaxAlign && kx.kind != .Null && kx.kind != .Cleanup {
+                    init = k
+                }
+                k = kx.next
+            }
+            if init != 0u32 {
+                let list = writes.get_cloned(x.id) ?? []
+                list.push(init)
+                writes.insert(x.id, move list)
+            }
+        }
+    } else if x.kind == .Assign {
+        let r = g.base_ref(x.child)
+        if r != 0u64 { bad.insert(r) }
+    } else if x.kind == .Binary && g.t.raw(x.val) == b"=" {
+        let lb = g.bare(x.child)
+        let lx = g.t.at(lb)
+        if lx.kind == .Ref && (lx.to_kind == .Var || lx.to_kind == .Parm) {
+            let rhs = g.t.at(x.child).next
+            let list = writes.get_cloned(lx.to) ?? []
+            list.push(rhs)
+            writes.insert(lx.to, move list)
+        } else {
+            let r = g.base_ref(x.child)
+            if r != 0u64 { bad.insert(r) }
+        }
+    } else if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if op == b"++" || op == b"--" || op == b"&" {
+            let r = g.base_ref(x.child)
+            if r != 0u64 { bad.insert(r) }
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_scalar_writes(c, mut writes, mut bad)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.extract_cond_refinements(
+    mut g: G,
+    cond: u32,
+    branch_body: u32,
+    var_max: Map<u64, u64>,
+    path_max: Map<u64, u64>,
+    mut out: Map<u64, u64>
+) {
+    if cond == 0u32 { return }
+    let k = g.bare(cond)
+    let x = g.t.at(k)
+    if x.kind == .Binary {
+        let op = g.t.raw(x.val)
+        let l = x.child
+        let r = g.t.at(l).next
+        if op == b"&&" {
+            g.extract_cond_refinements(l, branch_body, var_max, path_max, mut out)
+            g.extract_cond_refinements(r, branch_body, var_max, path_max, mut out)
+            return
+        }
+        if op == b"==" {
+            let (expr_side, zero_side) = if g.constant(r) is .Some(0i64) {
+                (l, true)
+            } else if g.constant(l) is .Some(0i64) {
+                (r, true)
+            } else {
+                (0u32, false)
+            }
+            if zero_side {
+                let eb = g.bare(expr_side)
+                let ex = g.t.at(eb)
+                if ex.kind == .Binary && g.t.raw(ex.val) == b"&" {
+                    let al = ex.child
+                    let ar = g.t.at(al).next
+                    let (vnode, mask_opt): (u32, Option<u64>) = if g.constant(ar) is .Some(mv) && mv >= 0i64 {
+                        (al, .Some(mv.to_u64()))
+                    } else if g.constant(al) is .Some(mv) && mv >= 0i64 {
+                        (ar, .Some(mv.to_u64()))
+                    } else {
+                        (0u32, .None)
+                    }
+                    if mask_opt is .Some(mask) {
+                        let vid = g.unwrap_scalar_ref(vnode)
+                        if vid != 0u64 && !g.mem_ids.contains(vid) && !g.node_mutates_id(branch_body, vid) {
+                            if g.expr_max_bound(vnode, var_max, path_max) is .Some(ub) {
+                                let refined = ub & (~mask)
+                                let prev = out.lookup(vid) ?? ub
+                                out.insert(vid, std.num.min(prev, refined))
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if op == b"<" || op == b"<=" || op == b">" || op == b">=" {
+            let (vnode, k_opt, strict) = if op == b"<" || op == b"<=" {
+                (l, g.constant(r), op == b"<")
+            } else {
+                (r, g.constant(l), op == b">")
+            }
+            if k_opt is .Some(kv) {
+                let lim = if strict { kv - 1i64 } else { kv }
+                if lim >= 0i64 {
+                    let vid = g.unwrap_scalar_ref(vnode)
+                    if vid != 0u64 && !g.mem_ids.contains(vid) && !g.node_mutates_id(branch_body, vid) {
+                        if g.expr_max_bound(vnode, var_max, path_max) is .Some(ub) {
+                            let refined = std.num.min(ub, lim.to_u64())
+                            let prev = out.lookup(vid) ?? ub
+                            out.insert(vid, std.num.min(prev, refined))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn G.extract_for_loop_refinement(
+    mut g: G,
+    init: u32,
+    cond: u32,
+    step: u32,
+    body: u32,
+    mut out: Map<u64, u64>
+) {
+    if init == 0u32 || cond == 0u32 || step == 0u32 || body == 0u32 { return }
+    let cb = g.bare(cond)
+    let cx = g.t.at(cb)
+    if cx.kind != .Binary { return }
+    let op = g.t.raw(cx.val)
+    if op != b"<" && op != b"<=" { return }
+    let vid = g.unwrap_scalar_ref(cx.child)
+    if vid == 0u64 || g.mem_ids.contains(vid) || g.node_mutates_id(body, vid) { return }
+    let .Some(kv) = g.constant(g.t.at(cx.child).next) else { return }
+    let lim = if op == b"<" { kv - 1i64 } else { kv }
+    if lim < 0i64 { return }
+    // Verify init initializes `vid` to a non-negative constant.
+    let init_ok = false
+    let ib = g.bare(init)
+    let ix = g.t.at(ib)
+    if ix.kind == .Binary && g.t.raw(ix.val) == b"=" {
+        let lv = g.t.at(g.bare(ix.child))
+        if lv.kind == .Ref && lv.to == vid {
+            if g.constant(g.t.at(ix.child).next) is .Some(c0) && c0 >= 0i64 { init_ok = true }
+        }
+    } else if ix.kind == .DeclStmt && ix.child != 0u32 && g.t.at(ix.child).next == 0u32 {
+        let vd = g.t.at(ix.child)
+        if vd.kind == .Var && vd.id == vid {
+            let vi = g.initializer(ix.child)
+            if vi != 0u32 && g.constant(vi) is .Some(c0) && c0 >= 0i64 { init_ok = true }
+        }
+    }
+    if !init_ok { return }
+    // Verify step only increments `vid` by a positive constant (no wrap past signed max).
+    let sb = g.bare(step)
+    let sx = g.t.at(sb)
+    let step_ok = false
+    if sx.kind == .Unary && g.t.raw(sx.val) == b"++" && g.base_ref(sx.child) == vid {
+        step_ok = true
+    } else if sx.kind == .Assign && g.t.raw(sx.val) == b"+=" && g.base_ref(sx.child) == vid {
+        if g.constant(g.t.at(sx.child).next) is .Some(dv) && dv > 0i64 && dv <= 1024i64 { step_ok = true }
+    }
+    if !step_ok || lim > 0x7fff0000i64 { return }
+    let prev = out.lookup(vid) ?? lim.to_u64()
+    out.insert(vid, std.num.min(prev, lim.to_u64()))
+}
+
+priv fn G.verify_native_arr_uses(
+    mut g: G,
+    n: u32,
+    void_ctx: bool,
+    var_max: Map<u64, u64>,
+    path_max: Map<u64, u64>,
+    cands: Map<u64, NativeArr>,
+    mut disq: Set<u64>
+) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    match x.kind {
+        .SizeOf | .OffsetOf => return
+        .Compound => {
+            let c = x.child
+            while c != 0u32 {
+                g.verify_native_arr_uses(c, true, var_max, path_max, cands, mut disq)
+                c = g.t.at(c).next
+            }
+            return
+        }
+        .If => {
+            let cond = x.child
+            let then_s = if cond != 0u32 { g.t.at(cond).next } else { 0u32 }
+            let else_s = if then_s != 0u32 { g.t.at(then_s).next } else { 0u32 }
+            g.verify_native_arr_uses(cond, false, var_max, path_max, cands, mut disq)
+            let then_path = path_max.clone()
+            g.extract_cond_refinements(cond, then_s, var_max, path_max, mut then_path)
+            g.verify_native_arr_uses(then_s, true, var_max, then_path, cands, mut disq)
+            if else_s != 0u32 {
+                g.verify_native_arr_uses(else_s, true, var_max, path_max, cands, mut disq)
+            }
+            return
+        }
+        .For => {
+            let c0 = x.child
+            let c1 = if c0 != 0u32 { g.t.at(c0).next } else { 0u32 }
+            let c2 = if c1 != 0u32 { g.t.at(c1).next } else { 0u32 }
+            let c3 = if c2 != 0u32 { g.t.at(c2).next } else { 0u32 }
+            let c4 = if c3 != 0u32 { g.t.at(c3).next } else { 0u32 }
+            // Clang ForStmt has 5 children (init, condvar, cond, inc, body) or 4 (init, cond, inc, body)
+            let (init_s, cond_s, inc_s, body_s) = if c4 != 0u32 {
+                (c0, c2, c3, c4)
+            } else {
+                (c0, c1, c2, c3)
+            }
+            g.verify_native_arr_uses(init_s, true, var_max, path_max, cands, mut disq)
+            g.verify_native_arr_uses(cond_s, false, var_max, path_max, cands, mut disq)
+            g.verify_native_arr_uses(inc_s, true, var_max, path_max, cands, mut disq)
+            let loop_path = path_max.clone()
+            g.extract_for_loop_refinement(init_s, cond_s, inc_s, body_s, mut loop_path)
+            g.verify_native_arr_uses(body_s, true, var_max, loop_path, cands, mut disq)
+            return
+        }
+        .While => {
+            let cond = x.child
+            let body = if cond != 0u32 { g.t.at(cond).next } else { 0u32 }
+            g.verify_native_arr_uses(cond, false, var_max, path_max, cands, mut disq)
+            let loop_path = path_max.clone()
+            g.extract_cond_refinements(cond, body, var_max, path_max, mut loop_path)
+            g.verify_native_arr_uses(body, true, var_max, loop_path, cands, mut disq)
+            return
+        }
+        .Do => {
+            let body = x.child
+            let cond = if body != 0u32 { g.t.at(body).next } else { 0u32 }
+            g.verify_native_arr_uses(body, true, var_max, path_max, cands, mut disq)
+            g.verify_native_arr_uses(cond, false, var_max, path_max, cands, mut disq)
+            return
+        }
+        .Case | .Default | .LabelStmt | .Switch => {
+            let c = x.child
+            while c != 0u32 {
+                g.verify_native_arr_uses(c, true, var_max, path_max, cands, mut disq)
+                c = g.t.at(c).next
+            }
+            return
+        }
+        .Paren => {
+            g.verify_native_arr_uses(x.child, void_ctx, var_max, path_max, cands, mut disq)
+            return
+        }
+        .Cast | .Implicit => {
+            if g.t.raw(x.val) == b"ToVoid" {
+                g.verify_native_arr_uses(x.child, true, var_max, path_max, cands, mut disq)
+                return
+            }
+        }
+        .Unary => {
+            if g.t.raw(x.val) == b"&" {
+                let r = g.base_ref(x.child)
+                if r != 0u64 && cands.contains(r) { disq.insert(r) }
+            }
+        }
+        .Call => {
+            let name = g.callee(n)
+            if void_ctx && (name == "memset" || name == "__builtin_memset") {
+                let base = if name.starts_with("__builtin_") { name[10u64..name.len()].clone() } else { name.clone() }
+                if g.natives.contains(base) {
+                    let a0 = g.t.at(x.child).next
+                    let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
+                    let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
+                    if a2 != 0u32 && g.t.at(a2).next == 0u32 {
+                        if g.match_arr_memset_in(cands, a0, a1, a2) is .Some(_) {
+                            g.verify_native_arr_uses(a1, false, var_max, path_max, cands, mut disq)
+                            g.verify_native_arr_uses(a2, false, var_max, path_max, cands, mut disq)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        .Index => {
+            let a = x.child
+            let i = g.t.at(a).next
+            let at = g.type_of(a)
+            let kq = g.y.at(at)
+            if kq.shape == .Int || kq.shape == .Bool { let s = a; a = i; i = s }
+            let id = g.unwrap_arr_ref(a, false)
+            if id != 0u64 {
+                if cands.get_view(id) is .Some(na) {
+                    let count_u64 = na.count.to_u64()
+                    if g.expr_max_bound(i, var_max, path_max) is .Some(ub) && ub < count_u64 {
+                        g.verify_native_arr_uses(i, false, var_max, path_max, cands, mut disq)
+                        return
+                    }
+                    disq.insert(id)
+                }
+            }
+        }
+        .Ref => {
+            if x.to_kind == .Var && cands.contains(x.to) {
+                disq.insert(x.to)
+            }
+            return
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.verify_native_arr_uses(c, false, var_max, path_max, cands, mut disq)
+        c = g.t.at(c).next
+    }
+}
+
+/// Conservative check: true iff function `fn_k` could participate in direct, mutual,
+/// or external/indirect recursion (so large local arrays stay on the bounded guest shadow stack).
+priv fn G.fn_may_recurse(mut g: G, start_k: u32) -> bool {
+    let visited = Set.new<u32>()
+    let stack: Vec<u32> = [start_k]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => { break } }
+        let body = g.body_of(g.funcs[cur.to_u64()].node)
+        if body == 0u32 { continue }
+        if g.scan_calls_for_cycle(body, start_k, mut visited, mut stack) { return true }
+    }
+    false
+}
+
+priv fn G.scan_calls_for_cycle(
+    mut g: G,
+    n: u32,
+    start_k: u32,
+    mut visited: Set<u32>,
+    mut stack: Vec<u32>
+) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Call {
+        let name = g.callee(n)
+        if name.is_empty() { return true }
+        let base = if name.starts_with("__builtin_") { name[10u64..name.len()].clone() } else { name.clone() }
+        if !g.natives.contains(base) && !name.starts_with("__builtin_") {
+            let tgt = g.resolve_local_fn_alias(base)
+            if g.func_named.lookup(tgt) is .Some(ck) {
+                if ck == start_k { return true }
+                if g.funcs[ck.to_u64()].node == 0u32 { return true }
+                if visited.insert(ck) { stack.push(ck) }
+            } else {
+                return true
+            }
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.scan_calls_for_cycle(c, start_k, mut visited, mut stack) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Identifies non-escaping fixed local arrays whose every index is statically proven in `[0, N)`
+/// so they lower directly to native Blood `[T; N]` values (zero guest stack frame, `NoAlias`).
+priv fn G.analyze_native_arrays(mut g: G, fn_k: u32, body: u32) {
+    if body == 0u32 || g.has_leap || g.has_vla || g.tangled(body) { return }
+    if g.fn_may_recurse(fn_k) { return }
+    let cands = Map.new<u64, NativeArr>()
+    let has_local_type = false
+    g.collect_native_arr_cands(body, mut has_local_type, mut cands)
+    if cands.is_empty() || has_local_type { return }
+    let writes = Map.new<u64, Vec<u32>>()
+    let bad = Set.new<u64>()
+    g.collect_scalar_writes(body, mut writes, mut bad)
+    let var_max = Map.new<u64, u64>()
+    let empty_path = Map.new<u64, u64>()
+    for _pass in 0u64..4u64 {
+        let changed = false
+        for id in writes.keys() {
+            if bad.contains(id) { continue }
+            let .Some(rhs_list) = writes.get_cloned(id) else { continue }
+            let best: Option<u64> = .None
+            let ok = for rhs in rhs_list {
+                if g.expr_max_bound(rhs, var_max, empty_path) is .Some(ub) {
+                    best = match best { .Some(prev) => .Some(std.num.max(prev, ub)), .None => .Some(ub) }
+                } else {
+                    break false
+                }
+            } else { true }
+            if ok {
+                if best is .Some(v) {
+                    let old = var_max.lookup(id)
+                    if old is .None || (old ?? 0u64) != v {
+                        var_max.insert(id, v)
+                        changed = true
+                    }
+                }
+            } else {
+                bad.insert(id)
+                let _ = var_max.remove(id)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let disq = Set.new<u64>()
+    g.verify_native_arr_uses(body, true, var_max, empty_path, cands, mut disq)
+    let total_bytes = 0u32
+    for id in cands.keys() {
+        if !disq.contains(id) {
+            if cands.get_cloned(id) is .Some(na) {
+                let bytes = na.count * na.elem_size
+                if total_bytes + bytes <= 1024u32 {
+                    total_bytes += bytes
+                    g.native_arrays.insert(id, move na)
+                }
+            }
         }
     }
 }

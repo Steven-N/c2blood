@@ -1212,9 +1212,10 @@ test "Wave 2: three-tier frame prologue emits Tier 1 inline, Tier 2 defer c.leav
     json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"clean_i\",\"storageClass\":\"static\",\"type\":{\"qualType\":\"void (int *)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}},{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[]}]},")
     json.push("{\"id\":\"0x15\",\"kind\":\"FunctionDecl\",\"name\":\"setjmp\",\"type\":{\"qualType\":\"int (int *)\"}},")
     json.push("{\"id\":\"0x16\",\"kind\":\"FunctionDecl\",\"name\":\"work\",\"type\":{\"qualType\":\"void (void)\"}},")
-    // Tier 1: plain static frame (addressed local int a[4], no cleanup/setjmp/VLA/alloca)
+    // Tier 1: plain static frame (addressed local int buf[4], no cleanup/setjmp/VLA/alloca)
     json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"tier1_fn\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"CompoundStmt\",\"inner\":[")
     json.push("{\"id\":\"0x22\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"VarDecl\",\"name\":\"buf\",\"type\":{\"qualType\":\"int[4]\"}}]},")
+    json.push("{\"id\":\"0x26\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x27\",\"kind\":\"VarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x28\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x29\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int[4]\"},\"referencedDecl\":{\"id\":\"0x23\",\"kind\":\"VarDecl\",\"name\":\"buf\",\"type\":{\"qualType\":\"int[4]\"}}}]}]}]},")
     json.push("{\"id\":\"0x24\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x25\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}")
     json.push("]}]},")
     // Tier 2: cleanup-only static frame (no setjmp/VLA/alloca)
@@ -1441,4 +1442,49 @@ test "builtin fabs/copysign lower directly and always_inline survives above 300 
     let donea = ga.run_unit_with_roots("u.c", Set.new<str>())
     assert donea.troubles.is_empty()
     assert donea.code.contains("@inline(always) @overflow(wrap)\nfn big_always(")
+}
+
+test "E3.1 promotes proven non-escaping fixed local arrays to native [T; N] and keeps unproven/escaping/recursive arrays in guest memory" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    // 1. Safe non-escaping int[8] indexed with (k & 7) -> promoted to native [i32; 8], zero frame
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"safe_masked\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x13\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}]},")
+    json.push("{\"id\":\"0x15\",\"kind\":\"BinaryOperator\",\"opcode\":\"=\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    json.push("{\"id\":\"0x16\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[")
+    json.push("{\"id\":\"0x17\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x18\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int[8]\"},\"referencedDecl\":{\"id\":\"0x14\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}}]},")
+    json.push("{\"id\":\"0x19\",\"kind\":\"BinaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x1c\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"}]}]},")
+    json.push("{\"id\":\"0x1d\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"42\"}]},")
+    json.push("{\"id\":\"0x1e\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x1f\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x20\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x22\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int[8]\"},\"referencedDecl\":{\"id\":\"0x14\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}}]},{\"id\":\"0x23\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]}]}]}")
+    json.push("]}]},")
+    // 2. Unproven index arr[k] -> MUST stay in guest shadow stack (never native panic on C OOB)
+    json.push("{\"id\":\"0x30\",\"kind\":\"FunctionDecl\",\"name\":\"unproven_idx\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x31\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x32\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x33\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x34\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}]},")
+    json.push("{\"id\":\"0x35\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x36\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x37\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x38\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x39\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int[8]\"},\"referencedDecl\":{\"id\":\"0x34\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}}]},{\"id\":\"0x3a\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x3b\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x31\",\"kind\":\"ParmVarDecl\",\"name\":\"k\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}")
+    json.push("]}]},")
+    // 3. Self-recursive function with int[8] -> MUST stay in guest shadow stack (FAULT_STACK safety)
+    json.push("{\"id\":\"0x40\",\"kind\":\"FunctionDecl\",\"name\":\"rec_arr\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x41\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x42\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x43\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x44\",\"kind\":\"VarDecl\",\"name\":\"arr\",\"type\":{\"qualType\":\"int[8]\"}}]},")
+    json.push("{\"id\":\"0x45\",\"kind\":\"IfStmt\",\"inner\":[{\"id\":\"0x46\",\"kind\":\"BinaryOperator\",\"opcode\":\"<=\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x47\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x48\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x41\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x49\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]},{\"id\":\"0x4a\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x4b\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]}]},")
+    json.push("{\"id\":\"0x4c\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x4d\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x4e\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"int (*)(int)\"},\"inner\":[{\"id\":\"0x4f\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (int)\"},\"referencedDecl\":{\"id\":\"0x40\",\"kind\":\"FunctionDecl\",\"name\":\"rec_arr\",\"type\":{\"qualType\":\"int (int)\"}}}]},{\"id\":\"0x50\",\"kind\":\"BinaryOperator\",\"opcode\":\"-\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x51\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x52\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x41\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x53\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}]}]}")
+    json.push("]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    let s1 = done.code.find("fn c2m_safe_masked(") catch { NotFound => { done.code.find("pub fn safe_masked(") catch { NotFound => { assert false; return } } } }
+    let s2 = done.code.find("fn c2m_unproven_idx(") catch { NotFound => { done.code.find("pub fn unproven_idx(") catch { NotFound => { assert false; return } } } }
+    let s3 = done.code.find("fn c2m_rec_arr(") catch { NotFound => { done.code.find("pub fn rec_arr(") catch { NotFound => { assert false; return } } } }
+    let b1 = done.code[s1..s2]
+    let b2 = done.code[s2..s3]
+    let b3 = done.code[s3..done.code.len()]
+    assert b1.contains("let arr: [i32; 8] = [0i32; 8]") && !b1.contains("let fp =")
+    assert !b2.contains("[i32; 8]") && b2.contains("let fp =")
+    assert !b3.contains("[i32; 8]") && b3.contains("let fp =")
 }

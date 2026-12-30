@@ -1070,7 +1070,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                     if !g.hoist_scan(c, allow_labels, mut s) { return false }
                     c = g.t.at(c).next
                 }
-                if x.has(F_INIT) && (q.shape == .Rec || q.shape == .Arr || g.mem_ids.contains(x.id)) {
+                if x.has(F_INIT) && !g.native_arrays.contains(x.id) && (q.shape == .Rec || q.shape == .Arr || g.mem_ids.contains(x.id)) {
                     note_store(mut s)
                 }
                 return true
@@ -1091,6 +1091,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
         .Ref => {
             if x.to_kind == .Var || x.to_kind == .Parm {
                 if g.vla_bounds.contains(x.to) || g.vla_ids.contains(x.to) { return false }
+                if g.native_arrays.contains(x.to) { return true }
                 if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { note_load(mut s) }
             }
         }
@@ -1103,6 +1104,9 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                 let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
                 let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
                 if a2 == 0u32 || g.t.at(a2).next != 0u32 { return false }
+                if base == "memset" && g.match_arr_memset_in(g.native_arrays, a0, a1, a2) is .Some(_) {
+                    return true
+                }
                 // Only hoist constant small memops (`<=64B` copy, `<=128B` fill); keep dynamic/large
                 // ops on `c.memcpy`/`c.memset` so large buffers stay on hardware `_memmove`/`_memset`.
                 let nv = g.constant(a2) ?? -1i64
@@ -1798,7 +1802,7 @@ fn G.settle(mut g: G, id: u64, size: u32) {
 /// Only unaddressed records composed of unsigned integer fields can be
 /// held in one word. Nested records must use the same four-byte storage.
 /// Keep arrays, packed bit-fields and volatile accesses in guest memory.
-priv fn G.word_record(g: G, ty: u32) -> bool {
+pub fn G.word_record(g: G, ty: u32) -> bool {
     let r = g.y.at(ty).of.to_u64()
     if g.y.recs[r].size != 4 || g.y.recs[r].members.is_empty() { return false }
     let k = g.t.at(g.y.recs[r].node).child
@@ -1824,7 +1828,7 @@ priv fn G.word_record(g: G, ty: u32) -> bool {
 }
 
 /// Evaluates a constant initializer for a 4-byte `word_record` without touching static data.
-priv fn G.try_word_init(mut g: G, ty: u32, init: u32, off: u32) -> Option<u32> {
+pub fn G.try_word_init(mut g: G, ty: u32, init: u32, off: u32) -> Option<u32> {
     if init == 0u32 { return .Some(0u32) }
     let x = g.t.at(g.bare(init))
     if x.kind == .ImplicitInit { return .Some(0u32) }
@@ -1923,6 +1927,14 @@ fn G.declaration(mut g: G, n: u32) {
             g.line("$name = $val")
             return
         }
+    }
+    if g.native_arrays.get_cloned(v.id) is .Some(na) {
+        if g.try_native_arr_init_expr(na, init) is .Some(init_s) {
+            g.settled.insert(v.id)
+            g.line("let $name: [${na.elem_bt}; ${na.count}] = $init_s")
+            return
+        }
+        g.native_arrays.remove(v.id)
     }
     if q.shape == .Arr && size == 0u32 {
         g.vla_ids.insert(v.id)

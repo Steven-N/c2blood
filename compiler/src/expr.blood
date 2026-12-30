@@ -18,6 +18,8 @@ pub enum Place {
     Bits { base: str, rank: u8, off: u32, ty: u32, bit: u32, width: u32 }
     /// Direct subscript into a local VLA: checks `0 <= idx < bound` and trips non-unwinding `FAULT_OOB`.
     VlaElem { vla_base: str, bound: str, idx: str, elem_size: u32, off: u32, bit: u32, width: u32, is_bits: bool, ty: u32 }
+    /// Direct subscript into a non-escaping native Blood `[T; N]` local array with proven in-bounds `idx` (`u64`).
+    ArrElem { name: str, idx: str, off: u32, is_word: bool, ty: u32 }
 }
 
 priv fn vla_elem_addr(vla_base: str, idx_expr: str, elem_size: u32, off: u32) -> E {
@@ -30,7 +32,7 @@ priv fn vla_elem_addr(vla_base: str, idx_expr: str, elem_size: u32, off: u32) ->
     address(base, 3u8, off)
 }
 
-priv fn typed_zero(y: Types, ty: u32) -> str {
+pub fn typed_zero(y: Types, ty: u32) -> str {
     let q = y.at(ty)
     match q.shape {
         .Bool => "false"
@@ -49,7 +51,7 @@ pub fn address(base: str, rank: u8, off: u32) -> E {
 
 fn G.place_addr(mut g: G, p: Place) -> E {
     match p {
-        .Var { name, .. } | .Word { name, .. } => { g.troubles.push("${g.path}: ${g.fname}: address of a register variable $name"); atom("0u32", T_U32) }
+        .Var { name, .. } | .Word { name, .. } | .ArrElem { name, .. } => { g.troubles.push("${g.path}: ${g.fname}: address of a register variable $name"); atom("0u32", T_U32) }
         .Mem { base, rank, off, .. } => address(base, rank, off)
         .Bits { base, rank, off, .. } => address(base, rank, off)
         .VlaElem { vla_base, idx, elem_size, off, .. } => vla_elem_addr(vla_base, idx, elem_size, off)
@@ -166,6 +168,19 @@ fn G.load(mut g: G, p: Place) -> E {
             let ld = g.emit_load(g.y.blood(ty), a.s)
             atom("{ let $vi: i64 = $idx; if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base); $z } else { $ld } }", ty)
         }
+        .ArrElem { name, idx, off, is_word, ty } => {
+            if !is_word {
+                return atom("$name[$idx]", ty)
+            }
+            let q = g.y.at(ty)
+            if q.shape == .Rec {
+                let tmp = g.temp_mem(ty)
+                return atom("{ ${g.emit_store("u32", tmp, "$name[$idx]")}; $tmp }", ty)
+            }
+            if q.size == 4u32 { return atom("$name[$idx]", ty) }
+            let bits = if off == 0u32 { "$name[$idx]" } else { "($name[$idx] >> ${off * 8u32})" }
+            atom("$bits.to_${g.y.blood(ty)}()", ty)
+        }
     }
 }
 
@@ -248,6 +263,19 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
             }
             "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { ${g.emit_store(bt, a.s, v.s)} }"
         }
+        .ArrElem { name, idx, off, is_word, ty } => {
+            if !is_word {
+                return "$name[$idx] = ${v.s}"
+            }
+            let q = g.y.at(ty)
+            if q.shape == .Rec { return "$name[$idx] = ${g.emit_load("u32", v.s)}" }
+            if q.size == 4u32 { return "$name[$idx] = ${v.s}" }
+            let mask = ~(((1u32 << (q.size * 8u32)) - 1u32) << (off * 8u32))
+            let slot = g.fresh()
+            let iv = g.fresh()
+            let shifted = if off == 0u32 { "$slot.to_u32()" } else { "($slot.to_u32() << ${off * 8u32})" }
+            "let $slot: ${g.y.blood(ty)} = ${v.s}\x07let $iv: u64 = $idx\x07$name[$iv] = ($name[$iv] & $mask) | $shifted"
+        }
     }
 }
 
@@ -279,12 +307,18 @@ fn G.once(mut g: G, p: Place) -> (str, Place) {
             let v = g.fresh()
             return ("let $v: i64 = $idx\x07", .VlaElem { vla_base: vla_base.clone(), bound: bound.clone(), idx: v, elem_size, off, bit, width, is_bits, ty })
         }
+        .ArrElem { name, idx, off, is_word, ty } => {
+            if acts(idx) {
+                let v = g.fresh()
+                return ("let $v: u64 = $idx\x07", .ArrElem { name: name.clone(), idx: v, off, is_word, ty })
+            }
+        }
         _ => {}
     }
     ("", p.as_type(p.type_of()))
 }
 
-fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty, .VlaElem { ty, .. } => ty } }
+fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty, .VlaElem { ty, .. } => ty, .ArrElem { ty, .. } => ty } }
 
 /// Whether the way to a place leads through memory, so that a call can change it.
 fn Place.moves(p: Place) -> bool {
@@ -293,6 +327,7 @@ fn Place.moves(p: Place) -> bool {
         .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
         .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
         .VlaElem { .. } => true
+        .ArrElem { idx, .. } => idx.contains("c.") || idx.contains("rt.m_") || idx.contains("c2m_") || idx.contains("c2r_") || idx.contains("?") || idx.contains("\x03")
     }
 }
 
@@ -326,6 +361,9 @@ pub fn G.place(mut g: G, n: u32) -> Place {
                     vla_base: vla_base.clone(), bound: bound.clone(), idx: idx.clone(), elem_size,
                     off: off + f.off, bit: f.bit, width: f.width, is_bits: f.is_bits, ty: f.ty
                 }
+                .ArrElem { name, idx, off, is_word: true, .. } => .ArrElem {
+                    name: name.clone(), idx: idx.clone(), off: off + f.off, is_word: true, ty: f.ty
+                }
                 _ => { g.trouble(n, "member of a register variable"); .Mem { base: "0u32", rank: 0u8, off: 0u32, ty: f.ty } }
             }
         }
@@ -353,6 +391,14 @@ pub fn G.place(mut g: G, n: u32) -> Place {
                 let target = g.bare(g.t.at(ab).child)
                 let tx = g.t.at(target)
                 if tx.kind == .Ref {
+                    if g.native_arrays.get_cloned(tx.to) is .Some(na) {
+                        let aname = if g.locals.get_view(tx.to) is .Some(lv) { lv.name.clone() } else { "" }
+                        if !aname.is_empty() {
+                            let ie = g.convert(g.value(i), T_U64)
+                            let idx_s = if ie.lit { "${ie.s}u64" } else { ie.s.clone() }
+                            return .ArrElem { name: aname, idx: idx_s, off: 0u32, is_word: na.is_word, ty }
+                        }
+                    }
                     if g.vla_bounds.get_cloned(tx.to) is .Some((vla_base, bound_var, elem_size)) {
                         let ie = g.convert(g.value(i), T_I64)
                         return .VlaElem {
@@ -415,6 +461,9 @@ fn Place.as_type(p: Place, ty: u32) -> Place {
         .Bits { base, rank, off, bit, width, .. } => .Bits { base: base.clone(), rank, off, ty, bit, width }
         .VlaElem { vla_base, bound, idx, elem_size, off, bit, width, is_bits, .. } => .VlaElem {
             vla_base: vla_base.clone(), bound: bound.clone(), idx: idx.clone(), elem_size, off, bit, width, is_bits, ty
+        }
+        .ArrElem { name, idx, off, is_word, .. } => .ArrElem {
+            name: name.clone(), idx: idx.clone(), off, is_word, ty
         }
     }
 }
@@ -1827,17 +1876,33 @@ pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
     let p = g.place(l)
     if op == "=" {
         if q.shape == .Rec || q.shape == .Arr {
-            // A direct aggregate copy from a word needs no temporary or address.
+            // A direct aggregate copy from a word or word-array element needs no temporary or address.
             if !keep && q.shape == .Rec {
-                let src = g.t.at(g.bare(r))
-                if src.kind == .Implicit && g.t.raw(src.val) == b"LValueToRValue" {
-                    src = g.t.at(g.bare(src.child))
+                let src_n = g.bare(r)
+                if g.t.at(src_n).kind == .Implicit && g.t.raw(g.t.at(src_n).val) == b"LValueToRValue" {
+                    src_n = g.bare(g.t.at(src_n).child)
                 }
-                if src.kind == .Ref && g.words.contains(src.to) && g.locals.get_view(src.to) is .Some(v) {
-                    if p is .Word { name, .. } { return ("$name = ${v.name}", atom("", lt)) }
+                let src = g.t.at(src_n)
+                let src_word_expr: Option<str> = if src.kind == .Ref && g.words.contains(src.to) {
+                    if g.locals.get_view(src.to) is .Some(v) { .Some(v.name.clone()) } else { .None }
+                } else if src.kind == .Index {
+                    let sp = g.place(src_n)
+                    if sp is .ArrElem { name: sname, idx: sidx, off: 0u32, is_word: true, .. } {
+                        .Some("$sname[$sidx]")
+                    } else { .None }
+                } else { .None }
+                if src_word_expr is .Some(sw) {
+                    if p is .Word { name, .. } { return ("$name = $sw", atom("", lt)) }
+                    if p is .ArrElem { name, idx, off: 0u32, is_word: true, .. } {
+                        if acts(idx) && acts(sw) {
+                            let vv = g.fresh()
+                            return ("let $vv: u32 = $sw\x07$name[$idx] = $vv", atom("", lt))
+                        }
+                        return ("$name[$idx] = $sw", atom("", lt))
+                    }
                     if p is .Mem { base, rank, off, .. } {
                         let a = address(base, rank, off)
-                        return (g.emit_store("u32", a.s, v.name.clone()), atom("", lt))
+                        return (g.emit_store("u32", a.s, sw), atom("", lt))
                     }
                 }
             }
@@ -1845,7 +1910,7 @@ pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
             if !keep { return (g.store(p, e), atom("", lt)) }
             let (first, p) = g.once(p)
             let line = g.store(p, e)
-            let a = if p is .Word { .. } { g.load(p) } else { g.place_addr(p) }
+            let a = if p is .Word { .. } || p is .ArrElem { .. } { g.load(p) } else { g.place_addr(p) }
             return ("", atom("{ $first$line; ${a.s} }", lt))
         }
         let e = g.value(r)
@@ -1984,6 +2049,7 @@ pub fn G.effect(mut g: G, n: u32) -> str {
         .Call => {
             if g.callee(n) == "__builtin_constant_p" { return "" }
             if g.try_reg_memcpy_stmt(n) is .Some(stmt) { return move stmt }
+            if g.try_native_arr_memset_stmt(n) is .Some(stmt) { return move stmt }
             let ty = g.type_of(n)
             let e = g.call(n, ty)
             // the mark becomes `let _ = ` where the call ends a block and would be its value
@@ -2066,6 +2132,27 @@ priv fn G.bitcast_reg(g: G, src: str, from_ty: u32, to_ty: u32) -> str {
         return "std.f64.from_bits($u)"
     }
     "$src.to_$tb()"
+}
+
+/// Lowers statement-context `memset(native_arr, const_byte, sizeof(native_arr))` directly
+/// to a native Blood `[T; N]` array literal reset without touching guest memory.
+priv fn G.try_native_arr_memset_stmt(mut g: G, n: u32) -> Option<str> {
+    if g.native_arrays.is_empty() { return .None }
+    let x = g.t.at(n)
+    let name = g.callee(n)
+    if name != "memset" && name != "__builtin_memset" { return .None }
+    let base = if name.starts_with("__builtin_") { name[10u64..name.len()].clone() } else { name.clone() }
+    if !g.natives.contains(base) { return .None }
+    let a0 = g.t.at(x.child).next
+    let a1 = if a0 != 0u32 { g.t.at(a0).next } else { 0u32 }
+    let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
+    if a2 == 0u32 || g.t.at(a2).next != 0u32 { return .None }
+    if g.match_arr_memset_in(g.native_arrays, a0, a1, a2) is .Some((id, lit)) {
+        if g.locals.get_view(id) is .Some(lv) {
+            return .Some("${lv.name} = $lit")
+        }
+    }
+    .None
 }
 
 /// Lowers statement-context `memcpy(&local, src, N)` or `memcpy(dst, &local, N)` directly
