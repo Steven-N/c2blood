@@ -1097,8 +1097,9 @@ priv fn G.scan_one(mut g: G, k: u32, void_ctx: bool) {
             }
         }
         if !g.has_leap && !name.is_empty() && !g.natives.contains(name) {
-            if g.func_named.lookup(name) is .Some(fk) {
-                if g.is_ours(fk) {
+            let target = g.resolve_local_fn_alias(name)
+            if g.func_named.lookup(target) is .Some(fk) {
+                if g.is_local_defined(fk) {
                     let ft = g.funcs[fk.to_u64()].ty
                     let fq = g.y.at(ft)
                     let cargs: Vec<u32> = []
@@ -1165,7 +1166,9 @@ pub fn G.reg_memcpy_target(mut g: G, arg: u32, n_node: u32) -> u64 {
     while g.t.at(inner).kind == .Implicit && g.t.raw(g.t.at(inner).val) == b"NoOp" { inner = g.bare(g.t.at(inner).child) }
     let rx = g.t.at(inner)
     if rx.kind != .Ref || (rx.to_kind != .Var && rx.to_kind != .Parm) { return 0u64 }
-    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") { return 0u64 }
+    if g.global_of.contains(rx.to) { return 0u64 }
+    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") ||
+        is_atomic_type(g.t.text(rx.ty)) || is_atomic_type(g.t.text(rx.dty)) { return 0u64 }
     let vt = g.type_of(inner)
     let vq = g.y.at(vt)
     if vq.shape != .Int && vq.shape != .Ptr && vq.shape != .Float { return 0u64 }
@@ -1190,7 +1193,7 @@ pub fn G.contains_setjmp(g: G, n: u32) -> bool {
 }
 
 /// Whether subtree `n` contains any reference to AST decl `id`.
-priv fn G.node_mentions_id(g: G, n: u32, id: u64) -> bool {
+pub fn G.node_mentions_id(g: G, n: u32, id: u64) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     if x.kind == .Ref && x.to == id { return true }
@@ -1200,6 +1203,27 @@ priv fn G.node_mentions_id(g: G, n: u32, id: u64) -> bool {
         c = g.t.at(c).next
     }
     false
+}
+
+/// True iff function index `k` is a non-interposable, same-unit defined C function.
+pub fn G.is_local_defined(g: G, k: u32) -> bool {
+    let f = g.funcs[k.to_u64()]
+    f.node != 0u32 && f.alias_target.is_empty() && !f.is_weak && !g.natives.contains(f.name)
+}
+
+/// True iff `n` is a compile-time null pointer literal (`0` / `NULL` / `(T *)0`).
+pub fn G.is_null_const_node(g: G, n: u32) -> bool {
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit || g.t.at(k).kind == .Cast {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"NullToPointer" || kd == b"BitCast" || kd == b"NoOp" || kd == b"IntegralCast" {
+            k = g.bare(g.t.at(k).child)
+            continue
+        }
+        break
+    }
+    let x = g.t.at(k)
+    x.kind == .NullPtr || (x.kind == .Int && g.t.raw(x.val) == b"0")
 }
 
 /// Whether `n` is a direct non-cast read of parameter `pid`.
@@ -1214,55 +1238,768 @@ priv fn G.is_direct_param_ref(g: G, n: u32, pid: u64) -> bool {
     x.kind == .Ref && x.to == pid
 }
 
-/// Conservatively verifies that every occurrence of parameter `pid` in `n` is strictly a
-/// direct dereference (`*pid` or `pid[0]`) — never stored, returned, cast, compared, or passed on.
-priv fn G.body_only_derefs(g: G, n: u32, pid: u64) -> bool {
+/// Like `is_direct_param_ref`, also unwrapping `BitCast`/`NoOp` casts (for non-capturing memory natives).
+priv fn G.is_cast_param_ref(g: G, n: u32, pid: u64) -> bool {
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit || g.t.at(k).kind == .Cast {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"LValueToRValue" || kd == b"NoOp" || kd == b"BitCast" { k = g.bare(g.t.at(k).child); continue }
+        break
+    }
+    let x = g.t.at(k)
+    x.kind == .Ref && x.to == pid
+}
+
+/// Returns the AST decl id if `n` is a direct read of a parameter, else 0.
+pub fn G.direct_param_ref_id(g: G, n: u32) -> u64 {
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"LValueToRValue" || kd == b"NoOp" { k = g.bare(g.t.at(k).child); continue }
+        break
+    }
+    let x = g.t.at(k)
+    if x.kind == .Ref && x.to_kind == .Parm { x.to } else { 0u64 }
+}
+
+/// Returns the AST decl id if `n` is a direct read of an active IPA-SRA parameter, else 0.
+pub fn G.sra_direct_param(g: G, n: u32) -> u64 {
+    let id = g.direct_param_ref_id(n)
+    if id != 0u64 && g.sra_active.contains(id) { id } else { 0u64 }
+}
+
+priv fn G.param_decl_ids(g: G, fn_node: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let c = g.t.at(fn_node).child
+    while c != 0u32 {
+        let x = g.t.at(c)
+        if x.kind == .Parm { out.push(x.id) }
+        c = x.next
+    }
+    out
+}
+
+priv fn is_nocap_mem_native(base: str) -> bool {
+    base == "memcpy" || base == "memmove" || base == "memset" || base == "memcmp" ||
+        base == "strlen" || base == "strnlen" || base == "strcmp" || base == "strncmp"
+}
+
+/// Interprocedural non-capture check for parameter `pid` in AST subtree `n` against current fixpoint table `nocap`.
+priv fn G.check_nocap_node(mut g: G, n: u32, pid: u64, nocap: Vec<Vec<bool>>) -> bool {
     if n == 0u32 { return true }
     let x = g.t.at(n)
     if x.kind == .Ref && x.to == pid { return false }
-    if x.kind == .Unary && g.t.raw(x.val) == b"*" && g.is_direct_param_ref(x.child, pid) {
+    if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if op == b"&" { return !g.node_mentions_id(x.child, pid) }
+        if op == b"*" && g.is_direct_param_ref(x.child, pid) { return true }
+        if (op == b"++" || op == b"--") && g.base_ref(x.child) == pid { return false }
+    }
+    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") {
+        if g.base_ref(x.child) == pid { return false }
+    }
+    if x.kind == .Index {
+        let a = x.child
+        let idx = g.t.at(a).next
+        if g.is_direct_param_ref(a, pid) {
+            return g.check_nocap_node(idx, pid, nocap)
+        }
+    }
+    if x.kind == .Member && x.has(F_ARROW) && g.is_direct_param_ref(x.child, pid) {
         return true
+    }
+    if x.kind == .Implicit && g.t.raw(x.val) == b"PointerToBoolean" && g.is_direct_param_ref(x.child, pid) {
+        return true
+    }
+    if x.kind == .Binary {
+        let op = g.t.raw(x.val)
+        if op == b"==" || op == b"!=" {
+            let l = x.child
+            let r = g.t.at(l).next
+            if (g.is_direct_param_ref(l, pid) && g.is_null_const_node(r)) ||
+                (g.is_direct_param_ref(r, pid) && g.is_null_const_node(l)) {
+                return true
+            }
+        }
+    }
+    if x.kind == .Call {
+        let name = g.callee(n)
+        if !name.is_empty() {
+            let base = if name.starts_with("__builtin_") { name[10u64..name.len()].clone() } else { name.clone() }
+            let args: Vec<u32> = []
+            let ak = g.t.at(x.child).next
+            while ak != 0u32 { args.push(ak); ak = g.t.at(ak).next }
+            if is_nocap_mem_native(base) && g.natives.contains(base) {
+                for a in args {
+                    if g.is_cast_param_ref(a, pid) { continue }
+                    if !g.check_nocap_node(a, pid, nocap) { return false }
+                }
+                return true
+            }
+            let target = g.resolve_local_fn_alias(base)
+            if g.func_named.lookup(target) is .Some(ck) {
+                let ci = ck.to_u64()
+                let cf = g.funcs[ci]
+                let fq = g.y.at(cf.ty)
+                if g.is_local_defined(ck) && fq.shape == .Fun && !fq.variadic &&
+                    args.len() == fq.count.to_u64() && nocap[ci].len() == args.len() {
+                    for j in 0u64..args.len() {
+                        if g.is_direct_param_ref(args[j], pid) {
+                            if !nocap[ci][j] { return false }
+                        } else if !g.check_nocap_node(args[j], pid, nocap) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        if !g.check_nocap_node(c, pid, nocap) { return false }
+        c = g.t.at(c).next
+    }
+    true
+}
+
+/// Computes greatest-fixpoint interprocedural `nocapture` summaries across all non-interposable
+/// same-unit functions (including non-static functions and transitive forwarding chains).
+priv fn G.compute_nocapture(mut g: G, reach: Reach) {
+    g.nocap_params = Map.new<u32, Vec<bool>>()
+    let n = g.funcs.len()
+    let nocap: Vec<Vec<bool>> = []
+    let pids: Vec<Vec<u64>> = []
+    let bodies: Vec<u32> = []
+    for i in 0u64..n {
+        let k = i.to_u32()
+        let f = g.funcs[i]
+        let row: Vec<bool> = []
+        let prow: Vec<u64> = []
+        let body: u32 = 0u32
+        if g.is_local_defined(k) && reach.decls.contains(f.node) {
+            let fq = g.y.at(f.ty)
+            let b = g.body_of(f.node)
+            if fq.shape == .Fun && !fq.variadic && b != 0u32 {
+                body = b
+                prow = g.param_decl_ids(f.node)
+                if prow.len() == fq.count.to_u64() {
+                    for j in 0u64..prow.len() {
+                        let pt = g.y.params[fq.first.to_u64() + j]
+                        row.push(g.y.at(pt).shape == .Ptr)
+                    }
+                } else {
+                    body = 0u32
+                    prow = []
+                }
+            }
+        }
+        nocap.push(move row)
+        pids.push(move prow)
+        bodies.push(body)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..n {
+            let b = bodies[i]
+            if b == 0u32 { continue }
+            for j in 0u64..nocap[i].len() {
+                if !nocap[i][j] { continue }
+                if !g.check_nocap_node(b, pids[i][j], nocap) {
+                    nocap[i][j] = false
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        if bodies[i] != 0u32 {
+            g.nocap_params.insert(i.to_u32(), nocap[i].clone())
+        }
+    }
+}
+
+/// Whether parameter `param_idx` of non-interposable same-unit function `func_idx` is a pointer
+/// parameter proven never to escape or capture its address.
+pub fn G.param_non_capturing(g: G, func_idx: u32, param_idx: u64) -> bool {
+    if g.nocap_params.get_view(func_idx) is .Some(row) {
+        return param_idx < row.len() && row[param_idx]
+    }
+    false
+}
+
+/// True iff `body` contains any construct that disqualifies IPA-SRA tuple-return specialization.
+priv fn G.has_sra_blocker(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Record | .Typedef | .VaArg | .Asm | .Atomic => return true
+        .Var => {
+            if x.has(F_STATIC) || x.has(F_CLEANUP) ||
+                is_vla_type_spelling(g.t.text(x.ty)) || is_vla_type_spelling(g.t.text(x.dty)) {
+                return true
+            }
+        }
+        .Call => {
+            let name = g.callee(n)
+            if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" || name == "siglongjmp" ||
+                name == "alloca" || name == "__builtin_alloca" {
+                return true
+            }
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.has_sra_blocker(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Verifies every occurrence of scalarizable pointer parameter `pid` in `n` is strictly `*pid`,
+/// `pid[0]`, a null test, or a non-aliasing forwarding call to another active IPA-SRA parameter.
+priv fn G.check_sra_param_node(
+    mut g: G,
+    n: u32,
+    pid: u64,
+    elem_bt: str,
+    my_sra_pids: Set<u64>,
+    sra_ok: Vec<Vec<bool>>,
+    sra_bts: Vec<Vec<str>>
+) -> bool {
+    if n == 0u32 { return true }
+    let x = g.t.at(n)
+    if x.kind == .Ref && x.to == pid { return false }
+    if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if op == b"&" { return !g.node_mentions_id(x.child, pid) }
+        if op == b"*" && g.is_direct_param_ref(x.child, pid) {
+            return !is_volatile_type(g.t.text(x.ty)) && !is_volatile_type(g.t.text(x.dty))
+        }
+        if (op == b"++" || op == b"--") && g.base_ref(x.child) == pid { return false }
+    }
+    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") {
+        if g.base_ref(x.child) == pid { return false }
     }
     if x.kind == .Index {
         let a = x.child
         let idx = g.t.at(a).next
         let ib = g.bare(idx)
         if g.is_direct_param_ref(a, pid) && g.t.at(ib).kind == .Int && g.t.raw(g.t.at(ib).val) == b"0" {
-            return true
+            return !is_volatile_type(g.t.text(x.ty)) && !is_volatile_type(g.t.text(x.dty))
+        }
+    }
+    if x.kind == .Implicit && g.t.raw(x.val) == b"PointerToBoolean" && g.is_direct_param_ref(x.child, pid) {
+        return true
+    }
+    if x.kind == .Binary {
+        let op = g.t.raw(x.val)
+        if op == b"==" || op == b"!=" {
+            let l = x.child
+            let r = g.t.at(l).next
+            if (g.is_direct_param_ref(l, pid) && g.is_null_const_node(r)) ||
+                (g.is_direct_param_ref(r, pid) && g.is_null_const_node(l)) {
+                return true
+            }
+        }
+    }
+    if x.kind == .Call {
+        let name = g.callee(n)
+        if !name.is_empty() && !g.natives.contains(name) {
+            let target = g.resolve_local_fn_alias(name)
+            if g.func_named.lookup(target) is .Some(ck) {
+                let ci = ck.to_u64()
+                let args: Vec<u32> = []
+                let ak = g.t.at(x.child).next
+                while ak != 0u32 { args.push(ak); ak = g.t.at(ak).next }
+                if sra_ok[ci].len() == args.len() {
+                    let touches_pid = for a in args { if g.node_mentions_id(a, pid) { break true } } else { false }
+                    if touches_pid {
+                        // Every scalarized param of callee must be a distinct scalarized param of caller
+                        // with matching Blood type and no aliasing across other arguments.
+                        let used_ids = Set.new<u64>()
+                        let used_list: Vec<u64> = []
+                        for j in 0u64..args.len() {
+                            if sra_ok[ci][j] {
+                                let aid = g.direct_param_ref_id(args[j])
+                                if aid == 0u64 || !my_sra_pids.contains(aid) { return false }
+                                if aid == pid && sra_bts[ci][j] != elem_bt { return false }
+                                if !used_ids.insert(aid) { return false }
+                                used_list.push(aid)
+                            } else {
+                                if g.node_mentions_id(args[j], pid) { return false }
+                            }
+                        }
+                        // Ensure no non-scalarized argument aliases any forwarded scalarized param.
+                        for j in 0u64..args.len() {
+                            if !sra_ok[ci][j] {
+                                for uid in used_list {
+                                    if g.node_mentions_id(args[j], uid) { return false }
+                                }
+                            }
+                        }
+                        return true
+                    }
+                }
+            }
         }
     }
     let c = x.child
     while c != 0u32 {
-        if !g.body_only_derefs(c, pid) { return false }
+        if !g.check_sra_param_node(c, pid, elem_bt, my_sra_pids, sra_ok, sra_bts) { return false }
         c = g.t.at(c).next
     }
     true
 }
 
-/// Whether parameter `param_idx` of private same-unit function `func_idx` is a pointer
-/// parameter proven never to escape or capture its address.
-pub fn G.param_non_capturing(g: G, func_idx: u32, param_idx: u64) -> bool {
-    let f = g.funcs[func_idx.to_u64()]
-    if !g.is_ours(func_idx) || f.node == 0u32 { return false }
-    let fq = g.y.at(f.ty)
-    if fq.shape != .Fun || fq.variadic || param_idx >= fq.count.to_u64() { return false }
-    let pt = g.y.params[fq.first.to_u64() + param_idx]
-    if g.y.at(pt).shape != .Ptr { return false }
-    let body = g.body_of(f.node)
-    if body == 0u32 || g.calls_self(body, f.name) { return false }
-    let pid = 0u64
-    let seen = 0u64
-    let c = g.t.at(f.node).child
-    while c != 0u32 {
-        let cx = g.t.at(c)
-        if cx.kind == .Parm {
-            if seen == param_idx { pid = cx.id; break }
-            seen += 1u64
+/// Checks whether a call to `fk` with `args` matches `fk`'s IPA-SRA specialization.
+/// `auto_ids` restricts `&local` targets when non-empty; `check_locals` requires `!l.mem` during codegen.
+pub fn G.match_sra_call_args(
+    mut g: G,
+    fk: u32,
+    args: Vec<u32>,
+    sra_pids: Set<u64>,
+    auto_ids: Set<u64>,
+    check_locals: bool
+) -> Option<Vec<(u64, u64, bool)>> {
+    let .Some(spec) = g.sra_specs.get_cloned(fk) else { return .None }
+    if !spec.used && check_locals { return .None }
+    let fq = g.y.at(g.funcs[fk.to_u64()].ty)
+    if fq.shape != .Fun || fq.variadic || args.len() != fq.count.to_u64() { return .None }
+    let matched: Vec<(u64, u64, bool)> = []
+    let used_ids = Set.new<u64>()
+    for pi in 0u64..spec.params.len() {
+        let p_idx = spec.params[pi]
+        let arg = args[p_idx]
+        let fwd_id = g.direct_param_ref_id(arg)
+        if fwd_id != 0u64 && sra_pids.contains(fwd_id) {
+            if !used_ids.insert(fwd_id) { return .None }
+            matched.push((p_idx, fwd_id, true))
+            continue
         }
-        c = cx.next
+        let pt = g.y.params[fq.first.to_u64() + p_idx]
+        let tid = g.scalar_addr_target(arg, pt)
+        if tid == 0u64 { return .None }
+        if !auto_ids.is_empty() && !auto_ids.contains(tid) { return .None }
+        if check_locals {
+            let ok_reg = false
+            if g.locals.get_view(tid) is .Some(l) {
+                if !l.mem { ok_reg = true }
+            }
+            if !ok_reg { return .None }
+        }
+        if !used_ids.insert(tid) { return .None }
+        matched.push((p_idx, tid, false))
     }
-    if pid == 0u64 { return false }
-    g.body_only_derefs(body, pid)
+    // Reject aliasing and ensure no non-scalarized argument requires a register-local spill.
+    let sra_set = Set.new<u64>()
+    for (p_idx, _, _) in matched { sra_set.insert(p_idx) }
+    for j in 0u64..args.len() {
+        if sra_set.contains(j) { continue }
+        for (_, tid, _) in matched {
+            if g.node_mentions_id(args[j], tid) { return .None }
+        }
+        if g.param_non_capturing(fk, j) {
+            let pt = g.y.params[fq.first.to_u64() + j]
+            let stid = g.scalar_addr_target(args[j], pt)
+            if stid != 0u64 {
+                if !check_locals { return .None }
+                if g.locals.get_view(stid) is .Some(l) {
+                    if !l.mem { return .None }
+                }
+            }
+        }
+    }
+    .Some(move matched)
+}
+
+priv fn G.mark_sra_uses_in_node(mut g: G, n: u32, sra_pids: Set<u64>, auto_ids: Set<u64>, mut used_fns: Set<u32>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Call {
+        let name = g.callee(n)
+        if !name.is_empty() && !g.natives.contains(name) {
+            let target = g.resolve_local_fn_alias(name)
+            if g.func_named.lookup(target) is .Some(fk) {
+                if g.sra_specs.contains(fk) {
+                    let args: Vec<u32> = []
+                    let ak = g.t.at(x.child).next
+                    while ak != 0u32 { args.push(ak); ak = g.t.at(ak).next }
+                    if g.match_sra_call_args(fk, args, sra_pids, auto_ids, false) is .Some(_) {
+                        used_fns.insert(fk)
+                    }
+                }
+            }
+        }
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.mark_sra_uses_in_node(c, sra_pids, auto_ids, mut used_fns)
+        c = g.t.at(c).next
+    }
+}
+
+/// Computes demand-driven IPA-SRA tuple-return specializations (`c2r_*`) for eligible same-unit functions.
+priv fn G.compute_ipa_sra(mut g: G, reach: Reach) {
+    g.sra_specs = Map.new<u32, SraSpec>()
+    if g.debug_safety || g.step_budget { return }
+    let n = g.funcs.len()
+    let sra_ok: Vec<Vec<bool>> = []
+    let sra_elem: Vec<Vec<u32>> = []
+    let sra_bts: Vec<Vec<str>> = []
+    let pids: Vec<Vec<u64>> = []
+    let bodies: Vec<u32> = []
+    for i in 0u64..n {
+        let k = i.to_u32()
+        let f = g.funcs[i]
+        let ok_row: Vec<bool> = []
+        let el_row: Vec<u32> = []
+        let bt_row: Vec<str> = []
+        let p_row: Vec<u64> = []
+        let body: u32 = 0u32
+        if g.is_local_defined(k) && reach.decls.contains(f.node) {
+            let fq = g.y.at(f.ty)
+            let b = g.body_of(f.node)
+            if fq.shape == .Fun && !fq.variadic && b != 0u32 && g.y.at(fq.of).shape != .Rec &&
+                !g.has_sra_blocker(b) && !g.tangled(b) && g.weight(b) <= 350u32 {
+                let prow = g.param_decl_ids(f.node)
+                if prow.len() == fq.count.to_u64() {
+                    body = b
+                    p_row = move prow
+                    let count_cand: u32 = 0u32
+                    let c = g.t.at(f.node).child
+                    let pi: u64 = 0u64
+                    while c != 0u32 {
+                        let px = g.t.at(c)
+                        if px.kind == .Parm {
+                            let pt = g.y.params[fq.first.to_u64() + pi]
+                            let pq = g.y.at(pt)
+                            let cand = false
+                            let ety = T_BAD
+                            let ebt = ""
+                            if pq.shape == .Ptr && count_cand < 3u32 && g.param_non_capturing(k, pi) &&
+                                !is_volatile_type(g.t.text(px.ty)) && !is_volatile_type(g.t.text(px.dty)) &&
+                                !is_atomic_type(g.t.text(px.ty)) && !is_atomic_type(g.t.text(px.dty)) {
+                                ety = pq.of
+                                let eq = g.y.at(ety)
+                                if (eq.shape == .Int || eq.shape == .Ptr || eq.shape == .Float || eq.shape == .Bool) &&
+                                    (eq.size == 1u32 || eq.size == 2u32 || eq.size == 4u32 || eq.size == 8u32) &&
+                                    (g.y.object_quals(ety) & Q_VOLATILE) == 0u8 &&
+                                    g.node_mentions_id(b, px.id) {
+                                    cand = true
+                                    ebt = g.y.blood(ety)
+                                    count_cand += 1u32
+                                }
+                            }
+                            ok_row.push(cand)
+                            el_row.push(ety)
+                            bt_row.push(move ebt)
+                            pi += 1u64
+                        }
+                        c = px.next
+                    }
+                }
+            }
+        }
+        sra_ok.push(move ok_row)
+        sra_elem.push(move el_row)
+        sra_bts.push(move bt_row)
+        pids.push(move p_row)
+        bodies.push(body)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..n {
+            let b = bodies[i]
+            if b == 0u32 { continue }
+            let my_pids = Set.new<u64>()
+            for j in 0u64..sra_ok[i].len() {
+                if sra_ok[i][j] { my_pids.insert(pids[i][j]) }
+            }
+            if my_pids.is_empty() { continue }
+            for j in 0u64..sra_ok[i].len() {
+                if !sra_ok[i][j] { continue }
+                if !g.check_sra_param_node(b, pids[i][j], sra_bts[i][j], my_pids, sra_ok, sra_bts) {
+                    sra_ok[i][j] = false
+                    changed = true
+                }
+            }
+        }
+    }
+    // Register candidate specs, then mark demand-driven `used` from reachable call sites.
+    for i in 0u64..n {
+        if bodies[i] == 0u32 { continue }
+        let ps: Vec<u64> = []
+        let ets: Vec<u32> = []
+        for j in 0u64..sra_ok[i].len() {
+            if sra_ok[i][j] { ps.push(j); ets.push(sra_elem[i][j]) }
+        }
+        if ps.is_empty() { continue }
+        g.sra_specs.insert(i.to_u32(), SraSpec {
+            name: "",
+            params: move ps,
+            elem_tys: move ets,
+            slice_mode: SLICE_NONE,
+            used: false
+        })
+    }
+    if g.sra_specs.is_empty() { return }
+    let used_fns = Set.new<u32>()
+    let empty_sra = Set.new<u64>()
+    for i in 0u64..n {
+        let f = g.funcs[i]
+        if f.node == 0u32 || !reach.decls.contains(f.node) { continue }
+        let b = g.body_of(f.node)
+        if b == 0u32 || g.contains_setjmp(b) { continue }
+        let aids = Set.new<u64>()
+        g.collect_auto_ids(f.node, mut aids)
+        g.mark_sra_uses_in_node(b, empty_sra, aids, mut used_fns)
+    }
+    // Propagate `used` through forwarding calls inside already-used `c2r_*` bodies.
+    let prop = true
+    while prop {
+        prop = false
+        for ui in 0u64..n {
+            let uk = ui.to_u32()
+            if !used_fns.contains(uk) { continue }
+            let b = bodies[ui]
+            if b == 0u32 { continue }
+            let my_pids = Set.new<u64>()
+            if g.sra_specs.get_view(uk) is .Some(sp) {
+                for p_idx in sp.params { my_pids.insert(pids[ui][p_idx]) }
+            }
+            let aids = Set.new<u64>()
+            g.collect_auto_ids(g.funcs[ui].node, mut aids)
+            let before = used_fns.len()
+            g.mark_sra_uses_in_node(b, my_pids, aids, mut used_fns)
+            if used_fns.len() > before { prop = true }
+        }
+    }
+    // Prune unused specs and assign collision-free `c2r_*` helper names.
+    let final_specs = Map.new<u32, SraSpec>()
+    let used_names = Set.new<str>()
+    for i in 0u64..n {
+        let k = i.to_u32()
+        if !used_fns.contains(k) { continue }
+        if g.sra_specs.get_cloned(k) is .Some(sp) {
+            let base = "c2r_${fn_mangled(g.funcs[i].name)}"
+            let cand = base.clone()
+            let suf: u64 = 2u64
+            while g.func_named.contains(cand) || used_names.contains(cand) {
+                cand = "${base}_$suf"
+                suf += 1u64
+            }
+            used_names.insert(cand.clone())
+            final_specs.insert(k, SraSpec {
+                name: cand,
+                params: sp.params,
+                elem_tys: sp.elem_tys,
+                slice_mode: SLICE_NONE,
+                used: true
+            })
+        }
+    }
+    g.sra_specs = move final_specs
+}
+
+/// True iff `n` contains any `Goto` or `LabelStmt`.
+priv fn G.node_has_goto_or_label(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Goto || x.kind == .LabelStmt { return true }
+    let c = x.child
+    while c != 0u32 {
+        if g.node_has_goto_or_label(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// True iff `n` mutates or takes the address of decl `pid` (used for `.Rec` param read-only check).
+priv fn G.node_mutates_or_takes_addr(g: G, n: u32, pid: u64) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if (op == b"&" || op == b"++" || op == b"--") && g.base_ref(x.child) == pid { return true }
+    }
+    if x.kind == .Assign || (x.kind == .Binary && g.t.raw(x.val) == b"=") {
+        if g.base_ref(x.child) == pid { return true }
+    }
+    if x.kind == .Implicit && g.t.raw(x.val) == b"ArrayToPointerDecay" && g.base_ref(x.child) == pid {
+        return true
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.node_mutates_or_takes_addr(c, pid) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// Conservatively true iff `n` may write guest memory or perform an arbitrary call.
+priv fn G.node_can_mutate_mem(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Asm | .Atomic | .VaArg | .Assign => return true
+        .Binary => if g.t.raw(x.val) == b"=" { return true }
+        .Unary => {
+            let op = g.t.raw(x.val)
+            if op == b"++" || op == b"--" { return true }
+        }
+        .Call => {
+            let name = g.callee(n)
+            if !is_pure_hoist_builtin(name) { return true }
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.node_can_mutate_mem(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// In-order walk verifying `.Rec` parameter `pid` is never read after any guest memory write or call.
+priv fn G.rec_param_ro_walk(g: G, n: u32, pid: u64, auto_ids: Set<u64>, mut mutated: bool) -> bool {
+    if n == 0u32 { return true }
+    let x = g.t.at(n)
+    match x.kind {
+        .Ref => {
+            if x.to == pid { return !mutated }
+            return true
+        }
+        .Asm | .Atomic | .VaArg => {
+            if g.node_mentions_id(n, pid) { return false }
+            mutated = true
+            return true
+        }
+        .While | .Do | .For => {
+            if g.node_mentions_id(n, pid) && (mutated || g.node_can_mutate_mem(n)) { return false }
+            if g.node_can_mutate_mem(n) { mutated = true }
+            return true
+        }
+        .If | .Cond => {
+            let cond = x.child
+            let yes = g.t.at(cond).next
+            let no = if x.kind == .Cond || x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            if !g.rec_param_ro_walk(cond, pid, auto_ids, mut mutated) { return false }
+            let m1 = mutated
+            let m2 = mutated
+            if !g.rec_param_ro_walk(yes, pid, auto_ids, mut m1) { return false }
+            if no != 0u32 && !g.rec_param_ro_walk(no, pid, auto_ids, mut m2) { return false }
+            mutated = m1 || m2
+            return true
+        }
+        .Switch => {
+            let cond = x.child
+            let body = g.t.at(cond).next
+            if !g.rec_param_ro_walk(cond, pid, auto_ids, mut mutated) { return false }
+            if g.node_mentions_id(body, pid) && (mutated || g.node_can_mutate_mem(body)) { return false }
+            if g.node_can_mutate_mem(body) { mutated = true }
+            return true
+        }
+        .Call => {
+            // Arguments evaluate before the call mutates memory.
+            let c = x.child
+            while c != 0u32 {
+                if !g.rec_param_ro_walk(c, pid, auto_ids, mut mutated) { return false }
+                c = g.t.at(c).next
+            }
+            let name = g.callee(n)
+            if !is_pure_hoist_builtin(name) { mutated = true }
+            return true
+        }
+        .Assign => {
+            let lhs = x.child
+            let rhs = g.t.at(lhs).next
+            if !g.rec_param_ro_walk(rhs, pid, auto_ids, mut mutated) { return false }
+            if !g.rec_param_ro_walk(lhs, pid, auto_ids, mut mutated) { return false }
+            let lb = g.bare(lhs)
+            if g.t.at(lb).kind != .Ref || !auto_ids.contains(g.t.at(lb).to) { mutated = true }
+            return true
+        }
+        .Binary => {
+            if g.t.raw(x.val) == b"=" {
+                let lhs = x.child
+                let rhs = g.t.at(lhs).next
+                if !g.rec_param_ro_walk(rhs, pid, auto_ids, mut mutated) { return false }
+                if !g.rec_param_ro_walk(lhs, pid, auto_ids, mut mutated) { return false }
+                let lb = g.bare(lhs)
+                if g.t.at(lb).kind != .Ref || !auto_ids.contains(g.t.at(lb).to) { mutated = true }
+                return true
+            }
+        }
+        .Unary => {
+            let op = g.t.raw(x.val)
+            if op == b"++" || op == b"--" {
+                if !g.rec_param_ro_walk(x.child, pid, auto_ids, mut mutated) { return false }
+                let lb = g.bare(x.child)
+                if g.t.at(lb).kind != .Ref || !auto_ids.contains(g.t.at(lb).to) { mutated = true }
+                return true
+            }
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        if !g.rec_param_ro_walk(c, pid, auto_ids, mut mutated) { return false }
+        c = g.t.at(c).next
+    }
+    true
+}
+
+/// True iff `.Rec` parameter `pid` can safely alias the caller's pointer without an `_own` frame copy.
+priv fn G.rec_param_readonly_safe(g: G, fn_node: u32, body: u32, pid: u64) -> bool {
+    if g.has_leap || g.tangled(body) || g.node_has_goto_or_label(body) { return false }
+    if g.node_mutates_or_takes_addr(body, pid) { return false }
+    let aids = Set.new<u64>()
+    g.collect_auto_ids(fn_node, mut aids)
+    let mutated = false
+    g.rec_param_ro_walk(body, pid, aids, mut mutated)
+}
+
+/// True iff function body `n` requires a persistent static frame slot (beyond ephemeral spill calls).
+priv fn G.body_needs_persistent_frame(mut g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .Record | .Typedef => return true
+        .Compound2 => return true
+        .Cast | .Implicit => {
+            if g.t.raw(x.val) == b"ToUnion" { return true }
+        }
+        .Var => {
+            if !x.has(F_STATIC) && !x.has(F_EXTERN) {
+                if g.mem_ids.contains(x.id) { return true }
+                let ts = g.t.text(x.ty)
+                let ds = g.t.text(x.dty)
+                if ts.contains(" at ") || ds.contains(" at ") || ts.contains("volatile") || ds.contains("volatile") ||
+                    is_atomic_type(ts) || is_atomic_type(ds) || is_vla_type_spelling(ts) || is_vla_type_spelling(ds) {
+                    return true
+                }
+                let ty = g.type_of(n)
+                let q = g.y.at(ty)
+                if q.shape == .Arr || q.shape == .Rec { return true }
+            }
+        }
+        .Call => {
+            let rty = g.type_of(n)
+            if g.y.at(rty).shape == .Rec { return true }
+        }
+        _ => {}
+    }
+    let c = x.child
+    while c != 0u32 {
+        if g.body_needs_persistent_frame(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
 }
 
 /// Whether `n` is a same-size scalar type-pun dereference `*(Dst *)&scalar_local` on a non-volatile local.
@@ -1309,7 +2046,9 @@ pub fn G.scalar_addr_target(mut g: G, arg: u32, param_ty: u32) -> u64 {
     while g.t.at(inner).kind == .Implicit && g.t.raw(g.t.at(inner).val) == b"NoOp" { inner = g.bare(g.t.at(inner).child) }
     let rx = g.t.at(inner)
     if rx.kind != .Ref || (rx.to_kind != .Var && rx.to_kind != .Parm) { return 0u64 }
-    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") { return 0u64 }
+    if g.global_of.contains(rx.to) { return 0u64 }
+    if g.t.text(rx.ty).contains("volatile") || g.t.text(rx.dty).contains("volatile") ||
+        is_atomic_type(g.t.text(rx.ty)) || is_atomic_type(g.t.text(rx.dty)) { return 0u64 }
     let vt = g.type_of(inner)
     let vq = g.y.at(vt)
     if vq.shape != .Int && vq.shape != .Ptr && vq.shape != .Float && vq.shape != .Bool { return 0u64 }
@@ -1393,7 +2132,27 @@ priv struct SliceLocalInfo {
     last_word_union: bool
     tangled: bool
     callees: Vec<u32>
+    sra_callees: Vec<u32>
+    sra_pids: Set<u64>
     auto_ids: Set<u64>
+}
+
+priv fn G.is_sra_deref(g: G, n: u32, sra_pids: Set<u64>) -> bool {
+    if sra_pids.is_empty() { return false }
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind == .Unary && g.t.raw(x.val) == b"*" {
+        let id = g.direct_param_ref_id(x.child)
+        return id != 0u64 && sra_pids.contains(id)
+    }
+    if x.kind == .Index {
+        let a = x.child
+        let idx = g.t.at(a).next
+        let ib = g.bare(idx)
+        let id = g.direct_param_ref_id(a)
+        return id != 0u64 && sra_pids.contains(id) && g.t.at(ib).kind == .Int && g.t.raw(g.t.at(ib).val) == b"0"
+    }
+    false
 }
 
 /// True iff local `.Record` node `n` is a plain non-packed 4-byte union whose fields are
@@ -1564,12 +2323,17 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
         }
         .Unary => {
             let op = g.t.raw(x.val)
-            if op == b"*" { info.has_load = true }
+            if op == b"*" {
+                let id = g.direct_param_ref_id(x.child)
+                if id != 0u64 && info.sra_pids.contains(id) { return }
+                info.has_load = true
+            }
             else if op == b"&" {
                 let r = g.base_ref(x.child)
                 if r != 0u64 && info.auto_ids.contains(r) { info.needs_sp = true; info.has_load = true; info.has_store = true }
             }
             else if op == b"++" || op == b"--" {
+                if g.is_sra_deref(x.child, info.sra_pids) { return }
                 let inner = g.bare(x.child)
                 let ik = g.t.at(inner).kind
                 if ik != .Ref || !info.auto_ids.contains(g.t.at(inner).to) {
@@ -1583,6 +2347,10 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
             let idx = g.t.at(a).next
             let ab = g.bare(a)
             let ib = g.bare(idx)
+            let aid = g.direct_param_ref_id(a)
+            if aid != 0u64 && info.sra_pids.contains(aid) && g.t.at(ib).kind == .Int && g.t.raw(g.t.at(ib).val) == b"0" {
+                return
+            }
             let ik = g.t.at(ib).kind
             let idx_lit = ik == .Int || ik == .Char || (ik == .Const && g.t.at(ib).val.len > 0u32)
             if idx_lit && g.t.at(ab).kind == .Implicit && g.t.raw(g.t.at(ab).val) == b"ArrayToPointerDecay" {
@@ -1600,6 +2368,10 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
         .Assign => {
             let lhs = x.child
             let rhs = g.t.at(lhs).next
+            if g.is_sra_deref(lhs, info.sra_pids) {
+                g.slice_scan_node(rhs, false, mut info)
+                return
+            }
             let lb = g.bare(lhs)
             let lk = g.t.at(lb).kind
             if lk != .Ref || !info.auto_ids.contains(g.t.at(lb).to) {
@@ -1614,6 +2386,10 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
             if g.t.raw(x.val) == b"=" {
                 let lhs = x.child
                 let rhs = g.t.at(lhs).next
+                if g.is_sra_deref(lhs, info.sra_pids) {
+                    g.slice_scan_node(rhs, false, mut info)
+                    return
+                }
                 let lb = g.bare(lhs)
                 let lk = g.t.at(lb).kind
                 if lk != .Ref || !info.auto_ids.contains(g.t.at(lb).to) {
@@ -1698,6 +2474,17 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
                 let fq = g.y.at(ff.ty)
                 if ff.node != 0u32 && ff.alias_target.is_empty() && !ff.is_weak && !g.natives.contains(ff.name) &&
                     fq.shape == .Fun && !fq.variadic && args.len() == fq.count.to_u64() {
+                    if g.sra_specs.contains(fk) {
+                        if g.match_sra_call_args(fk, args, info.sra_pids, info.auto_ids, false) is .Some(matched) {
+                            let skip = Set.new<u64>()
+                            for (pi, _, _) in matched { skip.insert(pi) }
+                            info.sra_callees.push(fk)
+                            for ai in 0u64..args.len() {
+                                if !skip.contains(ai) { g.slice_scan_node(args[ai], false, mut info) }
+                            }
+                            return
+                        }
+                    }
                     info.callees.push(fk)
                     for a in args { g.slice_scan_node(a, false, mut info) }
                     return
@@ -1716,8 +2503,8 @@ priv fn G.slice_scan_node(mut g: G, n: u32, void_ctx: bool, mut info: SliceLocal
     }
 }
 
-/// Computes the Split-View internal slice-ABI mode for every reachable same-unit function via
-/// monotonic greatest fixpoint (`SLICE_PURE < SLICE_RO < SLICE_RW < SLICE_SP < SLICE_NONE`).
+/// Computes the Split-View internal slice-ABI mode for every reachable same-unit function (and
+/// every IPA-SRA `c2r_*` specialization) via monotonic fixpoint (`SLICE_PURE < RO < RW < SP < NONE`).
 priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
     g.fn_slice_modes = Map.new<u32, u8>()
     g.fn_slice_names = Map.new<u32, str>()
@@ -1725,18 +2512,26 @@ priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
     let n = g.funcs.len()
     let modes: Vec<u8> = []
     let edges: Vec<Vec<u32>> = []
-    for _ in 0u64..n { modes.push(SLICE_NONE); edges.push([]) }
+    let sra_edges_of_norm: Vec<Vec<u32>> = []
+    let sra_modes: Vec<u8> = []
+    let norm_edges_of_sra: Vec<Vec<u32>> = []
+    let sra_edges_of_sra: Vec<Vec<u32>> = []
+    for _ in 0u64..n {
+        modes.push(SLICE_NONE); edges.push([]); sra_edges_of_norm.push([])
+        sra_modes.push(SLICE_NONE); norm_edges_of_sra.push([]); sra_edges_of_sra.push([])
+    }
     for i in 0u64..n {
-        let f = g.funcs[i]
-        if f.node == 0u32 || !reach.decls.contains(f.node) || !f.alias_target.is_empty() || f.is_weak || g.natives.contains(f.name) {
+        let f_node = g.funcs[i].node
+        let f_ty = g.funcs[i].ty
+        if f_node == 0u32 || !reach.decls.contains(f_node) || !g.funcs[i].alias_target.is_empty() || g.funcs[i].is_weak || g.natives.contains(g.funcs[i].name) {
             continue
         }
-        let fq = g.y.at(f.ty)
+        let fq = g.y.at(f_ty)
         if fq.shape != .Fun || fq.variadic { continue }
-        let body = g.body_of(f.node)
+        let body = g.body_of(f_node)
         if body == 0u32 { continue }
         let auto_ids = Set.new<u64>()
-        g.collect_auto_ids(f.node, mut auto_ids)
+        g.collect_auto_ids(f_node, mut auto_ids)
         let info = SliceLocalInfo {
             disqualified: false,
             has_load: false,
@@ -1746,10 +2541,12 @@ priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
             last_word_union: false,
             tangled: g.tangled(body),
             callees: [],
-            auto_ids: move auto_ids
+            sra_callees: [],
+            sra_pids: Set.new<u64>(),
+            auto_ids: auto_ids.clone()
         }
         // Check parameters for unsupported volatile/atomic/VLA or frame-requiring `.Rec`.
-        let c = g.t.at(f.node).child
+        let c = g.t.at(f_node).child
         while c != 0u32 {
             let p = g.t.at(c)
             if p.kind == .Parm {
@@ -1765,9 +2562,13 @@ priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
                     break
                 }
                 if g.y.at(pt).shape == .Rec {
-                    info.needs_sp = true
-                    info.has_load = true
-                    info.has_store = true
+                    if g.rec_param_readonly_safe(f_node, body, p.id) {
+                        info.has_load = true
+                    } else {
+                        info.needs_sp = true
+                        info.has_load = true
+                        info.has_store = true
+                    }
                 }
             }
             c = p.next
@@ -1775,38 +2576,150 @@ priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
         if !info.disqualified {
             g.slice_scan_node(body, true, mut info)
         }
-        if info.disqualified { continue }
-        modes[i] = if info.needs_sp {
-            SLICE_SP
-        } else if info.has_store {
-            SLICE_RW
-        } else if info.has_load {
-            SLICE_RO
-        } else {
-            SLICE_PURE
+        if !info.disqualified {
+            modes[i] = if info.needs_sp {
+                SLICE_SP
+            } else if info.has_store {
+                SLICE_RW
+            } else if info.has_load {
+                SLICE_RO
+            } else {
+                SLICE_PURE
+            }
+            edges[i] = move info.callees
+            sra_edges_of_norm[i] = move info.sra_callees
         }
-        edges[i] = move info.callees
+        // Also scan IPA-SRA specialization `c2r_*` if this function has an active spec.
+        let k = i.to_u32()
+        if g.sra_specs.get_cloned(k) is .Some(sp) {
+            let pids = g.param_decl_ids(f_node)
+            let spids = Set.new<u64>()
+            for pi in sp.params { if pi < pids.len() { spids.insert(pids[pi]) } }
+            let sinfo = SliceLocalInfo {
+                disqualified: false,
+                has_load: false,
+                has_store: false,
+                needs_sp: false,
+                has_local_type: false,
+                last_word_union: false,
+                tangled: g.tangled(body),
+                callees: [],
+                sra_callees: [],
+                sra_pids: move spids,
+                auto_ids: move auto_ids
+            }
+            let c2 = g.t.at(f_node).child
+            while c2 != 0u32 {
+                let p = g.t.at(c2)
+                if p.kind == .Parm {
+                    if is_atomic_type(g.t.text(p.ty)) || is_atomic_type(g.t.text(p.dty)) ||
+                        is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty)) ||
+                        g.has_vla_param_type(g.t.text(p.ty)) || g.has_vla_param_type(g.t.text(p.dty)) {
+                        sinfo.disqualified = true
+                        break
+                    }
+                    let pt = g.type_of(c2)
+                    if (g.y.object_quals(pt) & Q_VOLATILE) != 0u8 {
+                        sinfo.disqualified = true
+                        break
+                    }
+                    if g.y.at(pt).shape == .Rec {
+                        if g.rec_param_readonly_safe(f_node, body, p.id) {
+                            sinfo.has_load = true
+                        } else {
+                            sinfo.needs_sp = true
+                            sinfo.has_load = true
+                            sinfo.has_store = true
+                        }
+                    }
+                }
+                c2 = p.next
+            }
+            if !sinfo.disqualified {
+                g.slice_scan_node(body, true, mut sinfo)
+            }
+            // `c2r_*` helpers only use slice ABI when frame-free (`PURE`/`RO`/`RW`); `SLICE_SP`
+            // downgrades cleanly to `SLICE_NONE` (`mut c: rt.Cx`).
+            if !sinfo.disqualified && !sinfo.needs_sp {
+                sra_modes[i] = if sinfo.has_store {
+                    SLICE_RW
+                } else if sinfo.has_load {
+                    SLICE_RO
+                } else {
+                    SLICE_PURE
+                }
+                norm_edges_of_sra[i] = move sinfo.callees
+                sra_edges_of_sra[i] = move sinfo.sra_callees
+            }
+        }
     }
-    // Monotonic fixpoint: promote caller mode to max(caller, callee); SLICE_NONE poisons callers.
+    // Unified monotonic fixpoint over normal `c2m_*` and IPA-SRA `c2r_*` slice modes.
     let changed = true
     while changed {
         changed = false
         for i in 0u64..n {
             let cur = modes[i]
-            if cur == SLICE_NONE { continue }
-            for ck in edges[i] {
-                let cm = modes[ck.to_u64()]
-                if cm == SLICE_NONE {
-                    modes[i] = SLICE_NONE
-                    changed = true
-                    break
-                }
-                if cm > cur {
-                    cur = cm
-                    modes[i] = cur
-                    changed = true
+            if cur != SLICE_NONE {
+                for ck in edges[i] {
+                    let cm = modes[ck.to_u64()]
+                    if cm == SLICE_NONE {
+                        modes[i] = SLICE_NONE
+                        changed = true
+                        break
+                    }
+                    if cm > cur { cur = cm; modes[i] = cur; changed = true }
                 }
             }
+            if modes[i] != SLICE_NONE {
+                let cur2 = modes[i]
+                for sk in sra_edges_of_norm[i] {
+                    let sm = sra_modes[sk.to_u64()]
+                    if sm == SLICE_NONE {
+                        // Fall back to normal `c2m_sk` with a spill slot (needs `SLICE_SP`), or poison.
+                        if modes[sk.to_u64()] == SLICE_NONE {
+                            modes[i] = SLICE_NONE
+                            changed = true
+                            break
+                        }
+                        if SLICE_SP > cur2 { cur2 = SLICE_SP; modes[i] = cur2; changed = true }
+                    } else if sm > cur2 {
+                        cur2 = sm
+                        modes[i] = cur2
+                        changed = true
+                    }
+                }
+            }
+            let scur = sra_modes[i]
+            if scur != SLICE_NONE {
+                for ck in norm_edges_of_sra[i] {
+                    let cm = modes[ck.to_u64()]
+                    if cm == SLICE_NONE || cm == SLICE_SP {
+                        sra_modes[i] = SLICE_NONE
+                        changed = true
+                        break
+                    }
+                    if cm > scur { scur = cm; sra_modes[i] = scur; changed = true }
+                }
+            }
+            if sra_modes[i] != SLICE_NONE {
+                let scur2 = sra_modes[i]
+                for sk in sra_edges_of_sra[i] {
+                    let sm = sra_modes[sk.to_u64()]
+                    if sm == SLICE_NONE || sm == SLICE_SP {
+                        sra_modes[i] = SLICE_NONE
+                        changed = true
+                        break
+                    }
+                    if sm > scur2 { scur2 = sm; sra_modes[i] = scur2; changed = true }
+                }
+            }
+        }
+    }
+    // Store resolved slice modes on active `SraSpec`s.
+    for i in 0u64..n {
+        let k = i.to_u32()
+        if g.sra_specs.get_cloned(k) is .Some(sp) {
+            g.sra_specs.insert(k, SraSpec { slice_mode: sra_modes[i], ..sp })
         }
     }
     // Assign collision-free `c2m_*` helper names.
@@ -1827,16 +2740,27 @@ priv fn G.compute_slice_modes(mut g: G, reach: Reach) {
     }
 }
 
-/// Writes one function; returns its text.
+/// Writes one function (normal ABI); returns its text.
 pub fn G.function(mut g: G, k: u32) -> str {
+    g.function_impl(k, false)
+}
+
+/// Writes the IPA-SRA tuple-return specialization (`c2r_*`) for function `k`.
+pub fn G.sra_function(mut g: G, k: u32) -> str {
+    g.function_impl(k, true)
+}
+
+priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     let i = k.to_u64()
     let n = g.funcs[i].node
     let name = g.funcs[i].name.clone()
     let ty = g.funcs[i].ty
     let q = g.y.at(ty)
-    let sm = g.fn_slice_mode(k)
-    g.fname = name.clone()
-    g.fn_key = "${g.unit}:$name"
+    let sra_spec: Option<SraSpec> = if sra_mode { g.sra_specs.get_cloned(k) } else { .None }
+    let sm = if sra_spec is .Some(sp) { sp.slice_mode } else { g.fn_slice_mode(k) }
+    let emit_name = if sra_spec is .Some(sp) { sp.name.clone() } else { name.clone() }
+    g.fname = emit_name.clone()
+    g.fn_key = "${g.unit}:$emit_name"
     g.fn_direct_throw = false
     g.fn_unguarded_callees = []
     g.fn_unguarded_set = Set.new<str>()
@@ -1850,6 +2774,11 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.params_set = Set.new<u64>()
     g.mem_ids = Set.new<u64>()
     g.spill_slots = Map.new<u64, str>()
+    g.sra_active = Map.new<u64, u32>()
+    g.sra_active_names = []
+    g.sra_active_tys = []
+    g.allow_lazy_spill = false
+    g.called_lazy_spill = false
     g.has_leap = false
     g.hoist_mem = false
     g.hoist_var = ""
@@ -1895,6 +2824,15 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.remarks = Vec.new<str>()
     g.out = std.bytes.Bytes.new()
     let body = g.body_of(n)
+    if sra_spec is .Some(sp) {
+        let pids = g.param_decl_ids(n)
+        for pi in 0u64..sp.params.len() {
+            let idx = sp.params[pi]
+            if idx < pids.len() {
+                g.sra_active.insert(pids[idx], sp.elem_tys[pi])
+            }
+        }
+    }
     g.has_leap = g.contains_setjmp(body)
     g.scan(body)
     for c in g.children(n) {
@@ -1917,13 +2855,21 @@ pub fn G.function(mut g: G, k: u32) -> str {
     if g.ret_struct { params.push(", ret: u32"); g.names.insert("ret"); wrap_args.push("ret") }
     if q.variadic { g.names.insert("va") }
     let param_stores: u32 = 0u32
+    let ro_rec_params = Set.new<u64>()
     for c in g.children(n) {
         let p = g.t.at(c)
         if p.kind != .Parm { continue }
+        if g.sra_active.contains(p.id) { continue }
         let pt = g.type_of(c)
         let s = g.y.at(pt).shape
         let rec = s == .Rec
         let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty)) || (g.y.object_quals(pt) & Q_VOLATILE) != 0u8
+        let is_atom = is_atomic_type(g.t.text(p.ty)) || is_atomic_type(g.t.text(p.dty))
+        if rec && !g.params_set.contains(p.id) && !g.mem_ids.contains(p.id) && !is_vol && !is_atom &&
+            g.rec_param_readonly_safe(n, body, p.id) {
+            ro_rec_params.insert(p.id)
+            continue
+        }
         if rec || g.mem_ids.contains(p.id) || is_vol { param_stores += 1u32 }
     }
     let fn_hoist = if sm != SLICE_NONE || g.debug_safety { 0u8 } else { g.fn_hoist_mode(body, param_stores) }
@@ -1952,10 +2898,23 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let pn = g.local_name(if p.name.len == 0u32 { "unused$p_i" } else { g.t.text(p.name) })
         g.local_ids.push(p.id)
         p_i += 1u32
+        if g.sra_active.lookup(p.id) is .Some(ety) {
+            params.push(", $pn: ${g.y.blood(ety)}")
+            copies.push("let $pn = $pn")
+            g.locals.insert(p.id, Local { original: p.name, name: pn.clone(), ty: ety, mem: false, off: 0u32 })
+            g.sra_active_names.push(pn)
+            g.sra_active_tys.push(ety)
+            continue
+        }
         params.push(", $pn: ${g.y.blood(pt)}")
         wrap_args.push(pn.clone())
         let rec = s == .Rec
         let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty)) || (g.y.object_quals(pt) & Q_VOLATILE) != 0u8
+        if rec && ro_rec_params.contains(p.id) {
+            // Read-only by-value struct parameter: safely alias caller's address with zero frame copy.
+            g.locals.insert(p.id, Local { original: p.name, name: pn, ty: pt, mem: true, off: 0u32 })
+            continue
+        }
         let mem = rec || g.mem_ids.contains(p.id) || is_vol
         if mem {
             let size = g.y.size(g.t, pt)
@@ -1970,6 +2929,8 @@ pub fn G.function(mut g: G, k: u32) -> str {
         }
     }
     if q.variadic { params.push(", va: u32") }
+    g.allow_lazy_spill = !g.has_frame && !g.has_leap && !g.has_alloca && !g.has_vla && !g.has_cleanup &&
+        !q.variadic && !g.body_needs_persistent_frame(body)
     if g.tangled(body) { g.flatten(body) } else { let kids = g.children(body); g.list(kids, 0u64) }
     g.validate_scoped_jumps(body)
     g.hoist_mem = false
@@ -1978,24 +2939,40 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.hoist_fault = "c.fault"
     g.hoist_sp = "c.sp"
     g.fn_slice_cur = SLICE_NONE
+    g.allow_lazy_spill = false
     if g.frame > 8388608 { g.trouble(n, "static frame exceeds the 8 MiB guest stack") }
     let text = move g.out
     g.out = std.bytes.Bytes.new()
     let o = std.bytes.Bytes.new()
     let shape = g.y.at(g.ret).shape
     let ret = if g.ret_struct { "u32" } else { g.y.blood(g.ret) }
-    let arrow = if shape == .Void && !g.ret_struct { "" } else { " -> $ret" }
+    let out_csv = std.text.join(g.sra_active_names, ", ")
+    let out_tys_vec: Vec<str> = []
+    for et in g.sra_active_tys { out_tys_vec.push(g.y.blood(et)) }
+    let out_tys_csv = std.text.join(out_tys_vec, ", ")
+    let void_out = if g.sra_active_names.len() == 1u64 { out_csv.clone() } else { "($out_csv)" }
+    let arrow = if sra_mode {
+        if shape == .Void {
+            if g.sra_active_names.len() == 1u64 { " -> $out_tys_csv" } else { " -> ($out_tys_csv)" }
+        } else {
+            " -> ($ret, $out_tys_csv)"
+        }
+    } else if shape == .Void && !g.ret_struct {
+        ""
+    } else {
+        " -> $ret"
+    }
     let ours = g.is_ours(k)
-    let pub_kw = if !ours || g.funcs[i].pub_local { "pub " } else { "" }
-    let head = "${pub_kw}fn ${fn_mangled(name)}(mut c: rt.Cx$params)"
+    let pub_kw = if sra_mode { "priv " } else if !ours || g.funcs[i].pub_local { "pub " } else { "" }
+    let head = "${pub_kw}fn ${if sra_mode { emit_name.clone() } else { fn_mangled(name) }}(mut c: rt.Cx$params)"
     let fn_key = g.fn_key.clone()
     let whole = text.to_str() ?? std.text.from_utf8_lossy(text.view_of())
     let inl = g.inline_attr(k, body, whole)
     if sm != SLICE_NONE {
-        if sm < SLICE_SP && g.has_frame {
-            g.trouble(n, "internal error: unexpected static frame in non-SP slice helper $name")
+        if sm < SLICE_SP && (g.has_frame || g.called_lazy_spill) {
+            g.trouble(n, "internal error: unexpected static frame in non-SP slice helper $emit_name")
         }
-        let mname = g.fn_slice_name(k)
+        let mname = if sra_mode { emit_name.clone() } else { g.fn_slice_name(k) }
         let inner_params = if params.starts_with(", ") { params[2u64..params.len()].clone() } else { params.clone() }
         let sep: str = if inner_params.is_empty() { "" } else { ", " }
         let extra = if sm == SLICE_PURE {
@@ -2010,13 +2987,16 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let fails_s = if sm == SLICE_SP { " fails { rt.Thrown }" } else { "" }
         o.push_str("${inl}@overflow(wrap)\npriv fn $mname($inner_params$extra)$arrow$fails_s {\n")
         let zero_ret = if g.ret_struct { "ret" } else if shape == .Void { "" } else { zero_of(g.y, g.ret) }
+        let guard_ret = if sra_mode {
+            if shape == .Void { "return $void_out" } else { "return ($zero_ret, $out_csv)" }
+        } else {
+            if zero_ret.is_empty() { "return" } else { "return $zero_ret" }
+        }
         if inl != "@inline(always) " {
             if sm == SLICE_RO {
-                let ret_s = if zero_ret.is_empty() { "return" } else { "return $zero_ret" }
-                o.push_str("    if !(rt.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != rt.MEMORY { $ret_s }\n")
+                o.push_str("    if !(rt.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != rt.MEMORY { $guard_ret }\n")
             } else if sm >= SLICE_RW {
-                let ret_s = if zero_ret.is_empty() { "return" } else { "return $zero_ret" }
-                o.push_str("    if !(rt.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != rt.MEMORY { c2_f = true; $ret_s }\n")
+                o.push_str("    if !(rt.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != rt.MEMORY { c2_f = true; $guard_ret }\n")
             }
         }
         let use_sp_frame = sm == SLICE_SP && g.has_frame
@@ -2043,17 +3023,44 @@ pub fn G.function(mut g: G, k: u32) -> str {
             let mark = l.find("\x01") catch { NotFound => { o.push_str(l); o.push_byte('\n'); if !l.trim().is_empty() { ends_returning = false }; continue } }
             let pad = l[0u64..mark].clone()
             let v = l[mark + 1u64..l.len()].clone()
-            if !use_sp_frame { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
-            else if v.is_empty() { o.push_str("${pad}c2_sp = fp\n${pad}return\n") }
-            else if is_plain(v) { o.push_str("${pad}c2_sp = fp\n${pad}return $v\n") }
-            else { o.push_str("${pad}let _r: $ret = $v\n${pad}c2_sp = fp\n${pad}return _r\n") }
+            if sra_mode {
+                if v.is_empty() {
+                    if use_sp_frame { o.push_str("${pad}c2_sp = fp\n") }
+                    o.push_str("${pad}return $void_out\n")
+                } else {
+                    let (ve, vc) = split_remark(v)
+                    if !use_sp_frame && is_plain(ve) {
+                        o.push_str("${pad}return ($ve, $out_csv)$vc\n")
+                    } else {
+                        o.push_str("${pad}let _r: $ret = $ve$vc\n")
+                        if use_sp_frame { o.push_str("${pad}c2_sp = fp\n") }
+                        o.push_str("${pad}return (_r, $out_csv)\n")
+                    }
+                }
+            } else {
+                if !use_sp_frame { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
+                else if v.is_empty() { o.push_str("${pad}c2_sp = fp\n${pad}return\n") }
+                else if is_plain(v) { o.push_str("${pad}c2_sp = fp\n${pad}return $v\n") }
+                else { o.push_str("${pad}let _r: $ret = $v\n${pad}c2_sp = fp\n${pad}return _r\n") }
+            }
             ends_returning = mark <= 4u64
         }
         if !ends_returning {
             if use_sp_frame { o.push_str("    c2_sp = fp\n") }
-            if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
+            if sra_mode {
+                if shape == .Void { o.push_str("    $void_out\n") }
+                else { o.push_str("    (${zero_of(g.y, g.ret)}, $out_csv)\n") }
+            } else {
+                if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
+            }
         }
         o.push_str("}\n")
+        if sra_mode {
+            g.sra_active = Map.new<u64, u32>()
+            g.sra_active_names = []
+            g.sra_active_tys = []
+            return o.to_str() ?? std.text.from_utf8_lossy(o.view_of())
+        }
         // Thin Cx-ABI wrapper preserving 100% external, bind, and dispatch compatibility.
         let wargs = std.text.join(wrap_args, ", ")
         let wsep: str = if wargs.is_empty() { "" } else { ", " }
@@ -2159,27 +3166,62 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let mark = l.find("\x01") catch { NotFound => { o.push_str(l); o.push_byte('\n'); if !l.trim().is_empty() { ends_returning = false }; continue } }
         let pad = l[0u64..mark].clone()
         let v = l[mark + 1u64..l.len()].clone()
-        if !tier1 { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
-        else if v.is_empty() { o.push_str("${pad}c.sp = $base\n${pad}return\n") }
-        else if is_plain(v) { o.push_str("${pad}c.sp = $base\n${pad}return $v\n") }
-        else { o.push_str("${pad}let _r: $ret = $v\n${pad}c.sp = $base\n${pad}return _r\n") }
+        if sra_mode {
+            if v.is_empty() {
+                if tier1 { o.push_str("${pad}c.sp = $base\n") }
+                o.push_str("${pad}return $void_out\n")
+            } else {
+                let (ve, vc) = split_remark(v)
+                if !tier1 && is_plain(ve) {
+                    o.push_str("${pad}return ($ve, $out_csv)$vc\n")
+                } else {
+                    o.push_str("${pad}let _r: $ret = $ve$vc\n")
+                    if tier1 { o.push_str("${pad}c.sp = $base\n") }
+                    o.push_str("${pad}return (_r, $out_csv)\n")
+                }
+            }
+        } else {
+            if !tier1 { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
+            else if v.is_empty() { o.push_str("${pad}c.sp = $base\n${pad}return\n") }
+            else if is_plain(v) { o.push_str("${pad}c.sp = $base\n${pad}return $v\n") }
+            else { o.push_str("${pad}let _r: $ret = $v\n${pad}c.sp = $base\n${pad}return _r\n") }
+        }
         ends_returning = mark <= 4u64
     }
     if !ends_returning {
         if tier1 { o.push_str("    c.sp = $base\n") }
-        if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
+        if sra_mode {
+            if shape == .Void { o.push_str("    $void_out\n") }
+            else { o.push_str("    (${zero_of(g.y, g.ret)}, $out_csv)\n") }
+        } else {
+            if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
+        }
     }
     o.push_str("}\n")
     let catches: Vec<(u32, Vec<str>)> = []
     for cr in g.fn_catch_regions {
         catches.push((cr.id, cr.callees.clone()))
     }
-    g.fn_effects.insert(k, FnEffect {
+    let eff = FnEffect {
         direct_throw: g.fn_direct_throw,
         callees: g.fn_unguarded_callees.clone(),
         catches
-    })
+    }
+    if sra_mode {
+        g.extra_fn_effects.push((fn_key, move eff))
+        g.sra_active = Map.new<u64, u32>()
+        g.sra_active_names = []
+        g.sra_active_tys = []
+    } else {
+        g.fn_effects.insert(k, move eff)
+    }
     o.to_str() ?? std.text.from_utf8_lossy(o.view_of())
+}
+
+/// Splits an emitted return expression from any trailing `  // ...` remark comment.
+priv fn split_remark(v: str) -> (str, str) {
+    let at = v.find("  // ") catch { NotFound => { return (v.clone(), "") } }
+    (v[0u64..at].clone(), v[at..v.len()].clone())
 }
 
 /// C declares first and assigns later: `let x: T = 0` followed by `x = value` becomes one line.
@@ -3561,6 +4603,8 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         g.troubles = []
         return Done { code: "", link: "", ro: [], rw: [], troubles: move tr }
     }
+    g.compute_nocapture(reach)
+    g.compute_ipa_sra(reach)
     g.compute_slice_modes(reach)
     // extern functions first (or named roots when `C2BLOOD_ROOTS` is set), and whatever they lead to
     for i in 0u64..g.funcs.len() {
@@ -3652,6 +4696,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     }
     if !roots.is_empty() { g.enqueue_same_unit_outer() }
     let texts: Map<u32, str> = Map.new<u32, str>()
+    let sra_texts: Map<u32, str> = Map.new<u32, str>()
     let next: u64 = 0u64
     while next < g.todo.len() {
         let k = g.todo[next]
@@ -3659,6 +4704,10 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         g.note = 0u64
         let s = g.function(k)
         texts.insert(k, s)
+        if g.sra_specs.contains(k) {
+            g.note = g.notes.len()
+            sra_texts.insert(k, g.sra_function(k))
+        }
         if !roots.is_empty() { g.enqueue_same_unit_outer() }
     }
     let o = std.bytes.Bytes.new()
@@ -3686,6 +4735,10 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             if g.main_file != 0u16 && at.file == g.main_file { for l in g.leading(at.line) { o.push_str(if l.is_empty() { "///\n" } else { "/// $l\n" }) } }
             o.push_str(body)
             if shared { o.push_str("\x06\n") }
+            if sra_texts.get_view(i.to_u32()) is .Some(sbody) {
+                o.push_byte('\n')
+                o.push_str(sbody)
+            }
         }
     }
     // Co-located same-file cleanup guard helpers (`__attribute__((cleanup(fn)))`)
@@ -3860,6 +4913,16 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     }
     for cg in g.cleanup_guards {
         l.push_str("ef ${cg.guard_key} ${if cg.direct_throw { "1" } else { "0" }} ${cg.callee_key}\n")
+    }
+    for (ekey, eff) in g.extra_fn_effects {
+        l.push_str("ef $ekey ${if eff.direct_throw { "1" } else { "0" }}")
+        for ce in eff.callees { l.push_byte(' '); l.push_str(ce) }
+        l.push_byte('\n')
+        for (rid, rcallees) in eff.catches {
+            l.push_str("ef_catch $ekey $rid")
+            for ce in rcallees { l.push_byte(' '); l.push_str(ce) }
+            l.push_byte('\n')
+        }
     }
     for (prio, ord, w) in ctors {
         if g.func_named.lookup(w) is .Some(k) {

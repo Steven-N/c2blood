@@ -63,6 +63,13 @@ pub fn is_fatal_call(name: str) -> bool {
 /// Terminal `return` statement appended after known fatal calls so LLVM drops fallthrough merge edges.
 pub fn G.terminal_return(g: G) -> str {
     let q = g.y.at(g.ret)
+    if !g.sra_active_names.is_empty() {
+        let out_csv = std.text.join(g.sra_active_names, ", ")
+        if q.shape == .Void {
+            return if g.sra_active_names.len() == 1u64 { "return $out_csv" } else { "return ($out_csv)" }
+        }
+        return "return (${zero_of(g.y, g.ret)}, $out_csv)"
+    }
     if g.ret_struct { "return ret" } else if q.shape == .Void { "return" } else { "return ${zero_of(g.y, g.ret)}" }
 }
 
@@ -823,7 +830,10 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
         .Var => {
             if !x.has(F_STATIC) && !x.has(F_EXTERN) {
                 if x.has(F_CLEANUP) { return false }
-                if is_vla_type_spelling(g.t.text(x.ty)) || is_vla_type_spelling(g.t.text(x.dty)) { return false }
+                let ts = g.t.text(x.ty)
+                let ds = g.t.text(x.dty)
+                if ts.contains(" at ") || ds.contains(" at ") { return false }
+                if is_vla_type_spelling(ts) || is_vla_type_spelling(ds) { return false }
                 let ty = g.type_of(n)
                 let q = g.y.at(ty)
                 if q.shape == .Arr && g.y.size(g.t, ty) == 0u32 { return false }
@@ -889,9 +899,10 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                 let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
                 if a2 == 0u32 || g.overflow_reg_target(name, a0, a1, a2) == 0u64 { return false }
             } else if !is_pure_hoist_builtin(name) {
-                let argc: u64 = 0u64
+                let cargs: Vec<u32> = []
                 let ak = g.t.at(x.child).next
-                while ak != 0u32 { argc += 1u64; ak = g.t.at(ak).next }
+                while ak != 0u32 { cargs.push(ak); ak = g.t.at(ak).next }
+                let argc = cargs.len()
                 if is_pure_math_native(base, argc) && g.natives.contains(base) {
                     // Pure math intrinsic, no Cx/memory access.
                 } else if is_ro_mem_native(base, argc) && g.natives.contains(base) {
@@ -900,9 +911,25 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                     let target = g.resolve_local_fn_alias(base)
                     let ok_slice = false
                     if g.func_named.lookup(target) is .Some(fk) {
-                        let sm = g.fn_slice_mode(fk)
                         let fq = g.y.at(g.funcs[fk.to_u64()].ty)
                         if fq.shape == .Fun && !fq.variadic && argc == fq.count.to_u64() {
+                            if !g.has_leap && g.sra_specs.get_cloned(fk) is .Some(sp) {
+                                if sp.used && sp.slice_mode != SLICE_NONE {
+                                    let active_pids = Set.new<u64>()
+                                    for pid in g.sra_active.keys() { active_pids.insert(pid) }
+                                    if g.match_sra_call_args(fk, cargs, active_pids, Set.new<u64>(), true) is .Some(matched) {
+                                        if sp.slice_mode == SLICE_RO { note_load(mut s) }
+                                        else if sp.slice_mode == SLICE_RW { note_load(mut s); note_store(mut s) }
+                                        let skip = Set.new<u64>()
+                                        for (pi, _, _) in matched { skip.insert(pi) }
+                                        for ai in 0u64..cargs.len() {
+                                            if !skip.contains(ai) && !g.hoist_scan(cargs[ai], allow_labels, mut s) { return false }
+                                        }
+                                        return true
+                                    }
+                                }
+                            }
+                            let sm = g.fn_slice_mode(fk)
                             if sm == SLICE_PURE {
                                 ok_slice = true
                             } else if sm == SLICE_RO {
@@ -912,6 +939,20 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                                 note_load(mut s)
                                 note_store(mut s)
                                 ok_slice = true
+                            }
+                            // Any non-IPA-SRA `&scalar_local` spill writes to guest stack memory.
+                            if ok_slice && !g.has_leap && g.is_local_defined(fk) {
+                                for ai in 0u64..cargs.len() {
+                                    let pt = g.y.params[fq.first.to_u64() + ai]
+                                    if g.param_non_capturing(fk, ai) {
+                                        let tid = g.scalar_addr_target(cargs[ai], pt)
+                                        if tid != 0u64 && !g.mem_ids.contains(tid) {
+                                            note_load(mut s)
+                                            note_store(mut s)
+                                            break
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

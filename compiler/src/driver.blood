@@ -2224,7 +2224,8 @@ priv fn make_link_argv(
     recipe: Recipe,
     objects: str,
     units_file: str,
-    linked: str
+    linked: str,
+    pin_dir: Option<str> = .None
 ) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
     let argv: Vec<str> = [
         ws.self_bin.clone(), "link", objects.clone(), units_file.clone(), linked.clone(),
@@ -2233,6 +2234,10 @@ priv fn make_link_argv(
     if write_dl_spec_arg(recipe, objects)? is .Some(dl_path) {
         argv.push("--dl-spec")
         argv.push(dl_path)
+    }
+    if pin_dir is .Some(pdir) {
+        argv.push("--pin-dir")
+        argv.push(pdir.clone())
     }
     argv
 }
@@ -2487,8 +2492,12 @@ pub fn translate_recipe(
     let cache_hits = cu.cache_hits
     let cache_misses = cu.cache_misses
 
+    let pin_dir: Option<str> = match target {
+        .Some(t) => if is_dir_nofollow(t) { .Some(t.clone()) } else { .None }
+        .None => .None
+    }
     let link_start = std.perf.now_ns()
-    let link_argv = make_link_argv(ws, recipe, objects, cu.units_file, linked)?
+    let link_argv = make_link_argv(ws, recipe, objects, cu.units_file, linked, pin_dir)?
     let _ = run_cmd(ws, link_argv, src, cu.rt_env, 180u64, .None) catch {
         e => {
             let suffix = if mode == .Analyze {

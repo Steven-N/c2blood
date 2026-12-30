@@ -252,11 +252,11 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
 }
 
 /// Whether a piece of Blood does more than calculate: a call of a C function, or statements.
-fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains("c2m_") || s.contains(";") || s.contains("\x07") || s.contains("\n") }
+fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains("c2m_") || s.contains("c2r_") || s.contains(";") || s.contains("\x07") || s.contains("\n") }
 
 /// Whether it may change what lies in memory: calls of functions written by hand change no variables.
 fn G.changes(g: G, s: str) -> bool {
-    if s.contains("?") || s.contains("c2m_") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") || s.contains("c.c2_") ||
+    if s.contains("?") || s.contains("c2m_") || s.contains("c2r_") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") || s.contains("c.c2_") ||
         s.contains("rt.m_set_") || s.contains("rt.m_copy") || s.contains("rt.m_fill") || s.contains("rt.m_zero(") { return true }
     let from: u64 = 0u64
     while true {
@@ -290,8 +290,8 @@ fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. }
 fn Place.moves(p: Place) -> bool {
     match p {
         .Var { .. } | .Word { .. } => false
-        .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("?") || base.contains("\x03")
-        .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("?") || base.contains("\x03")
+        .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
+        .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("c2r_") || base.contains("?") || base.contains("\x03")
         .VlaElem { .. } => true
     }
 }
@@ -336,6 +336,16 @@ pub fn G.place(mut g: G, n: u32) -> Place {
             let at = g.type_of(a)
             let k = g.y.at(at)
             if k.shape == .Int || k.shape == .Bool { let s = a; a = i; i = s }
+            // IPA-SRA scalarized pointer parameter `p[0]` lowers directly to its register local.
+            let spid = g.sra_direct_param(a)
+            if spid != 0u64 {
+                let ib = g.bare(i)
+                if g.t.at(ib).kind == .Int && g.t.raw(g.t.at(ib).val) == b"0" {
+                    if g.locals.get_view(spid) is .Some(v) {
+                        return .Var { name: v.name.clone(), ty: v.ty }
+                    }
+                }
+            }
             let ty = g.type_of(n)
             // Direct subscript into a local VLA: enforce non-unwinding `FAULT_OOB` bounds check.
             let ab = g.bare(a)
@@ -359,6 +369,12 @@ pub fn G.place(mut g: G, n: u32) -> Place {
         .Unary => {
             let op = g.t.raw(x.val)
             if op == b"*" {
+                let spid = g.sra_direct_param(x.child)
+                if spid != 0u64 {
+                    if g.locals.get_view(spid) is .Some(v) {
+                        return .Var { name: v.name.clone(), ty: v.ty }
+                    }
+                }
                 let ty = g.type_of(n)
                 let base = g.pointer_place(x.child)
                 return match base { .Mem { base, rank, off, .. } => .Mem { base: base.clone(), rank, off, ty }, _ => .Mem { base: "0u32", rank: 0u8, off: 0u32, ty } }
@@ -605,6 +621,7 @@ pub fn G.cond(mut g: G, n: u32) -> E {
     if x.kind == .Paren || x.kind == .Const { if g.constant(n) is .None { return g.cond(x.child) } }
     let k = g.constant(n)
     if k is .Some(v) { return atom(if v != 0i64 { "true" } else { "false" }, T_BOOL) }
+    if g.sra_direct_param(n) != 0u64 { return atom("true", T_BOOL) }
     if x.kind == .Unary {
         let op = g.t.raw(x.val)
         if op == b"!" { return g.negated(x.child) }
@@ -669,6 +686,12 @@ priv fn G.negated(mut g: G, n: u32) -> E {
 }
 
 priv fn G.compare(mut g: G, op: str, l: u32, r: u32) -> E {
+    if op == "==" || op == "!=" {
+        if (g.sra_direct_param(l) != 0u64 && g.is_null_const_node(r)) ||
+            (g.sra_direct_param(r) != 0u64 && g.is_null_const_node(l)) {
+            return atom(if op == "!=" { "true" } else { "false" }, T_BOOL)
+        }
+    }
     let a = g.value(l)
     let b = g.value(r)
     let at = g.type_of(l)
@@ -2373,12 +2396,130 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         }
         return g.from_slot(move s, ty)
     }
+    // IPA-SRA tuple-return call specialization (`c2r_*`): pass scalar out/in-out params by value
+    // and receive updated scalars back in registers (zero guest stack spill, zero STACK_HI check).
+    if !g.has_leap && !ret_rec && !name.is_empty() && !g.natives.contains(name) && fq.shape == .Fun && !fq.variadic && args.len() == fixed {
+        let sra_target = g.resolve_local_fn_alias(name)
+        if g.func_named.lookup(sra_target) is .Some(fk) {
+            if g.sra_specs.get_cloned(fk) is .Some(sp) {
+                let slice_ok = (sp.slice_mode != SLICE_NONE || g.fn_slice_cur == SLICE_NONE) &&
+                    !(g.hoist_mem && sp.slice_mode == SLICE_NONE) &&
+                    !(g.hoist_mem && g.hoist_ro && sp.slice_mode == SLICE_RW)
+                if sp.used && slice_ok {
+                    let active_pids = Set.new<u64>()
+                    for pid in g.sra_active.keys() { active_pids.insert(pid) }
+                    if g.match_sra_call_args(fk, args, active_pids, Set.new<u64>(), true) is .Some(matched) {
+                        let sra_map = Map.new<u64, u64>()
+                        for (p_idx, tid, _) in matched { sra_map.insert(p_idx, tid) }
+                        let need_slice_wrap = !g.hoist_mem && sp.slice_mode >= SLICE_RO
+                        let arg_pre = ""
+                        let arg_list = ""
+                        let out_locals: Vec<str> = []
+                        for i in 0u64..args.len() {
+                            if sra_map.lookup(i) is .Some(tid) {
+                                let lname = ""
+                                if g.locals.get_view(tid) is .Some(l) { lname = l.name.clone() }
+                                if !arg_list.is_empty() { arg_list.push(", ") }
+                                arg_list.push(lname)
+                                out_locals.push(lname)
+                                continue
+                            }
+                            let e = g.value(args[i])
+                            let pt = g.y.params[fq.first.to_u64() + i]
+                            if g.y.is_scalar(pt) { e = g.convert(e, pt) }
+                            let aval = if need_slice_wrap && !is_plain(e.s) {
+                                let ta = g.fresh()
+                                arg_pre.push("let $ta = ${e.s}; ")
+                                ta
+                            } else {
+                                e.s.clone()
+                            }
+                            if !arg_list.is_empty() { arg_list.push(", ") }
+                            arg_list.push(aval)
+                        }
+                        g.use_function(fk)
+                        let sep: str = if arg_list.is_empty() { "" } else { ", " }
+                        let m_bind = ""
+                        let call_s = if sp.slice_mode == SLICE_PURE {
+                            if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:$sra_target") }
+                            "${sp.name}($arg_list)"
+                        } else if sp.slice_mode == SLICE_RO {
+                            if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:$sra_target") }
+                            if g.hoist_mem {
+                                "${sp.name}($arg_list$sep${g.hoist_var})"
+                            } else {
+                                let mv = g.fresh()
+                                m_bind = "let $mv = c.m[0u64..c.mem_len()]; "
+                                "${sp.name}($arg_list$sep$mv)"
+                            }
+                        } else if sp.slice_mode == SLICE_RW {
+                            if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:$sra_target") }
+                            if g.hoist_mem {
+                                "${sp.name}($arg_list${sep}mut ${g.hoist_var}, mut ${g.hoist_fault})"
+                            } else {
+                                let mv = g.fresh()
+                                m_bind = "let $mv = c.m.slice_mut(0u64, c.mem_len()); "
+                                "${sp.name}($arg_list${sep}mut $mv, mut c.fault)"
+                            }
+                        } else {
+                            let skey = "${g.unit}:${sp.name}"
+                            g.note_callee(skey)
+                            "${sp.name}(mut c$sep$arg_list)\x03${skey}\x04"
+                        }
+                        let is_void = g.y.at(ty).shape == .Void
+                        let out_tmps: Vec<str> = []
+                        for _ in 0u64..out_locals.len() { out_tmps.push(g.fresh()) }
+                        let assigns = ""
+                        for oi in 0u64..out_locals.len() {
+                            assigns.push("; ${out_locals[oi]} = ${out_tmps[oi]}")
+                        }
+                        if is_void {
+                            if out_locals.len() == 1u64 {
+                                let ov = out_locals[0].clone()
+                                if arg_pre.is_empty() && m_bind.is_empty() {
+                                    return atom("{ $ov = $call_s }", ty)
+                                }
+                                return atom("{ $arg_pre$m_bind$ov = $call_s }", ty)
+                            }
+                            let tpat = std.text.join(out_tmps, ", ")
+                            return atom("{ ${arg_pre}${m_bind}let ($tpat) = $call_s$assigns }", ty)
+                        }
+                        let rv = g.fresh()
+                        let tpat = std.text.join(out_tmps, ", ")
+                        return atom("{ ${arg_pre}${m_bind}let ($rv, $tpat) = $call_s$assigns; $rv }", ty)
+                    }
+                }
+            }
+        }
+    }
     let spills: Vec<(str, u32, str)> = []
     let our_callee: Option<u32> = if !g.has_leap && !name.is_empty() && !g.natives.contains(name) {
-        if g.func_named.lookup(name) is .Some(fk) {
-            if g.is_ours(fk) && fq.shape == .Fun && !fq.variadic && args.len() == fq.count.to_u64() { .Some(fk) } else { .None }
+        let target = g.resolve_local_fn_alias(name)
+        if g.func_named.lookup(target) is .Some(fk) {
+            if g.is_local_defined(fk) && fq.shape == .Fun && !fq.variadic && args.len() == fq.count.to_u64() { .Some(fk) } else { .None }
         } else { .None }
     } else { .None }
+    // Pre-check whether any argument will spill so shrink-wrapped lazy spill frames avoid `temp_mem`.
+    let has_any_spill = false
+    if our_callee is .Some(fk) {
+        for i in 0u64..args.len() {
+            if i >= fixed { break }
+            let pt = g.y.params[fq.first.to_u64() + i]
+            if g.param_non_capturing(fk, i) {
+                let tid = g.scalar_addr_target(args[i], pt)
+                if tid != 0u64 {
+                    if g.locals.get_view(tid) is .Some(l) {
+                        if !l.mem { has_any_spill = true; break }
+                    }
+                }
+            }
+        }
+    }
+    let use_lazy = has_any_spill && g.allow_lazy_spill && g.frames.is_empty() &&
+        ((g.fn_slice_cur == SLICE_NONE && !g.hoist_mem) || g.fn_slice_cur == SLICE_SP)
+    let lazy_sp_var = if use_lazy { g.fresh() } else { "" }
+    let lazy_off: u32 = 0u32
+    let lazy_arg_pre = ""
     for i in 0u64..args.len() {
         if i >= fixed { break }
         if our_callee is .Some(fk) {
@@ -2393,12 +2534,21 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
                         if !l.mem { reg_hit = true; lname = l.name.clone(); lty = l.ty }
                     }
                     if reg_hit {
-                        let tmp = match g.spill_slots.get_cloned(tid) {
-                            .Some(s) => s
-                            .None => {
-                                let s = g.temp_mem(lty)
-                                g.spill_slots.insert(tid, s.clone())
-                                s
+                        let tmp = if use_lazy {
+                            let sz = g.y.size(g.t, lty)
+                            let al = g.y.alignment(g.t, lty)
+                            lazy_off = round_up(lazy_off, al)
+                            let off = lazy_off
+                            lazy_off += sz
+                            if off == 0u32 { lazy_sp_var.clone() } else { "($lazy_sp_var + $off)" }
+                        } else {
+                            match g.spill_slots.get_cloned(tid) {
+                                .Some(s) => s
+                                .None => {
+                                    let s = g.temp_mem(lty)
+                                    g.spill_slots.insert(tid, s.clone())
+                                    s
+                                }
                             }
                         }
                         if !list.is_empty() { list.push(", ") }
@@ -2414,8 +2564,15 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             let pt = g.y.params[(fq.first.to_u64() + i)]
             if g.y.is_scalar(pt) { e = g.convert(e, pt) }
         }
+        let aval = if use_lazy && !is_plain(e.s) {
+            let ta = g.fresh()
+            lazy_arg_pre.push("let $ta = ${e.s}; ")
+            ta
+        } else {
+            e.s.clone()
+        }
         if !list.is_empty() { list.push(", ") }
-        list.push(e.s)
+        list.push(aval)
     }
     if !fq.variadic && args.len() != fixed {
         g.trouble(n, "$name has $fixed fixed parameters but received ${args.len()} arguments")
@@ -2432,6 +2589,25 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         let bt = g.y.blood(lty)
         pre.push("${g.emit_store(bt, tmp, lname)}; ")
         post.push("; $lname = ${g.emit_load(bt, tmp)}")
+    }
+    if use_lazy {
+        let sz = round_up(lazy_off, 16u32)
+        if sz == 0u32 { sz = 16u32 }
+        g.called_lazy_spill = true
+        let sp_expr = if g.fn_slice_cur == SLICE_SP { "c2_sp" } else { "c.sp" }
+        let ov_stmt = if g.fn_slice_cur == SLICE_SP {
+            g.called_slice_sp = true
+            "fail rt.Thrown {}"
+        } else {
+            g.note_direct_throw()
+            "let _ = c.stack_full()?"
+        }
+        let sp_pro = "${lazy_arg_pre}let $lazy_sp_var = $sp_expr; if $lazy_sp_var + ${sz}u32 > rt.STACK_HI { $ov_stmt }; $sp_expr = $lazy_sp_var + ${sz}u32; "
+        if g.y.at(ty).shape == .Void {
+            return atom("{ $sp_pro$pre${res.s}$post; $sp_expr = $lazy_sp_var }", ty)
+        }
+        let rv = g.fresh()
+        return atom("{ $sp_pro${pre}let $rv = ${res.s}$post; $sp_expr = $lazy_sp_var; $rv }", ty)
     }
     if g.y.at(ty).shape == .Void {
         return atom("{ $pre${res.s}$post }", ty)

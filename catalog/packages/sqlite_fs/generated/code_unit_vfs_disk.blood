@@ -603,18 +603,31 @@ fn vfs_current_time_i64(mut c: sqlite_fs.mem.Cx, v: u32, out: u32) -> i32 needs 
 }
 
 @overflow(wrap)
-fn vfs_current_time(mut c: sqlite_fs.mem.Cx, v: u32, out: u32) -> i32 needs { sqlite_fs.mem.World } fails { sqlite_fs.mem.Thrown } {
+priv fn c2r_vfs_current_time_i64(mut c: sqlite_fs.mem.Cx, v: u32, out: i64) -> (i32, i64) needs { sqlite_fs.mem.World } fails { sqlite_fs.mem.Thrown } {
     let fp = c.sp
     if fp + 16u32 > sqlite_fs.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
-    let t64: i64 = 0
-    let rc: i32 = { c.set_i64(fp, t64); let _1 = vfs_current_time_i64(mut c, v, fp)?; t64 = c.i64(fp); _1 }
-    if rc != 0 {
+    let ts = fp
+    let out = out
+    if c.clock_gettime(0, ts) != 0 {
+        let _r: i32 = 1
         c.sp = fp
+        return (_r, out)
+    }
+    out = c.i64(ts) * 1000 + (c.i32(ts + 8) / 1000000).to_i64() + 210866760000000
+    let _r: i32 = 0
+    c.sp = fp
+    return (_r, out)
+}
+
+@overflow(wrap)
+fn vfs_current_time(mut c: sqlite_fs.mem.Cx, v: u32, out: u32) -> i32 needs { sqlite_fs.mem.World } fails { sqlite_fs.mem.Thrown } {
+    let t64: i64 = 0
+    let rc: i32 = { let (_2, _1) = c2r_vfs_current_time_i64(mut c, v, t64)?; t64 = _1; _2 }
+    if rc != 0 {
         return rc
     }
     c.set_f64(out, t64.to_f64() / 8.64e7)
-    c.sp = fp
     return 0
 }
 

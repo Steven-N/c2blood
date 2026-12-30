@@ -1048,15 +1048,11 @@ pub fn cJSON_Compare(mut c: cjson.mem.Cx, a: u32, b: u32, case_sensitive: i32) -
 }
 
 @overflow(wrap)
-priv fn c2m_cJSON_Minify(json: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) fails { cjson.mem.Thrown } {
+priv fn c2m_cJSON_Minify(json: u32, mut c2_m: [u8], mut c2_f: bool) {
     if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { c2_f = true; return }
-    let fp = c2_sp
-    if fp + 16u32 > cjson.mem.STACK_HI { fail cjson.mem.Thrown {} }
-    c2_sp = fp + 16u32
     let json = json
     let into: u32 = json
     if json == 0 {
-        c2_sp = fp
         return
     }
     while cjson.mem.m_i8(json, c2_m).to_i32() != 0 {
@@ -1066,17 +1062,17 @@ priv fn c2m_cJSON_Minify(json: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u
             }
             47i32 => {
                 if cjson.mem.m_i8(json + 1, c2_m).to_i32() == 47 {
-                    { cjson.mem.m_set_u32(fp, json, mut c2_m, mut c2_f); c2m_skip_oneline_comment(fp, mut c2_m, mut c2_f); json = cjson.mem.m_u32(fp, c2_m) }
+                    { json = c2r_skip_oneline_comment(json, c2_m) }
                 } else {
                     if cjson.mem.m_i8(json + 1, c2_m).to_i32() == 42 {
-                        { cjson.mem.m_set_u32(fp, json, mut c2_m, mut c2_f); c2m_skip_multiline_comment(fp, mut c2_m, mut c2_f); json = cjson.mem.m_u32(fp, c2_m) }
+                        { json = c2r_skip_multiline_comment(json, c2_m) }
                     } else {
                         json += 1
                     }
                 }
             }
             34i32 => {
-                { cjson.mem.m_set_u32(fp, json, mut c2_m, mut c2_f); cjson.mem.m_set_u32((fp + 4), into, mut c2_m, mut c2_f); c2m_minify_string(fp, (fp + 4), mut c2_m, mut c2_f); json = cjson.mem.m_u32(fp, c2_m); into = cjson.mem.m_u32((fp + 4), c2_m) }
+                { let (_3, _4) = c2r_minify_string(json, into, mut c2_m, mut c2_f); json = _3; into = _4 }
             }
             _ => {
                 cjson.mem.m_set_i8(into, cjson.mem.m_i8(json, c2_m), mut c2_m, mut c2_f)
@@ -1087,16 +1083,11 @@ priv fn c2m_cJSON_Minify(json: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u
     }
     // and null-terminate.
     cjson.mem.m_set_i8(into, 0, mut c2_m, mut c2_f)
-    c2_sp = fp
 }
 @inline @overflow(wrap)
-pub fn cJSON_Minify(mut c: cjson.mem.Cx, json: u32) needs { cjson.mem.World } fails { cjson.mem.Thrown } {
-    try {
-        let c2_m = c.m.slice_mut(0u64, c.mem_len())
-        c2m_cJSON_Minify(json, mut c2_m, mut c.fault, mut c.sp)?
-    } catch {
-        cjson.mem.Thrown { .. } => { let _ = c.stack_full()? }
-    }
+pub fn cJSON_Minify(mut c: cjson.mem.Cx, json: u32) needs { cjson.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_cJSON_Minify(json, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -1727,12 +1718,94 @@ fn utf16_literal_to_utf8(mut c: cjson.mem.Cx, input_pointer: u32, input_end: u32
     c2m_utf16_literal_to_utf8(input_pointer, input_end, output_pointer, mut c2_m, mut c.fault)
 }
 
+@overflow(wrap)
+priv fn c2r_utf16_literal_to_utf8(input_pointer: u32, input_end: u32, output_pointer: u32, mut c2_m: [u8], mut c2_f: bool) -> (u8, u32) {
+    if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { c2_f = true; return (0, output_pointer) }
+    let output_pointer = output_pointer
+    let codepoint: u32 = 0
+    let first_code: u32 = 0
+    let first_sequence: u32 = input_pointer
+    let utf8_length: u8 = 0
+    let utf8_position: u8 = 0
+    let sequence_length: u8 = 0
+    let first_byte_mark: u8 = 0
+    let _1: u32 = 0
+    while true {
+        if _1 <= 0 {
+            if (input_end - first_sequence).to_i32() < 6 {
+                _1 = 1
+                continue
+            }
+            first_code = c2m_parse_hex4(first_sequence + 2, c2_m)
+            if first_code >= 56320 && first_code <= 57343 {
+                _1 = 1
+                continue
+            }
+            if first_code >= 55296 && first_code <= 56319 {
+                let second_sequence: u32 = first_sequence + 6
+                let second_code: u32 = 0
+                sequence_length = 12
+                if (input_end - second_sequence).to_i32() < 6 {
+                    _1 = 1
+                    continue
+                }
+                if cjson.mem.m_u8(second_sequence, c2_m).to_i32() != 92 || cjson.mem.m_u8(second_sequence + 1, c2_m).to_i32() != 117 {
+                    _1 = 1
+                    continue
+                }
+                second_code = c2m_parse_hex4(second_sequence + 2, c2_m)
+                if second_code < 56320 || second_code > 57343 {
+                    _1 = 1
+                    continue
+                }
+                codepoint = 65536 + (((first_code & 1023) << 10) | (second_code & 1023))
+            } else {
+                sequence_length = 6
+                codepoint = first_code
+            }
+            if codepoint < 128 {
+                utf8_length = 1
+            } else {
+                if codepoint < 2048 {
+                    utf8_length = 2
+                    first_byte_mark = 192
+                } else {
+                    if codepoint < 65536 {
+                        utf8_length = 3
+                        first_byte_mark = 224
+                    } else {
+                        if codepoint <= 1114111 {
+                            utf8_length = 4
+                            first_byte_mark = 240
+                        } else {
+                            _1 = 1
+                            continue
+                        }
+                    }
+                }
+            }
+            utf8_position = (utf8_length.to_i32() - 1).to_u8()
+            while utf8_position.to_i32() > 0 {
+                cjson.mem.m_set_u8(output_pointer + utf8_position.to_u32(), ((codepoint | 128) & 191).to_u8(), mut c2_m, mut c2_f)
+                codepoint >>= 6
+                utf8_position -= 1
+            }
+            if utf8_length.to_i32() > 1 {
+                cjson.mem.m_set_u8(output_pointer, ((codepoint | first_byte_mark.to_u32()) & 255).to_u8(), mut c2_m, mut c2_f)
+            } else {
+                cjson.mem.m_set_u8(output_pointer, (codepoint & 127).to_u8(), mut c2_m, mut c2_f)
+            }
+            output_pointer += utf8_length.to_i32().to_u32()
+            return (sequence_length, output_pointer)
+        }
+        return (0, output_pointer)
+    }
+    (0, output_pointer)
+}
+
 /// Parse the input text into an unescaped cinput, and populate item.
 @overflow(wrap)
 fn parse_string(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs { cjson.mem.World } fails { cjson.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > cjson.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
     let _1 = c.m[0u64..c.mem_len()]
     let input_pointer: u32 = cjson.mem.m_u32(input_buffer, _1) + cjson.mem.m_u32(input_buffer + 8, _1) + 1
     let input_end: u32 = cjson.mem.m_u32(input_buffer, _1) + cjson.mem.m_u32(input_buffer + 8, _1) + 1
@@ -1816,7 +1889,7 @@ fn parse_string(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs 
                         }
                         117i32 => {
                             // UTF-16 literal
-                            sequence_length = { cjson.mem.m_set_u32(fp, output_pointer, mut _6, mut c.fault); let _15 = c2m_utf16_literal_to_utf8(input_pointer, input_end, fp, mut _6, mut c.fault); output_pointer = cjson.mem.m_u32(fp, _6); _15 }
+                            sequence_length = { let (_16, _15) = c2r_utf16_literal_to_utf8(input_pointer, input_end, output_pointer, mut _6, mut c.fault); output_pointer = _15; _16 }
                             if sequence_length.to_i32() == 0 {
                                 // failed to convert UTF16-literal to UTF-8
                                 _2 = 1
@@ -1841,7 +1914,6 @@ fn parse_string(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs 
             cjson.mem.m_set_u32(item + 16, output, mut _6, mut c.fault)
             cjson.mem.m_set_u32(input_buffer + 8, (input_end - cjson.mem.m_u32(input_buffer, _6)).to_i32().to_u32(), mut _6, mut c.fault)
             cjson.mem.m_set_u32(input_buffer + 8, cjson.mem.m_u32(input_buffer + 8, _6) + 1, mut _6, mut c.fault)
-            c.sp = fp
             return 1
         }
         if output != 0 {
@@ -1851,10 +1923,8 @@ fn parse_string(mut c: cjson.mem.Cx, item: u32, input_buffer: u32) -> i32 needs 
         if input_pointer != 0 {
             c.set_u32(input_buffer + 8, (input_pointer - c.u32(input_buffer)).to_i32().to_u32())
         }
-        c.sp = fp
         return 0
     }
-    c.sp = fp
     0
 }
 
@@ -2818,6 +2888,21 @@ fn skip_oneline_comment(mut c: cjson.mem.Cx, input: u32) needs { cjson.mem.World
 }
 
 @inline @overflow(wrap)
+priv fn c2r_skip_oneline_comment(input: u32, c2_m: [u8]) -> u32 {
+    if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { return input }
+    let input = input
+    input += 2
+    while cjson.mem.m_i8(input, c2_m).to_i32() != 0 {
+        if cjson.mem.m_i8(input, c2_m).to_i32() == 10 {
+            input += 1
+            return input
+        }
+        input += 1
+    }
+    input
+}
+
+@inline @overflow(wrap)
 priv fn c2m_skip_multiline_comment(input: u32, mut c2_m: [u8], mut c2_f: bool) {
     if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { c2_f = true; return }
     cjson.mem.m_set_u32(input, cjson.mem.m_u32(input, c2_m) + 2, mut c2_m, mut c2_f)
@@ -2833,6 +2918,21 @@ priv fn c2m_skip_multiline_comment(input: u32, mut c2_m: [u8], mut c2_f: bool) {
 fn skip_multiline_comment(mut c: cjson.mem.Cx, input: u32) needs { cjson.mem.World } {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_skip_multiline_comment(input, mut c2_m, mut c.fault)
+}
+
+@inline @overflow(wrap)
+priv fn c2r_skip_multiline_comment(input: u32, c2_m: [u8]) -> u32 {
+    if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { return input }
+    let input = input
+    input += 2
+    while cjson.mem.m_i8(input, c2_m).to_i32() != 0 {
+        if cjson.mem.m_i8(input, c2_m).to_i32() == 42 && cjson.mem.m_i8(input + 1, c2_m).to_i32() == 47 {
+            input += 2
+            return input
+        }
+        input += 1
+    }
+    input
 }
 
 @inline @overflow(wrap)
@@ -2862,6 +2962,33 @@ priv fn c2m_minify_string(input: u32, output: u32, mut c2_m: [u8], mut c2_f: boo
 fn minify_string(mut c: cjson.mem.Cx, input: u32, output: u32) needs { cjson.mem.World } {
     let c2_m = c.m.slice_mut(0u64, c.mem_len())
     c2m_minify_string(input, output, mut c2_m, mut c.fault)
+}
+
+@inline @overflow(wrap)
+priv fn c2r_minify_string(input: u32, output: u32, mut c2_m: [u8], mut c2_f: bool) -> (u32, u32) {
+    if !(cjson.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != cjson.mem.MEMORY { c2_f = true; return (input, output) }
+    let input = input
+    let output = output
+    cjson.mem.m_set_i8(output, cjson.mem.m_i8(input, c2_m), mut c2_m, mut c2_f)
+    input += 1
+    output += 1
+    while cjson.mem.m_i8(input, c2_m).to_i32() != 0 {
+        cjson.mem.m_set_i8(output, cjson.mem.m_i8(input, c2_m), mut c2_m, mut c2_f)
+        if cjson.mem.m_i8(input, c2_m).to_i32() == 34 {
+            cjson.mem.m_set_i8(output, 34, mut c2_m, mut c2_f)
+            input += 1
+            output += 1
+            return (input, output)
+        } else {
+            if cjson.mem.m_i8(input, c2_m).to_i32() == 92 && cjson.mem.m_i8(input + 1, c2_m).to_i32() == 34 {
+                cjson.mem.m_set_i8(output + 1, cjson.mem.m_i8(input + 1, c2_m), mut c2_m, mut c2_f)
+                input += 1
+                output += 1
+            }
+        }
+        input += 1; output += 1
+    }
+    (input, output)
 }
 
 /// Calls function `k` of this file through a pointer (register fast path).

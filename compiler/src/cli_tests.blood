@@ -5346,3 +5346,129 @@ test "E2.1 Split-View slice ABI, COW-guard immunity, region-local/per-region hoi
         assert rc_t3 == 0u8 && err_t3.is_empty() && out_t3.contains("passed=2 failed=0")
     }
 }
+
+test "E2.2 IPA-SRA tuple returns, interprocedural nocapture, lazy spill frames, aliasing, and RO struct param elision" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e22-ipa-sra-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        let c_src = "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n#include <setjmp.h>\n"
+        // 1. Non-static conditional-write + null-checked scalar out-param + forwarding chain.
+        c_src.push("int cond_write(int x, int *out) {\n")
+        c_src.push("    if (x < 0) return 0;\n")
+        c_src.push("    if (out != NULL) *out = x * 3 + 1;\n")
+        c_src.push("    return 1;\n}\n")
+        c_src.push("int fwd_cond_write(int x, int *out) { return cond_write(x, out); }\n")
+        // 2. Three in-out scalar params (like LZ4HC_encodeSequence) + void return.
+        c_src.push("static void bump3(uint32_t *a, uint32_t *b, uint32_t *c) {\n")
+        c_src.push("    *a += 1; *b += *a; *c += *b;\n}\n")
+        c_src.push("int call_sra_and_null(int x) {\n")
+        c_src.push("    int o = 99;\n")
+        c_src.push("    int ok = fwd_cond_write(x, &o);\n")
+        c_src.push("    int ok_null = cond_write(5, NULL);\n")
+        c_src.push("    uint32_t a = 1, b = 2, c = 3;\n")
+        c_src.push("    bump3(&a, &b, &c);\n")
+        c_src.push("    return ok * 1000 + o + ok_null * 10000 + (int)(a + b + c);\n}\n")
+        // 3. Aliasing rejection: f(&x, &x) and f(&x, x) must preserve exact C aliasing semantics.
+        c_src.push("static int alias_two(int *p, int *q) { *p = 10; *q += 5; return *p; }\n")
+        c_src.push("static int alias_val(int *p, int v) { *p = v + 7; return *p; }\n")
+        c_src.push("int test_aliasing(int seed) {\n")
+        c_src.push("    int x = seed;\n")
+        c_src.push("    int r1 = alias_two(&x, &x);\n")
+        c_src.push("    int r2 = alias_val(&x, x);\n")
+        c_src.push("    return r1 * 100 + r2;\n}\n")
+        // 4. Lazy shrink-wrapped spill frame: cold branch spills to a non-SRA nocapture callee (uses memcpy).
+        c_src.push("static int nocap_memcpy_out(int *dst, int val) {\n")
+        c_src.push("    int tmp = val + 11;\n")
+        c_src.push("    memcpy(dst, &tmp, sizeof(int));\n")
+        c_src.push("    return tmp;\n}\n")
+        c_src.push("int lazy_spill_cold(int flag, int v) {\n")
+        c_src.push("    if (!flag) return v + 1;\n")
+        c_src.push("    int out = 0;\n")
+        c_src.push("    int r = nocap_memcpy_out(&out, v);\n")
+        c_src.push("    return r + out;\n}\n")
+        // 5. Read-only struct param elision vs aliasing struct param mutation.
+        c_src.push("typedef struct { int a; int b; int c; int d; } Quad;\n")
+        c_src.push("int ro_quad_sum(Quad q) { return q.a + q.b + q.c + q.d; }\n")
+        c_src.push("int alias_quad_mut(Quad q, Quad *p) { p->a = 777; return q.a + q.b; }\n")
+        c_src.push("int test_quads(void) {\n")
+        c_src.push("    Quad q = {1, 2, 3, 4};\n")
+        c_src.push("    int s1 = ro_quad_sum(q);\n")
+        c_src.push("    int s2 = alias_quad_mut(q, &q);\n")
+        c_src.push("    return s1 * 1000 + s2 * 10 + (q.a == 777 ? 1 : 0);\n}\n")
+        // 6. setjmp exclusion stays safe.
+        c_src.push("int setjmp_guard(int x) {\n")
+        c_src.push("    jmp_buf jb;\n")
+        c_src.push("    int o = 4;\n")
+        c_src.push("    if (setjmp(jb) == 0) { cond_write(x, &o); }\n")
+        c_src.push("    return o;\n}\n")
+
+        let exports = "[\"call_sra_and_null\",\"test_aliasing\",\"lazy_spill_cold\",\"test_quads\",\"setjmp_guard\",\"ro_quad_sum\",\"alias_quad_mut\"]"
+        let r_dir = path_join(work, "r_e22")
+        let p_dir = path_join(work, "p_e22")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        std.sys.write_text(path_join(r_dir, "src/sra.c"), c_src)?
+        std.sys.write_text(path_join(r_dir, "recipe.json"), "{\"schema\":2,\"package\":\"sratest\",\"namespace\":\"sratest\",\"files\":[\"sra.c\"],\"units\":[{\"path\":\"sra.c\"}],\"exports\":$exports,\"runtime\":[\"core\",\"control\"]}\n")?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        let gen = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_sra.blood"))?
+        assert gen.contains("priv fn c2r_cond_write(")
+        assert gen.contains("priv fn c2r_fwd_cond_write(")
+        assert gen.contains("priv fn c2r_bump3(")
+        // call_sra_and_null must be frame-free and non-throwing (no STACK_HI).
+        let p_cs = gen.find("fn c2m_call_sra_and_null(") catch { NotFound => { assert false; return } }
+        let p_cs_end = gen.find_from("\n}\n", p_cs) catch { NotFound => gen.len() }
+        assert !gen[p_cs..p_cs_end].contains("STACK_HI")
+        // lazy_spill_cold must omit entry `let fp =` prologue (shrink-wrapped to cold branch).
+        let p_ls = gen.find("fn c2m_lazy_spill_cold(") catch { NotFound => { assert false; return } }
+        let p_ls_end = gen.find_from("\n}\n", p_ls) catch { NotFound => gen.len() }
+        assert !gen[p_ls..p_ls_end].contains("let fp = ")
+        assert gen[p_ls..p_ls_end].contains("STACK_HI")
+        // ro_quad_sum must elide `_own` copy, whereas alias_quad_mut must keep `q_own`.
+        let p_rq = gen.find("fn c2m_ro_quad_sum(") catch { NotFound => { assert false; return } }
+        let p_rq_end = gen.find_from("\n}\n", p_rq) catch { NotFound => gen.len() }
+        assert !gen[p_rq..p_rq_end].contains("_own")
+        let p_aq = gen.find("fn c2m_alias_quad_mut(") catch { NotFound => { assert false; return } }
+        let p_aq_end = gen.find_from("\n}\n", p_aq) catch { NotFound => gen.len() }
+        assert gen[p_aq..p_aq_end].contains("q_own")
+
+        let t_src = "namespace sratest\n"
+        t_src.push("test \"e22 IPA-SRA, aliasing, lazy spill STACK_HI, RO struct, and setjmp parity\" {\n")
+        t_src.push("    provide { sratest.code.call.All } {\n")
+        t_src.push("        let vm = machine()\n")
+        t_src.push("        // x=4 -> ok=1, o=13, ok_null=1, a=2,b=4,c=7 (sum 13) => 11026\n")
+        t_src.push("        assert vm.call_sra_and_null(4i32) == 11026i32 && !vm.fault\n")
+        t_src.push("        // x=-2 -> ok=0, o stays 99 (conditional write!), ok_null=1, sum=13 => 10112\n")
+        t_src.push("        assert vm.call_sra_and_null(-2i32) == 10112i32 && !vm.fault\n")
+        t_src.push("        // alias_two(&x,&x) => x=15, r1=15; alias_val(&x, x) => x=22, r2=22 => 1522\n")
+        t_src.push("        assert vm.test_aliasing(3i32)? == 1522i32 && !vm.fault\n")
+        t_src.push("        // lazy spill fast & cold paths preserve c.sp exactly\n")
+        t_src.push("        let sp0 = vm.sp\n")
+        t_src.push("        assert vm.lazy_spill_cold(0i32, 7i32)? == 8i32 && vm.sp == sp0\n")
+        t_src.push("        assert vm.lazy_spill_cold(1i32, 7i32)? == 36i32 && vm.sp == sp0 && !vm.fault\n")
+        t_src.push("        // RO struct sum=10, alias_quad_mut returns original q.a+q.b=3 while mutating caller q.a=777 => 10031\n")
+        t_src.push("        assert vm.test_quads()? == 10031i32 && !vm.fault\n")
+        t_src.push("        assert vm.setjmp_guard(5i32)? == 16i32 && !vm.fault\n")
+        t_src.push("        // Lazy spill STACK_HI fault preservation when c.sp is at limit\n")
+        t_src.push("        let vm_ov = machine()\n")
+        t_src.push("        vm_ov.sp = sratest.mem.STACK_HI\n")
+        t_src.push("        assert vm_ov.lazy_spill_cold(0i32, 5i32)? == 6i32 && !vm_ov.fault\n")
+        t_src.push("        let threw = (try { let _ = vm_ov.lazy_spill_cold(1i32, 5i32)?; false } catch { sratest.mem.Thrown { .. } => true })\n")
+        t_src.push("        assert threw && vm_ov.fault && vm_ov.fault_code == sratest.mem.FAULT_STACK && vm_ov.fault_addr == sratest.mem.STACK_HI\n")
+        t_src.push("    }\n}\n")
+        std.sys.write_text(path_join(p_dir, "sra_test.blood"), t_src)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog, "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+    }
+}

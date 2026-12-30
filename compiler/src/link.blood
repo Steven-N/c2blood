@@ -236,6 +236,7 @@ pub struct LinkCliOpts {
     pub pos: Vec<str>
     pub data_lo: u32
     pub dl_spec: Option<str>
+    pub pin_dir: Option<str> = .None
 }
 
 /// Parses `c2blood link DIR UNITS [PACKAGE] [--data-lo <u32>] [--dl-spec <path>]` arguments.
@@ -244,6 +245,7 @@ pub fn parse_link_cli_opts(args: Vec<str>) -> LinkCliOpts fails { LinkError } {
     let data_lo = DEFAULT_LINK_DATA_LO
     let seen_data_lo = false
     let dl_spec: Option<str> = .None
+    let pin_dir: Option<str> = .None
     let i = 1u64
     while i < args.len() {
         let a = args[i]
@@ -299,6 +301,29 @@ pub fn parse_link_cli_opts(args: Vec<str>) -> LinkCliOpts fails { LinkError } {
             i += 1u64
             continue
         }
+        if a == "--pin-dir" {
+            if pin_dir.is_some() {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --pin-dir option" }
+            }
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                fail LinkError { code: "E_USAGE", msg: "--pin-dir requires a directory path" }
+            }
+            pin_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--pin-dir=") {
+            if pin_dir.is_some() {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --pin-dir option" }
+            }
+            let raw = a[10u64..a.len()]
+            if raw.is_empty() {
+                fail LinkError { code: "E_USAGE", msg: "--pin-dir requires a directory path" }
+            }
+            pin_dir = .Some(raw.clone())
+            i += 1u64
+            continue
+        }
         if a.starts_with("-") {
             fail LinkError { code: "E_USAGE", msg: "unknown link option '$a'" }
         }
@@ -306,9 +331,9 @@ pub fn parse_link_cli_opts(args: Vec<str>) -> LinkCliOpts fails { LinkError } {
         i += 1u64
     }
     if pos.len() < 2u64 || pos.len() > 3u64 {
-        fail LinkError { code: "E_USAGE", msg: "usage: c2blood link DIR UNITS [PACKAGE] [--data-lo ADDR] [--dl-spec PATH]" }
+        fail LinkError { code: "E_USAGE", msg: "usage: c2blood link DIR UNITS [PACKAGE] [--data-lo ADDR] [--dl-spec PATH] [--pin-dir DIR]" }
     }
-    LinkCliOpts { pos, data_lo, dl_spec }
+    LinkCliOpts { pos, data_lo, dl_spec, pin_dir }
 }
 
 priv struct DlSpec {
@@ -499,6 +524,19 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         parsed_units.push(move parsed)
     }
     for text in rt_texts { k.read_own(text) }
+    if cli_opts.pin_dir is .Some(pdir) {
+        let pnames: Vec<str> = []
+        for e in std.sys.Fs.list(pdir)? {
+            if e.name.ends_with(".blood") && e.name != "package.blood" {
+                pnames.push(e.name.clone())
+            }
+        }
+        pnames.sort()
+        for pname in pnames {
+            let txt = std.text.from_utf8_lossy(std.sys.Fs.read("$pdir/$pname")?)
+            k.read_pinned_calls(txt)
+        }
+    }
 
     // Seed all `dl_symbols` and `dl_plugins` entries as `root dl` in link-v2 (deduplicated).
     let has_dl_spec = dl_spec_opt.is_some()
@@ -2649,6 +2687,19 @@ fn Linker.read_own(mut k: Linker, text: str) {
         }
         for w in words_after(l, "c2gen.f.") { k.take_strong(w) }
         for w in words_after(l, "c2gen.g.") { k.want_var.insert(w.clone()) }
+        for w in failing_method_calls_in(l) {
+            k.pinned_failing.insert(w.clone())
+            if w.ends_with("_") && w.len() > 1u64 { k.pinned_failing.insert(w[0u64..w.len() - 1u64].clone()) }
+        }
+    }
+}
+
+/// Scans handwritten package wrapper files solely for `recv.method(...)?` calls so compiler
+/// optimizations that prove a C function non-throwing never break existing `?` call sites.
+fn Linker.read_pinned_calls(mut k: Linker, text: str) {
+    for l in text.replace("\n(", "(").lines() {
+        let trimmed = l.trim()
+        if trimmed.starts_with("//") { continue }
         for w in failing_method_calls_in(l) {
             k.pinned_failing.insert(w.clone())
             if w.ends_with("_") && w.len() > 1u64 { k.pinned_failing.insert(w[0u64..w.len() - 1u64].clone()) }

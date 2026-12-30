@@ -628,9 +628,6 @@ pub fn luaK_prefix(mut c: lua.mem.Cx, fs: u32, opr: u32, e: u32, line: i32) need
 /// 2nd operand.
 @overflow(wrap)
 pub fn luaK_infix(mut c: lua.mem.Cx, fs: u32, op: u32, v: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
     c.luaK_dischargevars(fs, v)?
     match op {
         19u32 => {
@@ -661,14 +658,13 @@ pub fn luaK_infix(mut c: lua.mem.Cx, fs: u32, op: u32, v: u32) needs { lua.mem.W
         14u32 | 15u32 | 17u32 | 18u32 => {
             let dummy: i32 = 0
             let dummy2: i32 = 0
-            if ({ c.set_i32(fp, dummy); c.set_i32((fp + 4), dummy2); let _1 = isSCnumber(mut c, v, fp, (fp + 4))?; dummy = c.i32(fp); dummy2 = c.i32((fp + 4)); _1 } == 0) {
+            if ({ let (_3, _1, _2) = c2r_isSCnumber(mut c, v, dummy, dummy2)?; dummy = _1; dummy2 = _2; _3 } == 0) {
                 let _ = c.luaK_exp2anyreg(fs, v)?
             }
             // else keep numeral, which may be an immediate operand
         }
         _ => {}
     }
-    c.sp = fp
 }
 
 /// Finalize code for binary operation, after reading 2nd operand.
@@ -1878,6 +1874,39 @@ fn isSCnumber(mut c: lua.mem.Cx, e: u32, pi: u32, isfloat: u32) -> i32 needs { l
     0
 }
 
+@inline @overflow(wrap)
+priv fn c2r_isSCnumber(mut c: lua.mem.Cx, e: u32, pi: i32, isfloat: i32) -> (i32, i32, i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+    let fp = c.sp
+    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
+    c.sp = fp + 16u32
+    let i = fp
+    let pi = pi
+    let isfloat = isfloat
+    if c.u32(e) == 6 {
+        c.set_i64(i, c.i64(e + 8))
+    } else {
+        if c.u32(e) == 5 && c.luaV_flttointeger(c.f64(e + 8), i, 0) != 0 {
+            isfloat = 1
+        } else {
+            let _r: i32 = 0
+            c.sp = fp
+            return (_r, pi, isfloat)
+        }
+    }
+    if c.i32(e + 16) == c.i32(e + 20) && c2m_fitsC(c.i64(i)) != 0 {
+        pi = c.i64(i).to_i32() + 127
+        let _r: i32 = 1
+        c.sp = fp
+        return (_r, pi, isfloat)
+    } else {
+        let _r: i32 = 0
+        c.sp = fp
+        return (_r, pi, isfloat)
+    }
+    c.sp = fp
+    (0, pi, isfloat)
+}
+
 /// auxiliary function to define indexing expressions
 @inline(always) @overflow(wrap)
 priv fn c2m_fillidxk(t: u32, idx: i32, k: u32, mut c2_m: [u8], mut c2_f: bool) {
@@ -2165,21 +2194,18 @@ fn codebitwise(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32, line: i32
 /// 'isfloat' tells whether the original value was a float.
 @inline @overflow(wrap)
 fn codeorder(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
     let r1: i32 = 0
     let r2: i32 = 0
     let im: i32 = 0
     let isfloat: i32 = 0
     let op: u32 = 0
-    if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _1 = isSCnumber(mut c, e2, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _1 } != 0) {
+    if ({ let (_3, _1, _2) = c2r_isSCnumber(mut c, e2, im, isfloat)?; im = _1; isfloat = _2; _3 } != 0) {
         // use immediate operand
         r1 = c.luaK_exp2anyreg(fs, e1)?
         r2 = im
         op = c2m_binopr2op(opr, 14, 62)
     } else {
-        if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _2 = isSCnumber(mut c, e1, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _2 } != 0) {
+        if ({ let (_6, _4, _5) = c2r_isSCnumber(mut c, e1, im, isfloat)?; im = _4; isfloat = _5; _6 } != 0) {
             // transform (A < B) to (B > A) and (A <= B) to (B >= A)
             r1 = c.luaK_exp2anyreg(fs, e2)?
             r2 = im
@@ -2194,16 +2220,12 @@ fn codeorder(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua
     freeexps(mut c, fs, e1, e2)
     c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, isfloat, 1)?)
     c.set_u32(e1, 19)
-    c.sp = fp
 }
 
 /// Emit code for equality comparisons ('==', '~=').
 /// 'e1' was already put as RK by 'luaK_infix'.
 @inline @overflow(wrap)
 fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
     let r1: i32 = 0
     let r2: i32 = 0
     let im: i32 = 0
@@ -2215,7 +2237,7 @@ fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.me
     }
     r1 = c.luaK_exp2anyreg(fs, e1)?
     // 1st expression must be in register
-    if ({ c.set_i32(fp, im); c.set_i32((fp + 4), isfloat); let _1 = isSCnumber(mut c, e2, fp, (fp + 4))?; im = c.i32(fp); isfloat = c.i32((fp + 4)); _1 } != 0) {
+    if ({ let (_3, _1, _2) = c2r_isSCnumber(mut c, e2, im, isfloat)?; im = _1; isfloat = _2; _3 } != 0) {
         op = 61
         r2 = im
     } else {
@@ -2234,7 +2256,6 @@ fn codeeq(mut c: lua.mem.Cx, fs: u32, opr: u32, e1: u32, e2: u32) needs { lua.me
     freeexps(mut c, fs, e1, e2)
     c.set_i32(e1 + 8, condjump(mut c, fs, op, r1, r2, isfloat, lua.mem.int(opr == 13))?)
     c.set_u32(e1, 19)
-    c.sp = fp
 }
 
 /// Create code for '(e1 .. e2)'.
