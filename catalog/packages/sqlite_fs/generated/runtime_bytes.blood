@@ -407,39 +407,40 @@ namespace sqlite_fs.mem
         store64(ha, hb, hc, hd, mut m[t..t + 64u64])
     }
 }
-/// Non-escaping `@inline(always)` wrappers: taking a fresh subslice `m[0..len]` copies `{ptr, len}` into a
-/// local temp so passing `mut` to the out-of-line body never takes the address of the caller's hoisted slice.
+/// Non-escaping `@inline(always)` wrappers: inline the fast `<= 64B` copy / `<= 128B` fill path directly
+/// with exact `m.len() != MEMORY` proof (folded to 0 instructions when called from a `MEMORY`-length slice),
+/// falling back to `@inline(never)` large-buffer loops for `> 64B` / `> 128B`.
 @inline(always) @overflow(wrap) pub fn m_copy_dyn(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
-    let len = m.len()
-    m_copy_dyn_body(to, from, n, mut m[0u64..len], mut fault)
-}
-@overflow(wrap) priv fn m_copy_dyn_body(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return to }
     if DYN_MEM || std.os.target() is .Windows {
         if !fits_m(m, to, n) || !fits_m(m, from, n) { fault = true; return to }
-    } else if m.len() < MEMORY {
+    } else if m.len() != MEMORY {
         fault = true
         return to
     }
     if n <= 64u32 { c2_copy_in(mut m, to, from, n); return to }
+    let len = m.len()
+    m_copy_dyn_large(to, from, n, mut m[0u64..len], mut fault)
+}
+@inline(never) @overflow(wrap) priv fn m_copy_dyn_large(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if !(DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, to, n) || !fits_m(m, from, n)) { fault = true; return to }
     m_move_large(mut m, to, from, n)
     to
 }
 @inline(always) @overflow(wrap) pub fn m_fill_dyn(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
-    let len = m.len()
-    m_fill_dyn_body(p, v, n, mut m[0u64..len], mut fault)
-}
-@overflow(wrap) priv fn m_fill_dyn_body(p: u32, v: i32, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if n == 0u32 { return p }
     if DYN_MEM || std.os.target() is .Windows {
         if !fits_m(m, p, n) { fault = true; return p }
-    } else if m.len() < MEMORY {
+    } else if m.len() != MEMORY {
         fault = true
         return p
     }
     let b = v.to_u8()
     if n <= 128u32 { c2_fill_in(mut m, p, b, n); return p }
+    let len = m.len()
+    m_fill_dyn_large(p, b, n, mut m[0u64..len], mut fault)
+}
+@inline(never) @overflow(wrap) priv fn m_fill_dyn_large(p: u32, b: u8, n: u32, mut m: [u8], mut fault: bool) -> u32 {
     if !(DYN_MEM || std.os.target() is .Windows) && !fits_m(m, p, n) { fault = true; return p }
     let end = p.to_u64() + n.to_u64()
     std.slice.fill<u8>(mut m[p.to_u64()..end], b)
@@ -447,11 +448,10 @@ namespace sqlite_fs.mem
 }
 
 /// Where two pieces first differ: the difference of those bytes, or 0. macOS gives that difference.
-@inline @overflow(wrap) priv fn compare(c: Cx, a: u32, b: u32, n: u32) -> i32 {
+@inline @overflow(wrap) priv fn compare_in(m: [u8], a: u32, b: u32, n: u32) -> i32 {
     if n == 0u32 { return 0i32 }
-    if n > 16u32 { return compare_long(c, a, b, n) }
-    if (DYN_MEM || std.os.target() is .Windows) && (!fits(c, a, n) || !fits(c, b, n)) { return 0i32 }
-    let m = c.all()
+    if n > 16u32 { return compare_long_in(m, a, b, n) }
+    if (DYN_MEM || std.os.target() is .Windows) && (!fits_m(m, a, n) || !fits_m(m, b, n)) { return 0i32 }
     if n >= 8u32 {
         let (v, w) = (m.load_u64_le(a.to_u64()), m.load_u64_le(b.to_u64()))
         if v != w { return apart(v, w) }
@@ -470,15 +470,15 @@ namespace sqlite_fs.mem
     }
     0i32
 }
+@inline @overflow(wrap) priv fn compare(c: Cx, a: u32, b: u32, n: u32) -> i32 { compare_in(c.all(), a, b, n) }
 /// The difference of the lowest bytes that differ in two words, or 0.
 @inline @overflow(wrap) priv fn apart(v: u64, w: u64) -> i32 {
     if v == w { return 0i32 }
     let k = (v ^ w).trailing_zeros() & 56u64
     ((v >> k) & 255u64).to_i32() - ((w >> k) & 255u64).to_i32()
 }
-@overflow(wrap) priv fn compare_long(c: Cx, a: u32, b: u32, n: u32) -> i32 {
-    if !fits(c, a, n) || !fits(c, b, n) { return 0i32 }
-    let m = c.all()
+@overflow(wrap) priv fn compare_long_in(m: [u8], a: u32, b: u32, n: u32) -> i32 {
+    if !fits_m(m, a, n) || !fits_m(m, b, n) { return 0i32 }
     let a0 = a.to_u64()
     let b0 = b.to_u64()
     let len = n.to_u64()
@@ -522,6 +522,22 @@ namespace sqlite_fs.mem
 }
 
 @inline pub fn Cx.memcmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 { compare(c, a, b, n) }
+
+/// Hoisted-slice `memcmp` (no `Cx` header reload or COW check).
+@inline @overflow(wrap) pub fn m_memcmp(a: u32, b: u32, n: u32, m: [u8]) -> i32 {
+    if !(DYN_MEM || std.os.target() is .Windows) && m.len() != MEMORY { return 0i32 }
+    compare_in(m, a, b, n)
+}
+
+/// Hoisted-slice `memchr` (no `Cx` header reload).
+@inline @overflow(wrap) pub fn m_memchr(p: u32, v: i32, n: u32, m: [u8]) -> u32 {
+    let len = m.len()
+    let from = p.to_u64()
+    if n == 0u32 || from >= len { return 0u32 }
+    let to = std.num.min(from + n.to_u64(), len)
+    let at = std.bytes.find_byte(m, from, to, v.to_u8())
+    if at < to { at.to_u32() } else { 0u32 }
+}
 
 /// C stops at the first hit, so a length past the end of the memory is no fault here.
 @overflow(wrap)

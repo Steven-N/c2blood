@@ -11,8 +11,8 @@ const F: u32 = lua.code.at.unit_ldebug_fn
 
 
 @overflow(wrap)
-pub fn lua_getstack(mut c: lua.mem.Cx, L: u32, level: i32, ar: u32) -> i32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_lua_getstack(L: u32, level: i32, ar: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let level = level
     let status: i32 = 0
     let ci: u32 = 0
@@ -20,20 +20,25 @@ pub fn lua_getstack(mut c: lua.mem.Cx, L: u32, level: i32, ar: u32) -> i32 needs
         return 0
     }
     // invalid (negative) level
-    ci = lua.mem.m_u32(L + 16, _1)
+    ci = lua.mem.m_u32(L + 16, c2_m)
     while level > 0 && ci != L + 48 {
         level -= 1
-        ci = lua.mem.m_u32(ci + 8, _1)
+        ci = lua.mem.m_u32(ci + 8, c2_m)
     }
     if level == 0 && ci != L + 48 {
         // level found?
         status = 1
-        lua.mem.m_set_u32(ar + 112, ci, mut _1, mut c.fault)
+        lua.mem.m_set_u32(ar + 112, ci, mut c2_m, mut c2_f)
     } else {
         status = 0
     }
     // no such level
     return status
+}
+@inline @overflow(wrap)
+pub fn lua_getstack(mut c: lua.mem.Cx, L: u32, level: i32, ar: u32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_getstack(L, level, ar, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -165,38 +170,51 @@ pub fn lua_gethookmask(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World }
 }
 
 @overflow(wrap)
+priv fn c2m_lua_gethookcount(L: u32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    return lua.mem.m_i32(L + 104, c2_m)
+}
+@inline @overflow(wrap)
 pub fn lua_gethookcount(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } {
-    return c.i32(L + 104)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_gethookcount(L, c2_m)
 }
 
 /// Get the line corresponding to instruction 'pc' in function 'f';
 /// first gets a base line and from there does the increments until
 /// the desired instruction.
 @overflow(wrap)
-pub fn luaG_getfuncline(mut c: lua.mem.Cx, f: u32, pc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
-    if c.u32(f + 64) == 0 {
+priv fn c2m_luaG_getfuncline(f: u32, pc: i32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> i32 fails { lua.mem.Thrown } {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let fp = c2_sp
+    if fp + 16u32 > lua.mem.STACK_HI { fail lua.mem.Thrown {} }
+    c2_sp = fp + 16u32
+    if lua.mem.m_u32(f + 64, c2_m) == 0 {
         // no debug information?
-        c.sp = fp
+        c2_sp = fp
         return -1
     } else {
         let basepc: i32 = 0
-        let baseline: i32 = { c.set_i32(fp, basepc); let _1 = getbaseline(mut c, f, pc, fp); basepc = c.i32(fp); _1 }
-        {
-            let _2 = c.m[0u64..c.mem_len()]
-            while ({ let _3 = basepc; basepc += 1; _3 } < pc) {
-                // walk until given instruction
-                baseline += lua.mem.m_i8(lua.mem.m_u32(f + 64, _2) + basepc.to_u32(), _2).to_i32()
-            }
+        let baseline: i32 = { lua.mem.m_set_i32(fp, basepc, mut c2_m, mut c2_f); let _1 = c2m_getbaseline(f, pc, fp, mut c2_m, mut c2_f); basepc = lua.mem.m_i32(fp, c2_m); _1 }
+        while ({ let _2 = basepc; basepc += 1; _2 } < pc) {
+            // walk until given instruction
+            baseline += lua.mem.m_i8(lua.mem.m_u32(f + 64, c2_m) + basepc.to_u32(), c2_m).to_i32()
         }
         // correct line
-        c.sp = fp
+        c2_sp = fp
         return baseline
     }
-    c.sp = fp
+    c2_sp = fp
     0
+}
+@inline @overflow(wrap)
+pub fn luaG_getfuncline(mut c: lua.mem.Cx, f: u32, pc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_luaG_getfuncline(f, pc, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 @overflow(wrap)
@@ -212,12 +230,13 @@ pub fn luaG_findlocal(mut c: lua.mem.Cx, L: u32, ci: u32, n: i32, pos: u32) -> u
         }
     }
     if name == 0 {
+        let _1 = c.m[0u64..c.mem_len()]
         // no 'standard' name?
-        let limit: u32 = if ci == c.u32(L + 16) { c.u32(L + 8) } else { c.u32(c.u32(ci + 12)) }
+        let limit: u32 = if ci == lua.mem.m_u32(L + 16, _1) { lua.mem.m_u32(L + 8, _1) } else { lua.mem.m_u32(lua.mem.m_u32(ci + 12, _1), _1) }
         if ((limit.to_i64() - base.to_i64()) / 16i64).to_i32() >= n && n > 0 {
             // is 'n' inside 'ci' stack?
             // generic name for any valid slot
-            name = if c.u32(ci + 32) & 32768 == 0 { S } else { S + 12 }  // "(temporary)", "(C temporary)"
+            name = if lua.mem.m_u32(ci + 32, _1) & 32768 == 0 { S } else { S + 12 }  // "(temporary)", "(C temporary)"
         } else {
             return 0
         }
@@ -262,7 +281,8 @@ pub fn luaG_forerror(mut c: lua.mem.Cx, L: u32, o: u32, what: u32) needs { lua.m
 @overflow(wrap)
 pub fn luaG_concaterror(mut c: lua.mem.Cx, L: u32, p1: u32, p2: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let p1 = p1
-    if (c.u8(p1 + 8).to_i32() & 15) == 4 || (c.u8(p1 + 8).to_i32() & 15) == 3 {
+    let _1 = c.m[0u64..c.mem_len()]
+    if (lua.mem.m_u8(p1 + 8, _1).to_i32() & 15) == 4 || (lua.mem.m_u8(p1 + 8, _1).to_i32() & 15) == 3 {
         p1 = p2
     }
     c.luaG_typeerror(L, p1, S + 70)?  // "concatenate"
@@ -313,7 +333,8 @@ pub fn luaG_errnnil(mut c: lua.mem.Cx, L: u32, cl: u32, k: i32) needs { lua.mem.
     let globalname: u32 = S + 184  // "?"
     // default name if k == 0
     if k > 0 {
-        let _ = { c.set_u32(fp, globalname); let _1 = kname(mut c, c.u32(cl + 12), k - 1, fp); globalname = c.u32(fp); _1 }
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        let _ = { lua.mem.m_set_u32(fp, globalname, mut _1, mut c.fault); let _2 = c2m_kname(lua.mem.m_u32(cl + 12, _1), k - 1, fp, mut _1, mut c.fault); globalname = lua.mem.m_u32(fp, _1); _2 }
     }
     c.luaG_runerror(L, S + 186, c.va([globalname.to_u64()])?)?  // "global '%s' already defined"
     c.sp = fp
@@ -364,7 +385,8 @@ pub fn luaG_addinfo(mut c: lua.mem.Cx, L: u32, msg: u32, src: u32, line: i32) ->
         return _r
     } else {
         let idlen: u32 = 0
-        let id: u32 = if c.i8(src + 7).to_i32() >= 0 { { idlen = c.i8(src + 7).to_u32(); src + 16 } } else { { idlen = c.u32(src + 12); c.u32(src + 16) } }
+        let _1 = c.m[0u64..c.mem_len()]
+        let id: u32 = if lua.mem.m_i8(src + 7, _1).to_i32() >= 0 { { idlen = lua.mem.m_i8(src + 7, _1).to_u32(); src + 16 } } else { { idlen = lua.mem.m_u32(src + 12, _1); lua.mem.m_u32(src + 16, _1) } }
         c.luaO_chunkid(buff, id, idlen)
         let _r: u32 = c.luaO_pushfstring(L, S + 222, c.va([buff.to_u64(), line.to_u64(), msg.to_u64()])?)?  // "%s:%d: %s"
         c.sp = fp
@@ -398,11 +420,12 @@ pub fn luaG_errormsg(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { 
     if (c.u8(c.u32(L + 8) - 16 + 8).to_i32() & 15) == 0 {
         // error object is nil?
         // change it to a proper message
-        let io: u32 = c.u32(L + 8) - 16
+        let _2 = c.m[0u64..c.mem_len()]
+        let io: u32 = lua.mem.m_u32(L + 8, _2) - 16
         let x_: u32 = c.luaS_newlstr(L, S + 232, 17)?  // "<no error object>"
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
-        lua.mem.m_set_u32(io, { (); x_ }, mut _2, mut c.fault)
-        lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _2).to_i32() | 64).to_u8(), mut _2, mut c.fault)
+        let _3 = c.m.slice_mut(0u64, c.mem_len())
+        lua.mem.m_set_u32(io, { (); x_ }, mut _3, mut c.fault)
+        lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _3).to_i32() | 64).to_u8(), mut _3, mut c.fault)
     }
     c.luaD_throw(L, 2)?
 }
@@ -422,7 +445,8 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
     let pc = pc
     let ci: u32 = c.u32(L + 16)
     let mask: u8 = c.i32(L + 112).to_u8()
-    let p: u32 = c.u32({ (); { (); c.u32(c.u32(ci)) } } + 12)
+    let _1 = c.m[0u64..c.mem_len()]
+    let p: u32 = lua.mem.m_u32({ (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, _1), _1) } } + 12, _1)
     let counthook: i32 = 0
     if mask.to_i32() & 12 == 0 {
         // no hooks?
@@ -432,13 +456,13 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
     }
     // turn off 'trap'
     pc += 4
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     // reference is always next instruction
-    lua.mem.m_set_u32(ci + 16, pc, mut _1, mut c.fault)
+    lua.mem.m_set_u32(ci + 16, pc, mut _2, mut c.fault)
     // save 'pc'
-    counthook = lua.mem.int(mask.to_i32() & 8 != 0 && { lua.mem.m_set_i32(L + 108, lua.mem.m_i32(L + 108, _1) - 1, mut _1, mut c.fault); lua.mem.m_i32(L + 108, _1) } == 0)
+    counthook = lua.mem.int(mask.to_i32() & 8 != 0 && { lua.mem.m_set_i32(L + 108, lua.mem.m_i32(L + 108, _2) - 1, mut _2, mut c.fault); lua.mem.m_i32(L + 108, _2) } == 0)
     if counthook != 0 {
-        lua.mem.m_set_i32(L + 108, lua.mem.m_i32(L + 104, _1), mut _1, mut c.fault)
+        lua.mem.m_set_i32(L + 108, lua.mem.m_i32(L + 104, _2), mut _2, mut c.fault)
     } else {
         // reset count
         if mask.to_i32() & 4 == 0 {
@@ -446,9 +470,9 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
         }
     }
     // no line hook and count != 0; nothing to be done now
-    if lua.mem.m_u32(ci + 32, _1) & 8388608 != 0 {
+    if lua.mem.m_u32(ci + 32, _2) & 8388608 != 0 {
         // hook yielded last time?
-        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _1) & 4286578687, mut _1, mut c.fault)
+        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _2) & 4286578687, mut _2, mut c.fault)
         // erase mark
         return 1
     }
@@ -463,9 +487,10 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
     }
     // call count hook
     if mask.to_i32() & 4 != 0 {
+        let _3 = c.m[0u64..c.mem_len()]
         // 'L->oldpc' may be invalid; use zero in this case
-        let oldpc: i32 = if c.i32(L + 96) < c.i32(p + 20) { c.i32(L + 96) } else { 0 }
-        let npci: i32 = ((pc.to_i64() - c.u32(p + 52).to_i64()) / 4i64).to_i32() - 1
+        let oldpc: i32 = if lua.mem.m_i32(L + 96, _3) < lua.mem.m_i32(p + 20, _3) { lua.mem.m_i32(L + 96, _3) } else { 0 }
+        let npci: i32 = ((pc.to_i64() - lua.mem.m_u32(p + 52, _3).to_i64()) / 4i64).to_i32() - 1
         if npci <= oldpc || changedline(mut c, p, oldpc, npci)? != 0 {
             // call hook when jump back (loop),
             // or when enter new line
@@ -477,13 +502,13 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
     }
     // 'pc' of last call to line hook
     if c.u8(L + 7).to_i32() == 1 {
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        let _4 = c.m.slice_mut(0u64, c.mem_len())
         // did hook yield?
         if counthook != 0 {
-            lua.mem.m_set_i32(L + 108, 1, mut _2, mut c.fault)
+            lua.mem.m_set_i32(L + 108, 1, mut _4, mut c.fault)
         }
         // undo decrement to zero
-        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _2) | 8388608, mut _2, mut c.fault)
+        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _4) | 8388608, mut _4, mut c.fault)
         // mark that it yielded
         c.luaD_throw(L, 1)?
     }
@@ -498,8 +523,9 @@ pub fn luaG_traceexec(mut c: lua.mem.Cx, L: u32, pc: u32) -> i32 needs { lua.mem
 /// an yield already called 'luaD_hookcall' before yielding.)
 @overflow(wrap)
 pub fn luaG_tracecall(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let ci: u32 = c.u32(L + 16)
-    let p: u32 = c.u32({ (); { (); c.u32(c.u32(ci)) } } + 12)
+    let _1 = c.m[0u64..c.mem_len()]
+    let ci: u32 = lua.mem.m_u32(L + 16, _1)
+    let p: u32 = lua.mem.m_u32({ (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, _1), _1) } } + 12, _1)
     c.set_i32(ci + 20, 1)
     // ensure hooks will be checked
     if c.u32(ci + 16) == c.u32(p + 52) {
@@ -543,8 +569,13 @@ fn funcnamefromcall(mut c: lua.mem.Cx, L: u32, ci: u32, name: u32) -> u32 needs 
 }
 
 @inline(always) @overflow(wrap)
+priv fn c2m_currentpc(ci: u32, c2_m: [u8]) -> i32 {
+    return ((lua.mem.m_u32(ci + 16, c2_m).to_i64() - lua.mem.m_u32(lua.mem.m_u32({ (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, c2_m), c2_m) } } + 12, c2_m) + 52, c2_m).to_i64()) / 4i64).to_i32() - 1
+}
+@inline @overflow(wrap)
 fn currentpc(mut c: lua.mem.Cx, ci: u32) -> i32 needs { lua.mem.World } {
-    return ((c.u32(ci + 16).to_i64() - c.u32(c.u32({ (); { (); c.u32(c.u32(ci)) } } + 12) + 52).to_i64()) / 4i64).to_i32() - 1
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_currentpc(ci, c2_m)
 }
 
 /// Get a "base line" to find the line corresponding to an instruction.
@@ -559,29 +590,43 @@ fn currentpc(mut c: lua.mem.Cx, ci: u32) -> i32 needs { lua.mem.World } {
 /// value for MAXIWTHABS or smaller. (Previous releases use a little
 /// smaller value.)
 @inline @overflow(wrap)
-fn getbaseline(mut c: lua.mem.Cx, f: u32, pc: i32, basepc: u32) -> i32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    if lua.mem.m_i32(f + 36, _1) == 0 || pc < lua.mem.m_i32(lua.mem.m_u32(f + 68, _1), _1) {
-        lua.mem.m_set_i32(basepc, -1, mut _1, mut c.fault)
+priv fn c2m_getbaseline(f: u32, pc: i32, basepc: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    if lua.mem.m_i32(f + 36, c2_m) == 0 || pc < lua.mem.m_i32(lua.mem.m_u32(f + 68, c2_m), c2_m) {
+        lua.mem.m_set_i32(basepc, -1, mut c2_m, mut c2_f)
         // start from the beginning
-        return lua.mem.m_i32(f + 40, _1)
+        return lua.mem.m_i32(f + 40, c2_m)
     } else {
         let i: i32 = pc / 128 - 1
         // get an estimate
         // estimate must be a lower bound of the correct base
-        while i + 1 < lua.mem.m_i32(f + 36, _1) && pc >= lua.mem.m_i32(lua.mem.m_u32(f + 68, _1) + (i + 1).to_u32() * 8, _1) {
+        while i + 1 < lua.mem.m_i32(f + 36, c2_m) && pc >= lua.mem.m_i32(lua.mem.m_u32(f + 68, c2_m) + (i + 1).to_u32() * 8, c2_m) {
             i += 1
         }
         // low estimate; adjust it
-        lua.mem.m_set_i32(basepc, lua.mem.m_i32(lua.mem.m_u32(f + 68, _1) + i.to_u32() * 8, _1), mut _1, mut c.fault)
-        return lua.mem.m_i32(lua.mem.m_u32(f + 68, _1) + i.to_u32() * 8 + 4, _1)
+        lua.mem.m_set_i32(basepc, lua.mem.m_i32(lua.mem.m_u32(f + 68, c2_m) + i.to_u32() * 8, c2_m), mut c2_m, mut c2_f)
+        return lua.mem.m_i32(lua.mem.m_u32(f + 68, c2_m) + i.to_u32() * 8 + 4, c2_m)
     }
     0
 }
+@inline @overflow(wrap)
+fn getbaseline(mut c: lua.mem.Cx, f: u32, pc: i32, basepc: u32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_getbaseline(f, pc, basepc, mut c2_m, mut c.fault)
+}
 
 @inline(always) @overflow(wrap)
+priv fn c2m_getcurrentline(ci: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> i32 fails { lua.mem.Thrown } {
+    return c2m_luaG_getfuncline(lua.mem.m_u32({ (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, c2_m), c2_m) } } + 12, c2_m), c2m_currentpc(ci, c2_m), mut c2_m, mut c2_f, mut c2_sp)?
+}
+@inline @overflow(wrap)
 fn getcurrentline(mut c: lua.mem.Cx, ci: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    return c.luaG_getfuncline(c.u32({ (); { (); c.u32(c.u32(ci)) } } + 12), currentpc(mut c, ci))?
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_getcurrentline(ci, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 /// Set 'trap' for all active Lua frames.
@@ -605,28 +650,38 @@ fn settraps(mut c: lua.mem.Cx, ci: u32) needs { lua.mem.World } {
 }
 
 @inline(always) @overflow(wrap)
-fn upvalname(mut c: lua.mem.Cx, p: u32, uv: i32) -> u32 needs { lua.mem.World } {
-    let s: u32 = { (); c.u32(c.u32(p + 60) + uv.to_u32() * 8) }
+priv fn c2m_upvalname(p: u32, uv: i32, c2_m: [u8]) -> u32 {
+    let s: u32 = { (); lua.mem.m_u32(lua.mem.m_u32(p + 60, c2_m) + uv.to_u32() * 8, c2_m) }
     if s == 0 {
         return S + 184  // "?"
     } else {
-        return if c.i8(s + 7).to_i32() >= 0 { s + 16 } else { c.u32(s + 16) }
+        return if lua.mem.m_i8(s + 7, c2_m).to_i32() >= 0 { s + 16 } else { lua.mem.m_u32(s + 16, c2_m) }
     }
     0
 }
+@inline @overflow(wrap)
+fn upvalname(mut c: lua.mem.Cx, p: u32, uv: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_upvalname(p, uv, c2_m)
+}
 
 @inline(always) @overflow(wrap)
-fn findvararg(mut c: lua.mem.Cx, ci: u32, n: i32, pos: u32) -> u32 needs { lua.mem.World } {
-    if (c.u8(c.u32({ (); { (); c.u32(c.u32(ci)) } } + 12) + 7).to_i32() & 1 != 0) {
-        let nextra: i32 = c.i32(ci + 24)
+priv fn c2m_findvararg(ci: u32, n: i32, pos: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if (lua.mem.m_u8(lua.mem.m_u32({ (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, c2_m), c2_m) } } + 12, c2_m) + 7, c2_m).to_i32() & 1 != 0) {
+        let nextra: i32 = lua.mem.m_i32(ci + 24, c2_m)
         if n >= -nextra {
             // 'n' is negative
-            c.set_u32(pos, c.u32(ci) - nextra.to_u32() * 16 - (n + 1).to_u32() * 16)
+            lua.mem.m_set_u32(pos, lua.mem.m_u32(ci, c2_m) - nextra.to_u32() * 16 - (n + 1).to_u32() * 16, mut c2_m, mut c2_f)
             return S + 251  // "(vararg)"
         }
     }
     // generic name for any vararg
     return 0
+}
+@inline @overflow(wrap)
+fn findvararg(mut c: lua.mem.Cx, ci: u32, n: i32, pos: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_findvararg(ci, n, pos, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -654,13 +709,22 @@ fn funcinfo(mut c: lua.mem.Cx, ar: u32, cl: u32) needs { lua.mem.World } {
 }
 
 @inline(always) @overflow(wrap)
-fn nextline(mut c: lua.mem.Cx, p: u32, currentline: i32, pc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    if c.i8(c.u32(p + 64) + pc.to_u32()).to_i32() != -128 {
-        return currentline + c.i8(c.u32(p + 64) + pc.to_u32()).to_i32()
+priv fn c2m_nextline(p: u32, currentline: i32, pc: i32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> i32 fails { lua.mem.Thrown } {
+    if lua.mem.m_i8(lua.mem.m_u32(p + 64, c2_m) + pc.to_u32(), c2_m).to_i32() != -128 {
+        return currentline + lua.mem.m_i8(lua.mem.m_u32(p + 64, c2_m) + pc.to_u32(), c2_m).to_i32()
     } else {
-        return c.luaG_getfuncline(p, pc)?
+        return c2m_luaG_getfuncline(p, pc, mut c2_m, mut c2_f, mut c2_sp)?
     }
     0
+}
+@inline @overflow(wrap)
+fn nextline(mut c: lua.mem.Cx, p: u32, currentline: i32, pc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_nextline(p, currentline, pc, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 @overflow(wrap)
@@ -674,17 +738,18 @@ fn collectvalidlines(mut c: lua.mem.Cx, L: u32, f: u32) needs { lua.mem.World } 
         lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 0, mut _1, mut c.fault)
         lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
     } else {
-        let p: u32 = c.u32(f + 12)
-        let currentline: i32 = c.i32(p + 40)
+        let _2 = c.m[0u64..c.mem_len()]
+        let p: u32 = lua.mem.m_u32(f + 12, _2)
+        let currentline: i32 = lua.mem.m_i32(p + 40, _2)
         let t: u32 = c.luaH_new(L)?
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        let _3 = c.m.slice_mut(0u64, c.mem_len())
         // new table to store active lines
-        let io: u32 = lua.mem.m_u32(L + 8, _2)
+        let io: u32 = lua.mem.m_u32(L + 8, _3)
         let x_: u32 = t
-        lua.mem.m_set_u32(io, { (); x_ }, mut _2, mut c.fault)
-        lua.mem.m_set_u8(io + 8, 69, mut _2, mut c.fault)
+        lua.mem.m_set_u32(io, { (); x_ }, mut _3, mut c.fault)
+        lua.mem.m_set_u8(io + 8, 69, mut _3, mut c.fault)
         // push it on stack
-        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault)
+        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _3) + 16, mut _3, mut c.fault)
         if c.u32(p + 64) != 0 {
             // proto with debug information?
             let i: i32 = 0
@@ -790,7 +855,7 @@ fn auxgetinfo(mut c: lua.mem.Cx, L: u32, what: u32, ar: u32, f: u32, ci: u32) ->
 /// {======================================================
 /// Symbolic Execution
 @inline(always) @overflow(wrap)
-fn filterpc(mut c: lua.mem.Cx, pc: i32, jmptarget: i32) -> i32 needs { lua.mem.World } {
+priv fn c2m_filterpc(pc: i32, jmptarget: i32) -> i32 {
     if pc < jmptarget {
         // is code conditional (inside a jump)?
         return -1
@@ -800,23 +865,29 @@ fn filterpc(mut c: lua.mem.Cx, pc: i32, jmptarget: i32) -> i32 needs { lua.mem.W
     }
     0
 }
+@inline @overflow(wrap)
+fn filterpc(mut c: lua.mem.Cx, pc: i32, jmptarget: i32) -> i32 needs { lua.mem.World } {
+    let _ = c
+    c2m_filterpc(pc, jmptarget)
+}
 
 /// Try to find last instruction before 'lastpc' that modified register 'reg'.
 @overflow(wrap)
-fn findsetreg(mut c: lua.mem.Cx, p: u32, lastpc: i32, reg: i32) -> i32 needs { lua.mem.World } {
+priv fn c2m_findsetreg(p: u32, lastpc: i32, reg: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
     let lastpc = lastpc
     let pc: i32 = 0
     let setreg: i32 = -1
     // keep last instruction that changed 'reg'
     let jmptarget: i32 = 0
     // any code before this address is conditional
-    if c.u8(lua.code.g.luaP_opmodes + ((c.u32(c.u32(p + 52) + lastpc.to_u32() * 4) >> 0) & 127)).to_i32() & 128 != 0 {
+    if lua.mem.m_u8(lua.code.g.luaP_opmodes + ((lua.mem.m_u32(lua.mem.m_u32(p + 52, c2_m) + lastpc.to_u32() * 4, c2_m) >> 0) & 127), c2_m).to_i32() & 128 != 0 {
         lastpc -= 1
     }
     // previous instruction was not actually executed
     pc = 0
     while pc < lastpc {
-        let i: u32 = c.u32(c.u32(p + 52) + pc.to_u32() * 4)
+        let i: u32 = lua.mem.m_u32(lua.mem.m_u32(p + 52, c2_m) + pc.to_u32() * 4, c2_m)
         let op: u32 = (i >> 0) & 127
         let a: i32 = ((i >> 7) & 255).to_i32()
         let change: i32 = 0
@@ -848,30 +919,40 @@ fn findsetreg(mut c: lua.mem.Cx, p: u32, lastpc: i32, reg: i32) -> i32 needs { l
             }
             _ => {
                 // any instruction that sets A
-                change = lua.mem.int(c.u8(lua.code.g.luaP_opmodes + op).to_i32() & 8 != 0 && reg == a)
+                change = lua.mem.int(lua.mem.m_u8(lua.code.g.luaP_opmodes + op, c2_m).to_i32() & 8 != 0 && reg == a)
             }
         }
         if change != 0 {
-            setreg = filterpc(mut c, pc, jmptarget)
+            setreg = c2m_filterpc(pc, jmptarget)
         }
         pc += 1
     }
     return setreg
 }
+@inline @overflow(wrap)
+fn findsetreg(mut c: lua.mem.Cx, p: u32, lastpc: i32, reg: i32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_findsetreg(p, lastpc, reg, c2_m)
+}
 
 /// Find a "name" for the constant 'c'.
 @inline @overflow(wrap)
-fn kname(mut c: lua.mem.Cx, p: u32, index: i32, name: u32) -> u32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let kvalue: u32 = lua.mem.m_u32(p + 48, _1) + index.to_u32() * 16
-    if (lua.mem.m_u8(kvalue + 8, _1).to_i32() & 15) == 4 {
-        lua.mem.m_set_u32(name, if lua.mem.m_i8({ (); { (); lua.mem.m_u32(kvalue, _1) } } + 7, _1).to_i32() >= 0 { { (); { (); lua.mem.m_u32(kvalue, _1) } } + 16 } else { lua.mem.m_u32({ (); { (); lua.mem.m_u32(kvalue, _1) } } + 16, _1) }, mut _1, mut c.fault)
+priv fn c2m_kname(p: u32, index: i32, name: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let kvalue: u32 = lua.mem.m_u32(p + 48, c2_m) + index.to_u32() * 16
+    if (lua.mem.m_u8(kvalue + 8, c2_m).to_i32() & 15) == 4 {
+        lua.mem.m_set_u32(name, if lua.mem.m_i8({ (); { (); lua.mem.m_u32(kvalue, c2_m) } } + 7, c2_m).to_i32() >= 0 { { (); { (); lua.mem.m_u32(kvalue, c2_m) } } + 16 } else { lua.mem.m_u32({ (); { (); lua.mem.m_u32(kvalue, c2_m) } } + 16, c2_m) }, mut c2_m, mut c2_f)
         return S + 319  // "constant"
     } else {
-        lua.mem.m_set_u32(name, S + 184, mut _1, mut c.fault)  // "?"
+        lua.mem.m_set_u32(name, S + 184, mut c2_m, mut c2_f)  // "?"
         return 0
     }
     0
+}
+@inline @overflow(wrap)
+fn kname(mut c: lua.mem.Cx, p: u32, index: i32, name: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_kname(p, index, name, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -885,8 +966,9 @@ fn basicgetobjname(mut c: lua.mem.Cx, p: u32, ppc: u32, reg: i32, name: u32) -> 
     // else try symbolic execution
     c.set_i32(ppc, { pc = findsetreg(mut c, p, pc, reg); pc })
     if pc != -1 {
+        let _1 = c.m[0u64..c.mem_len()]
         // could find instruction?
-        let i: u32 = c.u32(c.u32(p + 52) + pc.to_u32() * 4)
+        let i: u32 = lua.mem.m_u32(lua.mem.m_u32(p + 52, _1) + pc.to_u32() * 4, _1)
         let op: u32 = (i >> 0) & 127
         match op {
             0u32 => {
@@ -898,14 +980,16 @@ fn basicgetobjname(mut c: lua.mem.Cx, p: u32, ppc: u32, reg: i32, name: u32) -> 
                 // get name for 'b'
             }
             9u32 => {
-                c.set_u32(name, upvalname(mut c, p, { (); ((i >> 16) & 255).to_i32() }))
+                let _2 = c.m.slice_mut(0u64, c.mem_len())
+                lua.mem.m_set_u32(name, c2m_upvalname(p, { (); ((i >> 16) & 255).to_i32() }, _2), mut _2, mut c.fault)
                 return S + 348
             }
             3u32 => {
                 return kname(mut c, p, { (); ((i >> 15) & 131071).to_i32() }, name)
             }
             4u32 => {
-                return kname(mut c, p, { (); ((c.u32(c.u32(p + 52) + (pc + 1).to_u32() * 4) >> 7) & 33554431).to_i32() }, name)
+                let _3 = c.m.slice_mut(0u64, c.mem_len())
+                return c2m_kname(p, { (); ((lua.mem.m_u32(lua.mem.m_u32(p + 52, _3) + (pc + 1).to_u32() * 4, _3) >> 7) & 33554431).to_i32() }, name, mut _3, mut c.fault)
             }
             _ => {}
         }
@@ -955,8 +1039,9 @@ fn isEnv(mut c: lua.mem.Cx, p: u32, pc: i32, i: u32, isup: i32) -> u32 needs { l
             c.set_u32(name, 0)
         }
     }
+    let _1 = c.m[0u64..c.mem_len()]
     // cannot be the variable _ENV
-    let _r: u32 = if c.u32(name) != 0 && c.strcmp(c.u32(name), S + 402) == 0 { S + 407 } else { S + 370 }  // "_ENV", "global", "field"
+    let _r: u32 = if lua.mem.m_u32(name, _1) != 0 && lua.mem.m_strcmp(lua.mem.m_u32(name, _1), S + 402, _1) == 0 { S + 407 } else { S + 370 }  // "_ENV", "global", "field"
     c.sp = fp
     return _r
 }
@@ -975,8 +1060,9 @@ fn getobjname(mut c: lua.mem.Cx, p: u32, lastpc: i32, reg: i32, name: u32) -> u3
         return kind
     } else {
         if c.i32(lastpc_at) != -1 {
+            let _1 = c.m[0u64..c.mem_len()]
             // could find instruction?
-            let i: u32 = c.u32(c.u32(p + 52) + c.i32(lastpc_at).to_u32() * 4)
+            let i: u32 = lua.mem.m_u32(lua.mem.m_u32(p + 52, _1) + lua.mem.m_i32(lastpc_at, _1).to_u32() * 4, _1)
             let op: u32 = (i >> 0) & 127
             match op {
                 11u32 => {
@@ -1031,8 +1117,9 @@ fn getobjname(mut c: lua.mem.Cx, p: u32, lastpc: i32, reg: i32, name: u32) -> u3
 @overflow(wrap)
 fn funcnamefromcode(mut c: lua.mem.Cx, L: u32, p: u32, pc: i32, name: u32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let tm: u32 = 0
+    let _1 = c.m[0u64..c.mem_len()]
     // (initial value avoids warnings)
-    let i: u32 = c.u32(c.u32(p + 52) + pc.to_u32() * 4)
+    let i: u32 = lua.mem.m_u32(lua.mem.m_u32(p + 52, _1) + pc.to_u32() * 4, _1)
     // calling instruction
     match (i >> 0) & 127 {
         68u32 | 69u32 => {
@@ -1093,12 +1180,12 @@ fn funcnamefromcode(mut c: lua.mem.Cx, L: u32, p: u32, pc: i32, name: u32) -> u3
 /// not point to a value in this stack, we cannot compare it with the
 /// region boundaries (undefined behavior in ISO C).
 @inline @overflow(wrap)
-fn instack(mut c: lua.mem.Cx, ci: u32, o: u32) -> i32 needs { lua.mem.World } {
-    let _1 = c.m[0u64..c.mem_len()]
+priv fn c2m_instack(ci: u32, o: u32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
     let pos: i32 = 0
-    let base: u32 = lua.mem.m_u32(ci, _1) + 16
+    let base: u32 = lua.mem.m_u32(ci, c2_m) + 16
     pos = 0
-    while base + pos.to_u32() * 16 < lua.mem.m_u32(ci + 4, _1) {
+    while base + pos.to_u32() * 16 < lua.mem.m_u32(ci + 4, c2_m) {
         if o == base + pos.to_u32() * 16 {
             return pos
         }
@@ -1106,22 +1193,33 @@ fn instack(mut c: lua.mem.Cx, ci: u32, o: u32) -> i32 needs { lua.mem.World } {
     }
     return -1
 }
+@inline @overflow(wrap)
+fn instack(mut c: lua.mem.Cx, ci: u32, o: u32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_instack(ci, o, c2_m)
+}
 
 /// Checks whether value 'o' came from an upvalue. (That can only happen
 /// with instructions OP_GETTABUP/OP_SETTABUP, which operate directly on
 /// upvalues.)
 @inline @overflow(wrap)
-fn getupvalname(mut c: lua.mem.Cx, ci: u32, o: u32, name: u32) -> u32 needs { lua.mem.World } {
-    let c_: u32 = { (); { (); c.u32(c.u32(ci)) } }
+priv fn c2m_getupvalname(ci: u32, o: u32, name: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let c_: u32 = { (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, c2_m), c2_m) } }
     let i: i32 = 0
-    while i < c.u8(c_ + 6).to_i32() {
-        if c.u32(c.u32(c_ + i.to_u32() * 4 + 16) + 8) == o {
-            c.set_u32(name, upvalname(mut c, c.u32(c_ + 12), i))
+    while i < lua.mem.m_u8(c_ + 6, c2_m).to_i32() {
+        if lua.mem.m_u32(lua.mem.m_u32(c_ + i.to_u32() * 4 + 16, c2_m) + 8, c2_m) == o {
+            lua.mem.m_set_u32(name, c2m_upvalname(lua.mem.m_u32(c_ + 12, c2_m), i, c2_m), mut c2_m, mut c2_f)
             return S + 348
         }
         i += 1
     }
     return 0
+}
+@inline @overflow(wrap)
+fn getupvalname(mut c: lua.mem.Cx, ci: u32, o: u32, name: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_getupvalname(ci, o, name, mut c2_m, mut c.fault)
 }
 
 @inline(always) @overflow(wrap)
@@ -1148,7 +1246,8 @@ fn varinfo(mut c: lua.mem.Cx, L: u32, o: u32) -> u32 needs { lua.mem.World } fai
     // to avoid warnings
     let kind: u32 = 0
     if c.u32(ci + 32) & 32768 == 0 {
-        kind = getupvalname(mut c, ci, o, name)
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        kind = c2m_getupvalname(ci, o, name, mut _1, mut c.fault)
         // check whether 'o' is an upvalue
         if kind == 0 {
             // not an upvalue?
@@ -1179,8 +1278,9 @@ fn typeerror(mut c: lua.mem.Cx, L: u32, o: u32, op: u32, extra: u32) needs { lua
 /// too far apart, there is a good chance of a ABSLINEINFO in the way,
 /// so it goes directly to 'luaG_getfuncline'.
 @inline @overflow(wrap)
-fn changedline(mut c: lua.mem.Cx, p: u32, oldpc: i32, newpc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    if c.u32(p + 64) == 0 {
+priv fn c2m_changedline(p: u32, oldpc: i32, newpc: i32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> i32 fails { lua.mem.Thrown } {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    if lua.mem.m_u32(p + 64, c2_m) == 0 {
         // no debug information?
         return 0
     }
@@ -1189,25 +1289,31 @@ fn changedline(mut c: lua.mem.Cx, p: u32, oldpc: i32, newpc: i32) -> i32 needs {
         let delta: i32 = 0
         // line difference
         let pc: i32 = oldpc
-        {
-            let _1 = c.m[0u64..c.mem_len()]
-            while true {
-                let lineinfo: i32 = lua.mem.m_i8(lua.mem.m_u32(p + 64, _1) + { pc += 1; pc }.to_u32(), _1).to_i32()
-                if lineinfo == -128 {
-                    break
-                }
-                // cannot compute delta; fall through
-                delta += lineinfo
-                if pc == newpc {
-                    return lua.mem.int(delta != 0)
-                }
+        while true {
+            let lineinfo: i32 = lua.mem.m_i8(lua.mem.m_u32(p + 64, c2_m) + { pc += 1; pc }.to_u32(), c2_m).to_i32()
+            if lineinfo == -128 {
+                break
+            }
+            // cannot compute delta; fall through
+            delta += lineinfo
+            if pc == newpc {
+                return lua.mem.int(delta != 0)
             }
         }
     }
     // delta computed successfully
     // either instructions are too far apart or there is an absolute line
     // info in the way; compute line difference explicitly
-    return lua.mem.int(c.luaG_getfuncline(p, oldpc)? != c.luaG_getfuncline(p, newpc)?)
+    return lua.mem.int(c2m_luaG_getfuncline(p, oldpc, mut c2_m, mut c2_f, mut c2_sp)? != c2m_luaG_getfuncline(p, newpc, mut c2_m, mut c2_f, mut c2_sp)?)
+}
+@inline @overflow(wrap)
+fn changedline(mut c: lua.mem.Cx, p: u32, oldpc: i32, newpc: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_changedline(p, oldpc, newpc, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 /// Calls function `k` of this file through a pointer (register fast path).

@@ -39,16 +39,27 @@ const F: u32 = lz4.code.at.unit_lz4frame_fn
 
 
 @overflow(wrap)
-pub fn LZ4F_isError(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_isError(code: u32) -> u32 {
     return lz4.mem.int(code > 4294967272).to_u32()
+}
+@inline @overflow(wrap)
+pub fn LZ4F_isError(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_isError(code)
 }
 
 @overflow(wrap)
-pub fn LZ4F_getErrorName(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
-    if c.LZ4F_isError(code) != 0 {
-        return c.u32(D + (-code.to_i32()).to_u32() * 4)
+priv fn c2m_LZ4F_getErrorName(code: u32, c2_m: [u8]) -> u32 {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { return 0 }
+    if c2m_LZ4F_isError(code) != 0 {
+        return lz4.mem.m_u32(D + (-code.to_i32()).to_u32() * 4, c2_m)
     }
-    return c.u32(D + 100)
+    return lz4.mem.m_u32(D + 100, c2_m)
+}
+@inline @overflow(wrap)
+pub fn LZ4F_getErrorName(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_LZ4F_getErrorName(code, c2_m)
 }
 
 /// ! LZ4F_compressFrame() :
@@ -87,33 +98,52 @@ pub fn LZ4F_compressFrame(mut c: lz4.mem.Cx, dstBuffer: u32, dstCapacity: u32, s
 }
 
 @overflow(wrap)
-pub fn LZ4F_compressFrameBound(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.sp
-    if fp + 64u32 > lz4.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 64u32
+priv fn c2m_LZ4F_compressFrameBound(srcSize: u32, preferencesPtr: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> u32 fails { lz4.mem.Thrown } {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return 0 }
+    let fp = c2_sp
+    if fp + 64u32 > lz4.mem.STACK_HI { fail lz4.mem.Thrown {} }
+    c2_sp = fp + 64u32
     let prefs = fp
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let headerSize: u32 = 19
     // max header size, including optional fields
     if preferencesPtr != 0 {
-        lz4.mem.m_copy_to(prefs, preferencesPtr, 56, mut _1, mut c.fault)
+        lz4.mem.m_copy_to(prefs, preferencesPtr, 56, mut c2_m, mut c2_f)
     } else {
-        let _ = lz4.mem.m_fill_const(prefs, 0, 56u32, mut _1, mut c.fault)
+        let _ = lz4.mem.m_fill_const(prefs, 0, 56u32, mut c2_m, mut c2_f)
     }
-    lz4.mem.m_set_u32(prefs + 36, 1, mut _1, mut c.fault)
-    let _r: u32 = headerSize + LZ4F_compressBound_internal(mut c, srcSize, prefs, 0)?
-    c.sp = fp
+    lz4.mem.m_set_u32(prefs + 36, 1, mut c2_m, mut c2_f)
+    let _r: u32 = headerSize + c2m_LZ4F_compressBound_internal(srcSize, prefs, 0, mut c2_m, mut c2_f, mut c2_sp)?
+    c2_sp = fp
     return _r
 }
-
-@overflow(wrap)
-pub fn LZ4F_compressionLevel_max(mut c: lz4.mem.Cx) -> i32 needs { lz4.mem.World } {
-    return 12
+@inline @overflow(wrap)
+pub fn LZ4F_compressFrameBound(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_LZ4F_compressFrameBound(srcSize, preferencesPtr, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lz4.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 @overflow(wrap)
-pub fn LZ4F_getVersion(mut c: lz4.mem.Cx) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_compressionLevel_max() -> i32 {
+    return 12
+}
+@inline @overflow(wrap)
+pub fn LZ4F_compressionLevel_max(mut c: lz4.mem.Cx) -> i32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_compressionLevel_max()
+}
+
+@overflow(wrap)
+priv fn c2m_LZ4F_getVersion() -> u32 {
     return 100
+}
+@inline @overflow(wrap)
+pub fn LZ4F_getVersion(mut c: lz4.mem.Cx) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_getVersion()
 }
 
 /// ! LZ4F_createCompressionContext() :
@@ -128,11 +158,12 @@ pub fn LZ4F_createCompressionContext(mut c: lz4.mem.Cx, LZ4F_compressionContextP
     // considered a violation of narrow contract
     // in case it nonetheless happen in production
     if LZ4F_compressionContextPtr == 0 {
-        return LZ4F_returnErrorCode(mut c, 21)
+        return c2m_LZ4F_returnErrorCode(21)
     }
     c.set_u32(LZ4F_compressionContextPtr, c.LZ4F_createCompressionContext_advanced(S + 624, version)?)
-    if c.u32(LZ4F_compressionContextPtr) == 0 {
-        return LZ4F_returnErrorCode(mut c, 9)
+    let _1 = c.m[0u64..c.mem_len()]
+    if lz4.mem.m_u32(LZ4F_compressionContextPtr, _1) == 0 {
+        return c2m_LZ4F_returnErrorCode(9)
     }
     return 0
 }
@@ -159,11 +190,21 @@ pub fn LZ4F_compressBegin(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32, dstCapac
 /// LZ4F_preferences_t structure is optional : if NULL, preferences will be set to cover worst case scenario.
 /// This function cannot fail.
 @overflow(wrap)
-pub fn LZ4F_compressBound(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    if preferencesPtr != 0 && c.u32(preferencesPtr + 36) != 0 {
-        return LZ4F_compressBound_internal(mut c, srcSize, preferencesPtr, 0)?
+priv fn c2m_LZ4F_compressBound(srcSize: u32, preferencesPtr: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> u32 fails { lz4.mem.Thrown } {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return 0 }
+    if preferencesPtr != 0 && lz4.mem.m_u32(preferencesPtr + 36, c2_m) != 0 {
+        return c2m_LZ4F_compressBound_internal(srcSize, preferencesPtr, 0, mut c2_m, mut c2_f, mut c2_sp)?
     }
-    return LZ4F_compressBound_internal(mut c, srcSize, preferencesPtr, 4294967295)?
+    return c2m_LZ4F_compressBound_internal(srcSize, preferencesPtr, 4294967295, mut c2_m, mut c2_f, mut c2_sp)?
+}
+@inline @overflow(wrap)
+pub fn LZ4F_compressBound(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_LZ4F_compressBound(srcSize, preferencesPtr, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lz4.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 /// ! LZ4F_compressUpdate() :
@@ -194,26 +235,27 @@ pub fn LZ4F_flush(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstCapacity: 
     let dstStart: u32 = dstBuffer
     let dstPtr: u32 = dstStart
     let compress: u32 = 0
-    if c.u32(cctxPtr + 100) == 0 {
+    let _1 = c.m[0u64..c.mem_len()]
+    if lz4.mem.m_u32(cctxPtr + 100, _1) == 0 {
         return 0
     }
     // nothing to flush
-    if c.u32(cctxPtr + 76) != 1 {
-        return LZ4F_returnErrorCode(mut c, 20)
+    if lz4.mem.m_u32(cctxPtr + 76, _1) != 1 {
+        return c2m_LZ4F_returnErrorCode(20)
     }
-    if dstCapacity < c.u32(cctxPtr + 100) + 4 + 4 {
-        return LZ4F_returnErrorCode(mut c, 11)
+    if dstCapacity < lz4.mem.m_u32(cctxPtr + 100, _1) + 4 + 4 {
+        return c2m_LZ4F_returnErrorCode(11)
     }
     // not useful (yet)
     // select compression function
-    compress = LZ4F_selectCompression(mut c, c.u32(cctxPtr + 20), c.i32(cctxPtr + 48), c.u32(cctxPtr + 168))
+    compress = c2m_LZ4F_selectCompression(lz4.mem.m_u32(cctxPtr + 20, _1), lz4.mem.m_i32(cctxPtr + 48, _1), lz4.mem.m_u32(cctxPtr + 168, _1))
     // compress tmp buffer
     dstPtr += LZ4F_makeBlock(mut c, dstPtr, c.u32(cctxPtr + 96), c.u32(cctxPtr + 100), compress, c.u32(cctxPtr + 160), c.i32(cctxPtr + 48), c.u32(cctxPtr + 80), c.u32(cctxPtr + 44))?
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    if lz4.mem.m_u32(cctxPtr + 20, _1) == 0 {
-        lz4.mem.m_set_u32(cctxPtr + 96, lz4.mem.m_u32(cctxPtr + 96, _1) + lz4.mem.m_u32(cctxPtr + 100, _1), mut _1, mut c.fault)
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
+    if lz4.mem.m_u32(cctxPtr + 20, _2) == 0 {
+        lz4.mem.m_set_u32(cctxPtr + 96, lz4.mem.m_u32(cctxPtr + 96, _2) + lz4.mem.m_u32(cctxPtr + 100, _2), mut _2, mut c.fault)
     }
-    lz4.mem.m_set_u32(cctxPtr + 100, 0, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(cctxPtr + 100, 0, mut _2, mut c.fault)
     // keep tmpIn within limits
     if c.u32(cctxPtr + 96) + c.u32(cctxPtr + 84) > c.u32(cctxPtr + 92) + c.u32(cctxPtr + 88) {
         // necessarily LZ4F_blockLinked
@@ -237,13 +279,13 @@ pub fn LZ4F_compressEnd(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstCapa
     let dstStart: u32 = dstBuffer
     let dstPtr: u32 = dstStart
     let flushSize: u32 = c.LZ4F_flush(cctxPtr, dstBuffer, dstCapacity, compressOptionsPtr)?
-    if c.LZ4F_isError(flushSize) != 0 {
+    if c2m_LZ4F_isError(flushSize) != 0 {
         return flushSize
     }
     dstPtr += flushSize
     dstCapacity -= flushSize
     if dstCapacity < 4 {
-        return LZ4F_returnErrorCode(mut c, 11)
+        return c2m_LZ4F_returnErrorCode(11)
     }
     LZ4F_writeLE32(mut c, dstPtr, 0)
     dstPtr += 4
@@ -251,17 +293,18 @@ pub fn LZ4F_compressEnd(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstCapa
     if c.u32(cctxPtr + 24) == 1 {
         let xxh: u32 = c.XXH32_digest(cctxPtr + 112)?
         if dstCapacity < 8 {
-            return LZ4F_returnErrorCode(mut c, 11)
+            return c2m_LZ4F_returnErrorCode(11)
         }
         LZ4F_writeLE32(mut c, dstPtr, xxh)
         dstPtr += 4
     }
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // content Checksum
-    c.set_u32(cctxPtr + 76, 0)
+    lz4.mem.m_set_u32(cctxPtr + 76, 0, mut _1, mut c.fault)
     // state is now re-usable (with identical preferences)
-    if c.u64(cctxPtr + 32) != 0 {
-        if c.u64(cctxPtr + 32) != c.u64(cctxPtr + 104) {
-            return LZ4F_returnErrorCode(mut c, 14)
+    if lz4.mem.m_u64(cctxPtr + 32, _1) != 0 {
+        if lz4.mem.m_u64(cctxPtr + 32, _1) != lz4.mem.m_u64(cctxPtr + 104, _1) {
+            return c2m_LZ4F_returnErrorCode(14)
         }
     }
     return (dstPtr - dstStart).to_i32().to_u32()
@@ -276,13 +319,13 @@ pub fn LZ4F_compressEnd(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstCapa
 pub fn LZ4F_createDecompressionContext(mut c: lz4.mem.Cx, LZ4F_decompressionContextPtr: u32, versionNumber: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     // violation of narrow contract
     if LZ4F_decompressionContextPtr == 0 {
-        return LZ4F_returnErrorCode(mut c, 21)
+        return c2m_LZ4F_returnErrorCode(21)
     }
     // in case it nonetheless happen in production
     c.set_u32(LZ4F_decompressionContextPtr, c.LZ4F_createDecompressionContext_advanced(S + 624, versionNumber)?)
     if c.u32(LZ4F_decompressionContextPtr) == 0 {
         // failed allocation
-        return LZ4F_returnErrorCode(mut c, 9)
+        return c2m_LZ4F_returnErrorCode(9)
     }
     return 0
 }
@@ -304,27 +347,33 @@ pub fn LZ4F_freeDecompressionContext(mut c: lz4.mem.Cx, dctx: u32) -> u32 needs 
 /// @return : size of frame header
 /// or an error code, which can be tested using LZ4F_isError()
 @overflow(wrap)
-pub fn LZ4F_headerSize(mut c: lz4.mem.Cx, src: u32, srcSize: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_headerSize(src: u32, srcSize: u32, c2_m: [u8]) -> u32 {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { return 0 }
     if src == 0 {
-        return LZ4F_returnErrorCode(mut c, 15)
+        return c2m_LZ4F_returnErrorCode(15)
     }
     // minimal srcSize to determine header size
     if srcSize < 5 {
-        return LZ4F_returnErrorCode(mut c, 12)
+        return c2m_LZ4F_returnErrorCode(12)
     }
     // special case : skippable frames
-    if (LZ4F_readLE32(mut c, src) & 4294967280) == 407710288 {
+    if (c2m_LZ4F_readLE32(src, c2_m) & 4294967280) == 407710288 {
         return 8
     }
     // control magic number
-    if LZ4F_readLE32(mut c, src) != 407708164 {
-        return LZ4F_returnErrorCode(mut c, 13)
+    if c2m_LZ4F_readLE32(src, c2_m) != 407708164 {
+        return c2m_LZ4F_returnErrorCode(13)
     }
     // Frame Header Size
-    let FLG: u8 = c.u8(src + 4)
+    let FLG: u8 = lz4.mem.m_u8(src + 4, c2_m)
     let contentSizeFlag: u32 = ((FLG.to_i32() >> 3) & 1).to_u32()
     let dictIDFlag: u32 = (FLG.to_i32() & 1).to_u32()
     return 7 + (if contentSizeFlag != 0 { 8i32 } else { 0 }).to_u32() + (if dictIDFlag != 0 { 4i32 } else { 0 }).to_u32()
+}
+@inline @overflow(wrap)
+pub fn LZ4F_headerSize(mut c: lz4.mem.Cx, src: u32, srcSize: u32) -> u32 needs { lz4.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_LZ4F_headerSize(src, srcSize, c2_m)
 }
 
 /// ! LZ4F_getFrameInfo() :
@@ -363,32 +412,33 @@ pub fn LZ4F_getFrameInfo(mut c: lz4.mem.Cx, dctx: u32, frameInfoPtr: u32, srcBuf
         if c.u32(dctx + 52) == 1 {
             // frame decoding already started, in the middle of header => automatic fail
             c.set_u32(srcSizePtr, 0)
-            let _r: u32 = LZ4F_returnErrorCode(mut c, 19)
+            let _r: u32 = c2m_LZ4F_returnErrorCode(19)
             c.sp = fp
             return _r
         } else {
-            let hSize: u32 = c.LZ4F_headerSize(srcBuffer, c.u32(srcSizePtr))
-            if c.LZ4F_isError(hSize) != 0 {
-                c.set_u32(srcSizePtr, 0)
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            let hSize: u32 = c2m_LZ4F_headerSize(srcBuffer, lz4.mem.m_u32(srcSizePtr, _2), _2)
+            if c2m_LZ4F_isError(hSize) != 0 {
+                lz4.mem.m_set_u32(srcSizePtr, 0, mut _2, mut c.fault)
                 c.sp = fp
                 return hSize
             }
-            if c.u32(srcSizePtr) < hSize {
-                c.set_u32(srcSizePtr, 0)
-                let _r: u32 = LZ4F_returnErrorCode(mut c, 12)
+            if lz4.mem.m_u32(srcSizePtr, _2) < hSize {
+                lz4.mem.m_set_u32(srcSizePtr, 0, mut _2, mut c.fault)
+                let _r: u32 = c2m_LZ4F_returnErrorCode(12)
                 c.sp = fp
                 return _r
             }
             let decodeResult: u32 = LZ4F_decodeHeader(mut c, dctx, srcBuffer, hSize)?
-            if c.LZ4F_isError(decodeResult) != 0 {
-                c.set_u32(srcSizePtr, 0)
+            let _3 = c.m.slice_mut(0u64, c.mem_len())
+            if c2m_LZ4F_isError(decodeResult) != 0 {
+                lz4.mem.m_set_u32(srcSizePtr, 0, mut _3, mut c.fault)
             } else {
-                let _2 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(srcSizePtr, decodeResult, mut _2, mut c.fault)
+                lz4.mem.m_set_u32(srcSizePtr, decodeResult, mut _3, mut c.fault)
                 decodeResult = 4
             }
             // block header size
-            c.copy_to(frameInfoPtr, dctx + 16, 32)
+            lz4.mem.m_copy_to(frameInfoPtr, dctx + 16, 32, mut _3, mut c.fault)
             c.sp = fp
             return decodeResult
         }
@@ -422,36 +472,37 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
     let optionsNull = fp
     let decompressOptionsPtr = decompressOptionsPtr
     let srcStart: u32 = srcBuffer
-    let srcEnd: u32 = srcStart + c.u32(srcSizePtr)
+    let _1 = c.m[0u64..c.mem_len()]
+    let srcEnd: u32 = srcStart + lz4.mem.m_u32(srcSizePtr, _1)
     let srcPtr: u32 = srcStart
     let dstStart: u32 = dstBuffer
-    let dstEnd: u32 = if dstStart != 0 { dstStart + c.u32(dstSizePtr) } else { 0 }
+    let dstEnd: u32 = if dstStart != 0 { dstStart + lz4.mem.m_u32(dstSizePtr, _1) } else { 0 }
     let dstPtr: u32 = dstStart
     let selectedIn: u32 = 0
     let doAnotherStage: u32 = 1
     let nextSrcSizeHint: u32 = 1
-    let _1: u32 = 0
+    let _2: u32 = 0
     while true {
-        match _1 {
+        match _2 {
             0 => {
                 let _ = dstBuffer == 0
-                let _2 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_fill16(optionsNull, 0, mut _2, mut c.fault)
+                let _3 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_fill16(optionsNull, 0, mut _3, mut c.fault)
                 if decompressOptionsPtr == 0 {
                     decompressOptionsPtr = optionsNull
                 }
-                lz4.mem.m_set_u32(srcSizePtr, 0, mut _2, mut c.fault)
-                lz4.mem.m_set_u32(dstSizePtr, 0, mut _2, mut c.fault)
-                lz4.mem.m_set_i32(dctx + 204, lz4.mem.m_i32(dctx + 204, _2) | lz4.mem.int(lz4.mem.m_u32(decompressOptionsPtr + 4, _2) != 0), mut _2, mut c.fault)
-                _1 = 2
+                lz4.mem.m_set_u32(srcSizePtr, 0, mut _3, mut c.fault)
+                lz4.mem.m_set_u32(dstSizePtr, 0, mut _3, mut c.fault)
+                lz4.mem.m_set_i32(dctx + 204, lz4.mem.m_i32(dctx + 204, _3) | lz4.mem.int(lz4.mem.m_u32(decompressOptionsPtr + 4, _3) != 0), mut _3, mut c.fault)
+                _2 = 2
                 continue
             }
             2 => {
-                _1 = if doAnotherStage != 0 { 3 } else { 4 }
+                _2 = if doAnotherStage != 0 { 3 } else { 4 }
                 continue
             }
             3 => {
-                _1 = match c.u32(dctx + 52) {
+                _2 = match c.u32(dctx + 52) {
                     0u32 => 6
                     1u32 => 7
                     2u32 => 8
@@ -478,47 +529,49 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     // enough to decode - shortcut
                     let hSize: u32 = LZ4F_decodeHeader(mut c, dctx, srcPtr, (srcEnd - srcPtr).to_i32().to_u32())?
                     // will update dStage appropriately
-                    if c.LZ4F_isError(hSize) != 0 {
+                    if c2m_LZ4F_isError(hSize) != 0 {
                         c.sp = fp
                         return hSize
                     }
                     srcPtr += hSize
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                let _3 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, 0, mut _3, mut c.fault)
+                let _4 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, 0, mut _4, mut c.fault)
                 if (srcEnd - srcPtr).to_i32() == 0 {
                     c.sp = fp
                     return 7
                 }
                 // 0-size input
-                lz4.mem.m_set_u32(dctx + 80, 7, mut _3, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, 7, mut _4, mut c.fault)
                 // minimum size to decode header
-                lz4.mem.m_set_u32(dctx + 52, 1, mut _3, mut c.fault)
-                _1 = 7
+                lz4.mem.m_set_u32(dctx + 52, 1, mut _4, mut c.fault)
+                _2 = 7
             }
             7 => {
                 // fall-through
-                let sizeToCopy: u32 = if c.u32(dctx + 80) - c.u32(dctx + 76) < (srcEnd - srcPtr).to_i32().to_u32() { c.u32(dctx + 80) - c.u32(dctx + 76) } else { (srcEnd - srcPtr).to_i32().to_u32() }
+                let _5 = c.m[0u64..c.mem_len()]
+                let sizeToCopy: u32 = if lz4.mem.m_u32(dctx + 80, _5) - lz4.mem.m_u32(dctx + 76, _5) < (srcEnd - srcPtr).to_i32().to_u32() { lz4.mem.m_u32(dctx + 80, _5) - lz4.mem.m_u32(dctx + 76, _5) } else { (srcEnd - srcPtr).to_i32().to_u32() }
                 c.memcpy(dctx + c.u32(dctx + 76) + 208, srcPtr, sizeToCopy)
                 c.set_u32(dctx + 76, c.u32(dctx + 76) + sizeToCopy)
                 srcPtr += sizeToCopy
-                if c.u32(dctx + 76) < c.u32(dctx + 80) {
-                    nextSrcSizeHint = c.u32(dctx + 80) - c.u32(dctx + 76) + 4
+                let _6 = c.m[0u64..c.mem_len()]
+                if lz4.mem.m_u32(dctx + 76, _6) < lz4.mem.m_u32(dctx + 80, _6) {
+                    nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _6) - lz4.mem.m_u32(dctx + 76, _6) + 4
                     // rest of header + nextBlockHeader
                     doAnotherStage = 0
                     // not enough src data, ask for some more
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                if c.LZ4F_isError(LZ4F_decodeHeader(mut c, dctx, dctx + 208, c.u32(dctx + 80))?) != 0 {
+                if c2m_LZ4F_isError(LZ4F_decodeHeader(mut c, dctx, dctx + 208, c.u32(dctx + 80))?) != 0 {
                     let _r: u32 = LZ4F_decodeHeader(mut c, dctx, dctx + 208, c.u32(dctx + 80))?
                     c.sp = fp
                     return _r
                 }
                 // will update dStage appropriately
-                _1 = 5
+                _2 = 5
                 continue
             }
             8 => {
@@ -526,36 +579,39 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     let _ = c.XXH32_reset(dctx + 108, 0)?
                 }
                 // internal buffers allocation
-                let bufferNeeded: u32 = c.u32(dctx + 64) + (if c.u32(dctx + 20) == 0 { 131072i32 } else { 0 }).to_u32()
+                let _7 = c.m[0u64..c.mem_len()]
+                let bufferNeeded: u32 = lz4.mem.m_u32(dctx + 64, _7) + (if lz4.mem.m_u32(dctx + 20, _7) == 0 { 131072i32 } else { 0 }).to_u32()
                 if bufferNeeded > c.u32(dctx + 68) {
                     // tmp buffers too small
                     c.set_u32(dctx + 68, 0)
                     // ensure allocation will be re-attempted on next entry
                     LZ4F_free(mut c, c.u32(dctx + 72), dctx)?
                     c.set_u32(dctx + 72, LZ4F_malloc(mut c, c.u32(dctx + 64) + 4, dctx)?)
+                    let _8 = c.m[0u64..c.mem_len()]
                     // block checksum
-                    if c.u32(dctx + 72) == 0 {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 9)
+                    if lz4.mem.m_u32(dctx + 72, _8) == 0 {
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(9)
                         c.sp = fp
                         return _r
                     }
                     LZ4F_free(mut c, c.u32(dctx + 84), dctx)?
                     c.set_u32(dctx + 84, LZ4F_malloc(mut c, bufferNeeded, dctx)?)
-                    if c.u32(dctx + 84) == 0 {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 9)
+                    let _9 = c.m.slice_mut(0u64, c.mem_len())
+                    if lz4.mem.m_u32(dctx + 84, _9) == 0 {
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(9)
                         c.sp = fp
                         return _r
                     }
-                    c.set_u32(dctx + 68, bufferNeeded)
+                    lz4.mem.m_set_u32(dctx + 68, bufferNeeded, mut _9, mut c.fault)
                 }
-                let _4 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, 0, mut _4, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 80, 0, mut _4, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 96, lz4.mem.m_u32(dctx + 84, _4), mut _4, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 104, 0, mut _4, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 100, 0, mut _4, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 52, 3, mut _4, mut c.fault)
-                _1 = 9
+                let _10 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, 0, mut _10, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, 0, mut _10, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 96, lz4.mem.m_u32(dctx + 84, _10), mut _10, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 104, 0, mut _10, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 100, 0, mut _10, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 52, 3, mut _10, mut c.fault)
+                _2 = 9
             }
             9 => {
                 // fall-through
@@ -563,51 +619,53 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     selectedIn = srcPtr
                     srcPtr += 4
                 } else {
-                    let _5 = c.m.slice_mut(0u64, c.mem_len())
+                    let _11 = c.m.slice_mut(0u64, c.mem_len())
                     // not enough input to read cBlockSize field
-                    lz4.mem.m_set_u32(dctx + 76, 0, mut _5, mut c.fault)
-                    lz4.mem.m_set_u32(dctx + 52, 4, mut _5, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 76, 0, mut _11, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 52, 4, mut _11, mut c.fault)
                 }
-                _1 = if c.u32(dctx + 52) == 4 { 21 } else { 22 }
+                _2 = if c.u32(dctx + 52) == 4 { 21 } else { 22 }
                 continue
             }
             21 => {
-                _1 = 10
+                _2 = 10
             }
             10 => {
                 // can be skipped
                 let remainingInput: u32 = (srcEnd - srcPtr).to_i32().to_u32()
-                let wantedData: u32 = 4 - c.u32(dctx + 76)
+                let _12 = c.m[0u64..c.mem_len()]
+                let wantedData: u32 = 4 - lz4.mem.m_u32(dctx + 76, _12)
                 let sizeToCopy_2: u32 = if wantedData < remainingInput { wantedData } else { remainingInput }
                 c.memcpy(c.u32(dctx + 72) + c.u32(dctx + 76), srcPtr, sizeToCopy_2)
                 srcPtr += sizeToCopy_2
-                let _6 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _6) + sizeToCopy_2, mut _6, mut c.fault)
-                if lz4.mem.m_u32(dctx + 76, _6) < 4 {
+                let _13 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _13) + sizeToCopy_2, mut _13, mut c.fault)
+                if lz4.mem.m_u32(dctx + 76, _13) < 4 {
                     // not enough input for cBlockSize
-                    nextSrcSizeHint = 4 - lz4.mem.m_u32(dctx + 76, _6)
+                    nextSrcSizeHint = 4 - lz4.mem.m_u32(dctx + 76, _13)
                     doAnotherStage = 0
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                selectedIn = lz4.mem.m_u32(dctx + 72, _6)
-                _1 = 22
+                selectedIn = lz4.mem.m_u32(dctx + 72, _13)
+                _2 = 22
                 continue
             }
             22 => {
                 // if (dctx->dStage == dstage_storeBlockHeader)
                 // decode block header
-                let blockHeader: u32 = LZ4F_readLE32(mut c, selectedIn)
+                let _14 = c.m.slice_mut(0u64, c.mem_len())
+                let blockHeader: u32 = c2m_LZ4F_readLE32(selectedIn, _14)
                 let nextCBlockSize: u32 = blockHeader & 2147483647
-                let crcSize: u32 = c.u32(dctx + 44) * 4
+                let crcSize: u32 = lz4.mem.m_u32(dctx + 44, _14) * 4
                 if blockHeader == 0 {
                     // frameEnd signal, no more block
-                    c.set_u32(dctx + 52, 10)
-                    _1 = 5
+                    lz4.mem.m_set_u32(dctx + 52, 10, mut _14, mut c.fault)
+                    _2 = 5
                     continue
                 }
-                if nextCBlockSize > c.u32(dctx + 64) {
-                    let _r: u32 = LZ4F_returnErrorCode(mut c, 2)
+                if nextCBlockSize > lz4.mem.m_u32(dctx + 64, _14) {
+                    let _r: u32 = c2m_LZ4F_returnErrorCode(2)
                     c.sp = fp
                     return _r
                 }
@@ -618,18 +676,18 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                         let _ = c.XXH32_reset(dctx + 156, 0)?
                     }
                     c.set_u32(dctx + 52, 5)
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                let _7 = c.m.slice_mut(0u64, c.mem_len())
+                let _15 = c.m.slice_mut(0u64, c.mem_len())
                 // next block is a compressed block
-                lz4.mem.m_set_u32(dctx + 80, nextCBlockSize + crcSize, mut _7, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 52, 7, mut _7, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, nextCBlockSize + crcSize, mut _15, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 52, 7, mut _15, mut c.fault)
                 if dstPtr == dstEnd || srcPtr == srcEnd {
                     nextSrcSizeHint = 4 + nextCBlockSize + crcSize
                     doAnotherStage = 0
                 }
-                _1 = 5
+                _2 = 5
                 continue
             }
             11 => {
@@ -639,7 +697,8 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     sizeToCopy_3 = 0
                 } else {
                     let minBuffSize: u32 = if (srcEnd - srcPtr).to_i32().to_u32() < (dstEnd - dstPtr).to_i32().to_u32() { (srcEnd - srcPtr).to_i32().to_u32() } else { (dstEnd - dstPtr).to_i32().to_u32() }
-                    sizeToCopy_3 = if c.u32(dctx + 80) < minBuffSize { c.u32(dctx + 80) } else { minBuffSize }
+                    let _16 = c.m[0u64..c.mem_len()]
+                    sizeToCopy_3 = if lz4.mem.m_u32(dctx + 80, _16) < minBuffSize { lz4.mem.m_u32(dctx + 80, _16) } else { minBuffSize }
                     c.memcpy(dstPtr, srcPtr, sizeToCopy_3)
                     if c.i32(dctx + 204) == 0 {
                         if c.u32(dctx + 44) != 0 {
@@ -649,35 +708,37 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                             let _ = c.XXH32_update(dctx + 108, srcPtr, sizeToCopy_3)
                         }
                     }
-                    if c.u64(dctx + 32) != 0 {
-                        c.set_u64(dctx + 56, c.u64(dctx + 56) - sizeToCopy_3.to_u64())
+                    let _17 = c.m.slice_mut(0u64, c.mem_len())
+                    if lz4.mem.m_u64(dctx + 32, _17) != 0 {
+                        lz4.mem.m_set_u64(dctx + 56, lz4.mem.m_u64(dctx + 56, _17) - sizeToCopy_3.to_u64(), mut _17, mut c.fault)
                     }
                     // history management (linked blocks only)
-                    if c.u32(dctx + 20) == 0 {
-                        LZ4F_updateDict(mut c, dctx, dstPtr, sizeToCopy_3, dstStart, 0)
+                    if lz4.mem.m_u32(dctx + 20, _17) == 0 {
+                        c2m_LZ4F_updateDict(dctx, dstPtr, sizeToCopy_3, dstStart, 0, mut _17, mut c.fault)
                     }
                     srcPtr += sizeToCopy_3
                     dstPtr += sizeToCopy_3
                 }
-                let _8 = c.m.slice_mut(0u64, c.mem_len())
-                if sizeToCopy_3 == lz4.mem.m_u32(dctx + 80, _8) {
+                let _18 = c.m.slice_mut(0u64, c.mem_len())
+                if sizeToCopy_3 == lz4.mem.m_u32(dctx + 80, _18) {
                     // all done
-                    if lz4.mem.m_u32(dctx + 44, _8) != 0 {
-                        lz4.mem.m_set_u32(dctx + 76, 0, mut _8, mut c.fault)
-                        lz4.mem.m_set_u32(dctx + 52, 6, mut _8, mut c.fault)
+                    if lz4.mem.m_u32(dctx + 44, _18) != 0 {
+                        lz4.mem.m_set_u32(dctx + 76, 0, mut _18, mut c.fault)
+                        lz4.mem.m_set_u32(dctx + 52, 6, mut _18, mut c.fault)
                     } else {
-                        lz4.mem.m_set_u32(dctx + 52, 3, mut _8, mut c.fault)
+                        lz4.mem.m_set_u32(dctx + 52, 3, mut _18, mut c.fault)
                     }
                     // new block
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                lz4.mem.m_set_u32(dctx + 80, lz4.mem.m_u32(dctx + 80, _8) - sizeToCopy_3, mut _8, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, lz4.mem.m_u32(dctx + 80, _18) - sizeToCopy_3, mut _18, mut c.fault)
+                let _19 = c.m[0u64..c.mem_len()]
                 // need to copy more
-                nextSrcSizeHint = c.u32(dctx + 80) + (if c.u32(dctx + 44) != 0 { 4u32 } else { 0 }) + 4
+                nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _19) + (if lz4.mem.m_u32(dctx + 44, _19) != 0 { 4u32 } else { 0 }) + 4
                 // next header size
                 doAnotherStage = 0
-                _1 = 5
+                _2 = 5
                 continue
             }
             12 => {
@@ -690,13 +751,13 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     let stillToCopy: u32 = 4 - c.u32(dctx + 76)
                     let sizeToCopy_4: u32 = if stillToCopy < (srcEnd - srcPtr).to_i32().to_u32() { stillToCopy } else { (srcEnd - srcPtr).to_i32().to_u32() }
                     c.memcpy(dctx + c.u32(dctx + 76) + 208, srcPtr, sizeToCopy_4)
-                    let _9 = c.m.slice_mut(0u64, c.mem_len())
-                    lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _9) + sizeToCopy_4, mut _9, mut c.fault)
+                    let _20 = c.m.slice_mut(0u64, c.mem_len())
+                    lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _20) + sizeToCopy_4, mut _20, mut c.fault)
                     srcPtr += sizeToCopy_4
-                    if lz4.mem.m_u32(dctx + 76, _9) < 4 {
+                    if lz4.mem.m_u32(dctx + 76, _20) < 4 {
                         // all input consumed
                         doAnotherStage = 0
-                        _1 = 5
+                        _2 = 5
                         continue
                     }
                     crcSrc = dctx + 208
@@ -705,52 +766,53 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     let readCRC: u32 = LZ4F_readLE32(mut c, crcSrc)
                     let calcCRC: u32 = c.XXH32_digest(dctx + 156)?
                     if readCRC != calcCRC {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 7)
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(7)
                         c.sp = fp
                         return _r
                     }
                 }
                 c.set_u32(dctx + 52, 3)
                 // new block
-                _1 = 5
+                _2 = 5
                 continue
             }
             13 => {
-                let _10 = c.m.slice_mut(0u64, c.mem_len())
-                if (srcEnd - srcPtr).to_i32().to_u32() < lz4.mem.m_u32(dctx + 80, _10) {
-                    lz4.mem.m_set_u32(dctx + 76, 0, mut _10, mut c.fault)
-                    lz4.mem.m_set_u32(dctx + 52, 8, mut _10, mut c.fault)
-                    _1 = 5
+                let _21 = c.m.slice_mut(0u64, c.mem_len())
+                if (srcEnd - srcPtr).to_i32().to_u32() < lz4.mem.m_u32(dctx + 80, _21) {
+                    lz4.mem.m_set_u32(dctx + 76, 0, mut _21, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 52, 8, mut _21, mut c.fault)
+                    _2 = 5
                     continue
                 }
                 // input large enough to read full block directly
                 selectedIn = srcPtr
-                srcPtr += lz4.mem.m_u32(dctx + 80, _10)
-                _1 = 24
+                srcPtr += lz4.mem.m_u32(dctx + 80, _21)
+                _2 = 24
                 continue
             }
             23 => {
-                _1 = 14
+                _2 = 14
             }
             14 => {
                 // always jump over next block
-                let wantedData_2: u32 = c.u32(dctx + 80) - c.u32(dctx + 76)
+                let _22 = c.m[0u64..c.mem_len()]
+                let wantedData_2: u32 = lz4.mem.m_u32(dctx + 80, _22) - lz4.mem.m_u32(dctx + 76, _22)
                 let inputLeft: u32 = (srcEnd - srcPtr).to_i32().to_u32()
                 let sizeToCopy_5: u32 = if wantedData_2 < inputLeft { wantedData_2 } else { inputLeft }
                 c.memcpy(c.u32(dctx + 72) + c.u32(dctx + 76), srcPtr, sizeToCopy_5)
-                let _11 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _11) + sizeToCopy_5, mut _11, mut c.fault)
+                let _23 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _23) + sizeToCopy_5, mut _23, mut c.fault)
                 srcPtr += sizeToCopy_5
-                if lz4.mem.m_u32(dctx + 76, _11) < lz4.mem.m_u32(dctx + 80, _11) {
+                if lz4.mem.m_u32(dctx + 76, _23) < lz4.mem.m_u32(dctx + 80, _23) {
                     // need more input
-                    nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _11) - lz4.mem.m_u32(dctx + 76, _11) + (if lz4.mem.m_u32(dctx + 44, _11) != 0 { 4u32 } else { 0 }) + 4
+                    nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _23) - lz4.mem.m_u32(dctx + 76, _23) + (if lz4.mem.m_u32(dctx + 44, _23) != 0 { 4u32 } else { 0 }) + 4
                     // next header size
                     doAnotherStage = 0
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                selectedIn = lz4.mem.m_u32(dctx + 72, _11)
-                _1 = 24
+                selectedIn = lz4.mem.m_u32(dctx + 72, _23)
+                _2 = 24
                 continue
             }
             24 => {
@@ -759,10 +821,11 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                 if c.u32(dctx + 44) != 0 {
                     c.set_u32(dctx + 80, c.u32(dctx + 80) - 4)
                     // selectedIn is defined at this stage (either srcPtr, or dctx->tmpIn)
-                    let readBlockCrc: u32 = LZ4F_readLE32(mut c, selectedIn + c.u32(dctx + 80))
+                    let _24 = c.m[0u64..c.mem_len()]
+                    let readBlockCrc: u32 = c2m_LZ4F_readLE32(selectedIn + lz4.mem.m_u32(dctx + 80, _24), _24)
                     let calcBlockCrc: u32 = c.XXH32(selectedIn, c.u32(dctx + 80), 0)?
                     if readBlockCrc != calcBlockCrc {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 7)
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(7)
                         c.sp = fp
                         return _r
                     }
@@ -772,8 +835,9 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     // unless the dictionary is stored in tmpOut:
                     // in which case it's faster to decode within tmpOut
                     // to benefit from prefix speedup
-                    let dict: u32 = c.u32(dctx + 88)
-                    let dictSize: u32 = c.u32(dctx + 92)
+                    let _25 = c.m[0u64..c.mem_len()]
+                    let dict: u32 = lz4.mem.m_u32(dctx + 88, _25)
+                    let dictSize: u32 = lz4.mem.m_u32(dctx + 92, _25)
                     let decodedSize: i32 = 0
                     if dict != 0 && dictSize > 1073741824 {
                         // overflow control : dctx->dictSize is an int, avoid truncation / sign issues
@@ -782,24 +846,25 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     }
                     decodedSize = c.LZ4_decompress_safe_usingDict(selectedIn, dstPtr, c.u32(dctx + 80).to_i32(), c.u32(dctx + 64).to_i32(), dict, dictSize.to_i32())?
                     if decodedSize < 0 {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 16)
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(16)
                         c.sp = fp
                         return _r
                     }
                     if c.u32(dctx + 24) != 0 && c.i32(dctx + 204) == 0 {
                         let _ = c.XXH32_update(dctx + 108, dstPtr, decodedSize.to_u32())
                     }
-                    if c.u64(dctx + 32) != 0 {
-                        c.set_u64(dctx + 56, c.u64(dctx + 56) - decodedSize.to_u32().to_u64())
+                    let _26 = c.m.slice_mut(0u64, c.mem_len())
+                    if lz4.mem.m_u64(dctx + 32, _26) != 0 {
+                        lz4.mem.m_set_u64(dctx + 56, lz4.mem.m_u64(dctx + 56, _26) - decodedSize.to_u32().to_u64(), mut _26, mut c.fault)
                     }
                     // dictionary management
-                    if c.u32(dctx + 20) == 0 {
-                        LZ4F_updateDict(mut c, dctx, dstPtr, decodedSize.to_u32(), dstStart, 0)
+                    if lz4.mem.m_u32(dctx + 20, _26) == 0 {
+                        c2m_LZ4F_updateDict(dctx, dstPtr, decodedSize.to_u32(), dstStart, 0, mut _26, mut c.fault)
                     }
                     dstPtr += decodedSize.to_u32()
-                    c.set_u32(dctx + 52, 3)
+                    lz4.mem.m_set_u32(dctx + 52, 3, mut _26, mut c.fault)
                     // end of block, let's get another one
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
                 // not enough place into dst : decode into tmpOut
@@ -819,8 +884,9 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     }
                 }
                 // Decode block into tmpOut
-                let dict_2: u32 = c.u32(dctx + 88)
-                let dictSize_2: u32 = c.u32(dctx + 92)
+                let _27 = c.m[0u64..c.mem_len()]
+                let dict_2: u32 = lz4.mem.m_u32(dctx + 88, _27)
+                let dictSize_2: u32 = lz4.mem.m_u32(dctx + 92, _27)
                 let decodedSize_2: i32 = 0
                 if dict_2 != 0 && dictSize_2 > 1073741824 {
                     // the dictSize param is an int, avoid truncation / sign issues
@@ -829,79 +895,82 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                 }
                 decodedSize_2 = c.LZ4_decompress_safe_usingDict(selectedIn, c.u32(dctx + 96), c.u32(dctx + 80).to_i32(), c.u32(dctx + 64).to_i32(), dict_2, dictSize_2.to_i32())?
                 if decodedSize_2 < 0 {
-                    let _r: u32 = LZ4F_returnErrorCode(mut c, 16)
+                    let _r: u32 = c2m_LZ4F_returnErrorCode(16)
                     c.sp = fp
                     return _r
                 }
                 if c.u32(dctx + 24) != 0 && c.i32(dctx + 204) == 0 {
                     let _ = c.XXH32_update(dctx + 108, c.u32(dctx + 96), decodedSize_2.to_u32())
                 }
-                let _12 = c.m.slice_mut(0u64, c.mem_len())
-                if lz4.mem.m_u64(dctx + 32, _12) != 0 {
-                    lz4.mem.m_set_u64(dctx + 56, lz4.mem.m_u64(dctx + 56, _12) - decodedSize_2.to_u32().to_u64(), mut _12, mut c.fault)
+                let _28 = c.m.slice_mut(0u64, c.mem_len())
+                if lz4.mem.m_u64(dctx + 32, _28) != 0 {
+                    lz4.mem.m_set_u64(dctx + 56, lz4.mem.m_u64(dctx + 56, _28) - decodedSize_2.to_u32().to_u64(), mut _28, mut c.fault)
                 }
-                lz4.mem.m_set_u32(dctx + 100, decodedSize_2.to_u32(), mut _12, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 104, 0, mut _12, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 52, 9, mut _12, mut c.fault)
-                _1 = 15
+                lz4.mem.m_set_u32(dctx + 100, decodedSize_2.to_u32(), mut _28, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 104, 0, mut _28, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 52, 9, mut _28, mut c.fault)
+                _2 = 15
             }
             15 => {
                 // fall-through
                 // flush decoded data from tmpOut to dstBuffer
                 if dstPtr != 0 {
-                    let sizeToCopy_6: u32 = if c.u32(dctx + 100) - c.u32(dctx + 104) < (dstEnd - dstPtr).to_i32().to_u32() { c.u32(dctx + 100) - c.u32(dctx + 104) } else { (dstEnd - dstPtr).to_i32().to_u32() }
+                    let _29 = c.m[0u64..c.mem_len()]
+                    let sizeToCopy_6: u32 = if lz4.mem.m_u32(dctx + 100, _29) - lz4.mem.m_u32(dctx + 104, _29) < (dstEnd - dstPtr).to_i32().to_u32() { lz4.mem.m_u32(dctx + 100, _29) - lz4.mem.m_u32(dctx + 104, _29) } else { (dstEnd - dstPtr).to_i32().to_u32() }
                     c.memcpy(dstPtr, c.u32(dctx + 96) + c.u32(dctx + 104), sizeToCopy_6)
+                    let _30 = c.m.slice_mut(0u64, c.mem_len())
                     // dictionary management
-                    if c.u32(dctx + 20) == 0 {
-                        LZ4F_updateDict(mut c, dctx, dstPtr, sizeToCopy_6, dstStart, 1)
+                    if lz4.mem.m_u32(dctx + 20, _30) == 0 {
+                        c2m_LZ4F_updateDict(dctx, dstPtr, sizeToCopy_6, dstStart, 1, mut _30, mut c.fault)
                     }
                     // withinTmp
-                    c.set_u32(dctx + 104, c.u32(dctx + 104) + sizeToCopy_6)
+                    lz4.mem.m_set_u32(dctx + 104, lz4.mem.m_u32(dctx + 104, _30) + sizeToCopy_6, mut _30, mut c.fault)
                     dstPtr += sizeToCopy_6
                 }
-                let _13 = c.m.slice_mut(0u64, c.mem_len())
-                if lz4.mem.m_u32(dctx + 104, _13) == lz4.mem.m_u32(dctx + 100, _13) {
+                let _31 = c.m.slice_mut(0u64, c.mem_len())
+                if lz4.mem.m_u32(dctx + 104, _31) == lz4.mem.m_u32(dctx + 100, _31) {
                     // all flushed
-                    lz4.mem.m_set_u32(dctx + 52, 3, mut _13, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 52, 3, mut _31, mut c.fault)
                     // get next block
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
                 // could not flush everything : stop there, just request a block header
                 doAnotherStage = 0
                 nextSrcSizeHint = 4
-                _1 = 5
+                _2 = 5
                 continue
             }
             16 => {
-                if c.u64(dctx + 56) != 0 {
-                    let _r: u32 = LZ4F_returnErrorCode(mut c, 14)
+                let _32 = c.m[0u64..c.mem_len()]
+                if lz4.mem.m_u64(dctx + 56, _32) != 0 {
+                    let _r: u32 = c2m_LZ4F_returnErrorCode(14)
                     c.sp = fp
                     return _r
                 }
+                let _33 = c.m.slice_mut(0u64, c.mem_len())
                 // incorrect frame size decoded
-                if c.u32(dctx + 24) == 0 {
+                if lz4.mem.m_u32(dctx + 24, _33) == 0 {
                     // no checksum, frame is completed
                     nextSrcSizeHint = 0
-                    c.LZ4F_resetDecompressionContext(dctx)
+                    c2m_LZ4F_resetDecompressionContext(dctx, mut _33, mut c.fault)
                     doAnotherStage = 0
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
                 if (srcEnd - srcPtr).to_i32() < 4 {
-                    let _14 = c.m.slice_mut(0u64, c.mem_len())
                     // not enough size for entire CRC
-                    lz4.mem.m_set_u32(dctx + 76, 0, mut _14, mut c.fault)
-                    lz4.mem.m_set_u32(dctx + 52, 11, mut _14, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 76, 0, mut _33, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 52, 11, mut _33, mut c.fault)
                 } else {
                     selectedIn = srcPtr
                     srcPtr += 4
                 }
-                _1 = if c.u32(dctx + 52) == 11 { 25 } else { 26 }
+                _2 = if c.u32(dctx + 52) == 11 { 25 } else { 26 }
                 continue
             }
             25 => {
-                _1 = 17
+                _2 = 17
             }
             17 => {
                 // can be skipped
@@ -910,17 +979,17 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                 let sizeToCopy_7: u32 = if wantedData_3 < remainingInput_2 { wantedData_3 } else { remainingInput_2 }
                 c.memcpy(c.u32(dctx + 72) + c.u32(dctx + 76), srcPtr, sizeToCopy_7)
                 srcPtr += sizeToCopy_7
-                let _15 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _15) + sizeToCopy_7, mut _15, mut c.fault)
-                if lz4.mem.m_u32(dctx + 76, _15) < 4 {
+                let _34 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _34) + sizeToCopy_7, mut _34, mut c.fault)
+                if lz4.mem.m_u32(dctx + 76, _34) < 4 {
                     // not enough input to read complete suffix
-                    nextSrcSizeHint = 4 - lz4.mem.m_u32(dctx + 76, _15)
+                    nextSrcSizeHint = 4 - lz4.mem.m_u32(dctx + 76, _34)
                     doAnotherStage = 0
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
-                selectedIn = lz4.mem.m_u32(dctx + 72, _15)
-                _1 = 26
+                selectedIn = lz4.mem.m_u32(dctx + 72, _34)
+                _2 = 26
                 continue
             }
             26 => {
@@ -931,7 +1000,7 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     let readCRC_2: u32 = LZ4F_readLE32(mut c, selectedIn)
                     let resultCRC: u32 = c.XXH32_digest(dctx + 108)?
                     if readCRC_2 != resultCRC {
-                        let _r: u32 = LZ4F_returnErrorCode(mut c, 18)
+                        let _r: u32 = c2m_LZ4F_returnErrorCode(18)
                         c.sp = fp
                         return _r
                     }
@@ -939,7 +1008,7 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                 nextSrcSizeHint = 0
                 c.LZ4F_resetDecompressionContext(dctx)
                 doAnotherStage = 0
-                _1 = 5
+                _2 = 5
                 continue
             }
             18 => {
@@ -947,66 +1016,67 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     selectedIn = srcPtr
                     srcPtr += 4
                 } else {
-                    let _16 = c.m.slice_mut(0u64, c.mem_len())
+                    let _35 = c.m.slice_mut(0u64, c.mem_len())
                     // not enough input to read cBlockSize field
-                    lz4.mem.m_set_u32(dctx + 76, 4, mut _16, mut c.fault)
-                    lz4.mem.m_set_u32(dctx + 80, 8, mut _16, mut c.fault)
-                    lz4.mem.m_set_u32(dctx + 52, 13, mut _16, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 76, 4, mut _35, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 80, 8, mut _35, mut c.fault)
+                    lz4.mem.m_set_u32(dctx + 52, 13, mut _35, mut c.fault)
                 }
-                _1 = if c.u32(dctx + 52) == 13 { 27 } else { 28 }
+                _2 = if c.u32(dctx + 52) == 13 { 27 } else { 28 }
                 continue
             }
             27 => {
-                _1 = 19
+                _2 = 19
             }
             19 => {
-                let sizeToCopy_8: u32 = if c.u32(dctx + 80) - c.u32(dctx + 76) < (srcEnd - srcPtr).to_i32().to_u32() { c.u32(dctx + 80) - c.u32(dctx + 76) } else { (srcEnd - srcPtr).to_i32().to_u32() }
+                let _36 = c.m[0u64..c.mem_len()]
+                let sizeToCopy_8: u32 = if lz4.mem.m_u32(dctx + 80, _36) - lz4.mem.m_u32(dctx + 76, _36) < (srcEnd - srcPtr).to_i32().to_u32() { lz4.mem.m_u32(dctx + 80, _36) - lz4.mem.m_u32(dctx + 76, _36) } else { (srcEnd - srcPtr).to_i32().to_u32() }
                 c.memcpy(dctx + c.u32(dctx + 76) + 208, srcPtr, sizeToCopy_8)
                 srcPtr += sizeToCopy_8
-                let _17 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _17) + sizeToCopy_8, mut _17, mut c.fault)
-                if lz4.mem.m_u32(dctx + 76, _17) < lz4.mem.m_u32(dctx + 80, _17) {
+                let _37 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(dctx + 76, lz4.mem.m_u32(dctx + 76, _37) + sizeToCopy_8, mut _37, mut c.fault)
+                if lz4.mem.m_u32(dctx + 76, _37) < lz4.mem.m_u32(dctx + 80, _37) {
                     // not enough input to get full sBlockSize; wait for more
-                    nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _17) - lz4.mem.m_u32(dctx + 76, _17)
+                    nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _37) - lz4.mem.m_u32(dctx + 76, _37)
                     doAnotherStage = 0
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
                 selectedIn = dctx + 212
-                _1 = 28
+                _2 = 28
                 continue
             }
             28 => {
+                let _38 = c.m.slice_mut(0u64, c.mem_len())
                 // if (dctx->dStage == dstage_storeSFrameSize)
                 // case dstage_decodeSFrameSize:
                 // no direct entry
-                let SFrameSize: u32 = LZ4F_readLE32(mut c, selectedIn)
-                let _18 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u64(dctx + 32, SFrameSize.to_u64(), mut _18, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 80, SFrameSize, mut _18, mut c.fault)
-                lz4.mem.m_set_u32(dctx + 52, 14, mut _18, mut c.fault)
-                _1 = 5
+                let SFrameSize: u32 = c2m_LZ4F_readLE32(selectedIn, _38)
+                lz4.mem.m_set_u64(dctx + 32, SFrameSize.to_u64(), mut _38, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, SFrameSize, mut _38, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 52, 14, mut _38, mut c.fault)
+                _2 = 5
                 continue
             }
             20 => {
-                let _19 = c.m.slice_mut(0u64, c.mem_len())
-                let skipSize: u32 = if lz4.mem.m_u32(dctx + 80, _19) < (srcEnd - srcPtr).to_i32().to_u32() { lz4.mem.m_u32(dctx + 80, _19) } else { (srcEnd - srcPtr).to_i32().to_u32() }
+                let _39 = c.m.slice_mut(0u64, c.mem_len())
+                let skipSize: u32 = if lz4.mem.m_u32(dctx + 80, _39) < (srcEnd - srcPtr).to_i32().to_u32() { lz4.mem.m_u32(dctx + 80, _39) } else { (srcEnd - srcPtr).to_i32().to_u32() }
                 srcPtr += skipSize
-                lz4.mem.m_set_u32(dctx + 80, lz4.mem.m_u32(dctx + 80, _19) - skipSize, mut _19, mut c.fault)
+                lz4.mem.m_set_u32(dctx + 80, lz4.mem.m_u32(dctx + 80, _39) - skipSize, mut _39, mut c.fault)
                 doAnotherStage = 0
-                nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _19)
+                nextSrcSizeHint = lz4.mem.m_u32(dctx + 80, _39)
                 if nextSrcSizeHint != 0 {
-                    _1 = 5
+                    _2 = 5
                     continue
                 }
                 // still more to skip
                 // frame fully skipped : prepare context for a new frame
-                c.LZ4F_resetDecompressionContext(dctx)
-                _1 = 5
+                c2m_LZ4F_resetDecompressionContext(dctx, mut _39, mut c.fault)
+                _2 = 5
                 continue
             }
             5 => {
-                _1 = 2
+                _2 = 2
                 continue
             }
             4 => {
@@ -1020,32 +1090,34 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
                     // cannot rely on dst data to remain there for next call
                     // valid stages : [init ... getSuffix[
                     if c.u32(dctx + 52) == 9 {
-                        let preserveSize: u32 = (c.u32(dctx + 96) - c.u32(dctx + 84)).to_i32().to_u32()
-                        let copySize: u32 = 65536 - c.u32(dctx + 100)
-                        let oldDictEnd: u32 = c.u32(dctx + 88) + c.u32(dctx + 92) - c.u32(dctx + 104)
-                        if c.u32(dctx + 100) > 65536 {
+                        let _40 = c.m[0u64..c.mem_len()]
+                        let preserveSize: u32 = (lz4.mem.m_u32(dctx + 96, _40) - lz4.mem.m_u32(dctx + 84, _40)).to_i32().to_u32()
+                        let copySize: u32 = 65536 - lz4.mem.m_u32(dctx + 100, _40)
+                        let oldDictEnd: u32 = lz4.mem.m_u32(dctx + 88, _40) + lz4.mem.m_u32(dctx + 92, _40) - lz4.mem.m_u32(dctx + 104, _40)
+                        if lz4.mem.m_u32(dctx + 100, _40) > 65536 {
                             copySize = 0
                         }
                         if copySize > preserveSize {
                             copySize = preserveSize
                         }
                         c.memcpy(c.u32(dctx + 84) + preserveSize - copySize, oldDictEnd - copySize, copySize)
-                        let _20 = c.m.slice_mut(0u64, c.mem_len())
-                        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _20), mut _20, mut c.fault)
-                        lz4.mem.m_set_u32(dctx + 92, preserveSize + lz4.mem.m_u32(dctx + 104, _20), mut _20, mut c.fault)
+                        let _41 = c.m.slice_mut(0u64, c.mem_len())
+                        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _41), mut _41, mut c.fault)
+                        lz4.mem.m_set_u32(dctx + 92, preserveSize + lz4.mem.m_u32(dctx + 104, _41), mut _41, mut c.fault)
                     } else {
-                        let oldDictEnd_2: u32 = c.u32(dctx + 88) + c.u32(dctx + 92)
-                        let newDictSize: u32 = if c.u32(dctx + 92) < 65536 { c.u32(dctx + 92) } else { 65536 }
+                        let _42 = c.m[0u64..c.mem_len()]
+                        let oldDictEnd_2: u32 = lz4.mem.m_u32(dctx + 88, _42) + lz4.mem.m_u32(dctx + 92, _42)
+                        let newDictSize: u32 = if lz4.mem.m_u32(dctx + 92, _42) < 65536 { lz4.mem.m_u32(dctx + 92, _42) } else { 65536 }
                         c.memcpy(c.u32(dctx + 84), oldDictEnd_2 - newDictSize, newDictSize)
-                        let _21 = c.m.slice_mut(0u64, c.mem_len())
-                        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _21), mut _21, mut c.fault)
-                        lz4.mem.m_set_u32(dctx + 92, newDictSize, mut _21, mut c.fault)
-                        lz4.mem.m_set_u32(dctx + 96, lz4.mem.m_u32(dctx + 84, _21) + newDictSize, mut _21, mut c.fault)
+                        let _43 = c.m.slice_mut(0u64, c.mem_len())
+                        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _43), mut _43, mut c.fault)
+                        lz4.mem.m_set_u32(dctx + 92, newDictSize, mut _43, mut c.fault)
+                        lz4.mem.m_set_u32(dctx + 96, lz4.mem.m_u32(dctx + 84, _43) + newDictSize, mut _43, mut c.fault)
                     }
                 }
-                let _22 = c.m.slice_mut(0u64, c.mem_len())
-                lz4.mem.m_set_u32(srcSizePtr, (srcPtr - srcStart).to_i32().to_u32(), mut _22, mut c.fault)
-                lz4.mem.m_set_u32(dstSizePtr, (dstPtr - dstStart).to_i32().to_u32(), mut _22, mut c.fault)
+                let _44 = c.m.slice_mut(0u64, c.mem_len())
+                lz4.mem.m_set_u32(srcSizePtr, (srcPtr - srcStart).to_i32().to_u32(), mut _44, mut c.fault)
+                lz4.mem.m_set_u32(dstSizePtr, (dstPtr - dstStart).to_i32().to_u32(), mut _44, mut c.fault)
                 c.sp = fp
                 return nextSrcSizeHint
             }
@@ -1058,13 +1130,18 @@ pub fn LZ4F_decompress(mut c: lz4.mem.Cx, dctx: u32, dstBuffer: u32, dstSizePtr:
 
 /// Streaming Decompression operations
 @overflow(wrap)
+priv fn c2m_LZ4F_resetDecompressionContext(dctx: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return }
+    lz4.mem.m_set_u32(dctx + 52, 0, mut c2_m, mut c2_f)
+    lz4.mem.m_set_u32(dctx + 88, 0, mut c2_m, mut c2_f)
+    lz4.mem.m_set_u32(dctx + 92, 0, mut c2_m, mut c2_f)
+    lz4.mem.m_set_i32(dctx + 204, 0, mut c2_m, mut c2_f)
+    lz4.mem.m_set_u64(dctx + 56, 0, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn LZ4F_resetDecompressionContext(mut c: lz4.mem.Cx, dctx: u32) needs { lz4.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lz4.mem.m_set_u32(dctx + 52, 0, mut _1, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 88, 0, mut _1, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 92, 0, mut _1, mut c.fault)
-    lz4.mem.m_set_i32(dctx + 204, 0, mut _1, mut c.fault)
-    lz4.mem.m_set_u64(dctx + 56, 0, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_LZ4F_resetDecompressionContext(dctx, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -1140,37 +1217,36 @@ pub fn LZ4F_compressFrame_usingCDict(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u3
         lz4.mem.m_set_u64(prefs + 16, srcSize.to_u64(), mut _1, mut c.fault)
     }
     // auto-correct content size if selected (!=0)
-    c.set_u32(prefs, LZ4F_optimalBSID(mut c, c.u32(prefs), srcSize))
-    c.set_u32(prefs + 36, 1)
-    if srcSize <= c.LZ4F_getBlockSize(c.u32(prefs)) {
-        c.set_u32(prefs + 4, 1)
+    lz4.mem.m_set_u32(prefs, c2m_LZ4F_optimalBSID(lz4.mem.m_u32(prefs, _1), srcSize), mut _1, mut c.fault)
+    lz4.mem.m_set_u32(prefs + 36, 1, mut _1, mut c.fault)
+    if srcSize <= c2m_LZ4F_getBlockSize(lz4.mem.m_u32(prefs, _1), _1) {
+        lz4.mem.m_set_u32(prefs + 4, 1, mut _1, mut c.fault)
     }
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
     // only one block => no need for inter-block link
-    lz4.mem.m_fill16(options, 0, mut _2, mut c.fault)
-    lz4.mem.m_set_u32(options, 1, mut _2, mut c.fault)
+    lz4.mem.m_fill16(options, 0, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(options, 1, mut _1, mut c.fault)
     if dstCapacity < c.LZ4F_compressFrameBound(srcSize, prefs)? {
-        let _r: u32 = LZ4F_returnErrorCode(mut c, 11)
+        let _r: u32 = c2m_LZ4F_returnErrorCode(11)
         c.sp = fp
         return _r
     }
     let headerSize: u32 = c.LZ4F_compressBegin_usingCDict(cctx, dstBuffer, dstCapacity, cdict, prefs)?
     // write header
-    if c.LZ4F_isError(headerSize) != 0 {
+    if c2m_LZ4F_isError(headerSize) != 0 {
         c.sp = fp
         return headerSize
     }
     dstPtr += headerSize
     // header size
     let cSize: u32 = c.LZ4F_compressUpdate(cctx, dstPtr, (dstEnd - dstPtr).to_i32().to_u32(), srcBuffer, srcSize, options)?
-    if c.LZ4F_isError(cSize) != 0 {
+    if c2m_LZ4F_isError(cSize) != 0 {
         c.sp = fp
         return cSize
     }
     dstPtr += cSize
     let tailSize: u32 = c.LZ4F_compressEnd(cctx, dstPtr, (dstEnd - dstPtr).to_i32().to_u32(), options)?
     // flush last block, and generate suffix
-    if c.LZ4F_isError(tailSize) != 0 {
+    if c2m_LZ4F_isError(tailSize) != 0 {
         c.sp = fp
         return tailSize
     }
@@ -1186,24 +1262,35 @@ pub fn LZ4F_compressBegin_usingCDict(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u3
 }
 
 @overflow(wrap)
-pub fn LZ4F_getErrorCode(mut c: lz4.mem.Cx, functionResult: u32) -> u32 needs { lz4.mem.World } {
-    if c.LZ4F_isError(functionResult) == 0 {
+priv fn c2m_LZ4F_getErrorCode(functionResult: u32) -> u32 {
+    if c2m_LZ4F_isError(functionResult) == 0 {
         return 0
     }
     return (-functionResult.to_i32()).to_u32()
 }
+@inline @overflow(wrap)
+pub fn LZ4F_getErrorCode(mut c: lz4.mem.Cx, functionResult: u32) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_getErrorCode(functionResult)
+}
 
 @overflow(wrap)
-pub fn LZ4F_getBlockSize(mut c: lz4.mem.Cx, blockSizeID: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_getBlockSize(blockSizeID: u32, c2_m: [u8]) -> u32 {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { return 0 }
     let blockSizeID = blockSizeID
     if blockSizeID == 0 {
         blockSizeID = 4
     }
     if blockSizeID < 4 || blockSizeID > 7 {
-        return LZ4F_returnErrorCode(mut c, 2)
+        return c2m_LZ4F_returnErrorCode(2)
     }
     let blockSizeIdx: i32 = blockSizeID.to_i32() - 4
-    return c.u32(S + blockSizeIdx.to_u32() * 4 + 652)
+    return lz4.mem.m_u32(S + blockSizeIdx.to_u32() * 4 + 652, c2_m)
+}
+@inline @overflow(wrap)
+pub fn LZ4F_getBlockSize(mut c: lz4.mem.Cx, blockSizeID: u32) -> u32 needs { lz4.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_LZ4F_getBlockSize(blockSizeID, c2_m)
 }
 
 /// ! LZ4F_uncompressedUpdate() :
@@ -1372,57 +1459,82 @@ fn LZ4F_free(mut c: lz4.mem.Cx, p: u32, cmem: u32) needs { lz4.mem.World } fails
 
 /// unoptimized version; solves endianness & alignment issues
 @inline(always) @overflow(wrap)
-fn LZ4F_readLE32(mut c: lz4.mem.Cx, src: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_readLE32(src: u32, c2_m: [u8]) -> u32 {
     let srcPtr: u32 = src
-    let value32: u32 = c.u8(srcPtr).to_u32()
-    value32 |= c.u8(srcPtr + 1).to_u32() << 8
-    value32 |= c.u8(srcPtr + 2).to_u32() << 16
-    value32 |= c.u8(srcPtr + 3).to_u32() << 24
+    let value32: u32 = lz4.mem.m_u8(srcPtr, c2_m).to_u32()
+    value32 |= lz4.mem.m_u8(srcPtr + 1, c2_m).to_u32() << 8
+    value32 |= lz4.mem.m_u8(srcPtr + 2, c2_m).to_u32() << 16
+    value32 |= lz4.mem.m_u8(srcPtr + 3, c2_m).to_u32() << 24
     return value32
 }
+@inline @overflow(wrap)
+fn LZ4F_readLE32(mut c: lz4.mem.Cx, src: u32) -> u32 needs { lz4.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_LZ4F_readLE32(src, c2_m)
+}
 
 @inline(always) @overflow(wrap)
-fn LZ4F_writeLE32(mut c: lz4.mem.Cx, dst: u32, value32: u32) needs { lz4.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_LZ4F_writeLE32(dst: u32, value32: u32, mut c2_m: [u8], mut c2_f: bool) {
     let dstPtr: u32 = dst
-    lz4.mem.m_set_u8(dstPtr, value32.to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 1, (value32 >> 8).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 2, (value32 >> 16).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 3, (value32 >> 24).to_u8(), mut _1, mut c.fault)
+    lz4.mem.m_set_u8(dstPtr, value32.to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 1, (value32 >> 8).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 2, (value32 >> 16).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 3, (value32 >> 24).to_u8(), mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+fn LZ4F_writeLE32(mut c: lz4.mem.Cx, dst: u32, value32: u32) needs { lz4.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_LZ4F_writeLE32(dst, value32, mut c2_m, mut c.fault)
 }
 
 @inline @overflow(wrap)
-fn LZ4F_readLE64(mut c: lz4.mem.Cx, src: u32) -> u64 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_readLE64(src: u32, c2_m: [u8]) -> u64 {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { return 0 }
     let srcPtr: u32 = src
-    let value64: u64 = c.u8(srcPtr).to_u64()
-    value64 |= c.u8(srcPtr + 1).to_u64() << 8
-    value64 |= c.u8(srcPtr + 2).to_u64() << 16
-    value64 |= c.u8(srcPtr + 3).to_u64() << 24
-    value64 |= c.u8(srcPtr + 4).to_u64() << 32
-    value64 |= c.u8(srcPtr + 5).to_u64() << 40
-    value64 |= c.u8(srcPtr + 6).to_u64() << 48
-    value64 |= c.u8(srcPtr + 7).to_u64() << 56
+    let value64: u64 = lz4.mem.m_u8(srcPtr, c2_m).to_u64()
+    value64 |= lz4.mem.m_u8(srcPtr + 1, c2_m).to_u64() << 8
+    value64 |= lz4.mem.m_u8(srcPtr + 2, c2_m).to_u64() << 16
+    value64 |= lz4.mem.m_u8(srcPtr + 3, c2_m).to_u64() << 24
+    value64 |= lz4.mem.m_u8(srcPtr + 4, c2_m).to_u64() << 32
+    value64 |= lz4.mem.m_u8(srcPtr + 5, c2_m).to_u64() << 40
+    value64 |= lz4.mem.m_u8(srcPtr + 6, c2_m).to_u64() << 48
+    value64 |= lz4.mem.m_u8(srcPtr + 7, c2_m).to_u64() << 56
     return value64
 }
+@inline @overflow(wrap)
+fn LZ4F_readLE64(mut c: lz4.mem.Cx, src: u32) -> u64 needs { lz4.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_LZ4F_readLE64(src, c2_m)
+}
 
 @inline @overflow(wrap)
-fn LZ4F_writeLE64(mut c: lz4.mem.Cx, dst: u32, value64: u64) needs { lz4.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_LZ4F_writeLE64(dst: u32, value64: u64, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return }
     let dstPtr: u32 = dst
-    lz4.mem.m_set_u8(dstPtr, value64.to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 1, (value64 >> 8).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 2, (value64 >> 16).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 3, (value64 >> 24).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 4, (value64 >> 32).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 5, (value64 >> 40).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 6, (value64 >> 48).to_u8(), mut _1, mut c.fault)
-    lz4.mem.m_set_u8(dstPtr + 7, (value64 >> 56).to_u8(), mut _1, mut c.fault)
+    lz4.mem.m_set_u8(dstPtr, value64.to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 1, (value64 >> 8).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 2, (value64 >> 16).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 3, (value64 >> 24).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 4, (value64 >> 32).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 5, (value64 >> 40).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 6, (value64 >> 48).to_u8(), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u8(dstPtr + 7, (value64 >> 56).to_u8(), mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+fn LZ4F_writeLE64(mut c: lz4.mem.Cx, dst: u32, value64: u64) needs { lz4.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_LZ4F_writeLE64(dst, value64, mut c2_m, mut c.fault)
 }
 
 @inline(always) @overflow(wrap)
-fn LZ4F_returnErrorCode(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_returnErrorCode(code: u32) -> u32 {
     // A compilation error here means sizeof(ptrdiff_t) is not large enough
     return (-code.to_i32()).to_u32()
+}
+@inline @overflow(wrap)
+fn LZ4F_returnErrorCode(mut c: lz4.mem.Cx, code: u32) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_returnErrorCode(code)
 }
 
 /// -************************************
@@ -1436,7 +1548,7 @@ fn LZ4F_headerChecksum(mut c: lz4.mem.Cx, header: u32, length: u32) -> u8 needs 
 /// -************************************
 /// Simple-pass compression functions
 @inline @overflow(wrap)
-fn LZ4F_optimalBSID(mut c: lz4.mem.Cx, requestedBSID: u32, srcSize: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_optimalBSID(requestedBSID: u32, srcSize: u32) -> u32 {
     let proposedBSID: u32 = 4
     let maxBlockSize: u32 = 65536
     while requestedBSID > proposedBSID {
@@ -1448,6 +1560,11 @@ fn LZ4F_optimalBSID(mut c: lz4.mem.Cx, requestedBSID: u32, srcSize: u32) -> u32 
     }
     return requestedBSID
 }
+@inline @overflow(wrap)
+fn LZ4F_optimalBSID(mut c: lz4.mem.Cx, requestedBSID: u32, srcSize: u32) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_optimalBSID(requestedBSID, srcSize)
+}
 
 /// ! LZ4F_compressBound_internal() :
 /// Provides dstCapacity given a srcSize to guarantee operation success in worst case situations.
@@ -1455,21 +1572,21 @@ fn LZ4F_optimalBSID(mut c: lz4.mem.Cx, requestedBSID: u32, srcSize: u32) -> u32 
 /// @return is always the same for a srcSize and prefsPtr, so it can be relied upon to size reusable buffers.
 /// When srcSize==0, LZ4F_compressBound() provides an upper bound for LZ4F_flush() and LZ4F_compressEnd() operations.
 @inline @overflow(wrap)
-fn LZ4F_compressBound_internal(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32, alreadyBuffered: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
-    let fp = c.sp
-    if fp + 64u32 > lz4.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 64u32
+priv fn c2m_LZ4F_compressBound_internal(srcSize: u32, preferencesPtr: u32, alreadyBuffered: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> u32 fails { lz4.mem.Thrown } {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return 0 }
+    let fp = c2_sp
+    if fp + 64u32 > lz4.mem.STACK_HI { fail lz4.mem.Thrown {} }
+    c2_sp = fp + 64u32
     let prefsNull = fp
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lz4.mem.m_copy_to(prefsNull, S + 724, 56, mut _1, mut c.fault)
-    lz4.mem.m_set_u32(prefsNull + 8, 1, mut _1, mut c.fault)
+    lz4.mem.m_copy_to(prefsNull, S + 724, 56, mut c2_m, mut c2_f)
+    lz4.mem.m_set_u32(prefsNull + 8, 1, mut c2_m, mut c2_f)
     // worst case
-    lz4.mem.m_set_u32(prefsNull + 28, 1, mut _1, mut c.fault)
+    lz4.mem.m_set_u32(prefsNull + 28, 1, mut c2_m, mut c2_f)
     // worst case
     let prefsPtr: u32 = if preferencesPtr == 0 { prefsNull } else { preferencesPtr }
-    let flush: u32 = c.u32(prefsPtr + 36) | lz4.mem.int(srcSize == 0).to_u32()
-    let blockID: u32 = c.u32(prefsPtr)
-    let blockSize: u32 = c.LZ4F_getBlockSize(blockID)
+    let flush: u32 = lz4.mem.m_u32(prefsPtr + 36, c2_m) | lz4.mem.int(srcSize == 0).to_u32()
+    let blockID: u32 = lz4.mem.m_u32(prefsPtr, c2_m)
+    let blockSize: u32 = c2m_LZ4F_getBlockSize(blockID, c2_m)
     let maxBuffered: u32 = blockSize - 1
     let bufferedSize: u32 = if alreadyBuffered < maxBuffered { alreadyBuffered } else { maxBuffered }
     let maxSrcSize: u32 = srcSize + bufferedSize
@@ -1477,11 +1594,20 @@ fn LZ4F_compressBound_internal(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: 
     let partialBlockSize: u32 = maxSrcSize & (blockSize - 1)
     let lastBlockSize: u32 = if flush != 0 { partialBlockSize } else { 0 }
     let nbBlocks: u32 = nbFullBlocks + lz4.mem.int(lastBlockSize > 0).to_u32()
-    let blockCRCSize: u32 = 4 * c.u32(prefsPtr + 28)
-    let frameEnd: u32 = 4 + c.u32(prefsPtr + 8) * 4
+    let blockCRCSize: u32 = 4 * lz4.mem.m_u32(prefsPtr + 28, c2_m)
+    let frameEnd: u32 = 4 + lz4.mem.m_u32(prefsPtr + 8, c2_m) * 4
     let _r: u32 = (4 + blockCRCSize) * nbBlocks + blockSize * nbFullBlocks + lastBlockSize + frameEnd
-    c.sp = fp
+    c2_sp = fp
     return _r
+}
+@inline @overflow(wrap)
+fn LZ4F_compressBound_internal(mut c: lz4.mem.Cx, srcSize: u32, preferencesPtr: u32, alreadyBuffered: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_LZ4F_compressBound_internal(srcSize, preferencesPtr, alreadyBuffered, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lz4.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 /// This function prepares the internal LZ4(HC) stream for a new compression,
@@ -1543,18 +1669,19 @@ pub fn LZ4F_compressBegin_internal(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32,
     c.sp = fp + 64u32
     let prefNull = fp
     let preferencesPtr = preferencesPtr
-    c.copy_to(prefNull, S + 668, 56)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lz4.mem.m_copy_to(prefNull, S + 668, 56, mut _1, mut c.fault)
     let dstStart: u32 = dstBuffer
     let dstPtr: u32 = dstStart
     if dstCapacity < 19 {
-        let _r: u32 = LZ4F_returnErrorCode(mut c, 11)
+        let _r: u32 = c2m_LZ4F_returnErrorCode(11)
         c.sp = fp
         return _r
     }
     if preferencesPtr == 0 {
         preferencesPtr = prefNull
     }
-    c.copy_to(cctx + 16, preferencesPtr, 56)
+    lz4.mem.m_copy_to(cctx + 16, preferencesPtr, 56, mut _1, mut c.fault)
     // cctx Management
     let ctxTypeID: u16 = (if c.i32(cctx + 48) < 2 { 1i32 } else { 2 }).to_u16()
     let requiredSize: i32 = ctxTypeID_to_size(mut c, ctxTypeID.to_i32())
@@ -1575,14 +1702,14 @@ pub fn LZ4F_compressBegin_internal(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32,
                 let _ = c.LZ4_initStreamHC(c.u32(cctx + 160), 262200)
             }
         }
-        if c.u32(cctx + 160) == 0 {
-            let _r: u32 = LZ4F_returnErrorCode(mut c, 9)
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        if lz4.mem.m_u32(cctx + 160, _2) == 0 {
+            let _r: u32 = c2m_LZ4F_returnErrorCode(9)
             c.sp = fp
             return _r
         }
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        lz4.mem.m_set_u16(cctx + 164, ctxTypeID, mut _1, mut c.fault)
-        lz4.mem.m_set_u16(cctx + 166, ctxTypeID, mut _1, mut c.fault)
+        lz4.mem.m_set_u16(cctx + 164, ctxTypeID, mut _2, mut c.fault)
+        lz4.mem.m_set_u16(cctx + 166, ctxTypeID, mut _2, mut c.fault)
     } else {
         if c.u16(cctx + 166).to_i32() != ctxTypeID.to_i32() {
             // otherwise, a sufficient buffer is already allocated,
@@ -1596,27 +1723,30 @@ pub fn LZ4F_compressBegin_internal(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32,
             c.set_u16(cctx + 166, ctxTypeID)
         }
     }
+    let _3 = c.m.slice_mut(0u64, c.mem_len())
     // Buffer Management
-    if c.u32(cctx + 16) == 0 {
-        c.set_u32(cctx + 16, 4)
+    if lz4.mem.m_u32(cctx + 16, _3) == 0 {
+        lz4.mem.m_set_u32(cctx + 16, 4, mut _3, mut c.fault)
     }
-    c.set_u32(cctx + 84, c.LZ4F_getBlockSize(c.u32(cctx + 16)))
-    let requiredBuffSize: u32 = if c.u32(preferencesPtr + 36) != 0 { (if c.u32(cctx + 20) == 0 { 65536i32 } else { 0 }).to_u32() } else { c.u32(cctx + 84) + (if c.u32(cctx + 20) == 0 { 131072i32 } else { 0 }).to_u32() }
+    lz4.mem.m_set_u32(cctx + 84, c2m_LZ4F_getBlockSize(lz4.mem.m_u32(cctx + 16, _3), _3), mut _3, mut c.fault)
+    let _4 = c.m[0u64..c.mem_len()]
+    let requiredBuffSize: u32 = if lz4.mem.m_u32(preferencesPtr + 36, _4) != 0 { (if lz4.mem.m_u32(cctx + 20, _4) == 0 { 65536i32 } else { 0 }).to_u32() } else { lz4.mem.m_u32(cctx + 84, _4) + (if lz4.mem.m_u32(cctx + 20, _4) == 0 { 131072i32 } else { 0 }).to_u32() }
     // only needs past data up to window size
     if c.u32(cctx + 88) < requiredBuffSize {
         c.set_u32(cctx + 88, 0)
         LZ4F_free(mut c, c.u32(cctx + 92), cctx)?
         c.set_u32(cctx + 92, LZ4F_malloc(mut c, requiredBuffSize, cctx)?)
-        if c.u32(cctx + 92) == 0 {
-            let _r: u32 = LZ4F_returnErrorCode(mut c, 9)
+        let _5 = c.m.slice_mut(0u64, c.mem_len())
+        if lz4.mem.m_u32(cctx + 92, _5) == 0 {
+            let _r: u32 = c2m_LZ4F_returnErrorCode(9)
             c.sp = fp
             return _r
         }
-        c.set_u32(cctx + 88, requiredBuffSize)
+        lz4.mem.m_set_u32(cctx + 88, requiredBuffSize, mut _5, mut c.fault)
     }
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
-    lz4.mem.m_set_u32(cctx + 96, lz4.mem.m_u32(cctx + 92, _2), mut _2, mut c.fault)
-    lz4.mem.m_set_u32(cctx + 100, 0, mut _2, mut c.fault)
+    let _6 = c.m.slice_mut(0u64, c.mem_len())
+    lz4.mem.m_set_u32(cctx + 96, lz4.mem.m_u32(cctx + 92, _6), mut _6, mut c.fault)
+    lz4.mem.m_set_u32(cctx + 100, 0, mut _6, mut c.fault)
     c.XXH32_reset(cctx + 112, 0)?
     // context init
     c.set_u32(cctx + 80, cdict)
@@ -1629,7 +1759,7 @@ pub fn LZ4F_compressBegin_internal(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32,
     }
     if dictBuffer != 0 {
         if dictSize > 2147483647 {
-            let _r: u32 = LZ4F_returnErrorCode(mut c, 4)
+            let _r: u32 = c2m_LZ4F_returnErrorCode(4)
             c.sp = fp
             return _r
         }
@@ -1646,21 +1776,21 @@ pub fn LZ4F_compressBegin_internal(mut c: lz4.mem.Cx, cctx: u32, dstBuffer: u32,
     LZ4F_writeLE32(mut c, dstPtr, 407708164)
     dstPtr += 4
     let headerStart: u32 = dstPtr
-    let _3 = c.m.slice_mut(0u64, c.mem_len())
+    let _7 = c.m.slice_mut(0u64, c.mem_len())
     // FLG Byte
-    lz4.mem.m_set_u8({ let _4 = dstPtr; dstPtr += 1; _4 }, (64 + ((lz4.mem.m_u32(cctx + 20, _3) & 1) << 5) + ((lz4.mem.m_u32(cctx + 44, _3) & 1) << 4) + (lz4.mem.int(lz4.mem.m_u64(cctx + 32, _3) > 0).to_u32() << 3) + ((lz4.mem.m_u32(cctx + 24, _3) & 1) << 2) + lz4.mem.int(lz4.mem.m_u32(cctx + 40, _3) > 0).to_u32()).to_u8(), mut _3, mut c.fault)
+    lz4.mem.m_set_u8({ let _8 = dstPtr; dstPtr += 1; _8 }, (64 + ((lz4.mem.m_u32(cctx + 20, _7) & 1) << 5) + ((lz4.mem.m_u32(cctx + 44, _7) & 1) << 4) + (lz4.mem.int(lz4.mem.m_u64(cctx + 32, _7) > 0).to_u32() << 3) + ((lz4.mem.m_u32(cctx + 24, _7) & 1) << 2) + lz4.mem.int(lz4.mem.m_u32(cctx + 40, _7) > 0).to_u32()).to_u8(), mut _7, mut c.fault)
     // Version('01')
     // BD Byte
-    lz4.mem.m_set_u8({ let _5 = dstPtr; dstPtr += 1; _5 }, ((lz4.mem.m_u32(cctx + 16, _3) & 7) << 4).to_u8(), mut _3, mut c.fault)
+    lz4.mem.m_set_u8({ let _9 = dstPtr; dstPtr += 1; _9 }, ((lz4.mem.m_u32(cctx + 16, _7) & 7) << 4).to_u8(), mut _7, mut c.fault)
     // Optional Frame content size field
-    if c.u64(cctx + 32) != 0 {
-        LZ4F_writeLE64(mut c, dstPtr, c.u64(cctx + 32))
+    if lz4.mem.m_u64(cctx + 32, _7) != 0 {
+        c2m_LZ4F_writeLE64(dstPtr, lz4.mem.m_u64(cctx + 32, _7), mut _7, mut c.fault)
         dstPtr += 8
-        c.set_u64(cctx + 104, 0)
+        lz4.mem.m_set_u64(cctx + 104, 0, mut _7, mut c.fault)
     }
     // Optional dictionary ID field
-    if c.u32(cctx + 40) != 0 {
-        LZ4F_writeLE32(mut c, dstPtr, c.u32(cctx + 40))
+    if lz4.mem.m_u32(cctx + 40, _7) != 0 {
+        c2m_LZ4F_writeLE32(dstPtr, lz4.mem.m_u32(cctx + 40, _7), mut _7, mut c.fault)
         dstPtr += 4
     }
     // Header CRC Byte
@@ -1698,9 +1828,11 @@ fn LZ4F_makeBlock(mut c: lz4.mem.Cx, dst: u32, src: u32, srcSize: u32, compress:
     }
     if crcFlag != 0 {
         let crc32: u32 = c.XXH32(cSizePtr + 4, cSize, 0)?
+        let _1 = c.m.slice_mut(0u64, c.mem_len())
         // checksum of compressed data
-        LZ4F_writeLE32(mut c, cSizePtr + 4 + cSize, crc32)
+        c2m_LZ4F_writeLE32(cSizePtr + 4 + cSize, crc32, mut _1, mut c.fault)
     }
+    let _2 = c.m[0u64..c.mem_len()]
     return 4 + cSize + crcFlag * 4
 }
 
@@ -1739,12 +1871,17 @@ fn LZ4F_compressBlockHC_continue(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32
 }
 
 @overflow(wrap)
-fn LZ4F_doNotCompressBlock(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSize: i32, dstCapacity: i32, level: i32, cdict: u32) -> i32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_doNotCompressBlock(ctx: u32, src: u32, dst: u32, srcSize: i32, dstCapacity: i32, level: i32, cdict: u32) -> i32 {
     return 0
+}
+@inline @overflow(wrap)
+fn LZ4F_doNotCompressBlock(mut c: lz4.mem.Cx, ctx: u32, src: u32, dst: u32, srcSize: i32, dstCapacity: i32, level: i32, cdict: u32) -> i32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_doNotCompressBlock(ctx, src, dst, srcSize, dstCapacity, level, cdict)
 }
 
 @inline @overflow(wrap)
-fn LZ4F_selectCompression(mut c: lz4.mem.Cx, blockMode: u32, level: i32, compressMode: u32) -> u32 needs { lz4.mem.World } {
+priv fn c2m_LZ4F_selectCompression(blockMode: u32, level: i32, compressMode: u32) -> u32 {
     if compressMode == 1 {
         return F
     }
@@ -1758,6 +1895,11 @@ fn LZ4F_selectCompression(mut c: lz4.mem.Cx, blockMode: u32, level: i32, compres
         return F + 3
     }
     return F + 4
+}
+@inline @overflow(wrap)
+fn LZ4F_selectCompression(mut c: lz4.mem.Cx, blockMode: u32, level: i32, compressMode: u32) -> u32 needs { lz4.mem.World } {
+    let _ = c
+    c2m_LZ4F_selectCompression(blockMode, level, compressMode)
 }
 
 /// Save history (up to 64KB) into @tmpBuff
@@ -1783,23 +1925,24 @@ fn LZ4F_localSaveDict(mut c: lz4.mem.Cx, cctxPtr: u32) -> i32 needs { lz4.mem.Wo
 @overflow(wrap)
 fn LZ4F_compressUpdateImpl(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstCapacity: u32, srcBuffer: u32, srcSize: u32, compressOptionsPtr: u32, blockCompression: u32) -> u32 needs { lz4.mem.World } fails { lz4.mem.Thrown } {
     let compressOptionsPtr = compressOptionsPtr
-    let blockSize: u32 = c.u32(cctxPtr + 84)
+    let _1 = c.m[0u64..c.mem_len()]
+    let blockSize: u32 = lz4.mem.m_u32(cctxPtr + 84, _1)
     let srcPtr: u32 = srcBuffer
     let srcEnd: u32 = srcPtr + srcSize
     let dstStart: u32 = dstBuffer
     let dstPtr: u32 = dstStart
     let lastBlockCompressed: u32 = 0
-    let compress: u32 = LZ4F_selectCompression(mut c, c.u32(cctxPtr + 20), c.i32(cctxPtr + 48), blockCompression)
+    let compress: u32 = c2m_LZ4F_selectCompression(lz4.mem.m_u32(cctxPtr + 20, _1), lz4.mem.m_i32(cctxPtr + 48, _1), blockCompression)
     let bytesWritten: u32 = 0
-    if c.u32(cctxPtr + 76) != 1 {
-        return LZ4F_returnErrorCode(mut c, 20)
+    if lz4.mem.m_u32(cctxPtr + 76, _1) != 1 {
+        return c2m_LZ4F_returnErrorCode(20)
     }
     // state must be initialized and waiting for next block
     if dstCapacity < LZ4F_compressBound_internal(mut c, srcSize, cctxPtr + 16, c.u32(cctxPtr + 100))? {
-        return LZ4F_returnErrorCode(mut c, 11)
+        return c2m_LZ4F_returnErrorCode(11)
     }
     if blockCompression == 1 && dstCapacity < srcSize {
-        return LZ4F_returnErrorCode(mut c, 11)
+        return c2m_LZ4F_returnErrorCode(11)
     }
     // flush currently written block, to continue with new block compression
     if c.u32(cctxPtr + 168) != blockCompression {
@@ -1826,11 +1969,11 @@ fn LZ4F_compressUpdateImpl(mut c: lz4.mem.Cx, cctxPtr: u32, dstBuffer: u32, dstC
             c.memcpy(c.u32(cctxPtr + 96) + c.u32(cctxPtr + 100), srcBuffer, sizeToCopy)
             srcPtr += sizeToCopy
             dstPtr += LZ4F_makeBlock(mut c, dstPtr, c.u32(cctxPtr + 96), blockSize, compress, c.u32(cctxPtr + 160), c.i32(cctxPtr + 48), c.u32(cctxPtr + 80), c.u32(cctxPtr + 44))?
-            let _1 = c.m.slice_mut(0u64, c.mem_len())
-            if lz4.mem.m_u32(cctxPtr + 20, _1) == 0 {
-                lz4.mem.m_set_u32(cctxPtr + 96, lz4.mem.m_u32(cctxPtr + 96, _1) + blockSize, mut _1, mut c.fault)
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            if lz4.mem.m_u32(cctxPtr + 20, _2) == 0 {
+                lz4.mem.m_set_u32(cctxPtr + 96, lz4.mem.m_u32(cctxPtr + 96, _2) + blockSize, mut _2, mut c.fault)
             }
-            lz4.mem.m_set_u32(cctxPtr + 100, 0, mut _1, mut c.fault)
+            lz4.mem.m_set_u32(cctxPtr + 100, 0, mut _2, mut c.fault)
         }
     }
     while (srcEnd - srcPtr).to_i32().to_u32() >= blockSize {
@@ -1896,15 +2039,15 @@ fn LZ4F_decodeHeader(mut c: lz4.mem.Cx, dctx: u32, src: u32, srcSize: u32) -> u3
     let blockSizeID: u32 = 0
     let frameHeaderSize: u32 = 0
     let srcPtr: u32 = src
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // need to decode header to get frameInfo
     if srcSize < 7 {
-        return LZ4F_returnErrorCode(mut c, 12)
+        return c2m_LZ4F_returnErrorCode(12)
     }
     // minimal frame header size
-    c.c2_fill32(dctx + 16, 0)
+    lz4.mem.m_fill32(dctx + 16, 0, mut _1, mut c.fault)
     // special case : skippable frames
-    if (LZ4F_readLE32(mut c, srcPtr) & 4294967280) == 407710288 {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
+    if (c2m_LZ4F_readLE32(srcPtr, _1) & 4294967280) == 407710288 {
         lz4.mem.m_set_u32(dctx + 28, 1, mut _1, mut c.fault)
         if src == dctx + 208 {
             lz4.mem.m_set_u32(dctx + 76, srcSize, mut _1, mut c.fault)
@@ -1917,12 +2060,12 @@ fn LZ4F_decodeHeader(mut c: lz4.mem.Cx, dctx: u32, src: u32, srcSize: u32) -> u3
         }
     }
     // control magic number
-    if LZ4F_readLE32(mut c, srcPtr) != 407708164 {
-        return LZ4F_returnErrorCode(mut c, 13)
+    if c2m_LZ4F_readLE32(srcPtr, _1) != 407708164 {
+        return c2m_LZ4F_returnErrorCode(13)
     }
-    c.set_u32(dctx + 28, 0)
+    lz4.mem.m_set_u32(dctx + 28, 0, mut _1, mut c.fault)
     // Flags
-    let FLG: u32 = c.u8(srcPtr + 4).to_u32()
+    let FLG: u32 = lz4.mem.m_u8(srcPtr + 4, _1).to_u32()
     let version: u32 = (FLG >> 6) & 3
     blockChecksumFlag = (FLG >> 4) & 1
     blockMode = (FLG >> 5) & 1
@@ -1931,11 +2074,11 @@ fn LZ4F_decodeHeader(mut c: lz4.mem.Cx, dctx: u32, src: u32, srcSize: u32) -> u3
     dictIDFlag = FLG & 1
     // validate
     if ((FLG >> 1) & 1) != 0 {
-        return LZ4F_returnErrorCode(mut c, 8)
+        return c2m_LZ4F_returnErrorCode(8)
     }
     // Reserved bit
     if version != 1 {
-        return LZ4F_returnErrorCode(mut c, 6)
+        return c2m_LZ4F_returnErrorCode(6)
     }
     // Version Number, only supported value
     // Frame Header Size
@@ -1955,36 +2098,37 @@ fn LZ4F_decodeHeader(mut c: lz4.mem.Cx, dctx: u32, src: u32, srcSize: u32) -> u3
     blockSizeID = (BD >> 4) & 7
     // validate
     if ((BD >> 7) & 1) != 0 {
-        return LZ4F_returnErrorCode(mut c, 8)
+        return c2m_LZ4F_returnErrorCode(8)
     }
     // Reserved bit
     if blockSizeID < 4 {
-        return LZ4F_returnErrorCode(mut c, 2)
+        return c2m_LZ4F_returnErrorCode(2)
     }
     // 4-7 only supported values for the time being
     if ((BD >> 0) & 15) != 0 {
-        return LZ4F_returnErrorCode(mut c, 8)
+        return c2m_LZ4F_returnErrorCode(8)
     }
     // Reserved bits
     // check header
     let HC: u8 = LZ4F_headerChecksum(mut c, srcPtr + 4, frameHeaderSize - 5)?
-    if HC.to_i32() != c.u8(srcPtr + (frameHeaderSize - 1)).to_i32() {
-        return LZ4F_returnErrorCode(mut c, 17)
+    let _3 = c.m[0u64..c.mem_len()]
+    if HC.to_i32() != lz4.mem.m_u8(srcPtr + (frameHeaderSize - 1), _3).to_i32() {
+        return c2m_LZ4F_returnErrorCode(17)
     }
-    let _3 = c.m.slice_mut(0u64, c.mem_len())
+    let _4 = c.m.slice_mut(0u64, c.mem_len())
     // save
-    lz4.mem.m_set_u32(dctx + 20, blockMode, mut _3, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 44, blockChecksumFlag, mut _3, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 24, contentChecksumFlag, mut _3, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 16, blockSizeID, mut _3, mut c.fault)
-    c.set_u32(dctx + 64, c.LZ4F_getBlockSize(blockSizeID))
+    lz4.mem.m_set_u32(dctx + 20, blockMode, mut _4, mut c.fault)
+    lz4.mem.m_set_u32(dctx + 44, blockChecksumFlag, mut _4, mut c.fault)
+    lz4.mem.m_set_u32(dctx + 24, contentChecksumFlag, mut _4, mut c.fault)
+    lz4.mem.m_set_u32(dctx + 16, blockSizeID, mut _4, mut c.fault)
+    lz4.mem.m_set_u32(dctx + 64, c2m_LZ4F_getBlockSize(blockSizeID, _4), mut _4, mut c.fault)
     if contentSizeFlag != 0 {
-        c.set_u64(dctx + 56, { let _4: u64 = LZ4F_readLE64(mut c, srcPtr + 6); c.set_u64(dctx + 32, _4); _4 })
+        lz4.mem.m_set_u64(dctx + 56, { let _5: u64 = c2m_LZ4F_readLE64(srcPtr + 6, _4); lz4.mem.m_set_u64(dctx + 32, _5, mut _4, mut c.fault); _5 }, mut _4, mut c.fault)
     }
     if dictIDFlag != 0 {
-        c.set_u32(dctx + 40, LZ4F_readLE32(mut c, srcPtr + frameHeaderSize - 5))
+        lz4.mem.m_set_u32(dctx + 40, c2m_LZ4F_readLE32(srcPtr + frameHeaderSize - 5, _4), mut _4, mut c.fault)
     }
-    c.set_u32(dctx + 52, 2)
+    lz4.mem.m_set_u32(dctx + 52, 2, mut _4, mut c.fault)
     return frameHeaderSize
 }
 
@@ -1992,70 +2136,73 @@ fn LZ4F_decodeHeader(mut c: lz4.mem.Cx, dctx: u32, src: u32, srcSize: u32) -> u3
 /// only used for LZ4F_blockLinked mode
 /// Condition : @dstPtr != NULL
 @overflow(wrap)
-fn LZ4F_updateDict(mut c: lz4.mem.Cx, dctx: u32, dstPtr: u32, dstSize: u32, dstBufferStart: u32, withinTmp: u32) needs { lz4.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    if lz4.mem.m_u32(dctx + 92, _1) == 0 {
-        lz4.mem.m_set_u32(dctx + 88, dstPtr, mut _1, mut c.fault)
+priv fn c2m_LZ4F_updateDict(dctx: u32, dstPtr: u32, dstSize: u32, dstBufferStart: u32, withinTmp: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lz4.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lz4.mem.MEMORY { c2_f = true; return }
+    if lz4.mem.m_u32(dctx + 92, c2_m) == 0 {
+        lz4.mem.m_set_u32(dctx + 88, dstPtr, mut c2_m, mut c2_f)
     }
     // will lead to prefix mode
-    if lz4.mem.m_u32(dctx + 88, _1) + lz4.mem.m_u32(dctx + 92, _1) == dstPtr {
+    if lz4.mem.m_u32(dctx + 88, c2_m) + lz4.mem.m_u32(dctx + 92, c2_m) == dstPtr {
         // prefix mode, everything within dstBuffer
-        lz4.mem.m_set_u32(dctx + 92, lz4.mem.m_u32(dctx + 92, _1) + dstSize, mut _1, mut c.fault)
+        lz4.mem.m_set_u32(dctx + 92, lz4.mem.m_u32(dctx + 92, c2_m) + dstSize, mut c2_m, mut c2_f)
         return
     }
     if (dstPtr - dstBufferStart).to_i32().to_u32() + dstSize >= 65536 {
         // history in dstBuffer becomes large enough to become dictionary
-        lz4.mem.m_set_u32(dctx + 88, dstBufferStart, mut _1, mut c.fault)
-        lz4.mem.m_set_u32(dctx + 92, (dstPtr - dstBufferStart).to_i32().to_u32() + dstSize, mut _1, mut c.fault)
+        lz4.mem.m_set_u32(dctx + 88, dstBufferStart, mut c2_m, mut c2_f)
+        lz4.mem.m_set_u32(dctx + 92, (dstPtr - dstBufferStart).to_i32().to_u32() + dstSize, mut c2_m, mut c2_f)
         return
     }
     // if dstSize >= 64 KB, dictionary would be set into dstBuffer directly
     // dstBuffer does not contain whole useful history (64 KB), so it must be saved within tmpOutBuffer
-    if withinTmp != 0 && lz4.mem.m_u32(dctx + 88, _1) == lz4.mem.m_u32(dctx + 84, _1) {
+    if withinTmp != 0 && lz4.mem.m_u32(dctx + 88, c2_m) == lz4.mem.m_u32(dctx + 84, c2_m) {
         // continue history within tmpOutBuffer
         // withinTmp expectation : content of [dstPtr,dstSize] is same as [dict+dictSize,dstSize], so we just extend it
-        lz4.mem.m_set_u32(dctx + 92, lz4.mem.m_u32(dctx + 92, _1) + dstSize, mut _1, mut c.fault)
+        lz4.mem.m_set_u32(dctx + 92, lz4.mem.m_u32(dctx + 92, c2_m) + dstSize, mut c2_m, mut c2_f)
         return
     }
     if withinTmp != 0 {
         // copy relevant dict portion in front of tmpOut within tmpOutBuffer
-        let preserveSize: u32 = (c.u32(dctx + 96) - c.u32(dctx + 84)).to_i32().to_u32()
-        let copySize: u32 = 65536 - c.u32(dctx + 100)
-        let oldDictEnd: u32 = c.u32(dctx + 88) + c.u32(dctx + 92) - c.u32(dctx + 104)
-        if c.u32(dctx + 100) > 65536 {
+        let preserveSize: u32 = (lz4.mem.m_u32(dctx + 96, c2_m) - lz4.mem.m_u32(dctx + 84, c2_m)).to_i32().to_u32()
+        let copySize: u32 = 65536 - lz4.mem.m_u32(dctx + 100, c2_m)
+        let oldDictEnd: u32 = lz4.mem.m_u32(dctx + 88, c2_m) + lz4.mem.m_u32(dctx + 92, c2_m) - lz4.mem.m_u32(dctx + 104, c2_m)
+        if lz4.mem.m_u32(dctx + 100, c2_m) > 65536 {
             copySize = 0
         }
         if copySize > preserveSize {
             copySize = preserveSize
         }
-        c.memcpy(c.u32(dctx + 84) + preserveSize - copySize, oldDictEnd - copySize, copySize)
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
-        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _2), mut _2, mut c.fault)
-        lz4.mem.m_set_u32(dctx + 92, preserveSize + lz4.mem.m_u32(dctx + 104, _2) + dstSize, mut _2, mut c.fault)
+        lz4.mem.m_copy_dyn(lz4.mem.m_u32(dctx + 84, c2_m) + preserveSize - copySize, oldDictEnd - copySize, copySize, mut c2_m, mut c2_f)
+        lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, c2_m), mut c2_m, mut c2_f)
+        lz4.mem.m_set_u32(dctx + 92, preserveSize + lz4.mem.m_u32(dctx + 104, c2_m) + dstSize, mut c2_m, mut c2_f)
         return
     }
-    if c.u32(dctx + 88) == c.u32(dctx + 84) {
+    if lz4.mem.m_u32(dctx + 88, c2_m) == lz4.mem.m_u32(dctx + 84, c2_m) {
         // copy dst into tmp to complete dict
-        if c.u32(dctx + 92) + dstSize > c.u32(dctx + 68) {
+        if lz4.mem.m_u32(dctx + 92, c2_m) + dstSize > lz4.mem.m_u32(dctx + 68, c2_m) {
             // tmp buffer not large enough
             let preserveSize_2: u32 = 65536 - dstSize
-            c.memcpy(c.u32(dctx + 84), c.u32(dctx + 88) + c.u32(dctx + 92) - preserveSize_2, preserveSize_2)
-            c.set_u32(dctx + 92, preserveSize_2)
+            lz4.mem.m_copy_dyn(lz4.mem.m_u32(dctx + 84, c2_m), lz4.mem.m_u32(dctx + 88, c2_m) + lz4.mem.m_u32(dctx + 92, c2_m) - preserveSize_2, preserveSize_2, mut c2_m, mut c2_f)
+            lz4.mem.m_set_u32(dctx + 92, preserveSize_2, mut c2_m, mut c2_f)
         }
-        c.memcpy(c.u32(dctx + 84) + c.u32(dctx + 92), dstPtr, dstSize)
-        c.set_u32(dctx + 92, c.u32(dctx + 92) + dstSize)
+        lz4.mem.m_copy_dyn(lz4.mem.m_u32(dctx + 84, c2_m) + lz4.mem.m_u32(dctx + 92, c2_m), dstPtr, dstSize, mut c2_m, mut c2_f)
+        lz4.mem.m_set_u32(dctx + 92, lz4.mem.m_u32(dctx + 92, c2_m) + dstSize, mut c2_m, mut c2_f)
         return
     }
     // join dict & dest into tmp
     let preserveSize_3: u32 = 65536 - dstSize
-    if preserveSize_3 > c.u32(dctx + 92) {
-        preserveSize_3 = c.u32(dctx + 92)
+    if preserveSize_3 > lz4.mem.m_u32(dctx + 92, c2_m) {
+        preserveSize_3 = lz4.mem.m_u32(dctx + 92, c2_m)
     }
-    c.memcpy(c.u32(dctx + 84), c.u32(dctx + 88) + c.u32(dctx + 92) - preserveSize_3, preserveSize_3)
-    c.memcpy(c.u32(dctx + 84) + preserveSize_3, dstPtr, dstSize)
-    let _3 = c.m.slice_mut(0u64, c.mem_len())
-    lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, _3), mut _3, mut c.fault)
-    lz4.mem.m_set_u32(dctx + 92, preserveSize_3 + dstSize, mut _3, mut c.fault)
+    lz4.mem.m_copy_dyn(lz4.mem.m_u32(dctx + 84, c2_m), lz4.mem.m_u32(dctx + 88, c2_m) + lz4.mem.m_u32(dctx + 92, c2_m) - preserveSize_3, preserveSize_3, mut c2_m, mut c2_f)
+    lz4.mem.m_copy_dyn(lz4.mem.m_u32(dctx + 84, c2_m) + preserveSize_3, dstPtr, dstSize, mut c2_m, mut c2_f)
+    lz4.mem.m_set_u32(dctx + 88, lz4.mem.m_u32(dctx + 84, c2_m), mut c2_m, mut c2_f)
+    lz4.mem.m_set_u32(dctx + 92, preserveSize_3 + dstSize, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+fn LZ4F_updateDict(mut c: lz4.mem.Cx, dctx: u32, dstPtr: u32, dstSize: u32, dstBufferStart: u32, withinTmp: u32) needs { lz4.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_LZ4F_updateDict(dctx, dstPtr, dstSize, dstBufferStart, withinTmp, mut c2_m, mut c.fault)
 }
 
 /// Calls function `k` of this file through a pointer.

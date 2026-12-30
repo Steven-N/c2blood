@@ -12,26 +12,49 @@ const F: u32 = lua.code.at.unit_lapi_fn
 pub const lua_ident: u32 = S + 0
 
 @overflow(wrap)
-pub fn lua_atpanic(mut c: lua.mem.Cx, L: u32, panicf: u32) -> u32 needs { lua.mem.World } {
-    let old: u32 = c.u32(c.u32(L + 12) + 160)
-    c.set_u32(c.u32(L + 12) + 160, panicf)
+priv fn c2m_lua_atpanic(L: u32, panicf: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let old: u32 = lua.mem.m_u32(lua.mem.m_u32(L + 12, c2_m) + 160, c2_m)
+    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, c2_m) + 160, panicf, mut c2_m, mut c2_f)
     return old
+}
+@inline @overflow(wrap)
+pub fn lua_atpanic(mut c: lua.mem.Cx, L: u32, panicf: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_atpanic(L, panicf, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
-pub fn lua_version(mut c: lua.mem.Cx, L: u32) -> f64 needs { lua.mem.World } {
+priv fn c2m_lua_version(L: u32) -> f64 {
     return 505.0
+}
+@inline @overflow(wrap)
+pub fn lua_version(mut c: lua.mem.Cx, L: u32) -> f64 needs { lua.mem.World } {
+    let _ = c
+    c2m_lua_version(L)
 }
 
 /// convert an acceptable stack index into an absolute index
 @overflow(wrap)
+priv fn c2m_lua_absindex(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    return if idx > 0 || idx <= -1073742823 { idx } else { ((lua.mem.m_u32(L + 8, c2_m).to_i64() - lua.mem.m_u32(lua.mem.m_u32(L + 16, c2_m), c2_m).to_i64()) / 16i64).to_i32() + idx }
+}
+@inline @overflow(wrap)
 pub fn lua_absindex(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    return if idx > 0 || idx <= -1073742823 { idx } else { ((c.u32(L + 8).to_i64() - c.u32(c.u32(L + 16)).to_i64()) / 16i64).to_i32() + idx }
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_absindex(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_gettop(L: u32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    return ((lua.mem.m_u32(L + 8, c2_m).to_i64() - (lua.mem.m_u32(lua.mem.m_u32(L + 16, c2_m), c2_m) + 16).to_i64()) / 16i64).to_i32()
+}
+@inline @overflow(wrap)
 pub fn lua_gettop(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } {
-    return ((c.u32(L + 8).to_i64() - (c.u32(c.u32(L + 16)) + 16).to_i64()) / 16i64).to_i32()
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_gettop(L, c2_m)
 }
 
 @overflow(wrap)
@@ -64,44 +87,58 @@ pub fn lua_settop(mut c: lua.mem.Cx, L: u32, idx: i32) needs { lua.mem.World } f
 }
 
 @overflow(wrap)
+priv fn c2m_lua_pushvalue(L: u32, idx: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let io1: u32 = lua.mem.m_u32(L + 8, c2_m)
+    let io2: u32 = c2m_index2value(L, idx, c2_m)
+    lua.mem.m_copy_to(io1, io2, 8, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_pushvalue(mut c: lua.mem.Cx, L: u32, idx: i32) needs { lua.mem.World } {
-    let io1: u32 = c.u32(L + 8)
-    let io2: u32 = index2value(mut c, L, idx)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
-    lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushvalue(L, idx, mut c2_m, mut c.fault)
 }
 
 /// Let x = AB, where A is a prefix of length 'n'. Then,
 /// rotate x n == BA. But BA == (A^r . B^r)^r.
 @overflow(wrap)
-pub fn lua_rotate(mut c: lua.mem.Cx, L: u32, idx: i32, n: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+priv fn c2m_lua_rotate(L: u32, idx: i32, n: i32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) fails { lua.mem.Thrown } {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
     let p: u32 = 0
     let t: u32 = 0
     let m: u32 = 0
-    t = c.u32(L + 8) - 16
+    t = lua.mem.m_u32(L + 8, c2_m) - 16
     // end of stack segment being rotated
-    p = index2stack(mut c, L, idx)
+    p = c2m_index2stack(L, idx, c2_m)
     // start of segment
     m = if n >= 0 { t - n.to_u32() * 16 } else { p - n.to_u32() * 16 - 16 }
     // end of prefix
-    reverse(mut c, L, p, m)?
+    c2m_reverse(L, p, m, mut c2_m, mut c2_f, mut c2_sp)?
     // reverse the prefix with length 'n'
-    reverse(mut c, L, m + 16, t)?
+    c2m_reverse(L, m + 16, t, mut c2_m, mut c2_f, mut c2_sp)?
     // reverse the suffix
-    reverse(mut c, L, p, t)?
+    c2m_reverse(L, p, t, mut c2_m, mut c2_f, mut c2_sp)?
     // reverse the entire segment
+}
+@inline @overflow(wrap)
+pub fn lua_rotate(mut c: lua.mem.Cx, L: u32, idx: i32, n: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        c2m_lua_rotate(L, idx, n, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()? }
+    }
 }
 
 @overflow(wrap)
 pub fn lua_copy(mut c: lua.mem.Cx, L: u32, fromidx: i32, toidx: i32) needs { lua.mem.World } {
     let fr: u32 = 0
     let to: u32 = 0
-    fr = index2value(mut c, L, fromidx)
-    to = index2value(mut c, L, toidx)
     let _1 = c.m.slice_mut(0u64, c.mem_len())
+    fr = c2m_index2value(L, fromidx, _1)
+    to = c2m_index2value(L, toidx, _1)
     let io1: u32 = to
     let io2: u32 = fr
     lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
@@ -134,23 +171,28 @@ pub fn lua_checkstack(mut c: lua.mem.Cx, L: u32, n: i32) -> i32 needs { lua.mem.
 }
 
 @overflow(wrap)
-pub fn lua_xmove(mut c: lua.mem.Cx, from: u32, to: u32, n: i32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_lua_xmove(from: u32, to: u32, n: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
     let i: i32 = 0
     if from == to {
         return
     }
-    lua.mem.m_set_u32(from + 8, lua.mem.m_u32(from + 8, _1) - n.to_u32() * 16, mut _1, mut c.fault)
+    lua.mem.m_set_u32(from + 8, lua.mem.m_u32(from + 8, c2_m) - n.to_u32() * 16, mut c2_m, mut c2_f)
     i = 0
     while i < n {
-        let io1: u32 = lua.mem.m_u32(to + 8, _1)
-        let io2: u32 = lua.mem.m_u32(from + 8, _1) + i.to_u32() * 16
-        lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
-        lua.mem.m_set_u32(to + 8, lua.mem.m_u32(to + 8, _1) + 16, mut _1, mut c.fault)
+        let io1: u32 = lua.mem.m_u32(to + 8, c2_m)
+        let io2: u32 = lua.mem.m_u32(from + 8, c2_m) + i.to_u32() * 16
+        lua.mem.m_copy_to(io1, io2, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, c2_m), mut c2_m, mut c2_f)
+        lua.mem.m_set_u32(to + 8, lua.mem.m_u32(to + 8, c2_m) + 16, mut c2_m, mut c2_f)
         i += 1
     }
     // stack already checked by previous 'api_check'
+}
+@inline @overflow(wrap)
+pub fn lua_xmove(mut c: lua.mem.Cx, from: u32, to: u32, n: i32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_xmove(from, to, n, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -166,39 +208,75 @@ pub fn lua_isnumber(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.
 }
 
 @overflow(wrap)
+priv fn c2m_lua_isstring(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return lua.mem.int((lua.mem.m_u8(o + 8, c2_m).to_i32() & 15) == 4 || (lua.mem.m_u8(o + 8, c2_m).to_i32() & 15) == 3)
+}
+@inline @overflow(wrap)
 pub fn lua_isstring(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return lua.mem.int((c.u8(o + 8).to_i32() & 15) == 4 || (c.u8(o + 8).to_i32() & 15) == 3)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_isstring(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_iscfunction(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return lua.mem.int(lua.mem.m_u8(o + 8, c2_m).to_i32() == 22 || lua.mem.m_u8(o + 8, c2_m).to_i32() == 102)
+}
+@inline @overflow(wrap)
 pub fn lua_iscfunction(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return lua.mem.int(c.u8(o + 8).to_i32() == 22 || c.u8(o + 8).to_i32() == 102)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_iscfunction(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_isinteger(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return lua.mem.int(lua.mem.m_u8(o + 8, c2_m).to_i32() == 3)
+}
+@inline @overflow(wrap)
 pub fn lua_isinteger(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return lua.mem.int(c.u8(o + 8).to_i32() == 3)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_isinteger(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_isuserdata(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return lua.mem.int(lua.mem.m_u8(o + 8, c2_m).to_i32() == 71 || lua.mem.m_u8(o + 8, c2_m).to_i32() == 2)
+}
+@inline @overflow(wrap)
 pub fn lua_isuserdata(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return lua.mem.int(c.u8(o + 8).to_i32() == 71 || c.u8(o + 8).to_i32() == 2)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_isuserdata(L, idx, c2_m)
 }
 
 /// access functions (stack -> C)
 @overflow(wrap)
+priv fn c2m_lua_type(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return if o != lua.mem.m_u32(L + 12, c2_m) + 56 { lua.mem.m_u8(o + 8, c2_m).to_i32() & 15 } else { -1 }
+}
+@inline @overflow(wrap)
 pub fn lua_type(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return if o != c.u32(L + 12) + 56 { c.u8(o + 8).to_i32() & 15 } else { -1 }
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_type(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_typename(L: u32, t: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    return lua.mem.m_u32(lua.code.g.luaT_typenames_ + (t + 1).to_u32() * 4, c2_m)
+}
+@inline @overflow(wrap)
 pub fn lua_typename(mut c: lua.mem.Cx, L: u32, t: i32) -> u32 needs { lua.mem.World } {
-    return c.u32(lua.code.g.luaT_typenames_ + (t + 1).to_u32() * 4)
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_typename(L, t, c2_m)
 }
 
 @overflow(wrap)
@@ -207,14 +285,15 @@ pub fn lua_tonumberx(mut c: lua.mem.Cx, L: u32, idx: i32, pisnum: u32) -> f64 ne
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
     let n = fp
-    c.set_f64(n, 0.0)
-    let o: u32 = index2value(mut c, L, idx)
-    let isnum: i32 = if c.u8(o + 8).to_i32() == 19 { { c.set_f64(n, { (); c.f64(o) }); 1i32 } } else { c.luaV_tonumber_(o, n)? }
     let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_f64(n, 0.0, mut _1, mut c.fault)
+    let o: u32 = c2m_index2value(L, idx, _1)
+    let isnum: i32 = if c.u8(o + 8).to_i32() == 19 { { c.set_f64(n, { (); c.f64(o) }); 1i32 } } else { c.luaV_tonumber_(o, n)? }
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     if pisnum != 0 {
-        lua.mem.m_set_i32(pisnum, isnum, mut _1, mut c.fault)
+        lua.mem.m_set_i32(pisnum, isnum, mut _2, mut c.fault)
     }
-    let _r: f64 = lua.mem.m_f64(n, _1)
+    let _r: f64 = lua.mem.m_f64(n, _2)
     c.sp = fp
     return _r
 }
@@ -225,22 +304,29 @@ pub fn lua_tointegerx(mut c: lua.mem.Cx, L: u32, idx: i32, pisnum: u32) -> i64 n
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
     let res = fp
-    c.set_i64(res, 0)
-    let o: u32 = index2value(mut c, L, idx)
-    let isnum: i32 = if lua.mem.int(c.u8(o + 8).to_i32() == 3) != 0 { { c.set_i64(res, { (); c.i64(o) }); 1i32 } } else { c.luaV_tointeger(o, res, 0)? }
     let _1 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_i64(res, 0, mut _1, mut c.fault)
+    let o: u32 = c2m_index2value(L, idx, _1)
+    let isnum: i32 = if lua.mem.int(c.u8(o + 8).to_i32() == 3) != 0 { { c.set_i64(res, { (); c.i64(o) }); 1i32 } } else { c.luaV_tointeger(o, res, 0)? }
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     if pisnum != 0 {
-        lua.mem.m_set_i32(pisnum, isnum, mut _1, mut c.fault)
+        lua.mem.m_set_i32(pisnum, isnum, mut _2, mut c.fault)
     }
-    let _r: i64 = lua.mem.m_i64(res, _1)
+    let _r: i64 = lua.mem.m_i64(res, _2)
     c.sp = fp
     return _r
 }
 
 @overflow(wrap)
+priv fn c2m_lua_toboolean(L: u32, idx: i32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return lua.mem.int(!(lua.mem.m_u8(o + 8, c2_m).to_i32() == 1 || (lua.mem.m_u8(o + 8, c2_m).to_i32() & 15) == 0))
+}
+@inline @overflow(wrap)
 pub fn lua_toboolean(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return lua.mem.int(!(c.u8(o + 8).to_i32() == 1 || (c.u8(o + 8).to_i32() & 15) == 0))
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_toboolean(L, idx, c2_m)
 }
 
 @overflow(wrap)
@@ -265,7 +351,8 @@ pub fn lua_tolstring(mut c: lua.mem.Cx, L: u32, idx: i32, len: u32) -> u32 needs
         let _1 = c.m.slice_mut(0u64, c.mem_len())
         return if lua.mem.m_i8({ (); { (); lua.mem.m_u32(o, _1) } } + 7, _1).to_i32() >= 0 { { lua.mem.m_set_u32(len, lua.mem.m_i8({ (); { (); lua.mem.m_u32(o, _1) } } + 7, _1).to_u32(), mut _1, mut c.fault); { (); { (); lua.mem.m_u32(o, _1) } } + 16 } } else { { lua.mem.m_set_u32(len, lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, _1) } } + 12, _1), mut _1, mut c.fault); lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, _1) } } + 16, _1) } }
     } else {
-        return if c.i8({ (); { (); c.u32(o) } } + 7).to_i32() >= 0 { { (); { (); c.u32(o) } } + 16 } else { c.u32({ (); { (); c.u32(o) } } + 16) }
+        let _2 = c.m[0u64..c.mem_len()]
+        return if lua.mem.m_i8({ (); { (); lua.mem.m_u32(o, _2) } } + 7, _2).to_i32() >= 0 { { (); { (); lua.mem.m_u32(o, _2) } } + 16 } else { lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, _2) } } + 16, _2) }
     }
     0
 }
@@ -275,13 +362,16 @@ pub fn lua_rawlen(mut c: lua.mem.Cx, L: u32, idx: i32) -> u64 needs { lua.mem.Wo
     let o: u32 = index2value(mut c, L, idx)
     match c.u8(o + 8).to_i32() & 63 {
         4i32 => {
-            return c.i8({ (); { (); c.u32(o) } } + 7).to_u64()
+            let _1 = c.m[0u64..c.mem_len()]
+            return lua.mem.m_i8({ (); { (); lua.mem.m_u32(o, _1) } } + 7, _1).to_u64()
         }
         20i32 => {
-            return c.u32({ (); { (); c.u32(o) } } + 12).to_u64()
+            let _2 = c.m[0u64..c.mem_len()]
+            return lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, _2) } } + 12, _2).to_u64()
         }
         7i32 => {
-            return c.u32({ (); { (); c.u32(o) } } + 8).to_u64()
+            let _3 = c.m[0u64..c.mem_len()]
+            return lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, _3) } } + 8, _3).to_u64()
         }
         5i32 => {
             let res: u64 = c.luaH_getn(L, { (); { (); c.u32(o) } })
@@ -295,30 +385,48 @@ pub fn lua_rawlen(mut c: lua.mem.Cx, L: u32, idx: i32) -> u64 needs { lua.mem.Wo
 }
 
 @overflow(wrap)
-pub fn lua_tocfunction(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    if c.u8(o + 8).to_i32() == 22 {
-        return { (); c.u32(o) }
+priv fn c2m_lua_tocfunction(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    if lua.mem.m_u8(o + 8, c2_m).to_i32() == 22 {
+        return { (); lua.mem.m_u32(o, c2_m) }
     } else {
-        if c.u8(o + 8).to_i32() == 102 {
-            return c.u32({ (); { (); c.u32(o) } } + 12)
+        if lua.mem.m_u8(o + 8, c2_m).to_i32() == 102 {
+            return lua.mem.m_u32({ (); { (); lua.mem.m_u32(o, c2_m) } } + 12, c2_m)
         } else {
             return 0
         }
     }
     0
 }
-
-@overflow(wrap)
-pub fn lua_touserdata(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return touserdata(mut c, o)
+@inline @overflow(wrap)
+pub fn lua_tocfunction(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_tocfunction(L, idx, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_touserdata(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return c2m_touserdata(o, c2_m)
+}
+@inline @overflow(wrap)
+pub fn lua_touserdata(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_touserdata(L, idx, c2_m)
+}
+
+@overflow(wrap)
+priv fn c2m_lua_tothread(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    return if lua.mem.m_u8(o + 8, c2_m).to_i32() != 72 { 0u32 } else { { (); { (); lua.mem.m_u32(o, c2_m) } } }
+}
+@inline @overflow(wrap)
 pub fn lua_tothread(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    return if c.u8(o + 8).to_i32() != 72 { 0u32 } else { { (); { (); c.u32(o) } } }
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_tothread(L, idx, c2_m)
 }
 
 /// Returns a pointer to the internal representation of an object.
@@ -327,24 +435,30 @@ pub fn lua_tothread(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.
 /// a 'size_t'. (As the returned pointer is only informative, this
 /// conversion should not be a problem.)
 @overflow(wrap)
-pub fn lua_topointer(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let o: u32 = index2value(mut c, L, idx)
-    match c.u8(o + 8).to_i32() & 63 {
+priv fn c2m_lua_topointer(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let o: u32 = c2m_index2value(L, idx, c2_m)
+    match lua.mem.m_u8(o + 8, c2_m).to_i32() & 63 {
         22i32 => {
-            return { (); c.u32(o) }
+            return { (); lua.mem.m_u32(o, c2_m) }
         }
         7i32 | 2i32 => {
-            return touserdata(mut c, o)
+            return c2m_touserdata(o, c2_m)
         }
         _ => {
-            if c.u8(o + 8).to_i32() & 64 != 0 {
-                return { (); c.u32(o) }
+            if lua.mem.m_u8(o + 8, c2_m).to_i32() & 64 != 0 {
+                return { (); lua.mem.m_u32(o, c2_m) }
             } else {
                 return 0
             }
         }
     }
     0
+}
+@inline @overflow(wrap)
+pub fn lua_topointer(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_topointer(L, idx, c2_m)
 }
 
 @overflow(wrap)
@@ -368,8 +482,9 @@ pub fn lua_arith(mut c: lua.mem.Cx, L: u32, op: i32) needs { lua.mem.World } fai
 
 @overflow(wrap)
 pub fn lua_rawequal(mut c: lua.mem.Cx, L: u32, index1: i32, index2: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let o1: u32 = index2value(mut c, L, index1)
-    let o2: u32 = index2value(mut c, L, index2)
+    let _1 = c.m[0u64..c.mem_len()]
+    let o1: u32 = c2m_index2value(L, index1, _1)
+    let o2: u32 = c2m_index2value(L, index2, _1)
     return if o1 != c.u32(L + 12) + 56 && o2 != c.u32(L + 12) + 56 { c.luaV_equalobj(0, o1, o2)? } else { 0 }
 }
 
@@ -378,9 +493,10 @@ pub fn lua_compare(mut c: lua.mem.Cx, L: u32, index1: i32, index2: i32, op: i32)
     let o1: u32 = 0
     let o2: u32 = 0
     let i: i32 = 0
+    let _1 = c.m[0u64..c.mem_len()]
     // may call tag method
-    o1 = index2value(mut c, L, index1)
-    o2 = index2value(mut c, L, index2)
+    o1 = c2m_index2value(L, index1, _1)
+    o2 = c2m_index2value(L, index2, _1)
     if o1 != c.u32(L + 12) + 56 && o2 != c.u32(L + 12) + 56 {
         match op {
             0i32 => {
@@ -400,28 +516,43 @@ pub fn lua_compare(mut c: lua.mem.Cx, L: u32, index1: i32, index2: i32, op: i32)
 
 /// push functions (C -> stack)
 @overflow(wrap)
+priv fn c2m_lua_pushnil(L: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    lua.mem.m_set_u8(lua.mem.m_u32(L + 8, c2_m) + 8, 0, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_pushnil(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 0, mut _1, mut c.fault)
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushnil(L, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_pushnumber(L: u32, n: f64, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let io: u32 = lua.mem.m_u32(L + 8, c2_m)
+    lua.mem.m_set_f64(io, n, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(io + 8, 19, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_pushnumber(mut c: lua.mem.Cx, L: u32, n: f64) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let io: u32 = lua.mem.m_u32(L + 8, _1)
-    lua.mem.m_set_f64(io, n, mut _1, mut c.fault)
-    lua.mem.m_set_u8(io + 8, 19, mut _1, mut c.fault)
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushnumber(L, n, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_pushinteger(L: u32, n: i64, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let io: u32 = lua.mem.m_u32(L + 8, c2_m)
+    lua.mem.m_set_i64(io, n, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(io + 8, 3, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_pushinteger(mut c: lua.mem.Cx, L: u32, n: i64) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let io: u32 = lua.mem.m_u32(L + 8, _1)
-    lua.mem.m_set_i64(io, n, mut _1, mut c.fault)
-    lua.mem.m_set_u8(io + 8, 3, mut _1, mut c.fault)
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushinteger(L, n, mut c2_m, mut c.fault)
 }
 
 /// Pushes on the stack a string with given length. Avoid using 's' when
@@ -439,7 +570,8 @@ pub fn lua_pushlstring(mut c: lua.mem.Cx, L: u32, s: u32, len: u32) -> u32 needs
     if c.i32(c.u32(L + 12) + 12) <= 0 {
         c.luaC_step(L)?
     }
-    return if c.i8(ts + 7).to_i32() >= 0 { ts + 16 } else { c.u32(ts + 16) }
+    let _2 = c.m[0u64..c.mem_len()]
+    return if lua.mem.m_i8(ts + 7, _2).to_i32() >= 0 { ts + 16 } else { lua.mem.m_u32(ts + 16, _2) }
 }
 
 @overflow(wrap)
@@ -454,7 +586,8 @@ pub fn lua_pushexternalstring(mut c: lua.mem.Cx, L: u32, s: u32, len: u32, fallo
     if c.i32(c.u32(L + 12) + 12) <= 0 {
         c.luaC_step(L)?
     }
-    return if c.i8(ts + 7).to_i32() >= 0 { ts + 16 } else { c.u32(ts + 16) }
+    let _2 = c.m[0u64..c.mem_len()]
+    return if lua.mem.m_i8(ts + 7, _2).to_i32() >= 0 { ts + 16 } else { lua.mem.m_u32(ts + 16, _2) }
 }
 
 @overflow(wrap)
@@ -540,34 +673,49 @@ pub fn lua_pushcclosure(mut c: lua.mem.Cx, L: u32, fn_: u32, n: i32) needs { lua
 }
 
 @overflow(wrap)
-pub fn lua_pushboolean(mut c: lua.mem.Cx, L: u32, b: i32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_lua_pushboolean(L: u32, b: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
     if b != 0 {
-        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 17, mut _1, mut c.fault)
+        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, c2_m) + 8, 17, mut c2_m, mut c2_f)
     } else {
-        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 1, mut _1, mut c.fault)
+        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, c2_m) + 8, 1, mut c2_m, mut c2_f)
     }
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+pub fn lua_pushboolean(mut c: lua.mem.Cx, L: u32, b: i32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushboolean(L, b, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_pushlightuserdata(L: u32, p: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let io: u32 = lua.mem.m_u32(L + 8, c2_m)
+    lua.mem.m_set_u32(io, p, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(io + 8, 2, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_pushlightuserdata(mut c: lua.mem.Cx, L: u32, p: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let io: u32 = lua.mem.m_u32(L + 8, _1)
-    lua.mem.m_set_u32(io, p, mut _1, mut c.fault)
-    lua.mem.m_set_u8(io + 8, 2, mut _1, mut c.fault)
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushlightuserdata(L, p, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
-pub fn lua_pushthread(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let io: u32 = lua.mem.m_u32(L + 8, _1)
+priv fn c2m_lua_pushthread(L: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let io: u32 = lua.mem.m_u32(L + 8, c2_m)
     let x_: u32 = L
-    lua.mem.m_set_u32(io, { (); x_ }, mut _1, mut c.fault)
-    lua.mem.m_set_u8(io + 8, 72, mut _1, mut c.fault)
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
-    return lua.mem.int(lua.mem.m_u32(L + 12, _1) + 740 == L)
+    lua.mem.m_set_u32(io, { (); x_ }, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(io + 8, 72, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
+    return lua.mem.int(lua.mem.m_u32(L + 12, c2_m) + 740 == L)
+}
+@inline @overflow(wrap)
+pub fn lua_pushthread(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_pushthread(L, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -645,7 +793,7 @@ pub fn lua_rawget(mut c: lua.mem.Cx, L: u32, idx: i32) -> i32 needs { lua.mem.Wo
     let _1 = c.m.slice_mut(0u64, c.mem_len())
     lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) - 16, mut _1, mut c.fault)
     // pop key
-    return finishrawget(mut c, L, tag)
+    return c2m_finishrawget(L, tag, mut _1, mut c.fault)
 }
 
 @overflow(wrap)
@@ -673,8 +821,9 @@ pub fn lua_rawgetp(mut c: lua.mem.Cx, L: u32, idx: i32, p: u32) -> i32 needs { l
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
     let k = fp
-    let t: u32 = gettable(mut c, L, idx)
+    let t: u32 = 0
     let _1 = c.m.slice_mut(0u64, c.mem_len())
+    t = c2m_gettable(L, idx, _1)
     let io: u32 = k
     lua.mem.m_set_u32(io, p, mut _1, mut c.fault)
     lua.mem.m_set_u8(io + 8, 2, mut _1, mut c.fault)
@@ -712,56 +861,67 @@ pub fn lua_newuserdatauv(mut c: lua.mem.Cx, L: u32, size: u32, nuvalue: i32) -> 
     if c.i32(c.u32(L + 12) + 12) <= 0 {
         c.luaC_step(L)?
     }
-    return u + (if c.u16(u + 6).to_i32() == 0 { 16u32 } else { 24 + 16 * c.u16(u + 6).to_u32() })
+    let _2 = c.m[0u64..c.mem_len()]
+    return u + (if lua.mem.m_u16(u + 6, _2).to_i32() == 0 { 16u32 } else { 24 + 16 * lua.mem.m_u16(u + 6, _2).to_u32() })
 }
 
 @overflow(wrap)
-pub fn lua_getmetatable(mut c: lua.mem.Cx, L: u32, objindex: i32) -> i32 needs { lua.mem.World } {
+priv fn c2m_lua_getmetatable(L: u32, objindex: i32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let obj: u32 = 0
     let mt: u32 = 0
     let res: i32 = 0
-    obj = index2value(mut c, L, objindex)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    match lua.mem.m_u8(obj + 8, _1).to_i32() & 15 {
+    obj = c2m_index2value(L, objindex, c2_m)
+    match lua.mem.m_u8(obj + 8, c2_m).to_i32() & 15 {
         5i32 => {
-            mt = lua.mem.m_u32({ (); { (); lua.mem.m_u32(obj, _1) } } + 20, _1)
+            mt = lua.mem.m_u32({ (); { (); lua.mem.m_u32(obj, c2_m) } } + 20, c2_m)
         }
         7i32 => {
-            mt = lua.mem.m_u32({ (); { (); lua.mem.m_u32(obj, _1) } } + 12, _1)
+            mt = lua.mem.m_u32({ (); { (); lua.mem.m_u32(obj, c2_m) } } + 12, c2_m)
         }
         _ => {
-            mt = lua.mem.m_u32(lua.mem.m_u32(L + 12, _1) + (lua.mem.m_u8(obj + 8, _1).to_i32() & 15).to_u32() * 4 + 268, _1)
+            mt = lua.mem.m_u32(lua.mem.m_u32(L + 12, c2_m) + (lua.mem.m_u8(obj + 8, c2_m).to_i32() & 15).to_u32() * 4 + 268, c2_m)
         }
     }
     if mt != 0 {
-        let io: u32 = lua.mem.m_u32(L + 8, _1)
+        let io: u32 = lua.mem.m_u32(L + 8, c2_m)
         let x_: u32 = mt
-        lua.mem.m_set_u32(io, { (); x_ }, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io + 8, 69, mut _1, mut c.fault)
-        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+        lua.mem.m_set_u32(io, { (); x_ }, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io + 8, 69, mut c2_m, mut c2_f)
+        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
         res = 1
     }
     return res
 }
+@inline @overflow(wrap)
+pub fn lua_getmetatable(mut c: lua.mem.Cx, L: u32, objindex: i32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_getmetatable(L, objindex, mut c2_m, mut c.fault)
+}
 
 @overflow(wrap)
-pub fn lua_getiuservalue(mut c: lua.mem.Cx, L: u32, idx: i32, n: i32) -> i32 needs { lua.mem.World } {
+priv fn c2m_lua_getiuservalue(L: u32, idx: i32, n: i32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let o: u32 = 0
     let t: i32 = 0
-    o = index2value(mut c, L, idx)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    if (n <= 0 || n > lua.mem.m_u16({ (); { (); lua.mem.m_u32(o, _1) } } + 6, _1).to_i32()) {
-        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 0, mut _1, mut c.fault)
+    o = c2m_index2value(L, idx, c2_m)
+    if (n <= 0 || n > lua.mem.m_u16({ (); { (); lua.mem.m_u32(o, c2_m) } } + 6, c2_m).to_i32()) {
+        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, c2_m) + 8, 0, mut c2_m, mut c2_f)
         t = -1
     } else {
-        let io1: u32 = lua.mem.m_u32(L + 8, _1)
-        let io2: u32 = { (); { (); lua.mem.m_u32(o, _1) } } + (n - 1).to_u32() * 16 + 24
-        lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
-        t = lua.mem.m_u8(lua.mem.m_u32(L + 8, _1) + 8, _1).to_i32() & 15
+        let io1: u32 = lua.mem.m_u32(L + 8, c2_m)
+        let io2: u32 = { (); { (); lua.mem.m_u32(o, c2_m) } } + (n - 1).to_u32() * 16 + 24
+        lua.mem.m_copy_to(io1, io2, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, c2_m), mut c2_m, mut c2_f)
+        t = lua.mem.m_u8(lua.mem.m_u32(L + 8, c2_m) + 8, c2_m).to_i32() & 15
     }
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
     return t
+}
+@inline @overflow(wrap)
+pub fn lua_getiuservalue(mut c: lua.mem.Cx, L: u32, idx: i32, n: i32) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_getiuservalue(L, idx, n, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -871,11 +1031,12 @@ pub fn lua_rawsetp(mut c: lua.mem.Cx, L: u32, idx: i32, p: u32) needs { lua.mem.
 pub fn lua_setmetatable(mut c: lua.mem.Cx, L: u32, objindex: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let obj: u32 = 0
     let mt: u32 = 0
-    obj = index2value(mut c, L, objindex)
-    if (c.u8(c.u32(L + 8) - 16 + 8).to_i32() & 15) == 0 {
+    let _1 = c.m[0u64..c.mem_len()]
+    obj = c2m_index2value(L, objindex, _1)
+    if (lua.mem.m_u8(lua.mem.m_u32(L + 8, _1) - 16 + 8, _1).to_i32() & 15) == 0 {
         mt = 0
     } else {
-        mt = { (); { (); c.u32(c.u32(L + 8) - 16) } }
+        mt = { (); { (); lua.mem.m_u32(lua.mem.m_u32(L + 8, _1) - 16, _1) } }
     }
     match c.u8(obj + 8).to_i32() & 15 {
         5i32 => {
@@ -896,8 +1057,8 @@ pub fn lua_setmetatable(mut c: lua.mem.Cx, L: u32, objindex: i32) -> i32 needs {
             c.set_u32(c.u32(L + 12) + (c.u8(obj + 8).to_i32() & 15).to_u32() * 4 + 268, mt)
         }
     }
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) - 16, mut _1, mut c.fault)
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) - 16, mut _2, mut c.fault)
     return 1
 }
 
@@ -956,8 +1117,9 @@ pub fn lua_pcallk(mut c: lua.mem.Cx, L: u32, nargs: i32, nresults: i32, errfunc:
     if errfunc == 0 {
         func = 0
     } else {
-        let o: u32 = index2stack(mut c, L, errfunc)
-        func = (o - c.u32(L + 24)).to_i32()
+        let _1 = c.m[0u64..c.mem_len()]
+        let o: u32 = c2m_index2stack(L, errfunc, _1)
+        func = (o - lua.mem.m_u32(L + 24, _1)).to_i32()
     }
     c.set_u32(c_, c.u32(L + 8) - (nargs + 1).to_u32() * 16)
     // function to be called
@@ -967,26 +1129,26 @@ pub fn lua_pcallk(mut c: lua.mem.Cx, L: u32, nargs: i32, nresults: i32, errfunc:
         // do a 'conventional' protected call
         status = c.luaD_pcall(L, F, c_, (c.u32(c_) - c.u32(L + 24)).to_i32(), func)?
     } else {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
         // prepare continuation (call is already protected by 'resume')
-        let ci: u32 = lua.mem.m_u32(L + 16, _1)
-        lua.mem.m_set_u32(ci + 16, k, mut _1, mut c.fault)
+        let ci: u32 = lua.mem.m_u32(L + 16, _2)
+        lua.mem.m_set_u32(ci + 16, k, mut _2, mut c.fault)
         // save continuation
-        lua.mem.m_set_i32(ci + 24, ctx, mut _1, mut c.fault)
+        lua.mem.m_set_i32(ci + 24, ctx, mut _2, mut c.fault)
         // save context
         // save information for error recovery
-        lua.mem.m_set_i32(ci + 28, (lua.mem.m_u32(c_, _1) - lua.mem.m_u32(L + 24, _1)).to_i32(), mut _1, mut c.fault)
-        lua.mem.m_set_i32(ci + 20, lua.mem.m_i32(L + 88, _1), mut _1, mut c.fault)
-        lua.mem.m_set_i32(L + 88, func, mut _1, mut c.fault)
-        lua.mem.m_set_u32(ci + 32, if lua.mem.m_u8(L + 6, _1) != 0 { lua.mem.m_u32(ci + 32, _1) | 524288 } else { lua.mem.m_u32(ci + 32, _1) & 4294443007 }, mut _1, mut c.fault)
+        lua.mem.m_set_i32(ci + 28, (lua.mem.m_u32(c_, _2) - lua.mem.m_u32(L + 24, _2)).to_i32(), mut _2, mut c.fault)
+        lua.mem.m_set_i32(ci + 20, lua.mem.m_i32(L + 88, _2), mut _2, mut c.fault)
+        lua.mem.m_set_i32(L + 88, func, mut _2, mut c.fault)
+        lua.mem.m_set_u32(ci + 32, if lua.mem.m_u8(L + 6, _2) != 0 { lua.mem.m_u32(ci + 32, _2) | 524288 } else { lua.mem.m_u32(ci + 32, _2) & 4294443007 }, mut _2, mut c.fault)
         // save value of 'allowhook'
-        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _1) | 2097152, mut _1, mut c.fault)
+        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _2) | 2097152, mut _2, mut c.fault)
         // function can do error recovery
         c.luaD_call(L, c.u32(c_), nresults)?
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        let _3 = c.m.slice_mut(0u64, c.mem_len())
         // do the call
-        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _2) & 4292870143, mut _2, mut c.fault)
-        lua.mem.m_set_i32(L + 88, lua.mem.m_i32(ci + 20, _2), mut _2, mut c.fault)
+        lua.mem.m_set_u32(ci + 32, lua.mem.m_u32(ci + 32, _3) & 4292870143, mut _3, mut c.fault)
+        lua.mem.m_set_i32(L + 88, lua.mem.m_i32(ci + 20, _3), mut _3, mut c.fault)
         status = 0
     }
     // if it is here, there were no errors
@@ -1016,19 +1178,20 @@ pub fn lua_load(mut c: lua.mem.Cx, L: u32, reader: u32, data: u32, chunkname: u3
     c.luaZ_init(L, z, reader, data)
     status = c.luaD_protectedparser(L, z, chunkname, mode)?
     if status.to_i32() == 0 {
+        let _1 = c.m[0u64..c.mem_len()]
         // no errors?
-        let f: u32 = { (); { (); c.u32(c.u32(L + 8) - 16) } }
+        let f: u32 = { (); { (); lua.mem.m_u32(lua.mem.m_u32(L + 8, _1) - 16, _1) } }
         // get new function
         if c.u8(f + 6).to_i32() >= 1 {
             // does it have an upvalue?
             // get global table from registry
             getGlobalTable(mut c, L, gt)
-            let _1 = c.m.slice_mut(0u64, c.mem_len())
+            let _2 = c.m.slice_mut(0u64, c.mem_len())
             // set global table as 1st upvalue of 'f' (may be LUA_ENV)
-            let io1: u32 = lua.mem.m_u32(lua.mem.m_u32(f + 16, _1) + 8, _1)
+            let io1: u32 = lua.mem.m_u32(lua.mem.m_u32(f + 16, _2) + 8, _2)
             let io2: u32 = gt
-            lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
-            lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
+            lua.mem.m_copy_to(io1, io2, 8, mut _2, mut c.fault)
+            lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _2), mut _2, mut c.fault)
             if c.u8(gt + 8).to_i32() & 64 != 0 { if c.u8(c.u32(f + 16) + 5).to_i32() & 32 != 0 && c.u8({ (); c.u32(gt) } + 5).to_i32() & 24 != 0 { c.luaC_barrier_(L, { (); c.u32(f + 16) }, { (); { (); c.u32(gt) } }) } }
         }
     }
@@ -1042,9 +1205,10 @@ pub fn lua_load(mut c: lua.mem.Cx, L: u32, reader: u32, data: u32, chunkname: u3
 @overflow(wrap)
 pub fn lua_dump(mut c: lua.mem.Cx, L: u32, writer: u32, data: u32, strip: i32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let status: i32 = 0
-    let otop: i32 = (c.u32(L + 8) - c.u32(L + 24)).to_i32()
+    let _1 = c.m[0u64..c.mem_len()]
+    let otop: i32 = (lua.mem.m_u32(L + 8, _1) - lua.mem.m_u32(L + 24, _1)).to_i32()
     // original top
-    let f: u32 = c.u32(L + 8) - 16
+    let f: u32 = lua.mem.m_u32(L + 8, _1) - 16
     // function to be dumped
     status = c.luaU_dump(L, c.u32({ (); { (); c.u32(f) } } + 12), writer, data, strip)?
     c.set_u32(L + 8, c.u32(L + 24) + otop.to_u32())
@@ -1053,15 +1217,26 @@ pub fn lua_dump(mut c: lua.mem.Cx, L: u32, writer: u32, data: u32, strip: i32) -
 }
 
 @overflow(wrap)
+priv fn c2m_lua_status(L: u32, c2_m: [u8]) -> i32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    return lua.mem.m_u8(L + 7, c2_m).to_i32()
+}
+@inline @overflow(wrap)
 pub fn lua_status(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } {
-    return c.u8(L + 7).to_i32()
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_lua_status(L, c2_m)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_setwarnf(L: u32, f: u32, ud: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, c2_m) + 732, ud, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, c2_m) + 728, f, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_setwarnf(mut c: lua.mem.Cx, L: u32, f: u32, ud: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, _1) + 732, ud, mut _1, mut c.fault)
-    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, _1) + 728, f, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_setwarnf(L, f, ud, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -1097,28 +1272,30 @@ pub fn lua_gc(mut c: lua.mem.Cx, L: u32, what: i32, va: u32) -> i32 needs { lua.
             c.luaC_fullgc(L, 0)?
         }
         3i32 => {
+            let _1 = c.m[0u64..c.mem_len()]
             // GC values are expressed in Kbytes: #bytes/2^10
-            res = (c.i32(g + 8) - c.i32(g + 12)) >> 10
+            res = (lua.mem.m_i32(g + 8, _1) - lua.mem.m_i32(g + 12, _1)) >> 10
         }
         4i32 => {
-            res = (c.i32(g + 8) - c.i32(g + 12)) & 1023
+            let _2 = c.m[0u64..c.mem_len()]
+            res = (lua.mem.m_i32(g + 8, _2) - lua.mem.m_i32(g + 12, _2)) & 1023
         }
         5i32 => {
-            let _1 = c.m.slice_mut(0u64, c.mem_len())
-            let oldstp: u8 = lua.mem.m_u8(g + 86, _1)
-            let n: i32 = { let _2 = argp; argp = _2 + 8; lua.mem.m_u32(_2, _1) }.to_i32()
+            let _3 = c.m.slice_mut(0u64, c.mem_len())
+            let oldstp: u8 = lua.mem.m_u8(g + 86, _3)
+            let n: i32 = { let _4 = argp; argp = _4 + 8; lua.mem.m_u32(_4, _3) }.to_i32()
             let newdebt: i32 = 0
             let work: i32 = 0
             // true if GC did some work
-            lua.mem.m_set_u8(g + 86, 0, mut _1, mut c.fault)
+            lua.mem.m_set_u8(g + 86, 0, mut _3, mut c.fault)
             // allow GC to run (other bits must be zero here)
             if n <= 0 {
                 newdebt = 0
             } else {
                 // force to run one basic step
-                if lua.mem.m_i32(g + 12, _1) >= n - 2147483647 {
+                if lua.mem.m_i32(g + 12, _3) >= n - 2147483647 {
                     // no overflow?
-                    newdebt = lua.mem.m_i32(g + 12, _1) - n
+                    newdebt = lua.mem.m_i32(g + 12, _3) - n
                 } else {
                     // overflow
                     newdebt = -2147483647
@@ -1150,9 +1327,9 @@ pub fn lua_gc(mut c: lua.mem.Cx, L: u32, what: i32, va: u32) -> i32 needs { lua.
             c.luaC_changemode(L, 0)?
         }
         9i32 => {
-            let _3 = c.m.slice_mut(0u64, c.mem_len())
-            let param: i32 = { let _4 = argp; argp = _4 + 8; lua.mem.m_i32(_4, _3) }
-            let value: i32 = { let _5 = argp; argp = _5 + 8; lua.mem.m_i32(_5, _3) }
+            let _5 = c.m.slice_mut(0u64, c.mem_len())
+            let param: i32 = { let _6 = argp; argp = _6 + 8; lua.mem.m_i32(_6, _5) }
+            let value: i32 = { let _7 = argp; argp = _7 + 8; lua.mem.m_i32(_7, _5) }
             res = c.luaO_applyparam(c.u8(g + param.to_u32() + 76), 100)
             if value >= 0 {
                 c.set_u8(g + param.to_u32() + 76, c.luaO_codeparam(value.to_u32()))
@@ -1170,7 +1347,9 @@ pub fn lua_gc(mut c: lua.mem.Cx, L: u32, what: i32, va: u32) -> i32 needs { lua.
 /// miscellaneous functions
 @overflow(wrap)
 pub fn lua_error(mut c: lua.mem.Cx, L: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let errobj: u32 = c.u32(L + 8) - 16
+    let errobj: u32 = 0
+    let _1 = c.m[0u64..c.mem_len()]
+    errobj = lua.mem.m_u32(L + 8, _1) - 16
     // error object is the memory error message?
     if (c.u8(errobj + 8).to_i32() == 68 && { (); { (); { (); c.u32(errobj) } } == c.u32(c.u32(L + 12) + 164) }) {
         c.luaD_throw(L, 4)?
@@ -1209,14 +1388,15 @@ pub fn lua_concat(mut c: lua.mem.Cx, L: u32, n: i32) needs { lua.mem.World } fai
         }
     } else {
         // nothing to concatenate
-        let io: u32 = c.u32(L + 8)
+        let _1 = c.m[0u64..c.mem_len()]
+        let io: u32 = lua.mem.m_u32(L + 8, _1)
         let x_: u32 = c.luaS_newlstr(L, S + 129, 0)?  // ""
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        lua.mem.m_set_u32(io, { (); x_ }, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _1).to_i32() | 64).to_u8(), mut _1, mut c.fault)
         let _2 = c.m.slice_mut(0u64, c.mem_len())
+        lua.mem.m_set_u32(io, { (); x_ }, mut _2, mut c.fault)
+        lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(x_ + 4, _2).to_i32() | 64).to_u8(), mut _2, mut c.fault)
+        let _3 = c.m.slice_mut(0u64, c.mem_len())
         // push empty string
-        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault)
+        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _3) + 16, mut _3, mut c.fault)
     }
 }
 
@@ -1253,21 +1433,31 @@ pub fn lua_stringtonumber(mut c: lua.mem.Cx, L: u32, s: u32) -> u32 needs { lua.
 }
 
 @overflow(wrap)
-pub fn lua_getallocf(mut c: lua.mem.Cx, L: u32, ud: u32) -> u32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_lua_getallocf(L: u32, ud: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let f: u32 = 0
     if ud != 0 {
-        lua.mem.m_set_u32(ud, lua.mem.m_u32(lua.mem.m_u32(L + 12, _1) + 4, _1), mut _1, mut c.fault)
+        lua.mem.m_set_u32(ud, lua.mem.m_u32(lua.mem.m_u32(L + 12, c2_m) + 4, c2_m), mut c2_m, mut c2_f)
     }
-    f = lua.mem.m_u32(lua.mem.m_u32(L + 12, _1), _1)
+    f = lua.mem.m_u32(lua.mem.m_u32(L + 12, c2_m), c2_m)
     return f
+}
+@inline @overflow(wrap)
+pub fn lua_getallocf(mut c: lua.mem.Cx, L: u32, ud: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_getallocf(L, ud, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
+priv fn c2m_lua_setallocf(L: u32, f: u32, ud: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, c2_m) + 4, ud, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, c2_m), f, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn lua_setallocf(mut c: lua.mem.Cx, L: u32, f: u32, ud: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, _1) + 4, ud, mut _1, mut c.fault)
-    lua.mem.m_set_u32(lua.mem.m_u32(L + 12, _1), f, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_setallocf(L, f, ud, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -1287,24 +1477,33 @@ pub fn lua_closeslot(mut c: lua.mem.Cx, L: u32, idx: i32) needs { lua.mem.World 
 }
 
 @overflow(wrap)
-pub fn lua_getupvalue(mut c: lua.mem.Cx, L: u32, funcindex: i32, n: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
+priv fn c2m_lua_getupvalue(L: u32, funcindex: i32, n: i32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) -> u32 fails { lua.mem.Thrown } {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let fp = c2_sp
+    if fp + 16u32 > lua.mem.STACK_HI { fail lua.mem.Thrown {} }
+    c2_sp = fp + 16u32
     let name: u32 = 0
     let val: u32 = 0
     // to avoid warnings
-    name = { c.set_u32(fp, val); let _1 = aux_upvalue(mut c, index2value(mut c, L, funcindex), n, fp, 0); val = c.u32(fp); _1 }
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
+    name = { lua.mem.m_set_u32(fp, val, mut c2_m, mut c2_f); let _1 = c2m_aux_upvalue(c2m_index2value(L, funcindex, c2_m), n, fp, 0, mut c2_m, mut c2_f); val = lua.mem.m_u32(fp, c2_m); _1 }
     if name != 0 {
-        let io1: u32 = lua.mem.m_u32(L + 8, _2)
+        let io1: u32 = lua.mem.m_u32(L + 8, c2_m)
         let io2: u32 = val
-        lua.mem.m_copy_to(io1, io2, 8, mut _2, mut c.fault)
-        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _2), mut _2, mut c.fault)
-        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) + 16, mut _2, mut c.fault)
+        lua.mem.m_copy_to(io1, io2, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, c2_m), mut c2_m, mut c2_f)
+        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
     }
-    c.sp = fp
+    c2_sp = fp
     return name
+}
+@inline @overflow(wrap)
+pub fn lua_getupvalue(mut c: lua.mem.Cx, L: u32, funcindex: i32, n: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        return c2m_lua_getupvalue(L, funcindex, n, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()?; return 0 }
+    }
 }
 
 @overflow(wrap)
@@ -1315,18 +1514,19 @@ pub fn lua_setupvalue(mut c: lua.mem.Cx, L: u32, funcindex: i32, n: i32) -> u32 
     let owner = fp
     let name: u32 = 0
     let val: u32 = 0
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
     // to avoid warnings
-    c.set_u32(owner, 0)
+    lua.mem.m_set_u32(owner, 0, mut _1, mut c.fault)
     // to avoid warnings
-    let fi: u32 = index2value(mut c, L, funcindex)
-    name = { c.set_u32((fp + 4), val); let _1 = aux_upvalue(mut c, fi, n, (fp + 4), owner); val = c.u32((fp + 4)); _1 }
+    let fi: u32 = c2m_index2value(L, funcindex, _1)
+    name = { lua.mem.m_set_u32((fp + 4), val, mut _1, mut c.fault); let _2 = c2m_aux_upvalue(fi, n, (fp + 4), owner, mut _1, mut c.fault); val = lua.mem.m_u32((fp + 4), _1); _2 }
     if name != 0 {
-        let _2 = c.m.slice_mut(0u64, c.mem_len())
-        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _2) - 16, mut _2, mut c.fault)
+        let _3 = c.m.slice_mut(0u64, c.mem_len())
+        lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _3) - 16, mut _3, mut c.fault)
         let io1: u32 = val
-        let io2: u32 = lua.mem.m_u32(L + 8, _2)
-        lua.mem.m_copy_to(io1, io2, 8, mut _2, mut c.fault)
-        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _2), mut _2, mut c.fault)
+        let io2: u32 = lua.mem.m_u32(L + 8, _3)
+        lua.mem.m_copy_to(io1, io2, 8, mut _3, mut c.fault)
+        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _3), mut _3, mut c.fault)
         if c.u8(val + 8).to_i32() & 64 != 0 { if c.u8(c.u32(owner) + 5).to_i32() & 32 != 0 && c.u8({ (); c.u32(val) } + 5).to_i32() & 24 != 0 { c.luaC_barrier_(L, { (); c.u32(owner) }, { (); { (); c.u32(val) } }) } }
     }
     c.sp = fp
@@ -1334,17 +1534,18 @@ pub fn lua_setupvalue(mut c: lua.mem.Cx, L: u32, funcindex: i32, n: i32) -> u32 
 }
 
 @overflow(wrap)
-pub fn lua_upvalueid(mut c: lua.mem.Cx, L: u32, fidx: i32, n: i32) -> u32 needs { lua.mem.World } {
-    let fi: u32 = index2value(mut c, L, fidx)
-    match c.u8(fi + 8).to_i32() & 63 {
+priv fn c2m_lua_upvalueid(L: u32, fidx: i32, n: i32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let fi: u32 = c2m_index2value(L, fidx, c2_m)
+    match lua.mem.m_u8(fi + 8, c2_m).to_i32() & 63 {
         6i32 => {
             // lua closure
-            return c.u32(getupvalref(mut c, L, fidx, n, 0))
+            return lua.mem.m_u32(c2m_getupvalref(L, fidx, n, 0, mut c2_m, mut c2_f), c2_m)
         }
         38i32 => {
             // C closure
-            let f: u32 = { (); { (); c.u32(fi) } }
-            if 1 <= n && n <= c.u8(f + 6).to_i32() {
+            let f: u32 = { (); { (); lua.mem.m_u32(fi, c2_m) } }
+            if 1 <= n && n <= lua.mem.m_u8(f + 6, c2_m).to_i32() {
                 return f + (n - 1).to_u32() * 16 + 16
             }
             // else
@@ -1361,6 +1562,11 @@ pub fn lua_upvalueid(mut c: lua.mem.Cx, L: u32, fidx: i32, n: i32) -> u32 needs 
     }
     0
 }
+@inline @overflow(wrap)
+pub fn lua_upvalueid(mut c: lua.mem.Cx, L: u32, fidx: i32, n: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_lua_upvalueid(L, fidx, n, mut c2_m, mut c.fault)
+}
 
 @overflow(wrap)
 pub fn lua_upvaluejoin(mut c: lua.mem.Cx, L: u32, fidx1: i32, n1: i32, fidx2: i32, n2: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
@@ -1368,9 +1574,10 @@ pub fn lua_upvaluejoin(mut c: lua.mem.Cx, L: u32, fidx1: i32, n1: i32, fidx2: i3
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
     let f1 = fp
-    let up1: u32 = getupvalref(mut c, L, fidx1, n1, f1)
-    let up2: u32 = getupvalref(mut c, L, fidx2, n2, 0)
-    c.set_u32(up1, c.u32(up2))
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let up1: u32 = c2m_getupvalref(L, fidx1, n1, f1, mut _1, mut c.fault)
+    let up2: u32 = c2m_getupvalref(L, fidx2, n2, 0, mut _1, mut c.fault)
+    lua.mem.m_set_u32(up1, lua.mem.m_u32(up2, _1), mut _1, mut c.fault)
     if c.u8(c.u32(f1) + 5).to_i32() & 32 != 0 && c.u8(c.u32(up1) + 5).to_i32() & 24 != 0 { c.luaC_barrier_(L, { (); c.u32(f1) }, { (); c.u32(up1) }) }
     c.sp = fp
 }
@@ -1378,52 +1585,63 @@ pub fn lua_upvaluejoin(mut c: lua.mem.Cx, L: u32, fidx1: i32, n1: i32, fidx2: i3
 /// Convert an acceptable index to a pointer to its respective value.
 /// Non-valid indices return the special nil value 'G(L)->nilvalue'.
 @overflow(wrap)
-fn index2value(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+priv fn c2m_index2value(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
     let idx = idx
-    let ci: u32 = c.u32(L + 16)
+    let ci: u32 = lua.mem.m_u32(L + 16, c2_m)
     if idx > 0 {
-        let o: u32 = c.u32(ci) + idx.to_u32() * 16
-        if o >= c.u32(L + 8) {
-            return c.u32(L + 12) + 56
+        let o: u32 = lua.mem.m_u32(ci, c2_m) + idx.to_u32() * 16
+        if o >= lua.mem.m_u32(L + 8, c2_m) {
+            return lua.mem.m_u32(L + 12, c2_m) + 56
         } else {
             return o
         }
     } else {
         if !(idx <= -1073742823) {
             // negative index
-            return c.u32(L + 8) + idx.to_u32() * 16
+            return lua.mem.m_u32(L + 8, c2_m) + idx.to_u32() * 16
         } else {
             if idx == -1073742823 {
-                return c.u32(L + 12) + 40
+                return lua.mem.m_u32(L + 12, c2_m) + 40
             } else {
                 // upvalues
                 idx = (-1073742823) - idx
-                if c.u8(c.u32(ci) + 8).to_i32() == 102 {
+                if lua.mem.m_u8(lua.mem.m_u32(ci, c2_m) + 8, c2_m).to_i32() == 102 {
                     // C closure?
-                    let func: u32 = { (); { (); c.u32(c.u32(ci)) } }
-                    return if idx <= c.u8(func + 6).to_i32() { func + (idx - 1).to_u32() * 16 + 16 } else { c.u32(L + 12) + 56 }
+                    let func: u32 = { (); { (); lua.mem.m_u32(lua.mem.m_u32(ci, c2_m), c2_m) } }
+                    return if idx <= lua.mem.m_u8(func + 6, c2_m).to_i32() { func + (idx - 1).to_u32() * 16 + 16 } else { lua.mem.m_u32(L + 12, c2_m) + 56 }
                 } else {
                     // light C function or Lua function (through a hook)?)
-                    return c.u32(L + 12) + 56
+                    return lua.mem.m_u32(L + 12, c2_m) + 56
                 }
             }
         }
     }
     0
 }
+@inline @overflow(wrap)
+fn index2value(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_index2value(L, idx, c2_m)
+}
 
 /// Convert a valid actual index (not a pseudo-index) to its address.
 @inline(always) @overflow(wrap)
-fn index2stack(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let ci: u32 = c.u32(L + 16)
+priv fn c2m_index2stack(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    let ci: u32 = lua.mem.m_u32(L + 16, c2_m)
     if idx > 0 {
-        let o: u32 = c.u32(ci) + idx.to_u32() * 16
+        let o: u32 = lua.mem.m_u32(ci, c2_m) + idx.to_u32() * 16
         return o
     } else {
         // non-positive index
-        return c.u32(L + 8) + idx.to_u32() * 16
+        return lua.mem.m_u32(L + 8, c2_m) + idx.to_u32() * 16
     }
     0
+}
+@inline @overflow(wrap)
+fn index2stack(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_index2stack(L, idx, c2_m)
 }
 
 /// Reverse the stack segment from 'from' to 'to'
@@ -1431,46 +1649,61 @@ fn index2stack(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World
 /// Note that we move(copy) only the value inside the stack.
 /// (We do not move additional fields that may exist.)
 @inline @overflow(wrap)
-fn reverse(mut c: lua.mem.Cx, L: u32, from: u32, to: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let fp = c.sp
-    if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
-    c.sp = fp + 16u32
+priv fn c2m_reverse(L: u32, from: u32, to: u32, mut c2_m: [u8], mut c2_f: bool, mut c2_sp: u32) fails { lua.mem.Thrown } {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let fp = c2_sp
+    if fp + 16u32 > lua.mem.STACK_HI { fail lua.mem.Thrown {} }
+    c2_sp = fp + 16u32
     let temp = fp
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
     let from = from
     let to = to
     while from < to {
         let io1: u32 = temp
         let io2: u32 = from
-        lua.mem.m_copy_to(io1, io2, 8, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, _1), mut _1, mut c.fault)
+        lua.mem.m_copy_to(io1, io2, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1 + 8, lua.mem.m_u8(io2 + 8, c2_m), mut c2_m, mut c2_f)
         let io1_2: u32 = from
         let io2_2: u32 = to
-        lua.mem.m_copy_to(io1_2, io2_2, 8, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io1_2 + 8, lua.mem.m_u8(io2_2 + 8, _1), mut _1, mut c.fault)
+        lua.mem.m_copy_to(io1_2, io2_2, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1_2 + 8, lua.mem.m_u8(io2_2 + 8, c2_m), mut c2_m, mut c2_f)
         let io1_3: u32 = to
         let io2_3: u32 = temp
-        lua.mem.m_copy_to(io1_3, io2_3, 8, mut _1, mut c.fault)
-        lua.mem.m_set_u8(io1_3 + 8, lua.mem.m_u8(io2_3 + 8, _1), mut _1, mut c.fault)
+        lua.mem.m_copy_to(io1_3, io2_3, 8, mut c2_m, mut c2_f)
+        lua.mem.m_set_u8(io1_3 + 8, lua.mem.m_u8(io2_3 + 8, c2_m), mut c2_m, mut c2_f)
         from += 16; to -= 16
     }
-    c.sp = fp
+    c2_sp = fp
+}
+@inline @overflow(wrap)
+fn reverse(mut c: lua.mem.Cx, L: u32, from: u32, to: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
+    try {
+        let c2_m = c.m.slice_mut(0u64, c.mem_len())
+        c2m_reverse(L, from, to, mut c2_m, mut c.fault, mut c.sp)?
+    } catch {
+        lua.mem.Thrown { .. } => { let _ = c.stack_full()? }
+    }
 }
 
 @inline @overflow(wrap)
-fn touserdata(mut c: lua.mem.Cx, o: u32) -> u32 needs { lua.mem.World } {
-    match c.u8(o + 8).to_i32() & 15 {
+priv fn c2m_touserdata(o: u32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    match lua.mem.m_u8(o + 8, c2_m).to_i32() & 15 {
         7i32 => {
-            return { (); { (); c.u32(o) } } + (if c.u16({ (); { (); c.u32(o) } } + 6).to_i32() == 0 { 16u32 } else { 24 + 16 * c.u16({ (); { (); c.u32(o) } } + 6).to_u32() })
+            return { (); { (); lua.mem.m_u32(o, c2_m) } } + (if lua.mem.m_u16({ (); { (); lua.mem.m_u32(o, c2_m) } } + 6, c2_m).to_i32() == 0 { 16u32 } else { 24 + 16 * lua.mem.m_u16({ (); { (); lua.mem.m_u32(o, c2_m) } } + 6, c2_m).to_u32() })
         }
         2i32 => {
-            return { (); c.u32(o) }
+            return { (); lua.mem.m_u32(o, c2_m) }
         }
         _ => {
             return 0
         }
     }
     0
+}
+@inline @overflow(wrap)
+fn touserdata(mut c: lua.mem.Cx, o: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_touserdata(o, c2_m)
 }
 
 /// get functions (Lua -> stack)
@@ -1499,26 +1732,36 @@ fn auxgetstr(mut c: lua.mem.Cx, L: u32, t: u32, k: u32) -> i32 needs { lua.mem.W
 /// cannot collect it.
 @inline(always) @overflow(wrap)
 fn getGlobalTable(mut c: lua.mem.Cx, L: u32, gt: u32) needs { lua.mem.World } {
-    let registry: u32 = { (); { (); c.u32(c.u32(L + 12) + 40) } }
+    let _1 = c.m[0u64..c.mem_len()]
+    let registry: u32 = { (); { (); lua.mem.m_u32(lua.mem.m_u32(L + 12, _1) + 40, _1) } }
     let tag: u8 = c.luaH_getint(registry, 2, gt)
     // avoid not-used warnings when checks are off
 }
 
 @inline(always) @overflow(wrap)
-fn finishrawget(mut c: lua.mem.Cx, L: u32, tag: u8) -> i32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_finishrawget(L: u32, tag: u8, mut c2_m: [u8], mut c2_f: bool) -> i32 {
     if (tag.to_i32() & 15) == 0 {
         // avoid copying empty items to the stack
-        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, _1) + 8, 0, mut _1, mut c.fault)
+        lua.mem.m_set_u8(lua.mem.m_u32(L + 8, c2_m) + 8, 0, mut c2_m, mut c2_f)
     }
-    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, _1) + 16, mut _1, mut c.fault)
+    lua.mem.m_set_u32(L + 8, lua.mem.m_u32(L + 8, c2_m) + 16, mut c2_m, mut c2_f)
     return tag.to_i32() & 15
+}
+@inline @overflow(wrap)
+fn finishrawget(mut c: lua.mem.Cx, L: u32, tag: u8) -> i32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_finishrawget(L, tag, mut c2_m, mut c.fault)
 }
 
 @inline(always) @overflow(wrap)
+priv fn c2m_gettable(L: u32, idx: i32, c2_m: [u8]) -> u32 {
+    let t: u32 = c2m_index2value(L, idx, c2_m)
+    return { (); { (); lua.mem.m_u32(t, c2_m) } }
+}
+@inline @overflow(wrap)
 fn gettable(mut c: lua.mem.Cx, L: u32, idx: i32) -> u32 needs { lua.mem.World } {
-    let t: u32 = index2value(mut c, L, idx)
-    return { (); { (); c.u32(t) } }
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_gettable(L, idx, c2_m)
 }
 
 /// t[k] = value at the top of the stack (where 'k' is a string)
@@ -1562,37 +1805,37 @@ fn f_call(mut c: lua.mem.Cx, L: u32, ud: u32) needs { lua.mem.World } fails { lu
 }
 
 @overflow(wrap)
-fn aux_upvalue(mut c: lua.mem.Cx, fi: u32, n: i32, val: u32, owner: u32) -> u32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    match lua.mem.m_u8(fi + 8, _1).to_i32() & 63 {
+priv fn c2m_aux_upvalue(fi: u32, n: i32, val: u32, owner: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    match lua.mem.m_u8(fi + 8, c2_m).to_i32() & 63 {
         38i32 => {
             // C closure
-            let f: u32 = { (); { (); lua.mem.m_u32(fi, _1) } }
-            if !(n.to_u32() - 1 < lua.mem.m_u8(f + 6, _1).to_u32()) {
+            let f: u32 = { (); { (); lua.mem.m_u32(fi, c2_m) } }
+            if !(n.to_u32() - 1 < lua.mem.m_u8(f + 6, c2_m).to_u32()) {
                 return 0
             }
             // 'n' not in [1, f->nupvalues]
-            lua.mem.m_set_u32(val, f + (n - 1).to_u32() * 16 + 16, mut _1, mut c.fault)
+            lua.mem.m_set_u32(val, f + (n - 1).to_u32() * 16 + 16, mut c2_m, mut c2_f)
             if owner != 0 {
-                lua.mem.m_set_u32(owner, { (); f }, mut _1, mut c.fault)
+                lua.mem.m_set_u32(owner, { (); f }, mut c2_m, mut c2_f)
             }
             return S + 129  // ""
         }
         6i32 => {
             // Lua closure
-            let f_2: u32 = { (); { (); lua.mem.m_u32(fi, _1) } }
+            let f_2: u32 = { (); { (); lua.mem.m_u32(fi, c2_m) } }
             let name: u32 = 0
-            let p: u32 = lua.mem.m_u32(f_2 + 12, _1)
-            if !(n.to_u32() - 1 < lua.mem.m_i32(p + 12, _1).to_u32()) {
+            let p: u32 = lua.mem.m_u32(f_2 + 12, c2_m)
+            if !(n.to_u32() - 1 < lua.mem.m_i32(p + 12, c2_m).to_u32()) {
                 return 0
             }
             // 'n' not in [1, p->sizeupvalues]
-            lua.mem.m_set_u32(val, lua.mem.m_u32(lua.mem.m_u32(f_2 + (n - 1).to_u32() * 4 + 16, _1) + 8, _1), mut _1, mut c.fault)
+            lua.mem.m_set_u32(val, lua.mem.m_u32(lua.mem.m_u32(f_2 + (n - 1).to_u32() * 4 + 16, c2_m) + 8, c2_m), mut c2_m, mut c2_f)
             if owner != 0 {
-                lua.mem.m_set_u32(owner, { (); lua.mem.m_u32(f_2 + (n - 1).to_u32() * 4 + 16, _1) }, mut _1, mut c.fault)
+                lua.mem.m_set_u32(owner, { (); lua.mem.m_u32(f_2 + (n - 1).to_u32() * 4 + 16, c2_m) }, mut c2_m, mut c2_f)
             }
-            name = lua.mem.m_u32(lua.mem.m_u32(p + 60, _1) + (n - 1).to_u32() * 8, _1)
-            return if name == 0 { S + 132 } else { if lua.mem.m_i8(name + 7, _1).to_i32() >= 0 { name + 16 } else { lua.mem.m_u32(name + 16, _1) } }  // "(no name)"
+            name = lua.mem.m_u32(lua.mem.m_u32(p + 60, c2_m) + (n - 1).to_u32() * 8, c2_m)
+            return if name == 0 { S + 132 } else { if lua.mem.m_i8(name + 7, c2_m).to_i32() >= 0 { name + 16 } else { lua.mem.m_u32(name + 16, c2_m) } }  // "(no name)"
         }
         _ => {
             return 0
@@ -1600,23 +1843,33 @@ fn aux_upvalue(mut c: lua.mem.Cx, fi: u32, n: i32, val: u32, owner: u32) -> u32 
     }
     0
 }
+@inline @overflow(wrap)
+fn aux_upvalue(mut c: lua.mem.Cx, fi: u32, n: i32, val: u32, owner: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_aux_upvalue(fi, n, val, owner, mut c2_m, mut c.fault)
+}
 
 @inline @overflow(wrap)
-fn getupvalref(mut c: lua.mem.Cx, L: u32, fidx: i32, n: i32, pf: u32) -> u32 needs { lua.mem.World } {
+priv fn c2m_getupvalref(L: u32, fidx: i32, n: i32, pf: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let f: u32 = 0
-    let fi: u32 = index2value(mut c, L, fidx)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    f = { (); { (); lua.mem.m_u32(fi, _1) } }
+    let fi: u32 = c2m_index2value(L, fidx, c2_m)
+    f = { (); { (); lua.mem.m_u32(fi, c2_m) } }
     if pf != 0 {
-        lua.mem.m_set_u32(pf, f, mut _1, mut c.fault)
+        lua.mem.m_set_u32(pf, f, mut c2_m, mut c2_f)
     }
-    if 1 <= n && n <= lua.mem.m_i32(lua.mem.m_u32(f + 12, _1) + 12, _1) {
+    if 1 <= n && n <= lua.mem.m_i32(lua.mem.m_u32(f + 12, c2_m) + 12, c2_m) {
         return f + (n - 1).to_u32() * 4 + 16
     } else {
         // get its upvalue pointer
         return S + 144
     }
     0
+}
+@inline @overflow(wrap)
+fn getupvalref(mut c: lua.mem.Cx, L: u32, fidx: i32, n: i32, pf: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_getupvalref(L, fidx, n, pf, mut c2_m, mut c.fault)
 }
 
 /// Calls function `k` of this file through a pointer (register fast path).

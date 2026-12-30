@@ -11,13 +11,18 @@ const F: u32 = lua.code.at.unit_lzio_fn
 
 
 @overflow(wrap)
+priv fn c2m_luaZ_init(L: u32, z: u32, reader: u32, data: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    lua.mem.m_set_u32(z + 16, L, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(z + 8, reader, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(z + 12, data, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(z, 0, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(z + 4, 0, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 pub fn luaZ_init(mut c: lua.mem.Cx, L: u32, z: u32, reader: u32, data: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(z + 16, L, mut _1, mut c.fault)
-    lua.mem.m_set_u32(z + 8, reader, mut _1, mut c.fault)
-    lua.mem.m_set_u32(z + 12, data, mut _1, mut c.fault)
-    lua.mem.m_set_u32(z, 0, mut _1, mut c.fault)
-    lua.mem.m_set_u32(z + 4, 0, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_luaZ_init(L, z, reader, data, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -29,13 +34,14 @@ pub fn luaZ_read(mut c: lua.mem.Cx, z: u32, b: u32, n: u32) -> u32 needs { lua.m
         if checkbuffer(mut c, z)? == 0 {
             return n
         }
+        let _1 = c.m[0u64..c.mem_len()]
         // no more input; return number of missing bytes
-        m = if n <= c.u32(z) { n } else { c.u32(z) }
+        m = if n <= lua.mem.m_u32(z, _1) { n } else { lua.mem.m_u32(z, _1) }
         // min. between n and z->n
         c.memcpy(b, c.u32(z + 4), m)
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
-        lua.mem.m_set_u32(z, lua.mem.m_u32(z, _1) - m, mut _1, mut c.fault)
-        lua.mem.m_set_u32(z + 4, lua.mem.m_u32(z + 4, _1) + m, mut _1, mut c.fault)
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
+        lua.mem.m_set_u32(z, lua.mem.m_u32(z, _2) - m, mut _2, mut c.fault)
+        lua.mem.m_set_u32(z + 4, lua.mem.m_u32(z + 4, _2) + m, mut _2, mut c.fault)
         b = b + m
         n -= m
     }

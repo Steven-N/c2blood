@@ -11,19 +11,24 @@ const F: u32 = lua.code.at.unit_lgc_fn
 
 
 @overflow(wrap)
-pub fn luaC_fix(mut c: lua.mem.Cx, L: u32, o: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let g: u32 = lua.mem.m_u32(L + 12, _1)
+priv fn c2m_luaC_fix(L: u32, o: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let g: u32 = lua.mem.m_u32(L + 12, c2_m)
     // object must be 1st in 'allgc' list!
-    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, _1) & 199, mut _1, mut c.fault)
+    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, c2_m) & 199, mut c2_m, mut c2_f)
     // they will be gray forever
-    lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, _1).to_i32() & (-8)) | 4).to_u8(), mut _1, mut c.fault)
+    lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, c2_m).to_i32() & (-8)) | 4).to_u8(), mut c2_m, mut c2_f)
     // and old forever
-    lua.mem.m_set_u32(g + 88, lua.mem.m_u32(o, _1), mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 88, lua.mem.m_u32(o, c2_m), mut c2_m, mut c2_f)
     // remove object from 'allgc' list
-    lua.mem.m_set_u32(o, lua.mem.m_u32(g + 124, _1), mut _1, mut c.fault)
+    lua.mem.m_set_u32(o, lua.mem.m_u32(g + 124, c2_m), mut c2_m, mut c2_f)
     // link it to 'fixedgc' list
-    lua.mem.m_set_u32(g + 124, o, mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 124, o, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+pub fn luaC_fix(mut c: lua.mem.Cx, L: u32, o: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_luaC_fix(L, o, mut c2_m, mut c.fault)
 }
 
 /// Call all finalizers of the objects in the given Lua state, and
@@ -162,20 +167,26 @@ pub fn luaC_barrier_(mut c: lua.mem.Cx, L: u32, o: u32, v: u32) needs { lua.mem.
 /// barrier that moves collector backward, that is, mark the black object
 /// pointing to a white object as gray again.
 @overflow(wrap)
-pub fn luaC_barrierback_(mut c: lua.mem.Cx, L: u32, o: u32) needs { lua.mem.World } {
-    let g: u32 = c.u32(L + 12)
-    if (c.u8(o + 5).to_i32() & 7) == 6 {
+priv fn c2m_luaC_barrierback_(L: u32, o: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let g: u32 = lua.mem.m_u32(L + 12, c2_m)
+    if (lua.mem.m_u8(o + 5, c2_m).to_i32() & 7) == 6 {
         // already in gray list?
-        c.set_u8(o + 5, c.u8(o + 5) & 199)
+        lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, c2_m) & 199, mut c2_m, mut c2_f)
     } else {
         // make it gray to become touched1
         // link it in 'grayagain' and paint it gray
-        linkgclist_(mut c, { (); o }, getgclist(mut c, o), g + 104)
+        c2m_linkgclist_({ (); o }, c2m_getgclist(o, c2_m), g + 104, mut c2_m, mut c2_f)
     }
-    if (c.u8(o + 5).to_i32() & 7) > 1 {
+    if (lua.mem.m_u8(o + 5, c2_m).to_i32() & 7) > 1 {
         // generational mode?
-        c.set_u8(o + 5, ((c.u8(o + 5).to_i32() & (-8)) | 5).to_u8())
+        lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, c2_m).to_i32() & (-8)) | 5).to_u8(), mut c2_m, mut c2_f)
     }
+}
+@inline @overflow(wrap)
+pub fn luaC_barrierback_(mut c: lua.mem.Cx, L: u32, o: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_luaC_barrierback_(L, o, mut c2_m, mut c.fault)
 }
 
 /// if object 'o' has a finalizer, remove it from 'allgc' list (must
@@ -289,12 +300,14 @@ fn reallymarkobject(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
             } else {
                 // else...
                 // FALLTHROUGH
-                linkgclist_(mut c, { (); o }, getgclist(mut c, o), g + 100)
+                let _3 = c.m.slice_mut(0u64, c.mem_len())
+                c2m_linkgclist_({ (); o }, c2m_getgclist(o, _3), g + 100, mut _3, mut c.fault)
                 // to be visited later
             }
         }
         6i32 | 38i32 | 5i32 | 8i32 | 10i32 => {
-            linkgclist_(mut c, { (); o }, getgclist(mut c, o), g + 100)
+            let _4 = c.m.slice_mut(0u64, c.mem_len())
+            c2m_linkgclist_({ (); o }, c2m_getgclist(o, _4), g + 100, mut _4, mut c.fault)
         }
         _ => {}
     }
@@ -377,16 +390,19 @@ fn objsize(mut c: lua.mem.Cx, o: u32) -> i32 needs { lua.mem.World } {
             res = c.luaH_size({ (); o })
         }
         6i32 => {
+            let _1 = c.m[0u64..c.mem_len()]
             let cl: u32 = { (); o }
-            res = 16 + 4 * c.u8(cl + 6).to_u32()
+            res = 16 + 4 * lua.mem.m_u8(cl + 6, _1).to_u32()
         }
         38i32 => {
+            let _2 = c.m[0u64..c.mem_len()]
             let cl_2: u32 = { (); o }
-            res = 16 + 16 * c.u8(cl_2 + 6).to_u32()
+            res = 16 + 16 * lua.mem.m_u8(cl_2 + 6, _2).to_u32()
         }
         7i32 => {
             let u: u32 = { (); o }
-            res = (if c.u16(u + 6).to_i32() == 0 { 16u32 } else { 24 + 16 * c.u16(u + 6).to_u32() }) + c.u32(u + 8)
+            let _3 = c.m[0u64..c.mem_len()]
+            res = (if lua.mem.m_u16(u + 6, _3).to_i32() == 0 { 16u32 } else { 24 + 16 * lua.mem.m_u16(u + 6, _3).to_u32() }) + lua.mem.m_u32(u + 8, _3)
         }
         10i32 => {
             res = c.luaF_protosize({ (); o })
@@ -396,7 +412,8 @@ fn objsize(mut c: lua.mem.Cx, o: u32) -> i32 needs { lua.mem.World } {
         }
         4i32 => {
             let ts: u32 = { (); o }
-            res = 16 + (c.i8(ts + 7).to_u32() + 1) * 1
+            let _4 = c.m[0u64..c.mem_len()]
+            res = 16 + (lua.mem.m_i8(ts + 7, _4).to_u32() + 1) * 1
         }
         20i32 => {
             let ts_2: u32 = { (); o }
@@ -413,8 +430,9 @@ fn objsize(mut c: lua.mem.Cx, o: u32) -> i32 needs { lua.mem.World } {
 }
 
 @inline @overflow(wrap)
-fn getgclist(mut c: lua.mem.Cx, o: u32) -> u32 needs { lua.mem.World } {
-    match c.u8(o + 4).to_i32() {
+priv fn c2m_getgclist(o: u32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    match lua.mem.m_u8(o + 4, c2_m).to_i32() {
         5i32 => {
             return { (); o } + 24
         }
@@ -440,16 +458,25 @@ fn getgclist(mut c: lua.mem.Cx, o: u32) -> u32 needs { lua.mem.World } {
     }
     0
 }
+@inline @overflow(wrap)
+fn getgclist(mut c: lua.mem.Cx, o: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_getgclist(o, c2_m)
+}
 
 /// Link a collectable object 'o' with a known type into the list 'p'.
 /// (Must be a macro to access the 'gclist' field in different types.)
 @inline(always) @overflow(wrap)
-fn linkgclist_(mut c: lua.mem.Cx, o: u32, pnext: u32, list: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_linkgclist_(o: u32, pnext: u32, list: u32, mut c2_m: [u8], mut c2_f: bool) {
     // cannot be in a gray list
-    lua.mem.m_set_u32(pnext, lua.mem.m_u32(list, _1), mut _1, mut c.fault)
-    lua.mem.m_set_u32(list, o, mut _1, mut c.fault)
-    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, _1) & 199, mut _1, mut c.fault)
+    lua.mem.m_set_u32(pnext, lua.mem.m_u32(list, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(list, o, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, c2_m) & 199, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+fn linkgclist_(mut c: lua.mem.Cx, o: u32, pnext: u32, list: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_linkgclist_(o, pnext, list, mut c2_m, mut c.fault)
 }
 
 /// Clear keys for empty entries in tables. If entry is empty, mark its
@@ -459,10 +486,15 @@ fn linkgclist_(mut c: lua.mem.Cx, o: u32, pnext: u32, list: u32) needs { lua.mem
 /// its associated empty value is enough to signal that the entry is
 /// logically empty.
 @inline(always) @overflow(wrap)
-fn clearkey(mut c: lua.mem.Cx, n: u32) needs { lua.mem.World } {
-    if c.u8(n + 9).to_i32() & 64 != 0 {
-        c.set_u8(n + 9, 11)
+priv fn c2m_clearkey(n: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if lua.mem.m_u8(n + 9, c2_m).to_i32() & 64 != 0 {
+        lua.mem.m_set_u8(n + 9, 11, mut c2_m, mut c2_f)
     }
+}
+@inline @overflow(wrap)
+fn clearkey(mut c: lua.mem.Cx, n: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_clearkey(n, mut c2_m, mut c.fault)
 }
 
 /// tells whether a key or value can be cleared from a weak
@@ -555,10 +587,14 @@ fn remarkupvals(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
 }
 
 @inline(always) @overflow(wrap)
+priv fn c2m_cleargraylists(g: u32, mut c2_m: [u8], mut c2_f: bool) {
+    lua.mem.m_set_u32(g + 100, { lua.mem.m_set_u32(g + 104, 0, mut c2_m, mut c2_f); 0u32 }, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(g + 108, { let _1: u32 = { lua.mem.m_set_u32(g + 112, 0, mut c2_m, mut c2_f); 0u32 }; lua.mem.m_set_u32(g + 116, _1, mut c2_m, mut c2_f); _1 }, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 fn cleargraylists(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(g + 100, { lua.mem.m_set_u32(g + 104, 0, mut _1, mut c.fault); 0u32 }, mut _1, mut c.fault)
-    lua.mem.m_set_u32(g + 108, { let _2: u32 = { lua.mem.m_set_u32(g + 112, 0, mut _1, mut c.fault); 0u32 }; lua.mem.m_set_u32(g + 116, _2, mut _1, mut c.fault); _2 }, mut _1, mut c.fault)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_cleargraylists(g, mut c2_m, mut c.fault)
 }
 
 /// mark root set and reset all gray lists, to start a new collection.
@@ -566,8 +602,9 @@ fn cleargraylists(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
 /// during a cycle.
 @inline @overflow(wrap)
 fn restartcollection(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
-    cleargraylists(mut c, g)
-    c.set_i32(g + 16, 0)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    c2m_cleargraylists(g, mut _1, mut c.fault)
+    lua.mem.m_set_i32(g + 16, 0, mut _1, mut c.fault)
     if c.u8(g + 740 + 5).to_i32() & 24 != 0 {
         reallymarkobject(mut c, g, { (); g + 740 })
     }
@@ -588,17 +625,22 @@ fn restartcollection(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
 /// This function is a no-op in incremental mode, as objects cannot be
 /// marked as touched in that mode.
 @inline(always) @overflow(wrap)
-fn genlink(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
-    if (c.u8(o + 5).to_i32() & 7) == 5 {
+priv fn c2m_genlink(g: u32, o: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if (lua.mem.m_u8(o + 5, c2_m).to_i32() & 7) == 5 {
         // touched in this cycle?
-        linkgclist_(mut c, { (); o }, getgclist(mut c, o), g + 104)
+        c2m_linkgclist_({ (); o }, c2m_getgclist(o, c2_m), g + 104, mut c2_m, mut c2_f)
     } else {
         // link it back in 'grayagain'
         // everything else do not need to be linked back
-        if (c.u8(o + 5).to_i32() & 7) == 6 {
-            c.set_u8(o + 5, ((c.u8(o + 5).to_i32() & (-8)) | 4).to_u8())
+        if (lua.mem.m_u8(o + 5, c2_m).to_i32() & 7) == 6 {
+            lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, c2_m).to_i32() & (-8)) | 4).to_u8(), mut c2_m, mut c2_f)
         }
     }
+}
+@inline @overflow(wrap)
+fn genlink(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_genlink(g, o, mut c2_m, mut c.fault)
 }
 
 /// Traverse a table with weak values and link it to proper list. During
@@ -608,11 +650,12 @@ fn genlink(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
 /// to check table age in generational mode.
 @overflow(wrap)
 fn traverseweakvalue(mut c: lua.mem.Cx, g: u32, h: u32) needs { lua.mem.World } {
+    let _1 = c.m[0u64..c.mem_len()]
     let n: u32 = 0
-    let limit: u32 = c.u32(h + 16) + (1u32 << c.u8(h + 7).to_i32().to_u32()) * 24
+    let limit: u32 = lua.mem.m_u32(h + 16, _1) + (1u32 << lua.mem.m_u8(h + 7, _1).to_i32().to_u32()) * 24
     // if there is array part, assume it may have white values (it is not
     // worth traversing it now just to check)
-    let hasclears: i32 = lua.mem.int(c.u32(h + 8) > 0)
+    let hasclears: i32 = lua.mem.int(lua.mem.m_u32(h + 8, _1) > 0)
     n = c.u32(h + 16)
     while n < limit {
         // traverse hash part
@@ -631,16 +674,17 @@ fn traverseweakvalue(mut c: lua.mem.Cx, g: u32, h: u32) needs { lua.mem.World } 
         }
         n += 24
     }
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     // table will have to be cleared
-    if c.u8(g + 83).to_i32() == 0 {
-        linkgclist_(mut c, { (); h }, h + 24, g + 104)
+    if lua.mem.m_u8(g + 83, _2).to_i32() == 0 {
+        c2m_linkgclist_({ (); h }, h + 24, g + 104, mut _2, mut c.fault)
     } else {
         // must retraverse it in atomic phase
         if hasclears != 0 {
-            linkgclist_(mut c, { (); h }, h + 24, g + 108)
+            c2m_linkgclist_({ (); h }, h + 24, g + 108, mut _2, mut c.fault)
         } else {
             // has to be cleared later
-            genlink(mut c, g, { (); h })
+            c2m_genlink(g, { (); h }, mut _2, mut c.fault)
         }
     }
 }
@@ -653,7 +697,8 @@ fn traversearray(mut c: lua.mem.Cx, g: u32, h: u32) -> i32 needs { lua.mem.World
     // true if some object is marked in this traversal
     let i: u32 = 0
     while i < asize {
-        let o: u32 = if c.u8(c.u32(h + 12) + i + 4).to_i32() & 64 != 0 { c.u32(c.u32(h + 12) - 8 - i * 8) } else { 0 }
+        let _1 = c.m[0u64..c.mem_len()]
+        let o: u32 = if lua.mem.m_u8(lua.mem.m_u32(h + 12, _1) + i + 4, _1).to_i32() & 64 != 0 { lua.mem.m_u32(lua.mem.m_u32(h + 12, _1) - 8 - i * 8, _1) } else { 0 }
         if o != 0 && c.u8(o + 5).to_i32() & 24 != 0 {
             marked = 1
             reallymarkobject(mut c, g, o)
@@ -687,17 +732,19 @@ fn traverseephemeron(mut c: lua.mem.Cx, g: u32, h: u32, inv: i32) -> i32 needs {
     // (see 'convergeephemerons')
     i = 0
     while i < nsize {
-        let n: u32 = if inv != 0 { c.u32(h + 16) + (nsize - 1 - i) * 24 } else { c.u32(h + 16) + i * 24 }
+        let _1 = c.m[0u64..c.mem_len()]
+        let n: u32 = if inv != 0 { lua.mem.m_u32(h + 16, _1) + (nsize - 1 - i) * 24 } else { lua.mem.m_u32(h + 16, _1) + i * 24 }
         if (c.u8(n + 8).to_i32() & 15) == 0 {
             // entry is empty?
             clearkey(mut c, n)
         } else {
             // clear its key
             if (iscleared(mut c, g, if c.u8(n + 9).to_i32() & 64 != 0 { c.u32(n + 16) } else { 0 }) != 0) {
+                let _2 = c.m[0u64..c.mem_len()]
                 // key is not marked (yet)?
                 hasclears = 1
                 // table must be cleared
-                if (c.u8(n + 8).to_i32() & 64 != 0 && c.u8({ (); c.u32(n) } + 5).to_i32() & 24 != 0) {
+                if (lua.mem.m_u8(n + 8, _2).to_i32() & 64 != 0 && lua.mem.m_u8({ (); lua.mem.m_u32(n, _2) } + 5, _2).to_i32() & 24 != 0) {
                     // value not marked yet?
                     hasww = 1
                 }
@@ -712,23 +759,24 @@ fn traverseephemeron(mut c: lua.mem.Cx, g: u32, h: u32, inv: i32) -> i32 needs {
         }
         i += 1
     }
+    let _3 = c.m.slice_mut(0u64, c.mem_len())
     // mark it now
     // link table into proper list
-    if c.u8(g + 83).to_i32() == 0 {
-        linkgclist_(mut c, { (); h }, h + 24, g + 104)
+    if lua.mem.m_u8(g + 83, _3).to_i32() == 0 {
+        c2m_linkgclist_({ (); h }, h + 24, g + 104, mut _3, mut c.fault)
     } else {
         // must retraverse it in atomic phase
         if hasww != 0 {
             // table has white->white entries?
-            linkgclist_(mut c, { (); h }, h + 24, g + 112)
+            c2m_linkgclist_({ (); h }, h + 24, g + 112, mut _3, mut c.fault)
         } else {
             // have to propagate again
             if hasclears != 0 {
                 // table has white keys?
-                linkgclist_(mut c, { (); h }, h + 24, g + 116)
+                c2m_linkgclist_({ (); h }, h + 24, g + 116, mut _3, mut c.fault)
             } else {
                 // may have to clean white keys
-                genlink(mut c, g, { (); h })
+                c2m_genlink(g, { (); h }, mut _3, mut c.fault)
             }
         }
     }
@@ -738,8 +786,9 @@ fn traverseephemeron(mut c: lua.mem.Cx, g: u32, h: u32, inv: i32) -> i32 needs {
 
 @overflow(wrap)
 fn traversestrongtable(mut c: lua.mem.Cx, g: u32, h: u32) needs { lua.mem.World } {
+    let _1 = c.m[0u64..c.mem_len()]
     let n: u32 = 0
-    let limit: u32 = c.u32(h + 16) + (1u32 << c.u8(h + 7).to_i32().to_u32()) * 24
+    let limit: u32 = lua.mem.m_u32(h + 16, _1) + (1u32 << lua.mem.m_u8(h + 7, _1).to_i32().to_u32()) * 24
     traversearray(mut c, g, h)
     n = c.u32(h + 16)
     while n < limit {
@@ -765,13 +814,14 @@ fn traversestrongtable(mut c: lua.mem.Cx, g: u32, h: u32) needs { lua.mem.World 
 @inline @overflow(wrap)
 fn getmode(mut c: lua.mem.Cx, g: u32, h: u32) -> i32 needs { lua.mem.World } {
     let mode: u32 = if c.u32(h + 20) == 0 || c.u8(c.u32(h + 20) + 6).to_u32() & 8 != 0 { 0u32 } else { c.luaT_gettm(c.u32(h + 20), 3, c.u32(g + 180)) }
-    if mode == 0 || (c.u8(mode + 8).to_i32() & 15) != 4 {
+    let _1 = c.m[0u64..c.mem_len()]
+    if mode == 0 || (lua.mem.m_u8(mode + 8, _1).to_i32() & 15) != 4 {
         return 0
     } else {
         // ignore non-string modes
-        let smode: u32 = if c.i8({ (); { (); c.u32(mode) } } + 7).to_i32() >= 0 { { (); { (); c.u32(mode) } } + 16 } else { c.u32({ (); { (); c.u32(mode) } } + 16) }
-        let weakkey: u32 = c.strchr(smode, 107)
-        let weakvalue: u32 = c.strchr(smode, 118)
+        let smode: u32 = if lua.mem.m_i8({ (); { (); lua.mem.m_u32(mode, _1) } } + 7, _1).to_i32() >= 0 { { (); { (); lua.mem.m_u32(mode, _1) } } + 16 } else { lua.mem.m_u32({ (); { (); lua.mem.m_u32(mode, _1) } } + 16, _1) }
+        let weakkey: u32 = lua.mem.m_strchr(smode, 107, _1)
+        let weakvalue: u32 = lua.mem.m_strchr(smode, 118, _1)
         return (lua.mem.int(weakkey != 0) << 1) | lua.mem.int(weakvalue != 0)
     }
     0
@@ -798,18 +848,20 @@ fn traversetable(mut c: lua.mem.Cx, g: u32, h: u32) -> i32 needs { lua.mem.World
             let _ = traverseephemeron(mut c, g, h, 0)
         }
         3i32 => {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
             // all weak; nothing to traverse
-            if c.u8(g + 83).to_i32() == 0 {
-                linkgclist_(mut c, { (); h }, h + 24, g + 104)
+            if lua.mem.m_u8(g + 83, _1).to_i32() == 0 {
+                c2m_linkgclist_({ (); h }, h + 24, g + 104, mut _1, mut c.fault)
             } else {
                 // must visit again its metatable
-                linkgclist_(mut c, { (); h }, h + 24, g + 116)
+                c2m_linkgclist_({ (); h }, h + 24, g + 116, mut _1, mut c.fault)
             }
             // must clear collected entries
         }
         _ => {}
     }
-    return (1 + 2 * (1u32 << c.u8(h + 7).to_i32().to_u32()) + c.u32(h + 8)).to_i32()
+    let _2 = c.m[0u64..c.mem_len()]
+    return (1 + 2 * (1u32 << lua.mem.m_u8(h + 7, _2).to_i32().to_u32()) + lua.mem.m_u32(h + 8, _2)).to_i32()
 }
 
 @inline @overflow(wrap)
@@ -828,8 +880,9 @@ fn traverseudata(mut c: lua.mem.Cx, g: u32, u: u32) -> i32 needs { lua.mem.World
         }
         i += 1
     }
-    genlink(mut c, g, { (); u })
-    return 1 + c.u16(u + 6).to_i32()
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    c2m_genlink(g, { (); u }, mut _1, mut c.fault)
+    return 1 + lua.mem.m_u16(u + 6, _1).to_i32()
 }
 
 /// Traverse a prototype. (While a prototype is being build, its
@@ -881,7 +934,8 @@ fn traverseproto(mut c: lua.mem.Cx, g: u32, f: u32) -> i32 needs { lua.mem.World
         }
         i += 1
     }
-    return 1 + c.i32(f + 16) + c.i32(f + 12) + c.i32(f + 28) + c.i32(f + 32)
+    let _1 = c.m[0u64..c.mem_len()]
+    return 1 + lua.mem.m_i32(f + 16, _1) + lua.mem.m_i32(f + 12, _1) + lua.mem.m_i32(f + 28, _1) + lua.mem.m_i32(f + 32, _1)
 }
 
 @inline @overflow(wrap)
@@ -910,8 +964,9 @@ fn traverseLclosure(mut c: lua.mem.Cx, g: u32, cl: u32) -> i32 needs { lua.mem.W
     // mark its prototype
     i = 0
     while i < c.u8(cl + 6).to_i32() {
+        let _1 = c.m[0u64..c.mem_len()]
         // visit its upvalues
-        let uv: u32 = c.u32(cl + i.to_u32() * 4 + 16)
+        let uv: u32 = lua.mem.m_u32(cl + i.to_u32() * 4 + 16, _1)
         if uv != 0 {
             if c.u8(uv + 5).to_i32() & 24 != 0 {
                 reallymarkobject(mut c, g, { (); uv })
@@ -936,9 +991,10 @@ fn traverseLclosure(mut c: lua.mem.Cx, g: u32, cl: u32) -> i32 needs { lua.mem.W
 @overflow(wrap)
 fn traversethread(mut c: lua.mem.Cx, g: u32, th: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let uv: u32 = 0
-    let o: u32 = c.u32(th + 24)
-    if (c.u8(th + 5).to_i32() & 7) > 1 || c.u8(g + 83).to_i32() == 0 {
-        linkgclist_(mut c, { (); th }, th + 36, g + 104)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let o: u32 = lua.mem.m_u32(th + 24, _1)
+    if (lua.mem.m_u8(th + 5, _1).to_i32() & 7) > 1 || lua.mem.m_u8(g + 83, _1).to_i32() == 0 {
+        c2m_linkgclist_({ (); th }, th + 36, g + 104, mut _1, mut c.fault)
     }
     // insert into 'grayagain' list
     if o == 0 {
@@ -965,31 +1021,33 @@ fn traversethread(mut c: lua.mem.Cx, g: u32, th: u32) -> i32 needs { lua.mem.Wor
         if c.u8(g + 87) == 0 {
             c.luaD_shrinkstack(th)?
         }
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
         // do not change stack in emergency cycle
-        o = lua.mem.m_u32(th + 8, _1)
-        while o < lua.mem.m_u32(th + 20, _1) + 80 {
-            lua.mem.m_set_u8(o + 8, 0, mut _1, mut c.fault)
+        o = lua.mem.m_u32(th + 8, _2)
+        while o < lua.mem.m_u32(th + 20, _2) + 80 {
+            lua.mem.m_set_u8(o + 8, 0, mut _2, mut c.fault)
             o += 16
         }
         // clear dead stack slice
         // 'remarkupvals' may have removed thread from 'twups' list
-        if lua.mem.m_u32(th + 40, _1) == th && lua.mem.m_u32(th + 28, _1) != 0 {
-            lua.mem.m_set_u32(th + 40, lua.mem.m_u32(g + 156, _1), mut _1, mut c.fault)
+        if lua.mem.m_u32(th + 40, _2) == th && lua.mem.m_u32(th + 28, _2) != 0 {
+            lua.mem.m_set_u32(th + 40, lua.mem.m_u32(g + 156, _2), mut _2, mut c.fault)
             // link it back to the list
-            lua.mem.m_set_u32(g + 156, th, mut _1, mut c.fault)
+            lua.mem.m_set_u32(g + 156, th, mut _2, mut c.fault)
         }
     }
-    return 1 + ((c.u32(th + 8).to_i64() - c.u32(th + 24).to_i64()) / 16i64).to_i32()
+    let _3 = c.m[0u64..c.mem_len()]
+    return 1 + ((lua.mem.m_u32(th + 8, _3).to_i64() - lua.mem.m_u32(th + 24, _3).to_i64()) / 16i64).to_i32()
 }
 
 /// traverse one gray object, turning it to black. Return an estimate
 /// of the number of slots traversed.
 @overflow(wrap)
 fn propagatemark(mut c: lua.mem.Cx, g: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let o: u32 = c.u32(g + 100)
-    c.set_u8(o + 5, c.u8(o + 5) | 32)
-    c.set_u32(g + 100, c.u32(getgclist(mut c, o)))
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let o: u32 = lua.mem.m_u32(g + 100, _1)
+    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, _1) | 32, mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 100, lua.mem.m_u32(c2m_getgclist(o, _1), _1), mut _1, mut c.fault)
     // remove from 'gray' list
     match c.u8(o + 4).to_i32() {
         5i32 => {
@@ -1065,7 +1123,8 @@ fn clearbykeys(mut c: lua.mem.Cx, g: u32, l: u32) needs { lua.mem.World } {
     let l = l
     while l != 0 {
         let h: u32 = { (); l }
-        let limit: u32 = c.u32(h + 16) + (1u32 << c.u8(h + 7).to_i32().to_u32()) * 24
+        let _1 = c.m[0u64..c.mem_len()]
+        let limit: u32 = lua.mem.m_u32(h + 16, _1) + (1u32 << lua.mem.m_u8(h + 7, _1).to_i32().to_u32()) * 24
         let n: u32 = c.u32(h + 16)
         while n < limit {
             if (iscleared(mut c, g, if c.u8(n + 9).to_i32() & 64 != 0 { c.u32(n + 16) } else { 0 }) != 0) {
@@ -1090,13 +1149,15 @@ fn clearbyvalues(mut c: lua.mem.Cx, g: u32, l: u32, f: u32) needs { lua.mem.Worl
     let l = l
     while l != f {
         let h: u32 = { (); l }
+        let _1 = c.m[0u64..c.mem_len()]
         let n: u32 = 0
-        let limit: u32 = c.u32(h + 16) + (1u32 << c.u8(h + 7).to_i32().to_u32()) * 24
+        let limit: u32 = lua.mem.m_u32(h + 16, _1) + (1u32 << lua.mem.m_u8(h + 7, _1).to_i32().to_u32()) * 24
         let i: u32 = 0
-        let asize: u32 = c.u32(h + 8)
+        let asize: u32 = lua.mem.m_u32(h + 8, _1)
         i = 0
         while i < asize {
-            let o: u32 = if c.u8(c.u32(h + 12) + i + 4).to_i32() & 64 != 0 { c.u32(c.u32(h + 12) - 8 - i * 8) } else { 0 }
+            let _2 = c.m[0u64..c.mem_len()]
+            let o: u32 = if lua.mem.m_u8(lua.mem.m_u32(h + 12, _2) + i + 4, _2).to_i32() & 64 != 0 { lua.mem.m_u32(lua.mem.m_u32(h + 12, _2) - 8 - i * 8, _2) } else { 0 }
             if iscleared(mut c, g, o) != 0 {
                 // value was collected?
                 c.set_u8(c.u32(h + 12) + i + 4, 16)
@@ -1183,23 +1244,25 @@ fn freeobj(mut c: lua.mem.Cx, L: u32, o: u32) needs { lua.mem.World } fails { lu
 fn sweeplist(mut c: lua.mem.Cx, L: u32, p: u32, countin: i32) -> u32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     let p = p
     let countin = countin
-    let g: u32 = c.u32(L + 12)
-    let ow: i32 = c.u8(g + 82).to_i32() ^ 24
-    let white: i32 = (c.u8(g + 82).to_i32() & 24).to_u8().to_i32()
+    let _1 = c.m[0u64..c.mem_len()]
+    let g: u32 = lua.mem.m_u32(L + 12, _1)
+    let ow: i32 = lua.mem.m_u8(g + 82, _1).to_i32() ^ 24
+    let white: i32 = (lua.mem.m_u8(g + 82, _1).to_i32() & 24).to_u8().to_i32()
     // current white
-    while (c.u32(p) != 0 && { let _1 = countin; countin -= 1; _1 } > 0) {
-        let curr: u32 = c.u32(p)
-        let marked: i32 = c.u8(curr + 5).to_i32()
+    while (c.u32(p) != 0 && { let _2 = countin; countin -= 1; _2 } > 0) {
+        let _3 = c.m[0u64..c.mem_len()]
+        let curr: u32 = lua.mem.m_u32(p, _3)
+        let marked: i32 = lua.mem.m_u8(curr + 5, _3).to_i32()
         if marked & ow != 0 {
             // is 'curr' dead?
             c.set_u32(p, c.u32(curr))
             // remove 'curr' from list
             freeobj(mut c, L, curr)?
         } else {
-            let _2 = c.m.slice_mut(0u64, c.mem_len())
+            let _4 = c.m.slice_mut(0u64, c.mem_len())
             // erase 'curr'
             // change mark to 'white' and age to 'new'
-            lua.mem.m_set_u8(curr + 5, ((marked & (-64)) | white | 0).to_u8(), mut _2, mut c.fault)
+            lua.mem.m_set_u8(curr + 5, ((marked & (-64)) | white | 0).to_u8(), mut _4, mut c.fault)
             p = curr
         }
     }
@@ -1233,27 +1296,32 @@ fn checkSizes(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fails {
 /// Get the next udata to be finalized from the 'tobefnz' list, and
 /// link it back into the 'allgc' list.
 @inline @overflow(wrap)
-fn udata2finalize(mut c: lua.mem.Cx, g: u32) -> u32 needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let o: u32 = lua.mem.m_u32(g + 120, _1)
+priv fn c2m_udata2finalize(g: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
+    let o: u32 = lua.mem.m_u32(g + 120, c2_m)
     // get first element
-    lua.mem.m_set_u32(g + 120, lua.mem.m_u32(o, _1), mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 120, lua.mem.m_u32(o, c2_m), mut c2_m, mut c2_f)
     // remove it from 'tobefnz' list
-    lua.mem.m_set_u32(o, lua.mem.m_u32(g + 88, _1), mut _1, mut c.fault)
+    lua.mem.m_set_u32(o, lua.mem.m_u32(g + 88, c2_m), mut c2_m, mut c2_f)
     // return it to 'allgc' list
-    lua.mem.m_set_u32(g + 88, o, mut _1, mut c.fault)
-    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, _1) & 191, mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 88, o, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(o + 5, lua.mem.m_u8(o + 5, c2_m) & 191, mut c2_m, mut c2_f)
     // object is "normal" again
-    if 3 <= lua.mem.m_u8(g + 83, _1).to_i32() && lua.mem.m_u8(g + 83, _1).to_i32() <= 6 {
-        lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, _1).to_i32() & (-57)) | (lua.mem.m_u8(g + 82, _1).to_i32() & 24).to_u8().to_i32()).to_u8(), mut _1, mut c.fault)
+    if 3 <= lua.mem.m_u8(g + 83, c2_m).to_i32() && lua.mem.m_u8(g + 83, c2_m).to_i32() <= 6 {
+        lua.mem.m_set_u8(o + 5, ((lua.mem.m_u8(o + 5, c2_m).to_i32() & (-57)) | (lua.mem.m_u8(g + 82, c2_m).to_i32() & 24).to_u8().to_i32()).to_u8(), mut c2_m, mut c2_f)
     } else {
         // "sweep" object
-        if (lua.mem.m_u8(o + 5, _1).to_i32() & 7) == 3 {
-            lua.mem.m_set_u32(g + 140, o, mut _1, mut c.fault)
+        if (lua.mem.m_u8(o + 5, c2_m).to_i32() & 7) == 3 {
+            lua.mem.m_set_u32(g + 140, o, mut c2_m, mut c2_f)
         }
     }
     // it is the first OLD1 object in the list
     return o
+}
+@inline @overflow(wrap)
+fn udata2finalize(mut c: lua.mem.Cx, g: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_udata2finalize(g, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -1267,11 +1335,11 @@ fn GCTM(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.Throw
     if fp + 16u32 > lua.mem.STACK_HI { let _ = c.stack_full()? }
     c.sp = fp + 16u32
     let v = fp
-    let g: u32 = c.u32(L + 12)
+    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let g: u32 = lua.mem.m_u32(L + 12, _1)
     let tm: u32 = 0
     let io: u32 = v
-    let i_g: u32 = udata2finalize(mut c, g)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+    let i_g: u32 = c2m_udata2finalize(g, mut _1, mut c.fault)
     lua.mem.m_set_u32(io, i_g, mut _1, mut c.fault)
     lua.mem.m_set_u8(io + 8, (lua.mem.m_u8(i_g + 4, _1).to_i32() | 64).to_u8(), mut _1, mut c.fault)
     tm = c.luaT_gettmbyobj(L, v, 2)
@@ -1326,13 +1394,18 @@ fn callallpendingfinalizers(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } f
 
 /// find last 'next' field in list 'p' list (to add elements in its end)
 @inline @overflow(wrap)
-fn findlast(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
-    let _1 = c.m[0u64..c.mem_len()]
+priv fn c2m_findlast(p: u32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
     let p = p
-    while lua.mem.m_u32(p, _1) != 0 {
-        p = lua.mem.m_u32(p, _1)
+    while lua.mem.m_u32(p, c2_m) != 0 {
+        p = lua.mem.m_u32(p, c2_m)
     }
     return p
+}
+@inline @overflow(wrap)
+fn findlast(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_findlast(p, c2_m)
 }
 
 /// Move all unreachable objects (or 'all' objects) that need
@@ -1341,49 +1414,64 @@ fn findlast(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
 /// don't need to be traversed. In incremental mode, 'finobjold1' is NULL,
 /// so the whole list is traversed.)
 @inline @overflow(wrap)
-fn separatetobefnz(mut c: lua.mem.Cx, g: u32, all: i32) needs { lua.mem.World } {
+priv fn c2m_separatetobefnz(g: u32, all: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
     let curr: u32 = 0
     let p: u32 = g + 96
-    let lastnext: u32 = findlast(mut c, g + 120)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    while ({ curr = lua.mem.m_u32(p, _1); curr } != lua.mem.m_u32(g + 148, _1)) {
+    let lastnext: u32 = c2m_findlast(g + 120, c2_m)
+    while ({ curr = lua.mem.m_u32(p, c2_m); curr } != lua.mem.m_u32(g + 148, c2_m)) {
         // traverse all finalizable objects
-        if !(lua.mem.m_u8(curr + 5, _1).to_i32() & 24 != 0 || all != 0) {
+        if !(lua.mem.m_u8(curr + 5, c2_m).to_i32() & 24 != 0 || all != 0) {
             // not being collected?
             p = curr
         } else {
             // don't bother with it
-            if curr == lua.mem.m_u32(g + 144, _1) {
+            if curr == lua.mem.m_u32(g + 144, c2_m) {
                 // removing 'finobjsur'?
-                lua.mem.m_set_u32(g + 144, lua.mem.m_u32(curr, _1), mut _1, mut c.fault)
+                lua.mem.m_set_u32(g + 144, lua.mem.m_u32(curr, c2_m), mut c2_m, mut c2_f)
             }
             // correct it
-            lua.mem.m_set_u32(p, lua.mem.m_u32(curr, _1), mut _1, mut c.fault)
+            lua.mem.m_set_u32(p, lua.mem.m_u32(curr, c2_m), mut c2_m, mut c2_f)
             // remove 'curr' from 'finobj' list
-            lua.mem.m_set_u32(curr, lua.mem.m_u32(lastnext, _1), mut _1, mut c.fault)
+            lua.mem.m_set_u32(curr, lua.mem.m_u32(lastnext, c2_m), mut c2_m, mut c2_f)
             // link at the end of 'tobefnz' list
-            lua.mem.m_set_u32(lastnext, curr, mut _1, mut c.fault)
+            lua.mem.m_set_u32(lastnext, curr, mut c2_m, mut c2_f)
             lastnext = curr
         }
     }
 }
+@inline @overflow(wrap)
+fn separatetobefnz(mut c: lua.mem.Cx, g: u32, all: i32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_separatetobefnz(g, all, mut c2_m, mut c.fault)
+}
 
 /// If pointer 'p' points to 'o', move it to the next element.
 @inline(always) @overflow(wrap)
-fn checkpointer(mut c: lua.mem.Cx, p: u32, o: u32) needs { lua.mem.World } {
-    if o == c.u32(p) {
-        c.set_u32(p, c.u32(o))
+priv fn c2m_checkpointer(p: u32, o: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if o == lua.mem.m_u32(p, c2_m) {
+        lua.mem.m_set_u32(p, lua.mem.m_u32(o, c2_m), mut c2_m, mut c2_f)
     }
+}
+@inline @overflow(wrap)
+fn checkpointer(mut c: lua.mem.Cx, p: u32, o: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_checkpointer(p, o, mut c2_m, mut c.fault)
 }
 
 /// Correct pointers to objects inside 'allgc' list when
 /// object 'o' is being removed from the list.
 @inline(always) @overflow(wrap)
+priv fn c2m_correctpointers(g: u32, o: u32, mut c2_m: [u8], mut c2_f: bool) {
+    c2m_checkpointer(g + 128, o, mut c2_m, mut c2_f)
+    c2m_checkpointer(g + 132, o, mut c2_m, mut c2_f)
+    c2m_checkpointer(g + 136, o, mut c2_m, mut c2_f)
+    c2m_checkpointer(g + 140, o, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 fn correctpointers(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
-    checkpointer(mut c, g + 128, o)
-    checkpointer(mut c, g + 132, o)
-    checkpointer(mut c, g + 136, o)
-    checkpointer(mut c, g + 140, o)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_correctpointers(g, o, mut c2_m, mut c.fault)
 }
 
 /// Set the "time" to wait before starting a new incremental cycle;
@@ -1392,7 +1480,8 @@ fn correctpointers(mut c: lua.mem.Cx, g: u32, o: u32) needs { lua.mem.World } {
 @inline(always) @overflow(wrap)
 fn setpause(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
     let threshold: i32 = c.luaO_applyparam(c.u8(g + 79), c.i32(g + 16))
-    let debt: i32 = threshold - (c.i32(g + 8) - c.i32(g + 12))
+    let _1 = c.m[0u64..c.mem_len()]
+    let debt: i32 = threshold - (lua.mem.m_i32(g + 8, _1) - lua.mem.m_i32(g + 12, _1))
     if debt < 0 {
         debt = 0
     }
@@ -1415,15 +1504,15 @@ fn sweep2old(mut c: lua.mem.Cx, L: u32, p: u32) needs { lua.mem.World } fails { 
             // remove 'curr' from list
             freeobj(mut c, L, curr)?
         } else {
+            let _1 = c.m.slice_mut(0u64, c.mem_len())
             // erase 'curr'
             // all surviving objects become old
-            c.set_u8(curr + 5, ((c.u8(curr + 5).to_i32() & (-8)) | 4).to_u8())
-            if c.u8(curr + 4).to_i32() == 8 {
+            lua.mem.m_set_u8(curr + 5, ((lua.mem.m_u8(curr + 5, _1).to_i32() & (-8)) | 4).to_u8(), mut _1, mut c.fault)
+            if lua.mem.m_u8(curr + 4, _1).to_i32() == 8 {
                 // threads must be watched
                 let th: u32 = { (); curr }
-                linkgclist_(mut c, { (); th }, th + 36, g + 104)
+                c2m_linkgclist_({ (); th }, th + 36, g + 104, mut _1, mut c.fault)
             } else {
-                let _1 = c.m.slice_mut(0u64, c.mem_len())
                 // insert into 'grayagain' list
                 if (lua.mem.m_u8(curr + 4, _1).to_i32() == 9 && lua.mem.m_u32({ (); curr } + 8, _1) != { (); curr } + 16) {
                     lua.mem.m_set_u8(curr + 5, lua.mem.m_u8(curr + 5, _1) & 199, mut _1, mut c.fault)
@@ -1506,43 +1595,43 @@ fn sweepgen(mut c: lua.mem.Cx, L: u32, g: u32, p: u32, limit: u32, pfirstold1: u
 /// anything else become regular old, are marked black, and are removed
 /// from the list.
 @inline @overflow(wrap)
-fn correctgraylist(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
+priv fn c2m_correctgraylist(p: u32, mut c2_m: [u8], mut c2_f: bool) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return 0 }
     let p = p
     let curr: u32 = 0
-    let _3: u32 = 0
-    while ({ curr = c.u32(p); curr } != 0) {
-        let next: u32 = getgclist(mut c, curr)
+    let _2: u32 = 0
+    while ({ curr = lua.mem.m_u32(p, c2_m); curr } != 0) {
+        let next: u32 = c2m_getgclist(curr, c2_m)
         let _1: u32 = 0
         while true {
             if _1 <= 0 {
-                if c.u8(curr + 5).to_i32() & 24 != 0 {
+                if lua.mem.m_u8(curr + 5, c2_m).to_i32() & 24 != 0 {
                     _1 = 1
                     continue
                 } else {
-                    let _2 = c.m.slice_mut(0u64, c.mem_len())
                     // remove all white objects
-                    if (lua.mem.m_u8(curr + 5, _2).to_i32() & 7) == 5 {
+                    if (lua.mem.m_u8(curr + 5, c2_m).to_i32() & 7) == 5 {
                         // touched in this cycle?
-                        lua.mem.m_set_u8(curr + 5, lua.mem.m_u8(curr + 5, _2) | 32, mut _2, mut c.fault)
+                        lua.mem.m_set_u8(curr + 5, lua.mem.m_u8(curr + 5, c2_m) | 32, mut c2_m, mut c2_f)
                         // make it black, for next barrier
-                        lua.mem.m_set_u8(curr + 5, ((lua.mem.m_u8(curr + 5, _2).to_i32() & (-8)) | 6).to_u8(), mut _2, mut c.fault)
+                        lua.mem.m_set_u8(curr + 5, ((lua.mem.m_u8(curr + 5, c2_m).to_i32() & (-8)) | 6).to_u8(), mut c2_m, mut c2_f)
                         _1 = 2
                         continue
                     } else {
                         // keep it in the list and go to next element
-                        if lua.mem.m_u8(curr + 4, _2).to_i32() == 8 {
+                        if lua.mem.m_u8(curr + 4, c2_m).to_i32() == 8 {
                             _1 = 2
                             continue
                         } else {
                             // keep non-white threads on the list
                             // everything else is removed
                             // young objects should be white here
-                            if (lua.mem.m_u8(curr + 5, _2).to_i32() & 7) == 6 {
+                            if (lua.mem.m_u8(curr + 5, c2_m).to_i32() & 7) == 6 {
                                 // advance from TOUCHED2...
-                                lua.mem.m_set_u8(curr + 5, ((lua.mem.m_u8(curr + 5, _2).to_i32() & (-8)) | 4).to_u8(), mut _2, mut c.fault)
+                                lua.mem.m_set_u8(curr + 5, ((lua.mem.m_u8(curr + 5, c2_m).to_i32() & (-8)) | 4).to_u8(), mut c2_m, mut c2_f)
                             }
                             // ... to OLD
-                            lua.mem.m_set_u8(curr + 5, lua.mem.m_u8(curr + 5, _2) | 32, mut _2, mut c.fault)
+                            lua.mem.m_set_u8(curr + 5, lua.mem.m_u8(curr + 5, c2_m) | 32, mut c2_m, mut c2_f)
                             // make object black (to be removed)
                             _1 = 1
                             continue
@@ -1551,36 +1640,44 @@ fn correctgraylist(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
                 }
             }
             if _1 <= 1 {
-                c.set_u32(p, c.u32(next))
-                _3 = 2
+                lua.mem.m_set_u32(p, lua.mem.m_u32(next, c2_m), mut c2_m, mut c2_f)
+                _2 = 2
                 break
             }
             p = next
-            _3 = 2
+            _2 = 2
             break
         }
-        if _3 == 1 { break }
-        if _3 == 2 { _3 = 0; continue }
+        if _2 == 1 { break }
+        if _2 == 2 { _2 = 0; continue }
     }
     return p
+}
+@inline @overflow(wrap)
+fn correctgraylist(mut c: lua.mem.Cx, p: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_correctgraylist(p, mut c2_m, mut c.fault)
 }
 
 /// Correct all gray lists, coalescing them into 'grayagain'.
 @inline @overflow(wrap)
+priv fn c2m_correctgraylists(g: u32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
+    let list: u32 = c2m_correctgraylist(g + 104, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 108, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(g + 108, 0, mut c2_m, mut c2_f)
+    list = c2m_correctgraylist(list, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 116, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(g + 116, 0, mut c2_m, mut c2_f)
+    list = c2m_correctgraylist(list, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 112, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(g + 112, 0, mut c2_m, mut c2_f)
+    let _ = c2m_correctgraylist(list, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
 fn correctgraylists(mut c: lua.mem.Cx, g: u32) needs { lua.mem.World } {
-    let list: u32 = correctgraylist(mut c, g + 104)
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 108, _1), mut _1, mut c.fault)
-    lua.mem.m_set_u32(g + 108, 0, mut _1, mut c.fault)
-    list = correctgraylist(mut c, list)
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 116, _2), mut _2, mut c.fault)
-    lua.mem.m_set_u32(g + 116, 0, mut _2, mut c.fault)
-    list = correctgraylist(mut c, list)
-    let _3 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(list, lua.mem.m_u32(g + 112, _3), mut _3, mut c.fault)
-    lua.mem.m_set_u32(g + 112, 0, mut _3, mut c.fault)
-    let _ = correctgraylist(mut c, list)
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_correctgraylists(g, mut c2_m, mut c.fault)
 }
 
 /// Mark black 'OLD1' objects when starting a new young collection.
@@ -1714,25 +1811,26 @@ fn youngcollection(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fa
 /// else is turned black (not in any gray list).
 @inline @overflow(wrap)
 fn atomic2gen(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    cleargraylists(mut c, g)
-    // sweep all elements making them old
-    c.set_u8(g + 83, 3)
-    sweep2old(mut c, L, g + 88)?
     let _1 = c.m.slice_mut(0u64, c.mem_len())
+    c2m_cleargraylists(g, mut _1, mut c.fault)
+    // sweep all elements making them old
+    lua.mem.m_set_u8(g + 83, 3, mut _1, mut c.fault)
+    sweep2old(mut c, L, g + 88)?
+    let _2 = c.m.slice_mut(0u64, c.mem_len())
     // everything alive now is old
-    lua.mem.m_set_u32(g + 136, { let _3: u32 = { let _2: u32 = lua.mem.m_u32(g + 88, _1); lua.mem.m_set_u32(g + 128, _2, mut _1, mut c.fault); _2 }; lua.mem.m_set_u32(g + 132, _3, mut _1, mut c.fault); _3 }, mut _1, mut c.fault)
-    lua.mem.m_set_u32(g + 140, 0, mut _1, mut c.fault)
+    lua.mem.m_set_u32(g + 136, { let _4: u32 = { let _3: u32 = lua.mem.m_u32(g + 88, _2); lua.mem.m_set_u32(g + 128, _3, mut _2, mut c.fault); _3 }; lua.mem.m_set_u32(g + 132, _4, mut _2, mut c.fault); _4 }, mut _2, mut c.fault)
+    lua.mem.m_set_u32(g + 140, 0, mut _2, mut c.fault)
     // there are no OLD1 objects anywhere
     // repeat for 'finobj' lists
     sweep2old(mut c, L, g + 96)?
-    let _4 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u32(g + 152, { let _6: u32 = { let _5: u32 = lua.mem.m_u32(g + 96, _4); lua.mem.m_set_u32(g + 144, _5, mut _4, mut c.fault); _5 }; lua.mem.m_set_u32(g + 148, _6, mut _4, mut c.fault); _6 }, mut _4, mut c.fault)
+    let _5 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_u32(g + 152, { let _7: u32 = { let _6: u32 = lua.mem.m_u32(g + 96, _5); lua.mem.m_set_u32(g + 144, _6, mut _5, mut c.fault); _6 }; lua.mem.m_set_u32(g + 148, _7, mut _5, mut c.fault); _7 }, mut _5, mut c.fault)
     sweep2old(mut c, L, g + 120)?
-    let _7 = c.m.slice_mut(0u64, c.mem_len())
-    lua.mem.m_set_u8(g + 84, 1, mut _7, mut c.fault)
-    lua.mem.m_set_i32(g + 20, lua.mem.m_i32(g + 16, _7), mut _7, mut c.fault)
+    let _8 = c.m.slice_mut(0u64, c.mem_len())
+    lua.mem.m_set_u8(g + 84, 1, mut _8, mut c.fault)
+    lua.mem.m_set_i32(g + 20, lua.mem.m_i32(g + 16, _8), mut _8, mut c.fault)
     // "base" for number of bytes
-    lua.mem.m_set_i32(g + 16, 0, mut _7, mut c.fault)
+    lua.mem.m_set_i32(g + 16, 0, mut _8, mut c.fault)
     // to count the number of added old1 bytes
     finishgencycle(mut c, L, g)?
 }
@@ -1777,9 +1875,10 @@ fn fullgen(mut c: lua.mem.Cx, L: u32, g: u32) needs { lua.mem.World } fails { lu
 @inline @overflow(wrap)
 fn checkmajorminor(mut c: lua.mem.Cx, L: u32, g: u32) -> i32 needs { lua.mem.World } fails { lua.mem.Thrown } {
     if c.u8(g + 84).to_i32() == 2 {
+        let _1 = c.m[0u64..c.mem_len()]
         // generational mode?
-        let numbytes: i32 = c.i32(g + 8) - c.i32(g + 12)
-        let addedbytes: i32 = numbytes - c.i32(g + 20)
+        let numbytes: i32 = lua.mem.m_i32(g + 8, _1) - lua.mem.m_i32(g + 12, _1)
+        let addedbytes: i32 = numbytes - lua.mem.m_i32(g + 20, _1)
         let limit: i32 = c.luaO_applyparam(c.u8(g + 77), addedbytes)
         let tobecollected: i32 = numbytes - c.i32(g + 16)
         if tobecollected > limit {

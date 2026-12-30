@@ -2519,11 +2519,11 @@ test "Wave 2 end-to-end: three-tier prologues, __attribute__((cleanup)) LIFO/mut
 
         // Verify Three-Tier prologue codegen in emitted unit file!
         let gen = std.sys.Fs.read_text(path_join(pkg, "generated/code_unit_clean.blood"))?
-        let p1 = gen.find("pub fn tier1_plain(") catch { NotFound => { assert false; return } }
+        let p1 = gen.find("fn c2m_tier1_plain(") catch { NotFound => { gen.find("pub fn tier1_plain(") catch { NotFound => { assert false; return } } } }
         let p2 = gen.find("pub fn tier2_lifo_return(") catch { NotFound => { assert false; return } }
         let p3 = gen.find("pub fn test_longjmp_skips_cleanup(") catch { NotFound => { assert false; return } }
         let s1 = gen[p1..p2]
-        assert s1.contains("let fp = c.sp") && !s1.contains("enter_frame") && !s1.contains("defer ")
+        assert (s1.contains("let fp = c.sp") || s1.contains("let fp = c2_sp")) && !s1.contains("enter_frame") && !s1.contains("defer ")
         let s2 = gen[p2..gen.find("pub fn test_loop_cleanups(") catch { NotFound => gen.len() }]
         assert s2.contains("defer c.leave(fp)") && !s2.contains("enter_frame") && !s2.contains("c.sp = fp\n")
         let s3 = gen[p3..gen.len()]
@@ -4727,7 +4727,7 @@ test "E1.3 bulk copy, constant struct copy/zero, and SIMD memcmp edge parity" {
         ], work, extra_env)?
         assert rc_b == 0u8 && err_b.is_empty()
         let gen_code = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_mem.blood"))?
-        assert gen_code.contains("rt.m_copy_dyn(") || gen_code.contains("c.memmove(")
+        assert gen_code.contains("m_copy_dyn(") || gen_code.contains("c.memmove(")
         assert gen_code.contains("m_copy_to(") || gen_code.contains("copy_to(")
         std.sys.write_text(
             path_join(p_dir, "mem_test.blood"),
@@ -5182,5 +5182,167 @@ test "E1.2 switch_multi_store stub merging and British LICENCE* notice discovery
         ], work, extra_env)?
         assert rc_t == 0u8 && err_t.is_empty()
         assert out_t.contains("passed=2 failed=0")
+    }
+}
+
+test "E2.1 Split-View slice ABI, COW-guard immunity, region-local/per-region hoisting, top-of-memory, DYN_MEM, and DEBUG_SAFETY" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e21-split-view-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        let c_src = "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n#include <math.h>\n#include <stdlib.h>\n"
+        c_src.push("static const uint32_t RO_TBL[4] = {10, 20, 30, 40};\n")
+        c_src.push("static uint32_t read_u32_leaf(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }\n")
+        c_src.push("static void write_u32_leaf(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }\n")
+        c_src.push("uint32_t sum_and_bump(uint8_t *p, uint32_t n) {\n")
+        c_src.push("    uint32_t acc = 0;\n")
+        c_src.push("    for (uint32_t i = 0; i < n; i++) {\n")
+        c_src.push("        uint32_t v = read_u32_leaf(p + i * 4);\n")
+        c_src.push("        write_u32_leaf(p + i * 4, v + 1);\n")
+        c_src.push("        acc += v + RO_TBL[i & 3];\n")
+        c_src.push("    }\n    return acc;\n}\n")
+        c_src.push("int pure_math_check(double x) { return (int)floor(fabs(x)); }\n")
+        c_src.push("int ro_str_cmp(const char *a, const char *b) { return (int)strlen(a) + memcmp(a, b, 4); }\n")
+        c_src.push("uint32_t sp_recurse(uint32_t depth, uint32_t seed) {\n")
+        c_src.push("    uint32_t buf[64];\n")
+        c_src.push("    buf[0] = seed + depth;\n")
+        c_src.push("    if (depth == 0) return buf[0];\n")
+        c_src.push("    return sp_recurse(depth - 1, buf[0]);\n}\n")
+        c_src.push("uint32_t vla_and_hot_loop(uint32_t *out, uint32_t n, int use_vla) {\n")
+        c_src.push("    if (use_vla) { int tmp[n]; tmp[0] = 7; return (uint32_t)tmp[0]; }\n")
+        c_src.push("    uint32_t acc = 0;\n")
+        c_src.push("    for (uint32_t i = 0; i < n; i++) {\n")
+        c_src.push("        if (out[i] == 0) goto skip;\n")
+        c_src.push("        out[i] = out[i] + 2;\n")
+        c_src.push("        acc += out[i];\n")
+        c_src.push("    skip:;\n    }\n    return acc;\n}\n")
+        c_src.push("uint32_t top_of_mem_rw(uint32_t addr, uint32_t n) {\n")
+        c_src.push("    uint8_t *p = (uint8_t *)(uintptr_t)addr;\n")
+        c_src.push("    memset(p, 0x5a, n);\n")
+        c_src.push("    return (uint32_t)p[0] + (uint32_t)read_u32_leaf(p);\n}\n")
+
+        let exports = "[\"sum_and_bump\",\"pure_math_check\",\"ro_str_cmp\",\"sp_recurse\",\"vla_and_hot_loop\",\"top_of_mem_rw\"]"
+        let r_def = path_join(work, "r_def")
+        let p_def = path_join(work, "p_def")
+        std.sys.Fs.make_dir_all(path_join(r_def, "src"))?
+        std.sys.write_text(path_join(r_def, "src/sv.c"), c_src)?
+        std.sys.write_text(path_join(r_def, "recipe.json"), "{\"schema\":2,\"package\":\"svdef\",\"namespace\":\"svdef\",\"files\":[\"sv.c\"],\"units\":[{\"path\":\"sv.c\"}],\"exports\":$exports,\"runtime\":[\"core\",\"text\",\"math\"]}\n")?
+        let (rc_b1, _, err_b1) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_def.clone(), "--dest", p_def.clone()], work, extra_env)?
+        assert rc_b1 == 0u8 && err_b1.is_empty()
+        let gen_def = std.sys.Fs.read_text(path_join(p_def, "generated/code_unit_sv.blood"))?
+        assert gen_def.contains("priv fn c2m_sum_and_bump(")
+        assert gen_def.contains("priv fn c2m_read_u32_leaf(")
+        assert gen_def.contains("priv fn c2m_sp_recurse(")
+        assert gen_def.contains("priv fn c2m_ro_str_cmp(")
+        assert gen_def.contains("m_strlen(") && gen_def.contains("m_memcmp(")
+        assert gen_def.contains(".floor()") && gen_def.contains("std.f64.abs(")
+        let vp = gen_def.find("pub fn vla_and_hot_loop(") catch { NotFound => { assert false; return } }
+        let vbody = gen_def[vp..gen_def.len()]
+        assert vbody.contains("c.m.slice_mut(0u64, c.mem_len())")
+
+        let m_def = "namespace svdef\n"
+        m_def.push("struct Poisoned { vm: svdef.mem.Cx, other: Vec<u8> }\n")
+        m_def.push("@inline(never)\n")
+        m_def.push("priv fn run_poisoned(mut pw: Poisoned, buf: u32, n: u32) -> u32 {\n")
+        m_def.push("    provide { svdef.code.call.All } { pw.vm.sum_and_bump(buf, n) }\n}\n")
+        m_def.push("pub fn main() -> u8 {\n")
+        m_def.push("    let pw = Poisoned { vm: machine(), other: Vec.zeroed_u8(32u64) }\n")
+        m_def.push("    let _ = std.mem.take(mut pw.other)\n")
+        m_def.push("    let buf = pw.vm.malloc(64u32)\n")
+        m_def.push("    let r = run_poisoned(mut pw, buf, 8u32)\n")
+        m_def.push("    if r == 999999u32 { 1u8 } else { 0u8 }\n}\n")
+        std.sys.write_text(path_join(p_def, "main.blood"), m_def)?
+
+        let t_def = "namespace svdef\n"
+        t_def.push("test \"e21 default posix parity, top-of-mem, and SLICE_SP stack overflow\" {\n")
+        t_def.push("    provide { svdef.code.call.All } {\n")
+        t_def.push("        let vm = machine()\n")
+        t_def.push("        let p = vm.malloc(64u32)\n")
+        t_def.push("        for i in 0u32..4u32 { vm.set_u32(p + i * 4u32, i + 1u32) }\n")
+        t_def.push("        assert vm.sum_and_bump(p, 4u32) == 110u32\n")
+        t_def.push("        assert vm.u32(p) == 2u32 && vm.u32(p + 12u32) == 5u32\n")
+        t_def.push("        assert vm.pure_math_check(-3.7) == 3i32\n")
+        t_def.push("        let s1 = vm.malloc(16u32); let s2 = vm.malloc(16u32)\n")
+        t_def.push("        vm.m.copy_from_slice(s1.to_u64(), b\"abcd\\0\", 0u64, 5u64)\n")
+        t_def.push("        vm.m.copy_from_slice(s2.to_u64(), b\"abce\\0\", 0u64, 5u64)\n")
+        t_def.push("        assert vm.ro_str_cmp(s1, s2) == 3i32\n")
+        t_def.push("        assert vm.vla_and_hot_loop(p, 4u32, 0i32)? == 22u32\n")
+        t_def.push("        assert vm.vla_and_hot_loop(p, 4u32, 1i32)? == 7u32\n")
+        t_def.push("        assert vm.sp_recurse(4u32, 10u32)? == 20u32 && !vm.fault\n")
+        t_def.push("        assert vm.top_of_mem_rw(0xffffffffu32, 1u32) == 0x5au32 + 0x5au32 && !vm.fault\n")
+        t_def.push("        assert vm.top_of_mem_rw(0xfffffff0u32, 16u32) == 0x5au32 + 0x5a5a5a5au32 && !vm.fault\n")
+        t_def.push("        let vm_ov = machine()\n")
+        t_def.push("        let threw = (try { let _ = vm_ov.sp_recurse(50000u32, 1u32)?; false } catch { svdef.mem.Thrown { .. } => true })\n")
+        t_def.push("        assert threw && vm_ov.fault && vm_ov.fault_code == svdef.mem.FAULT_STACK && vm_ov.fault_addr == vm_ov.sp && vm_ov.exc_group == svdef.mem.FAULT_GROUP\n")
+        t_def.push("    }\n}\n")
+        std.sys.write_text(path_join(p_def, "sv_test.blood"), t_def)?
+        let (rc_t1, out_t1, err_t1) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_def, "--dest", p_def.clone()], work, extra_env)?
+        assert rc_t1 == 0u8 && err_t1.is_empty() && out_t1.contains("passed=2 failed=0")
+
+        if std.os.target() is .MacOs {
+            let pbin = path_join(work, "svdef_poison_bin")
+            let _ = run_cmd(ws, [ws.blood_bin.clone(), "build", "svdef.main", "--release", "--opt", "3", "--symbols", "-o", pbin.clone()], p_def, [], 180u64, .None)?
+            let dis = run_cmd(ws, ["otool", "-tV", pbin], work, [], 60u64, .None)?
+            let cur_kind = 0u8
+            let seen_any = false
+            let outer_cows = 0u64
+            let outer_traps = 0u64
+            for line in dis.lines() {
+                if line.starts_with("_blood$") {
+                    if line.contains("c2m_sum_and_bump") {
+                        cur_kind = 1u8
+                        seen_any = true
+                    } else if line.contains("sum_and_bump") || line.contains("run_poisoned") {
+                        cur_kind = 2u8
+                        seen_any = true
+                    } else {
+                        cur_kind = 0u8
+                    }
+                } else if cur_kind == 1u8 {
+                    assert !line.contains("blood_buf_cow")
+                    assert !line.contains("trap_bounds")
+                } else if cur_kind == 2u8 {
+                    if line.contains("blood_buf_cow") { outer_cows += 1u64 }
+                    if line.contains("trap_bounds") { outer_traps += 1u64 }
+                }
+            }
+            assert seen_any && outer_cows <= 1u64 && outer_traps <= 1u64
+        }
+
+        let r_dyn = path_join(work, "r_dyn")
+        let p_dyn = path_join(work, "p_dyn")
+        std.sys.Fs.make_dir_all(path_join(r_dyn, "src"))?
+        std.sys.write_text(path_join(r_dyn, "src/sv.c"), c_src)?
+        std.sys.write_text(path_join(r_dyn, "recipe.json"), "{\"schema\":2,\"package\":\"svdyn\",\"namespace\":\"svdyn\",\"files\":[\"sv.c\"],\"units\":[{\"path\":\"sv.c\"}],\"exports\":$exports,\"runtime\":[\"core\",\"text\",\"math\"],\"compact_memory\":true}\n")?
+        let (rc_b2, _, err_b2) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_dyn.clone(), "--dest", p_dyn.clone()], work, extra_env)?
+        assert rc_b2 == 0u8 && err_b2.is_empty()
+        let t_dyn = "namespace svdyn\ntest \"e21 DYN_MEM parity and OOB fault\" {\n    provide { svdyn.code.call.All } {\n        let vm = machine()\n        let p = vm.malloc(32u32)\n        for i in 0u32..4u32 { vm.set_u32(p + i * 4u32, i + 1u32) }\n        assert vm.sum_and_bump(p, 4u32) == 110u32 && !vm.fault\n        let _ = vm.top_of_mem_rw(0xfffffff0u32, 16u32)\n        assert vm.fault\n    }\n}\n"
+        std.sys.write_text(path_join(p_dyn, "sv_test.blood"), t_dyn)?
+        let (rc_t2, out_t2, err_t2) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dyn, "--dest", p_dyn], work, extra_env)?
+        assert rc_t2 == 0u8 && err_t2.is_empty() && out_t2.contains("passed=2 failed=0")
+
+        let r_dbg = path_join(work, "r_dbg")
+        let p_dbg = path_join(work, "p_dbg")
+        std.sys.Fs.make_dir_all(path_join(r_dbg, "src"))?
+        std.sys.write_text(path_join(r_dbg, "src/sv.c"), c_src)?
+        std.sys.write_text(path_join(r_dbg, "recipe.json"), "{\"schema\":2,\"package\":\"svdbg\",\"namespace\":\"svdbg\",\"files\":[\"sv.c\"],\"units\":[{\"path\":\"sv.c\"}],\"exports\":$exports,\"runtime\":[\"core\",\"text\",\"math\"],\"debug_safety\":true}\n")?
+        let (rc_b3, _, err_b3) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_dbg.clone(), "--dest", p_dbg.clone()], work, extra_env)?
+        assert rc_b3 == 0u8 && err_b3.is_empty()
+        let gen_dbg = std.sys.Fs.read_text(path_join(p_dbg, "generated/code_unit_sv.blood"))?
+        assert !gen_dbg.contains("c2m_")
+        let t_dbg = "namespace svdbg\ntest \"e21 DEBUG_SAFETY preserves FAULT_NULL_DEREF\" {\n    provide { svdbg.code.call.All } {\n        let vm = machine()\n        let _ = vm.sum_and_bump(16u32, 1u32)\n        assert vm.fault && vm.fault_code == svdbg.mem.FAULT_NULL_DEREF && vm.fault_addr == 16u32\n    }\n}\n"
+        std.sys.write_text(path_join(p_dbg, "sv_test.blood"), t_dbg)?
+        let (rc_t3, out_t3, err_t3) = run_cli_raw(ws, [cli_prog, "--no-lock", "test", r_dbg, "--dest", p_dbg], work, extra_env)?
+        assert rc_t3 == 0u8 && err_t3.is_empty() && out_t3.contains("passed=2 failed=0")
     }
 }

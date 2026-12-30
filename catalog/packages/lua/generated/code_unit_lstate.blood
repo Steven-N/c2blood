@@ -82,7 +82,8 @@ pub fn lua_newstate(mut c: lua.mem.Cx, f: u32, ud: u32, seed: u32) -> u32 needs 
 @overflow(wrap)
 pub fn lua_close(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
     let L = L
-    L = c.u32(L + 12) + 740
+    let _1 = c.m[0u64..c.mem_len()]
+    L = lua.mem.m_u32(L + 12, _1) + 740
     // only the main thread can be closed
     close_state(mut c, L)?
 }
@@ -134,16 +135,21 @@ pub fn lua_closethread(mut c: lua.mem.Cx, L: u32, from: u32) -> i32 needs { lua.
 /// objects (GCtotalobjs - GCdebt) invariant and avoiding overflows in
 /// 'GCtotalobjs'.
 @overflow(wrap)
-pub fn luaE_setdebt(mut c: lua.mem.Cx, g: u32, debt: i32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_luaE_setdebt(g: u32, debt: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { c2_f = true; return }
     let debt = debt
-    let tb: i32 = lua.mem.m_i32(g + 8, _1) - lua.mem.m_i32(g + 12, _1)
+    let tb: i32 = lua.mem.m_i32(g + 8, c2_m) - lua.mem.m_i32(g + 12, c2_m)
     if debt > 2147483647 - tb {
         debt = 2147483647 - tb
     }
     // will make GCtotalbytes == MAX_LMEM
-    lua.mem.m_set_i32(g + 8, tb + debt, mut _1, mut c.fault)
-    lua.mem.m_set_i32(g + 12, debt, mut _1, mut c.fault)
+    lua.mem.m_set_i32(g + 8, tb + debt, mut c2_m, mut c2_f)
+    lua.mem.m_set_i32(g + 12, debt, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+pub fn luaE_setdebt(mut c: lua.mem.Cx, g: u32, debt: i32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_luaE_setdebt(g, debt, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -156,12 +162,18 @@ pub fn luaE_freethread(mut c: lua.mem.Cx, L: u32, L1: u32) needs { lua.mem.World
 }
 
 @overflow(wrap)
-pub fn luaE_threadsize(mut c: lua.mem.Cx, L: u32) -> u32 needs { lua.mem.World } {
-    let sz: u32 = 128 + c.i32(L + 100).to_u32() * 36
-    if c.u32(L + 24) != 0 {
-        sz += (((c.u32(L + 20).to_i64() - c.u32(L + 24).to_i64()) / 16i64).to_i32() + 5).to_u32() * 16
+priv fn c2m_luaE_threadsize(L: u32, c2_m: [u8]) -> u32 {
+    if !(lua.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != lua.mem.MEMORY { return 0 }
+    let sz: u32 = 128 + lua.mem.m_i32(L + 100, c2_m).to_u32() * 36
+    if lua.mem.m_u32(L + 24, c2_m) != 0 {
+        sz += (((lua.mem.m_u32(L + 20, c2_m).to_i64() - lua.mem.m_u32(L + 24, c2_m).to_i64()) / 16i64).to_i32() + 5).to_u32() * 16
     }
     return sz
+}
+@inline @overflow(wrap)
+pub fn luaE_threadsize(mut c: lua.mem.Cx, L: u32) -> u32 needs { lua.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_luaE_threadsize(L, c2_m)
 }
 
 @overflow(wrap)
@@ -193,7 +205,8 @@ pub fn luaE_extendCI(mut c: lua.mem.Cx, L: u32, err: i32) -> u32 needs { lua.mem
 /// keeping the first one.
 @overflow(wrap)
 pub fn luaE_shrinkCI(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let ci: u32 = c.u32(c.u32(L + 16) + 12)
+    let _1 = c.m[0u64..c.mem_len()]
+    let ci: u32 = lua.mem.m_u32(lua.mem.m_u32(L + 16, _1) + 12, _1)
     // first free CallInfo
     let next: u32 = 0
     if ci == 0 {
@@ -201,13 +214,13 @@ pub fn luaE_shrinkCI(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { 
     }
     // no extra elements
     while ({ next = c.u32(ci + 12); next } != 0) {
-        let _1 = c.m.slice_mut(0u64, c.mem_len())
+        let _2 = c.m.slice_mut(0u64, c.mem_len())
         // two extra elements?
-        let next2: u32 = lua.mem.m_u32(next + 12, _1)
+        let next2: u32 = lua.mem.m_u32(next + 12, _2)
         // next's next
-        lua.mem.m_set_u32(ci + 12, next2, mut _1, mut c.fault)
+        lua.mem.m_set_u32(ci + 12, next2, mut _2, mut c.fault)
         // remove next from the list
-        lua.mem.m_set_i32(L + 100, lua.mem.m_i32(L + 100, _1) - 1, mut _1, mut c.fault)
+        lua.mem.m_set_i32(L + 100, lua.mem.m_i32(L + 100, _2) - 1, mut _2, mut c.fault)
         c.luaM_free_(L, next, 36)?
         // free next
         if next2 == 0 {
@@ -247,7 +260,8 @@ pub fn luaE_incCstack(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails {
 
 @overflow(wrap)
 pub fn luaE_warning(mut c: lua.mem.Cx, L: u32, msg: u32, tocont: i32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let wf: u32 = c.u32(c.u32(L + 12) + 728)
+    let _1 = c.m[0u64..c.mem_len()]
+    let wf: u32 = lua.mem.m_u32(lua.mem.m_u32(L + 12, _1) + 728, _1)
     if wf != 0 {
         let _ = c.call6(wf, 1073741920u32, c.u32(c.u32(L + 12) + 732).to_u64(), msg.to_u64(), tocont.to_u64(), 0u64, 0u64, 0u64)?
     }
@@ -256,9 +270,10 @@ pub fn luaE_warning(mut c: lua.mem.Cx, L: u32, msg: u32, tocont: i32) needs { lu
 /// Generate a warning from an error message
 @overflow(wrap)
 pub fn luaE_warnerror(mut c: lua.mem.Cx, L: u32, where: u32) needs { lua.mem.World } fails { lua.mem.Thrown } {
-    let errobj: u32 = c.u32(L + 8) - 16
+    let _1 = c.m[0u64..c.mem_len()]
+    let errobj: u32 = lua.mem.m_u32(L + 8, _1) - 16
     // error object
-    let msg: u32 = if (c.u8(errobj + 8).to_i32() & 15) == 4 { if c.i8({ (); { (); c.u32(errobj) } } + 7).to_i32() >= 0 { { (); { (); c.u32(errobj) } } + 16 } else { c.u32({ (); { (); c.u32(errobj) } } + 16) } } else { S + 17 }  // "error object is not a string"
+    let msg: u32 = if (lua.mem.m_u8(errobj + 8, _1).to_i32() & 15) == 4 { if lua.mem.m_i8({ (); { (); lua.mem.m_u32(errobj, _1) } } + 7, _1).to_i32() >= 0 { { (); { (); lua.mem.m_u32(errobj, _1) } } + 16 } else { lua.mem.m_u32({ (); { (); lua.mem.m_u32(errobj, _1) } } + 16, _1) } } else { S + 17 }  // "error object is not a string"
     // produce warning "error in %s (%s)" (where, msg)
     c.luaE_warning(L, S + 46, 1)?  // "error in "
     c.luaE_warning(L, where, 1)?
@@ -300,18 +315,22 @@ fn freeCI(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } fails { lua.mem.Thr
 }
 
 @inline(always) @overflow(wrap)
-fn resetCI(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    let ci: u32 = { lua.mem.m_set_u32(L + 16, L + 48, mut _1, mut c.fault); L + 48 }
-    lua.mem.m_set_u32(ci, lua.mem.m_u32(L + 24, _1), mut _1, mut c.fault)
-    lua.mem.m_set_u8(lua.mem.m_u32(ci, _1) + 8, 0, mut _1, mut c.fault)
+priv fn c2m_resetCI(L: u32, mut c2_m: [u8], mut c2_f: bool) {
+    let ci: u32 = { lua.mem.m_set_u32(L + 16, L + 48, mut c2_m, mut c2_f); L + 48 }
+    lua.mem.m_set_u32(ci, lua.mem.m_u32(L + 24, c2_m), mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(lua.mem.m_u32(ci, c2_m) + 8, 0, mut c2_m, mut c2_f)
     // 'function' entry for basic 'ci'
-    lua.mem.m_set_u32(ci + 4, lua.mem.m_u32(ci, _1) + 336, mut _1, mut c.fault)
+    lua.mem.m_set_u32(ci + 4, lua.mem.m_u32(ci, c2_m) + 336, mut c2_m, mut c2_f)
     // +1 for 'function' entry
-    lua.mem.m_set_u32(ci + 16, 0, mut _1, mut c.fault)
-    lua.mem.m_set_u32(ci + 32, 32768, mut _1, mut c.fault)
-    lua.mem.m_set_u8(L + 7, 0, mut _1, mut c.fault)
-    lua.mem.m_set_i32(L + 88, 0, mut _1, mut c.fault)
+    lua.mem.m_set_u32(ci + 16, 0, mut c2_m, mut c2_f)
+    lua.mem.m_set_u32(ci + 32, 32768, mut c2_m, mut c2_f)
+    lua.mem.m_set_u8(L + 7, 0, mut c2_m, mut c2_f)
+    lua.mem.m_set_i32(L + 88, 0, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+fn resetCI(mut c: lua.mem.Cx, L: u32) needs { lua.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_resetCI(L, mut c2_m, mut c.fault)
 }
 
 @inline @overflow(wrap)
@@ -329,8 +348,8 @@ fn stack_init(mut c: lua.mem.Cx, L1: u32, L: u32) needs { lua.mem.World } fails 
     // erase new stack
     lua.mem.m_set_u32(L1 + 20, lua.mem.m_u32(L1 + 24, _1) + 640, mut _1, mut c.fault)
     // initialize first ci
-    resetCI(mut c, L1)
-    c.set_u32(L1 + 8, c.u32(L1 + 24) + 16)
+    c2m_resetCI(L1, mut _1, mut c.fault)
+    lua.mem.m_set_u32(L1 + 8, lua.mem.m_u32(L1 + 24, _1) + 16, mut _1, mut c.fault)
 }
 
 @inline(always) @overflow(wrap)

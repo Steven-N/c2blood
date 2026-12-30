@@ -288,7 +288,7 @@ fn G.label_live(g: G, n: u32) -> bool {
 fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
     let i = from
     while i < to {
-        if !g.debug_safety && !g.hoist_mem && !g.has_r1_barrier && !g.has_cleanup && !g.has_vla {
+        if !g.debug_safety && !g.hoist_mem && g.fn_slice_cur == SLICE_NONE && !g.has_r1_barrier {
             let first = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
             if g.can_hoist_run_item(items[i], mut first) && (first.loads + first.stores > 0u32) {
                 let s = first
@@ -311,13 +311,22 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
                     (k0 == .Switch && !g.switch_multi_store(items[i])) ||
                     (k0 == .If && !g.if_both_store(items[i]))
                 )
-                if !single_branch && (s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop)) {
+                let want_mut = !single_branch && (s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop))
+                let want_ro = !want_mut && s.stores == 0u32 && !g.ret_struct && (s.loads >= 2u32 || (s.has_loop && s.loads >= 1u32))
+                if want_mut || want_ro {
                     let mv = g.fresh_hoist_var()
-                    g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+                    if want_mut {
+                        g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+                        g.hoist_ro = false
+                    } else {
+                        g.line("let $mv = c.m[0u64..c.mem_len()]")
+                        g.hoist_ro = true
+                    }
                     g.hoist_mem = true
                     g.hoist_var = mv
                     g.run(items, i, end)
                     g.hoist_mem = false
+                    g.hoist_ro = false
                     g.hoist_var = ""
                     if g.ends(items[end - 1u64]) { return }
                     i = end
@@ -584,7 +593,7 @@ pub fn zero_of(y: Types, ty: u32) -> str {
 }
 
 /// Whether a C builtin name does not require `&mut Cx` at runtime.
-priv fn is_pure_hoist_builtin(name: str) -> bool {
+pub fn is_pure_hoist_builtin(name: str) -> bool {
     match name {
         "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll"
         | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll"
@@ -600,6 +609,27 @@ priv fn is_pure_hoist_builtin(name: str) -> bool {
         | "__builtin_isunordered" | "__builtin_islessgreater"
         | "__builtin_isgreater" | "__builtin_isgreaterequal" | "__builtin_isless" | "__builtin_islessequal"
         | "__builtin_prefetch" | "__builtin_va_end" => true
+        _ => false
+    }
+}
+
+/// Whether a C math function lowers inline directly to Blood float intrinsics when staged in `g.natives`.
+pub fn is_pure_math_native(name: str, argc: u64) -> bool {
+    match name {
+        "fabs" | "fabsf" | "floor" | "floorf" | "ceil" | "ceilf"
+        | "trunc" | "truncf" | "round" | "roundf" | "rint" | "rintf"
+        | "nearbyint" | "nearbyintf" | "sqrt" | "sqrtf" => argc == 1u64
+        "fmod" | "fmodf" | "copysign" | "copysignf" => argc == 2u64
+        _ => false
+    }
+}
+
+/// Whether a read-only C memory/string function lowers onto `rt.m_*` inside hoisted regions when staged.
+pub fn is_ro_mem_native(name: str, argc: u64) -> bool {
+    match name {
+        "strlen" => argc == 1u64
+        "strnlen" | "strcmp" | "strchr" | "strchrnul" => argc == 2u64
+        "memcmp" | "memchr" | "strncmp" => argc == 3u64
         _ => false
     }
 }
@@ -707,7 +737,7 @@ priv fn G.switch_multi_store(mut g: G, n: u32) -> bool {
 
 /// Checks whether a statement item can join a call-free hoisted statement run in `G.run`.
 priv fn G.can_hoist_run_item(mut g: G, n: u32, mut s: HoistScan) -> bool {
-    if g.debug_safety || g.has_r1_barrier || g.has_cleanup || g.has_vla { return false }
+    if g.debug_safety || g.has_r1_barrier || g.fn_slice_cur != SLICE_NONE { return false }
     if !(g.match_setjmp_stmt(n) is .None) { return false }
     let x = g.t.at(n)
     if x.kind == .Compound {
@@ -727,7 +757,11 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
     let x = g.t.at(n)
     match x.kind {
         .Asm | .Record | .Enum | .Typedef => return false
-        .LabelStmt => { if g.step_budget || (!allow_labels && g.label_live(n)) { return false } }
+        .LabelStmt => {
+            if g.step_budget || (!allow_labels && g.label_live(n) && !g.hoist_local_labels.contains(g.label_id(n))) {
+                return false
+            }
+        }
         .Goto => {
             if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
                 g.inlining_labels.push(x.to)
@@ -855,7 +889,34 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                 let a2 = if a1 != 0u32 { g.t.at(a1).next } else { 0u32 }
                 if a2 == 0u32 || g.overflow_reg_target(name, a0, a1, a2) == 0u64 { return false }
             } else if !is_pure_hoist_builtin(name) {
-                return false
+                let argc: u64 = 0u64
+                let ak = g.t.at(x.child).next
+                while ak != 0u32 { argc += 1u64; ak = g.t.at(ak).next }
+                if is_pure_math_native(base, argc) && g.natives.contains(base) {
+                    // Pure math intrinsic, no Cx/memory access.
+                } else if is_ro_mem_native(base, argc) && g.natives.contains(base) {
+                    note_load(mut s)
+                } else {
+                    let target = g.resolve_local_fn_alias(base)
+                    let ok_slice = false
+                    if g.func_named.lookup(target) is .Some(fk) {
+                        let sm = g.fn_slice_mode(fk)
+                        let fq = g.y.at(g.funcs[fk.to_u64()].ty)
+                        if fq.shape == .Fun && !fq.variadic && argc == fq.count.to_u64() {
+                            if sm == SLICE_PURE {
+                                ok_slice = true
+                            } else if sm == SLICE_RO {
+                                note_load(mut s)
+                                ok_slice = true
+                            } else if sm == SLICE_RW {
+                                note_load(mut s)
+                                note_store(mut s)
+                                ok_slice = true
+                            }
+                        }
+                    }
+                    if !ok_slice { return false }
+                }
             }
         }
         _ => {}
@@ -870,36 +931,81 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
 
 /// Whole-function hoisting mode for call-free functions: 0 = none, 1 = read-only slice, 2 = mutable slice.
 pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
-    if g.debug_safety || g.has_leap || g.has_cleanup || g.has_vla || g.has_r1_barrier { return 0u8 }
+    if g.debug_safety || g.fn_slice_cur != SLICE_NONE || g.has_leap || g.has_cleanup || g.has_vla || g.has_r1_barrier { return 0u8 }
     let s = HoistScan { loads: 0u32, stores: param_stores, after_store: if param_stores > 1u32 { param_stores - 1u32 } else { 0u32 }, has_loop: false }
     if !g.hoist_scan(body, true, mut s) { return 0u8 }
     if s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop) { return 2u8 }
-    if s.stores == 0u32 && !g.ret_struct && s.has_loop && s.loads >= 1u32 { return 1u8 }
+    if s.stores == 0u32 && !g.ret_struct && ((s.has_loop && s.loads >= 1u32) || s.loads >= 2u32) { return 1u8 }
     0u8
 }
 
+/// Collects live label definitions and local goto counts inside `n` (following inlined goto tails).
+priv fn G.collect_region_labels_gotos(mut g: G, n: u32, mut defs: Vec<u64>, mut gotos: Map<u64, u32>) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .LabelStmt && g.label_live(n) {
+        defs.push(g.label_id(n))
+    } else if x.kind == .Goto {
+        if g.inline_label_idx.lookup(x.to) is .Some(idx) && !g.inlining_labels.contains(x.to) {
+            g.inlining_labels.push(x.to)
+            let tail = g.inline_label_tails[idx].clone()
+            for st in tail { g.collect_region_labels_gotos(st, mut defs, mut gotos) }
+            let _ = g.inlining_labels.pop() catch { NotFound => 0u64 }
+            return
+        }
+        let prev = gotos.lookup(x.to) ?? 0u32
+        gotos.insert(x.to, prev + 1u32)
+    }
+    let c = x.child
+    while c != 0u32 {
+        g.collect_region_labels_gotos(c, mut defs, mut gotos)
+        c = g.t.at(c).next
+    }
+}
+
+priv fn G.fill_region_local_labels(mut g: G, n: u32) {
+    g.hoist_local_labels = Set.new<u64>()
+    if g.step_budget || g.has_leap { return }
+    let defs: Vec<u64> = []
+    let gotos = Map.new<u64, u32>()
+    g.collect_region_labels_gotos(n, mut defs, mut gotos)
+    for id in defs {
+        let loc = gotos.lookup(id) ?? 0u32
+        let tot = g.label_goto_count.lookup(id) ?? 0u32
+        if loc > 0u32 && loc == tot { g.hoist_local_labels.insert(id) }
+    }
+}
+
 priv fn G.can_hoist_mem(mut g: G, n: u32) -> bool {
-    if g.debug_safety || g.hoist_mem || g.has_r1_barrier || g.has_cleanup || g.has_vla { return false }
+    if g.debug_safety || g.hoist_mem || g.fn_slice_cur != SLICE_NONE || g.has_r1_barrier { return false }
+    g.fill_region_local_labels(n)
     let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
-    g.hoist_scan(n, false, mut s) && (s.loads + s.stores > 0u32)
+    let ok = g.hoist_scan(n, false, mut s) && (s.loads + s.stores > 0u32)
+    g.hoist_local_labels = Set.new<u64>()
+    ok
 }
 
 /// Emits a `while`/`do`/`for` loop, hoisting a mutable or read-only memory slice once when safe.
 priv fn G.emit_hoisted_loop(mut g: G, n: u32) {
+    g.fill_region_local_labels(n)
     let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
     let _ = g.hoist_scan(n, false, mut s)
+    g.hoist_local_labels = Set.new<u64>()
     let mv = g.fresh_hoist_var()
     g.line("{")
     g.depth += 1u64
     if s.stores > 0u32 || g.ret_struct {
         g.line("let $mv = c.m.slice_mut(0u64, c.mem_len())")
+        g.hoist_ro = false
     } else {
         g.line("let $mv = c.m[0u64..c.mem_len()]")
+        g.hoist_ro = true
     }
     g.hoist_mem = true
     g.hoist_var = mv
     g.stmt(n)
     g.hoist_mem = false
+    g.hoist_ro = false
     g.hoist_var = ""
     g.depth -= 1u64
     g.line("}")

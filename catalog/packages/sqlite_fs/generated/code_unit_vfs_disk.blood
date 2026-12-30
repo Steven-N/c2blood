@@ -14,8 +14,13 @@ pub fn sqlite3_os_init(mut c: sqlite_fs.mem.Cx) -> i32 needs { sqlite_fs.mem.Wor
 }
 
 @overflow(wrap)
-pub fn sqlite3_os_end(mut c: sqlite_fs.mem.Cx) -> i32 needs { sqlite_fs.mem.World } {
+priv fn c2m_sqlite3_os_end() -> i32 {
     return 0
+}
+@inline @overflow(wrap)
+pub fn sqlite3_os_end(mut c: sqlite_fs.mem.Cx) -> i32 needs { sqlite_fs.mem.World } {
+    let _ = c
+    c2m_sqlite3_os_end()
 }
 
 @overflow(wrap)
@@ -326,16 +331,16 @@ fn disk_check_reserved_lock(mut c: sqlite_fs.mem.Cx, f: u32, out: u32) -> i32 ne
 }
 
 @overflow(wrap)
-fn disk_file_ctrl(mut c: sqlite_fs.mem.Cx, f: u32, op: i32, arg_: u32) -> i32 needs { sqlite_fs.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_disk_file_ctrl(f: u32, op: i32, arg_: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(sqlite_fs.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != sqlite_fs.mem.MEMORY { c2_f = true; return 0 }
     let df: u32 = f
     match op {
         1i32 => {
-            sqlite_fs.mem.m_set_i32(arg_, sqlite_fs.mem.m_i32(df + 8, _1), mut _1, mut c.fault)
+            sqlite_fs.mem.m_set_i32(arg_, sqlite_fs.mem.m_i32(df + 8, c2_m), mut c2_m, mut c2_f)
             return 0
         }
         4i32 => {
-            sqlite_fs.mem.m_set_i32(arg_, sqlite_fs.mem.m_i32(df + 20, _1), mut _1, mut c.fault)
+            sqlite_fs.mem.m_set_i32(arg_, sqlite_fs.mem.m_i32(df + 20, c2_m), mut c2_m, mut c2_f)
             return 0
         }
         5i32 => {
@@ -347,15 +352,30 @@ fn disk_file_ctrl(mut c: sqlite_fs.mem.Cx, f: u32, op: i32, arg_: u32) -> i32 ne
     }
     0
 }
-
-@overflow(wrap)
-fn disk_sector_size(mut c: sqlite_fs.mem.Cx, f: u32) -> i32 needs { sqlite_fs.mem.World } {
-    return 4096
+@inline @overflow(wrap)
+fn disk_file_ctrl(mut c: sqlite_fs.mem.Cx, f: u32, op: i32, arg_: u32) -> i32 needs { sqlite_fs.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_disk_file_ctrl(f, op, arg_, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
-fn disk_dev_chars(mut c: sqlite_fs.mem.Cx, f: u32) -> i32 needs { sqlite_fs.mem.World } {
+priv fn c2m_disk_sector_size(f: u32) -> i32 {
+    return 4096
+}
+@inline @overflow(wrap)
+fn disk_sector_size(mut c: sqlite_fs.mem.Cx, f: u32) -> i32 needs { sqlite_fs.mem.World } {
+    let _ = c
+    c2m_disk_sector_size(f)
+}
+
+@overflow(wrap)
+priv fn c2m_disk_dev_chars(f: u32) -> i32 {
     return 0
+}
+@inline @overflow(wrap)
+fn disk_dev_chars(mut c: sqlite_fs.mem.Cx, f: u32) -> i32 needs { sqlite_fs.mem.World } {
+    let _ = c
+    c2m_disk_dev_chars(f)
 }
 
 @overflow(wrap)
@@ -521,17 +541,23 @@ fn vfs_access(mut c: sqlite_fs.mem.Cx, v: u32, name: u32, flags: i32, out: u32) 
 }
 
 @overflow(wrap)
-fn vfs_fullpathname(mut c: sqlite_fs.mem.Cx, v: u32, in_: u32, n: i32, out: u32) -> i32 needs { sqlite_fs.mem.World } {
+priv fn c2m_vfs_fullpathname(v: u32, in_: u32, n: i32, out: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(sqlite_fs.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != sqlite_fs.mem.MEMORY { c2_f = true; return 0 }
     let len: u32 = 0
     if in_ == 0 || out == 0 || n <= 0 {
         return 782
     }
-    len = c.strlen(in_)
+    len = sqlite_fs.mem.m_strlen(in_, c2_m)
     if len + 1 > n.to_u32() {
         return 782
     }
-    c.memcpy(out, in_, len + 1)
+    sqlite_fs.mem.m_copy_dyn(out, in_, len + 1, mut c2_m, mut c2_f)
     return 0
+}
+@inline @overflow(wrap)
+fn vfs_fullpathname(mut c: sqlite_fs.mem.Cx, v: u32, in_: u32, n: i32, out: u32) -> i32 needs { sqlite_fs.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_vfs_fullpathname(v, in_, n, out, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -593,11 +619,17 @@ fn vfs_current_time(mut c: sqlite_fs.mem.Cx, v: u32, out: u32) -> i32 needs { sq
 }
 
 @overflow(wrap)
-fn vfs_get_last_error(mut c: sqlite_fs.mem.Cx, v: u32, n: i32, buf: u32) -> i32 needs { sqlite_fs.mem.World } {
+priv fn c2m_vfs_get_last_error(v: u32, n: i32, buf: u32, mut c2_m: [u8], mut c2_f: bool) -> i32 {
+    if !(sqlite_fs.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != sqlite_fs.mem.MEMORY { c2_f = true; return 0 }
     if n > 0 && buf != 0 {
-        c.set_i8(buf, 0)
+        sqlite_fs.mem.m_set_i8(buf, 0, mut c2_m, mut c2_f)
     }
     return 0
+}
+@inline @overflow(wrap)
+fn vfs_get_last_error(mut c: sqlite_fs.mem.Cx, v: u32, n: i32, buf: u32) -> i32 needs { sqlite_fs.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_vfs_get_last_error(v, n, buf, mut c2_m, mut c.fault)
 }
 
 /// Calls function `k` of this file through a pointer (register fast path).

@@ -84,17 +84,17 @@ pub fn G.emit_load(g: G, bt: str, addr: str) -> str {
 
 /// Emits a guest memory store using either the hoisted slice or `c.set_<bt>`.
 pub fn G.emit_store(g: G, bt: str, addr: str, val: str) -> str {
-    if g.hoist_mem { "rt.m_set_$bt($addr, $val, mut ${g.hoist_var}, mut c.fault)" } else { "c.set_$bt($addr, $val)" }
+    if g.hoist_mem { "rt.m_set_$bt($addr, $val, mut ${g.hoist_var}, mut ${g.hoist_fault})" } else { "c.set_$bt($addr, $val)" }
 }
 
 /// Emits a guest aggregate copy using either the hoisted slice or `c.copy_to`.
 pub fn G.emit_copy_to(g: G, to: str, from: str, size: u32) -> str {
-    if g.hoist_mem { "rt.m_copy_to($to, $from, $size, mut ${g.hoist_var}, mut c.fault)" } else { "c.copy_to($to, $from, $size)" }
+    if g.hoist_mem { "rt.m_copy_to($to, $from, $size, mut ${g.hoist_var}, mut ${g.hoist_fault})" } else { "c.copy_to($to, $from, $size)" }
 }
 
 /// Emits a guest zero-fill using either the hoisted slice or `c.zero`.
 pub fn G.emit_zero(g: G, at: str, size: u32) -> str {
-    if g.hoist_mem { "rt.m_zero($at, $size, mut ${g.hoist_var}, mut c.fault)" } else { "c.zero($at, $size)" }
+    if g.hoist_mem { "rt.m_zero($at, $size, mut ${g.hoist_var}, mut ${g.hoist_fault})" } else { "c.zero($at, $size)" }
 }
 
 fn G.load(mut g: G, p: Place) -> E {
@@ -198,14 +198,14 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
             if v.lit && width < 64u32 {
                 let u = number_in(std.bytes.of_str(v.s)).to_u64() & ((1u64 << width.to_u64()) - 1u64)
                 return if g.hoist_mem {
-                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $u, mut ${g.hoist_var}, mut c.fault)"
+                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $u, mut ${g.hoist_var}, mut ${g.hoist_fault})"
                 } else {
                     "c.set_bits(${a.s}, ${q.size}, $bit, $width, $u)"
                 }
             }
             let u = g.convert(v, T_U64)
             if g.hoist_mem {
-                "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut c.fault)"
+                "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})"
             } else {
                 "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
             }
@@ -219,14 +219,14 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
                 if !is_plain(u.s) {
                     let vv = g.fresh()
                     let st = if g.hoist_mem {
-                        "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $vv, mut ${g.hoist_var}, mut c.fault)"
+                        "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, $vv, mut ${g.hoist_var}, mut ${g.hoist_fault})"
                     } else {
                         "c.set_bits(${a.s}, ${q.size}, $bit, $width, $vv)"
                     }
                     return "let $vv: u64 = ${u.s}\x07let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { $st }"
                 }
                 let st = if g.hoist_mem {
-                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut c.fault)"
+                    "rt.m_set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})"
                 } else {
                     "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
                 }
@@ -252,11 +252,11 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
 }
 
 /// Whether a piece of Blood does more than calculate: a call of a C function, or statements.
-fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains(";") || s.contains("\x07") || s.contains("\n") }
+fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains("c2m_") || s.contains(";") || s.contains("\x07") || s.contains("\n") }
 
 /// Whether it may change what lies in memory: calls of functions written by hand change no variables.
 fn G.changes(g: G, s: str) -> bool {
-    if s.contains("?") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") || s.contains("c.c2_") ||
+    if s.contains("?") || s.contains("c2m_") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") || s.contains("c.c2_") ||
         s.contains("rt.m_set_") || s.contains("rt.m_copy") || s.contains("rt.m_fill") || s.contains("rt.m_zero(") { return true }
     let from: u64 = 0u64
     while true {
@@ -290,8 +290,8 @@ fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. }
 fn Place.moves(p: Place) -> bool {
     match p {
         .Var { .. } | .Word { .. } => false
-        .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
-        .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
+        .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("?") || base.contains("\x03")
+        .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("c2m_") || base.contains("?") || base.contains("\x03")
         .VlaElem { .. } => true
     }
 }
@@ -2096,11 +2096,11 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
         if name == "memset" {
             let v = g.convert(g.value(args[1]), T_I32)
             let cnt = g.convert(g.value(args[2]), T_U32)
-            return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+            return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
         }
         let s = g.value(args[1])
         let cnt = g.convert(g.value(args[2]), T_U32)
-        return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+        return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
     }
     let .Some(nv) = n_opt else { return .None }
     if name == "memcpy" || name == "memmove" {
@@ -2150,7 +2150,7 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
             let d = g.value(args[0])
             let s = g.value(args[1])
             if g.hoist_mem {
-                return .Some(atom("rt.m_copy$nv(${d.typed_addr()}, ${s.typed_addr()}, mut ${g.hoist_var}, mut c.fault)", ty))
+                return .Some(atom("rt.m_copy$nv(${d.typed_addr()}, ${s.typed_addr()}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
             }
             return .Some(atom("c.c2_copy$nv(${d.typed_addr()}, ${s.typed_addr()})", ty))
         }
@@ -2158,7 +2158,7 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
             let d = g.value(args[0])
             let s = g.value(args[1])
             if g.hoist_mem {
-                return .Some(atom("rt.m_copy_const(${d.typed_addr()}, ${s.typed_addr()}, ${nv}u32, mut ${g.hoist_var}, mut c.fault)", ty))
+                return .Some(atom("rt.m_copy_const(${d.typed_addr()}, ${s.typed_addr()}, ${nv}u32, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
             }
             return .Some(atom("c.c2_copy_const(${d.typed_addr()}, ${s.typed_addr()}, ${nv}u32)", ty))
         }
@@ -2166,7 +2166,7 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
             let d = g.value(args[0])
             let s = g.value(args[1])
             let cnt = g.convert(g.value(args[2]), T_U32)
-            return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+            return .Some(atom("rt.m_copy_dyn(${d.typed_addr()}, ${s.typed_addr()}, ${cnt.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
         }
         return .None
     }
@@ -2182,7 +2182,7 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
         let d = g.value(args[0])
         let v = g.convert(g.value(args[1]), T_U8)
         if g.hoist_mem {
-            return .Some(atom("rt.m_fill$nv(${d.typed_addr()}, ${v.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+            return .Some(atom("rt.m_fill$nv(${d.typed_addr()}, ${v.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
         }
         return .Some(atom("c.c2_fill$nv(${d.typed_addr()}, ${v.s})", ty))
     }
@@ -2190,7 +2190,7 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
         let d = g.value(args[0])
         let v = g.convert(g.value(args[1]), T_U8)
         if g.hoist_mem {
-            return .Some(atom("rt.m_fill_const(${d.typed_addr()}, ${v.s}, ${nv}u32, mut ${g.hoist_var}, mut c.fault)", ty))
+            return .Some(atom("rt.m_fill_const(${d.typed_addr()}, ${v.s}, ${nv}u32, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
         }
         return .Some(atom("c.c2_fill_const(${d.typed_addr()}, ${v.s}, ${nv}u32)", ty))
     }
@@ -2198,9 +2198,109 @@ priv fn G.try_fast_memop(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option
         let d = g.value(args[0])
         let v = g.convert(g.value(args[1]), T_I32)
         let cnt = g.convert(g.value(args[2]), T_U32)
-        return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut c.fault)", ty))
+        return .Some(atom("rt.m_fill_dyn(${d.typed_addr()}, ${v.s}, ${cnt.s}, mut ${g.hoist_var}, mut ${g.hoist_fault})", ty))
     }
     .None
+}
+
+/// Lowers pure math leaf calls directly onto Blood float intrinsics when staged in `g.natives`,
+/// avoiding cross-shard `bl Cx.floor`/`Cx.fabs` calls and keeping hoisted regions intact.
+priv fn G.try_fast_pure_math(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    if !g.natives.contains(name) { return .None }
+    match name {
+        "fabs" | "floor" | "ceil" | "trunc" | "round" | "rint" | "nearbyint" | "sqrt" => {
+            if args.len() != 1u64 { return .None }
+            let a = g.convert(g.value(args[0]), T_F64)
+            let expr = match name {
+                "fabs" => "std.f64.abs(${a.s})"
+                "floor" => "(${a.s}).floor()"
+                "ceil" => "(${a.s}).ceil()"
+                "trunc" => "(${a.s}).trunc()"
+                "round" => "(${a.s}).round()"
+                "sqrt" => "(${a.s}).sqrt()"
+                _ => "(${a.s}).round_ties_even()"
+            }
+            return g.given(expr, T_F64, ty)
+        }
+        "fabsf" | "floorf" | "ceilf" | "truncf" | "roundf" | "rintf" | "nearbyintf" | "sqrtf" => {
+            if args.len() != 1u64 { return .None }
+            let a = g.convert(g.value(args[0]), T_F32)
+            let expr = match name {
+                "fabsf" => "std.f32.abs(${a.s})"
+                "floorf" => "(${a.s}).floor()"
+                "ceilf" => "(${a.s}).ceil()"
+                "truncf" => "(${a.s}).trunc()"
+                "roundf" => "(${a.s}).round()"
+                "sqrtf" => "(${a.s}).sqrt()"
+                _ => "(${a.s}).round_ties_even()"
+            }
+            return g.given(expr, T_F32, ty)
+        }
+        "fmod" | "copysign" => {
+            if args.len() != 2u64 { return .None }
+            let a = g.convert(g.value(args[0]), T_F64)
+            let b = g.convert(g.value(args[1]), T_F64)
+            let expr = if name == "fmod" { "(${a.within(2u8)} % ${b.within(2u8)})" } else { "std.f64.copysign(${a.s}, ${b.s})" }
+            return g.given(expr, T_F64, ty)
+        }
+        "fmodf" | "copysignf" => {
+            if args.len() != 2u64 { return .None }
+            let a = g.convert(g.value(args[0]), T_F32)
+            let b = g.convert(g.value(args[1]), T_F32)
+            let expr = if name == "fmodf" { "(${a.within(2u8)} % ${b.within(2u8)})" } else { "std.f32.copysign(${a.s}, ${b.s})" }
+            return g.given(expr, T_F32, ty)
+        }
+        _ => .None
+    }
+}
+
+/// Lowers read-only memory/string native calls inside hoisted regions directly onto `rt.m_*`
+/// helpers so `memcmp`/`strlen`/`strcmp`/`strncmp`/`memchr`/`strchr` never break slice hoisting.
+priv fn G.try_fast_slice_ro_native(mut g: G, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    if !g.hoist_mem || !g.natives.contains(name) { return .None }
+    match name {
+        "memcmp" => {
+            if args.len() != 3u64 { return .None }
+            let a = g.value(args[0]); let b = g.value(args[1]); let n = g.convert(g.value(args[2]), T_U32)
+            return g.given("rt.m_memcmp(${a.typed_addr()}, ${b.typed_addr()}, ${n.s}, ${g.hoist_var})", T_I32, ty)
+        }
+        "memchr" => {
+            if args.len() != 3u64 { return .None }
+            let p = g.value(args[0]); let v = g.convert(g.value(args[1]), T_I32); let n = g.convert(g.value(args[2]), T_U32)
+            return g.given("rt.m_memchr(${p.typed_addr()}, ${v.s}, ${n.s}, ${g.hoist_var})", T_U32, ty)
+        }
+        "strlen" => {
+            if args.len() != 1u64 { return .None }
+            let s = g.value(args[0])
+            return g.given("rt.m_strlen(${s.typed_addr()}, ${g.hoist_var})", T_U32, ty)
+        }
+        "strnlen" => {
+            if args.len() != 2u64 { return .None }
+            let s = g.value(args[0]); let n = g.convert(g.value(args[1]), T_U32)
+            return g.given("rt.m_strnlen(${s.typed_addr()}, ${n.s}, ${g.hoist_var})", T_U32, ty)
+        }
+        "strcmp" => {
+            if args.len() != 2u64 { return .None }
+            let a = g.value(args[0]); let b = g.value(args[1])
+            return g.given("rt.m_strcmp(${a.typed_addr()}, ${b.typed_addr()}, ${g.hoist_var})", T_I32, ty)
+        }
+        "strncmp" => {
+            if args.len() != 3u64 { return .None }
+            let a = g.value(args[0]); let b = g.value(args[1]); let n = g.convert(g.value(args[2]), T_U32)
+            return g.given("rt.m_strncmp(${a.typed_addr()}, ${b.typed_addr()}, ${n.s}, ${g.hoist_var})", T_I32, ty)
+        }
+        "strchr" => {
+            if args.len() != 2u64 { return .None }
+            let s = g.value(args[0]); let ch = g.convert(g.value(args[1]), T_I32)
+            return g.given("rt.m_strchr(${s.typed_addr()}, ${ch.s}, ${g.hoist_var})", T_U32, ty)
+        }
+        "strchrnul" => {
+            if args.len() != 2u64 { return .None }
+            let s = g.value(args[0]); let ch = g.convert(g.value(args[1]), T_I32)
+            return g.given("rt.m_strchrnul(${s.typed_addr()}, ${ch.s}, ${g.hoist_var})", T_U32, ty)
+        }
+        _ => .None
+    }
 }
 
 priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
@@ -2219,6 +2319,8 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         }
     }
     if g.try_fast_memop(name, args, ty) is .Some(e) { return move e }
+    if g.try_fast_pure_math(name, args, ty) is .Some(e) { return move e }
+    if g.try_fast_slice_ro_native(name, args, ty) is .Some(e) { return move e }
     if name == "sigsetjmp" || name == "siglongjmp" { g.trouble(n, "E_UNSUPPORTED: $name is unsupported") }
     if name == "setjmp" || name == "_setjmp" { g.trouble(n, "$name that is not alone in an if") }
     let ret_rec = g.y.at(ty).shape == .Rec
@@ -2322,14 +2424,14 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         g.trouble(n, "$name requires at least $fixed fixed parameters but received ${args.len()} arguments")
     }
     if fq.variadic { let more = g.va_list(args, fixed); if !list.is_empty() { list.push(", ") }; list.push(more) }
-    let res = g.call_named(name, list, ty)
+    let res = g.call_named_arity(name, list, ty, !fq.variadic && args.len() == fixed)
     if spills.is_empty() { return move res }
     let pre = ""
     let post = ""
     for (lname, lty, tmp) in spills {
         let bt = g.y.blood(lty)
-        pre.push("c.set_$bt($tmp, $lname); ")
-        post.push("; $lname = c.$bt($tmp)")
+        pre.push("${g.emit_store(bt, tmp, lname)}; ")
+        post.push("; $lname = ${g.emit_load(bt, tmp)}")
     }
     if g.y.at(ty).shape == .Void {
         return atom("{ $pre${res.s}$post }", ty)
@@ -2357,11 +2459,44 @@ pub fn G.resolve_local_fn_alias(mut g: G, name: str) -> str {
     cur
 }
 
-/// `c.name(list)?`, as the function is a method or a plain one, and can fail or not.
+/// `c.name(list)?`, as the function is a method, plain function, or Split-View slice-ABI helper.
 pub fn G.call_named(mut g: G, name: str, list: str, ty: u32) -> E {
+    g.call_named_arity(name, list, ty, true)
+}
+
+priv fn G.call_named_arity(mut g: G, name: str, list: str, ty: u32, exact_arity: bool) -> E {
     let target = g.resolve_local_fn_alias(name)
     let f = g.func_named.lookup(target)
     if f is .Some(k) {
+        if exact_arity {
+            let sm = g.fn_slice_mode(k)
+            if sm != SLICE_NONE {
+                let sname = g.fn_slice_name(k)
+                let sep: str = if list.is_empty() { "" } else { ", " }
+                if sm == SLICE_PURE {
+                    g.use_function(k)
+                    if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:${target}") }
+                    return atom("$sname($list)", ty)
+                }
+                if g.hoist_mem {
+                    if sm == SLICE_RO {
+                        g.use_function(k)
+                        if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:${target}") }
+                        return atom("$sname($list$sep${g.hoist_var})", ty)
+                    }
+                    if sm == SLICE_RW && !g.hoist_ro {
+                        g.use_function(k)
+                        if !g.catch_stack.is_empty() { g.note_callee("${g.unit}:${target}") }
+                        return atom("$sname(${list}${sep}mut ${g.hoist_var}, mut ${g.hoist_fault})", ty)
+                    }
+                    if sm == SLICE_SP && g.fn_slice_cur == SLICE_SP {
+                        g.use_function(k)
+                        g.called_slice_sp = true
+                        return atom("$sname(${list}${sep}mut ${g.hoist_var}, mut ${g.hoist_fault}, mut ${g.hoist_sp})?", ty)
+                    }
+                }
+            }
+        }
         let me = g.funcs[k.to_u64()].node
         if g.is_ours(k) {
             g.use_function(k)

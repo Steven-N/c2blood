@@ -61,50 +61,58 @@ pub fn stbrp_pack_rects(mut c: atlas.mem.Cx, context: u32, rects: u32, num_rects
 }
 
 @overflow(wrap)
-pub fn stbrp_init_target(mut c: atlas.mem.Cx, context: u32, width: i32, height: i32, nodes: u32, num_nodes: i32) needs { atlas.mem.World } {
+priv fn c2m_stbrp_init_target(context: u32, width: i32, height: i32, nodes: u32, num_nodes: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(atlas.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != atlas.mem.MEMORY { c2_f = true; return }
     let i: i32 = 0
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
-    i = 0
     while i < num_nodes - 1 {
-        atlas.mem.m_set_u32(nodes + i.to_u32() * 12 + 8, nodes + (i + 1).to_u32() * 12, mut _1, mut c.fault)
+        atlas.mem.m_set_u32(nodes + i.to_u32() * 12 + 8, nodes + (i + 1).to_u32() * 12, mut c2_m, mut c2_f)
         i += 1
     }
-    atlas.mem.m_set_u32(nodes + i.to_u32() * 12 + 8, 0, mut _1, mut c.fault)
-    atlas.mem.m_set_i32(context + 12, 1, mut _1, mut c.fault)
-    atlas.mem.m_set_i32(context + 16, 0, mut _1, mut c.fault)
-    atlas.mem.m_set_u32(context + 28, nodes, mut _1, mut c.fault)
-    atlas.mem.m_set_u32(context + 24, context + 32, mut _1, mut c.fault)
-    atlas.mem.m_set_i32(context, width, mut _1, mut c.fault)
-    atlas.mem.m_set_i32(context + 4, height, mut _1, mut c.fault)
-    atlas.mem.m_set_i32(context + 20, num_nodes, mut _1, mut c.fault)
-    c.stbrp_setup_allow_out_of_mem(context, 0)
-    let _2 = c.m.slice_mut(0u64, c.mem_len())
+    atlas.mem.m_set_u32(nodes + i.to_u32() * 12 + 8, 0, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 12, 1, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 16, 0, mut c2_m, mut c2_f)
+    atlas.mem.m_set_u32(context + 28, nodes, mut c2_m, mut c2_f)
+    atlas.mem.m_set_u32(context + 24, context + 32, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context, width, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 4, height, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 20, num_nodes, mut c2_m, mut c2_f)
+    c2m_stbrp_setup_allow_out_of_mem(context, 0, mut c2_m, mut c2_f)
     // node 0 is the full width, node 1 is the sentinel (lets us not store width explicitly)
-    atlas.mem.m_set_i32(context + 32, 0, mut _2, mut c.fault)
-    atlas.mem.m_set_i32(context + 36, 0, mut _2, mut c.fault)
-    atlas.mem.m_set_u32(context + 40, context + 44, mut _2, mut c.fault)
-    atlas.mem.m_set_i32(context + 44, width, mut _2, mut c.fault)
-    atlas.mem.m_set_i32(context + 48, 1073741824, mut _2, mut c.fault)
-    atlas.mem.m_set_u32(context + 52, 0, mut _2, mut c.fault)
+    atlas.mem.m_set_i32(context + 32, 0, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 36, 0, mut c2_m, mut c2_f)
+    atlas.mem.m_set_u32(context + 40, context + 44, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 44, width, mut c2_m, mut c2_f)
+    atlas.mem.m_set_i32(context + 48, 1073741824, mut c2_m, mut c2_f)
+    atlas.mem.m_set_u32(context + 52, 0, mut c2_m, mut c2_f)
+}
+@inline @overflow(wrap)
+pub fn stbrp_init_target(mut c: atlas.mem.Cx, context: u32, width: i32, height: i32, nodes: u32, num_nodes: i32) needs { atlas.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_stbrp_init_target(context, width, height, nodes, num_nodes, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
-pub fn stbrp_setup_allow_out_of_mem(mut c: atlas.mem.Cx, context: u32, allow_out_of_mem: i32) needs { atlas.mem.World } {
-    let _1 = c.m.slice_mut(0u64, c.mem_len())
+priv fn c2m_stbrp_setup_allow_out_of_mem(context: u32, allow_out_of_mem: i32, mut c2_m: [u8], mut c2_f: bool) {
+    if !(atlas.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != atlas.mem.MEMORY { c2_f = true; return }
     if allow_out_of_mem != 0 {
         // if it's ok to run out of memory, then don't bother aligning them;
         // this gives better packing, but may fail due to OOM (even though
         // the rectangles easily fit). @TODO a smarter approach would be to only
         // quantize once we've hit OOM, then we could get rid of this parameter.
-        atlas.mem.m_set_i32(context + 8, 1, mut _1, mut c.fault)
+        atlas.mem.m_set_i32(context + 8, 1, mut c2_m, mut c2_f)
     } else {
         // if it's not ok to run out of memory, then quantize the widths
         // so that num_nodes is always enough nodes.
         // I.e. num_nodes * align >= width
         // align >= width / num_nodes
         // align = ceil(width/num_nodes)
-        atlas.mem.m_set_i32(context + 8, atlas.mem.div_i32(atlas.mem.m_i32(context, _1) + atlas.mem.m_i32(context + 20, _1) - 1, atlas.mem.m_i32(context + 20, _1)), mut _1, mut c.fault)
+        atlas.mem.m_set_i32(context + 8, atlas.mem.div_i32(atlas.mem.m_i32(context, c2_m) + atlas.mem.m_i32(context + 20, c2_m) - 1, atlas.mem.m_i32(context + 20, c2_m)), mut c2_m, mut c2_f)
     }
+}
+@inline @overflow(wrap)
+pub fn stbrp_setup_allow_out_of_mem(mut c: atlas.mem.Cx, context: u32, allow_out_of_mem: i32) needs { atlas.mem.World } {
+    let c2_m = c.m.slice_mut(0u64, c.mem_len())
+    c2m_stbrp_setup_allow_out_of_mem(context, allow_out_of_mem, mut c2_m, mut c.fault)
 }
 
 @overflow(wrap)
@@ -337,29 +345,41 @@ fn stbrp__skyline_pack_rectangle(mut c: atlas.mem.Cx, ret: u32, context: u32, wi
 }
 
 @overflow(wrap)
-fn rect_height_compare(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+priv fn c2m_rect_height_compare(a: u32, b: u32, c2_m: [u8]) -> i32 {
+    if !(atlas.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != atlas.mem.MEMORY { return 0 }
     let p: u32 = a
     let q: u32 = b
-    if c.i32(p + 8) > c.i32(q + 8) {
+    if atlas.mem.m_i32(p + 8, c2_m) > atlas.mem.m_i32(q + 8, c2_m) {
         return -1
     }
-    if c.i32(p + 8) < c.i32(q + 8) {
+    if atlas.mem.m_i32(p + 8, c2_m) < atlas.mem.m_i32(q + 8, c2_m) {
         return 1
     }
-    if c.i32(p + 4) > c.i32(q + 4) {
+    if atlas.mem.m_i32(p + 4, c2_m) > atlas.mem.m_i32(q + 4, c2_m) {
         return -1
     }
-    if c.i32(p + 4) < c.i32(q + 4) {
+    if atlas.mem.m_i32(p + 4, c2_m) < atlas.mem.m_i32(q + 4, c2_m) {
         return 1
     }
-    return if c.i32(p + 20) < c.i32(q + 20) { -1i32 } else { atlas.mem.int(c.i32(p + 20) > c.i32(q + 20)) }
+    return if atlas.mem.m_i32(p + 20, c2_m) < atlas.mem.m_i32(q + 20, c2_m) { -1i32 } else { atlas.mem.int(atlas.mem.m_i32(p + 20, c2_m) > atlas.mem.m_i32(q + 20, c2_m)) }
+}
+@inline @overflow(wrap)
+fn rect_height_compare(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_rect_height_compare(a, b, c2_m)
 }
 
 @overflow(wrap)
-fn rect_original_order(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+priv fn c2m_rect_original_order(a: u32, b: u32, c2_m: [u8]) -> i32 {
+    if !(atlas.mem.DYN_MEM || std.os.target() is .Windows) && c2_m.len() != atlas.mem.MEMORY { return 0 }
     let p: u32 = a
     let q: u32 = b
-    return if c.i32(p + 20) < c.i32(q + 20) { -1i32 } else { atlas.mem.int(c.i32(p + 20) > c.i32(q + 20)) }
+    return if atlas.mem.m_i32(p + 20, c2_m) < atlas.mem.m_i32(q + 20, c2_m) { -1i32 } else { atlas.mem.int(atlas.mem.m_i32(p + 20, c2_m) > atlas.mem.m_i32(q + 20, c2_m)) }
+}
+@inline @overflow(wrap)
+fn rect_original_order(mut c: atlas.mem.Cx, a: u32, b: u32) -> i32 needs { atlas.mem.World } {
+    let c2_m = c.m[0u64..c.mem_len()]
+    c2m_rect_original_order(a, b, c2_m)
 }
 
 /// Calls function `k` of this file through a pointer (register fast path).
