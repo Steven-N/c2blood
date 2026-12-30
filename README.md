@@ -2,7 +2,7 @@
 
 Compile C11 and GNU11 libraries into pure [Blood](https://github.com/anomalyco/blood) packages—with no foreign function interface (FFI), no `unsafe` code, and no C libraries to link or ship.
 
-## What `c2blood` does
+## What c2blood does
 
 `c2blood` translates real C source files into self-contained Blood packages that you import and call like any normal Blood dependency. Every translated package runs inside Blood's safe memory model and permission system: pure C libraries need zero OS permissions (`caps: []`), while libraries that read files, use the network, or run commands request only the exact Blood capabilities they need.
 
@@ -31,7 +31,7 @@ Several real-world C libraries are already ported and verified in [catalog/packa
 
 **Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.26`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for recording build commands (`c2blood import --run`) and running native C comparison tests.
 
-### 1. Install `c2blood`
+### 1. Install c2blood
 
 Install a prebuilt standalone binary (macOS arm64, Linux x86_64, Linux arm64 — verifies `SHA256SUMS` and installs into `~/.local/bin`; pass `--from-dir DIR` for offline installs):
 
@@ -45,15 +45,83 @@ Or build and install from a cloned checkout with `./dev install` (use `--dir DIR
 
 Every end-user `c2blood` command runs in order from setup through testing (every subcommand also supports `--json` for machine-readable output):
 
-1. **`c2blood doctor`** — confirm `blood 0.0.26`, `clang`, and bundled assets are ready.
-2. **`c2blood import`** *(existing C project, header-only `.h` file, `.c` folder, or `compile_commands.json`)* — generates `ports/<name>/recipe.json` and `packages/<name>/package.blood` automatically, including pure runtime modules (`text`, `math`, `scan`, etc.) and any upstream `LICENSE` file. Pass `--run "<build cmd>"` to record a `Makefile`, `./configure`, CMake, or Meson build automatically. *(Or run `c2blood init <name>` to create a tiny self-contained starter project from scratch.)*
-3. **`c2blood fetch`** *(only if your recipe downloads a remote archive)* — download and SHA-256-verify pinned upstream tarballs.
-4. **`c2blood analyze <recipe> --suggest`** *(optional)* — dry-run check before writing files; flags unresolved symbols and suggests runtime modules (add `--apply` to apply pure runtime modules directly to `recipe.json`).
-5. **`c2blood build <recipe> --dest <pkg>`** — translate the C files and atomically update `<pkg>/generated/`. On the first build, `c2blood` also creates a compiling starter `<pkg>/api.blood` wrapper (with plain-English `TODO:` notes on any functions that pass C pointers), a `<pkg>/README.md` guide, and prints exact next steps. Rebuilds never overwrite your `api.blood` or `README.md`.
-6. **`c2blood scaffold <recipe> --dest <pkg>`** *(optional, for later updates)* — write a fresh copy of the starter wrapper to `api.scaffold.blood` if you later add new C exports and want to copy their signatures into `api.blood`.
-7. **`c2blood verify`** / **`c2blood test`** — check that `generated/` is up to date, run `blood test`, and run native C comparison tests if configured.
+1. **c2blood doctor** — confirm `blood 0.0.26`, `clang`, and bundled assets are ready.
+2. **c2blood import** *(existing C project, header-only `.h` file, `.c` folder, or `compile_commands.json`)* — generates `ports/<name>/recipe.json` and `packages/<name>/package.blood` automatically, including pure runtime modules (`text`, `math`, `scan`, etc.) and any upstream `LICENSE` file. Pass `--run "<build cmd>"` to record a `Makefile`, `./configure`, CMake, or Meson build automatically. *(Or run `c2blood init <name>` to create a tiny self-contained starter project from scratch.)*
+3. **c2blood fetch** *(only if your recipe downloads a remote archive)* — download and SHA-256-verify pinned upstream tarballs.
+4. **c2blood analyze <recipe> --suggest** *(optional)* — dry-run check before writing files; flags unresolved symbols and suggests runtime modules (add `--apply` to apply pure runtime modules directly to `recipe.json`).
+5. **c2blood build <recipe> --dest <pkg>** — translate the C files and atomically update `<pkg>/generated/`. On the first build, `c2blood` also creates a compiling starter `<pkg>/api.blood` wrapper (with plain-English `TODO:` notes on any functions that pass C pointers), a `<pkg>/README.md` guide, and prints exact next steps. Rebuilds never overwrite your `api.blood` or `README.md`.
+6. **c2blood scaffold <recipe> --dest <pkg>** *(optional, for later updates)* — write a fresh copy of the starter wrapper to `api.scaffold.blood` if you later add new C exports and want to copy their signatures into `api.blood`.
+7. **c2blood verify** / **c2blood test** — check that `generated/` is up to date, run `blood test`, and run native C comparison tests if configured.
 
-### 3. Use the generated package from your Blood app
+### 3. What c2blood outputs
+
+When you run `c2blood build`, it prints a plain-English summary of what it translated, what permissions the package needs, what files it wrote, and what to do next. For example, running `c2blood build ./ports/qoi --dest ./packages/qoi` outputs:
+
+```text
+Built Blood package `qoi` in ./packages/qoi:
+  Translated:   1 C file (2 exported functions; 2 take/return C pointers)
+  Permissions:  none (caps: [] — runs only on data in memory)
+  Files:
+    ./packages/qoi/generated/     translated C code (do not edit)
+    ./packages/qoi/package.blood  Blood package manifest
+    ./packages/qoi/api.blood      created starter wrapper — edit this file
+    ./packages/qoi/README.md      created step-by-step guide
+
+What to do next:
+  1. Read ./packages/qoi/README.md for the list of exported functions and how to use `qoi` in your Blood app.
+  2. Open ./packages/qoi/api.blood and wrap the C functions you want your app to call
+     (follow the TODO comments on functions that take or return C pointers).
+  3. Run tests whenever you make changes:
+       c2blood test ./ports/qoi --dest ./packages/qoi
+```
+
+Here is what each of the four outputs inside `./packages/<name>/` does—both in general and using QOI as a concrete example:
+
+- **generated/**
+  - **In general:** Holds all machine-generated Blood files for the C library: translated C source files (`code_unit_*.blood`), runtime support (`runtime_*.blood`), C struct sizes and field offsets (`code_layout.blood`), initial static data (`image.blood`), build metadata (`provenance.json`), and copied license notices. Do not edit files here—every `c2blood build` refreshes this folder automatically.
+  - **QOI example (`./packages/qoi/generated/`):** Contains 24 generated files, including `code_unit_qoi_impl.blood` (the translated `qoi.h` code), `code_layout.blood` (sizes and field offsets for `qoi_desc`), `runtime_*.blood` (the memory runtime), `provenance.json`, and `upstream-0-LICENSE.txt` (QOI's MIT license).
+
+- **package.blood**
+  - **In general:** The standard Blood package manifest declaring the library's name, version, and exact OS permissions (`caps`). Memory-only libraries get `caps: []`; libraries that opted into OS modules list only the permissions they requested (such as `caps: [.Fs]` for disk access).
+  - **QOI example (`./packages/qoi/package.blood`):**
+
+    ```blood
+    Package {
+        name: "qoi"
+        version: "0.1.0"
+        caps: []
+    }
+    ```
+
+- **api.blood**
+  - **In general:** The Blood-facing wrapper your app actually calls. On the first build, `c2blood` generates a compiling starter file containing one method per exported C function, plain-English `TODO:` notes on functions that pass C pointers or structs, a list of struct sizes and offsets at the bottom, and a passing starter smoke test. Edit this file freely to turn raw C pointer functions into normal Blood functions taking `str` or `[u8]` and returning owned values; `c2blood build` never overwrites it.
+  - **QOI example (`./packages/qoi/api.blood`, excerpt):**
+
+    ```blood
+    /// C symbol: `qoi_encode`
+    // TODO: `data` is a C byte pointer — copy a Blood `[u8]` in with `qoi.mem.alloc_bytes(mut ctx.vm, bytes)`...
+    // TODO: `desc` is a pointer to a C struct — allocate its size (`qoi.code.layout.size_*`)...
+    // TODO: `out_len` is a C output/value pointer — allocate a slot with `qoi.mem.alloc_zeroed(...)`...
+    // TODO: returns a C byte pointer (`0u32` means NULL) — copy bytes out with `qoi.mem.read_bytes(...)`...
+    pub fn Context.qoi_encode(mut ctx: Context, data: u32, desc: u32, out_len: u32) -> u32 fails { Error } { ... }
+    ```
+
+    From there, you replace or wrap those methods with clean Blood functions like `qoi.encode(desc, pixels)` and `qoi.decode(bytes)` (see the finished wrapper in [catalog/packages/qoi/api.blood](catalog/packages/qoi/api.blood)).
+
+- **README.md**
+  - **In general:** A tailored plain-English guide generated inside the package folder on the first build (and never overwritten afterward). It summarizes the folder layout and OS permissions, explains how to copy Blood strings/bytes in and out and run tests, gives a copy-pasteable `workspace.blood` and `Dep` snippet for importing the package, and lists every exported C function along with whether it needs pointer wrapping.
+  - **QOI example (`./packages/qoi/README.md`, excerpt):**
+
+    ```markdown
+    ## Exported C functions
+
+    | C Function | Wrapper Status in `api.blood` |
+    | --- | --- |
+    | `qoi_encode` | Takes/returns C pointers — see `TODO` comments in `api.blood` |
+    | `qoi_decode` | Takes/returns C pointers — see `TODO` comments in `api.blood` |
+    ```
+
+### 4. Use the generated package from your Blood app
 
 Once `c2blood build ./ports/qoi --dest ./packages/qoi` finishes, `./packages/qoi/` is a normal, self-contained Blood library package. Your Blood application no longer needs `c2blood`, `ports/`, or the original C source files.
 
@@ -117,7 +185,7 @@ At runtime, each translated C instance lives inside its own flat byte-array memo
 
 For safety and debugging, opt-in `debug_safety`, `alloc_canary`, and `alloc_quarantine` catch null-pointer writes, writes to `const` read-only data, heap buffer overruns, and use-after-free bugs with structured error codes (`Context.fault()`). Open OS file descriptors and sockets are stored strictly in protected host-side tables (`HostResources`), so buggy C code inside guest memory cannot forge or leak system handles.
 
-## What `c2blood` v1.0 can and cannot do
+## What c2blood v1.0 can and cannot do
 
 The frozen `v1.0` contract is summarized below and documented in full in [docs/compatibility.md](docs/compatibility.md). Unsupported features fail closed with explicit error codes instead of silently miscompiling.
 
@@ -129,16 +197,17 @@ The frozen `v1.0` contract is summarized below and documented in full in [docs/c
 
 ## End-to-end porting examples
 
-Real C libraries do not all look the same, so the flags you pass to `c2blood import` depend on how the upstream project is packaged and whether it touches the operating system. Four complete command sequences are shown below—each starting from `git clone` of a real upstream repository—because together they cover the four situations you will actually run into:
+Real C libraries do not all look the same, so the flags you pass to `c2blood import` depend on how the upstream project is packaged and whether it touches the operating system. Five complete command sequences are shown below—each starting from the real upstream source—because together they cover the five situations you will actually run into:
 
 | # | Library | Why this variation is included | Permissions |
 | --- | --- | --- | --- |
 | 1 | **QOI** (single-header image codec) | Header-only library with no `.c` files and no build system; points `c2blood import` directly at a `.h` file with `-D` macros so `c2blood` generates the `.c` stub, struct layouts, license notice, and `recipe.json` automatically. | `caps: []` |
-| 2 | **cJSON** (`Makefile` JSON library) | Uses `c2blood import --run "make ..."` to record an existing `Makefile` build automatically, passes `--allow-unverified` for upstream optimization/PIC flags, and auto-enables pure runtime modules (`math`, `scan`). | `caps: []` |
-| 3 | **zlib** (multi-file `./configure` library) | Captures a 15-file C library whose `./configure` script generates `zconf.h` before `make`, and uses `--exclude` to drop optional file-I/O files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
-| 4 | **zlib `.gz` files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and opts into real filesystem permissions with `--runtime os_fs`, which writes `caps: [.Fs]` into `package.blood`. | `caps: [.Fs]` |
+| 2 | **cJSON** (Makefile JSON library) | Uses `c2blood import --run "make ..."` to record an existing `Makefile` build automatically, passes `--allow-unverified` for upstream optimization/PIC flags, and auto-enables pure runtime modules (`math`, `scan`). | `caps: []` |
+| 3 | **zlib** (multi-file configure library) | Captures a 15-file C library whose `./configure` script generates `zconf.h` before `make`, and uses `--exclude` to drop optional file-I/O files (`gz*.c`) so pure compression keeps `caps: []`. | `caps: []` |
+| 4 | **zlib .gz files** (OS disk I/O) | Contrasts directly with #3: keeps `gz*.c` and opts into real filesystem permissions with `--runtime os_fs`, which writes `caps: [.Fs]` into `package.blood`. | `caps: [.Fs]` |
+| 5 | **SQLite 3.55.0** (276K-line SQL engine) | Large single-file C library using single-threaded atomics (`--single-threaded-atomics`) and a small storage adapter (`vfs.c` for zero-permission in-memory SQL, or `vfs_disk.c` for real `.db` files on disk). | `caps: []` (or `[.Clock, .Fs, .Random]`) |
 
-All four can be run one after another in the same empty directory without colliding. On the first `c2blood build`, `c2blood` writes the translated C code into `packages/<name>/generated/`, creates a starter `packages/<name>/api.blood` and a step-by-step `packages/<name>/README.md`, and prints what to do next in your terminal. See [catalog/packages](catalog/packages) for finished wrapper examples such as [catalog/packages/qoi/api.blood](catalog/packages/qoi/api.blood) and [catalog/packages/cjson/api.blood](catalog/packages/cjson/api.blood).
+All five can be run one after another in the same empty directory without colliding. On the first `c2blood build`, `c2blood` writes the translated C code into `packages/<name>/generated/`, creates a starter `packages/<name>/api.blood` and a step-by-step `packages/<name>/README.md`, and prints what to do next in your terminal. See [catalog/packages](catalog/packages) for finished wrapper examples such as [catalog/packages/qoi/api.blood](catalog/packages/qoi/api.blood), [catalog/packages/cjson/api.blood](catalog/packages/cjson/api.blood), and [catalog/packages/sqlite/api.blood](catalog/packages/sqlite/api.blood).
 
 ### 1. Single-header C library with no build system (QOI)
 
@@ -160,7 +229,7 @@ c2blood test ./ports/qoi --dest ./packages/qoi
 
 *(For a plain folder of `.c` files with no build system, pass the folder directly: `c2blood import ./upstream/mylib --name mylib --dest ./packages/mylib`.)*
 
-### 2. `Makefile` C library with automatic build recording and runtime discovery (cJSON)
+### 2. Makefile C library with automatic build recording and runtime discovery (cJSON)
 
 When an upstream repository already has a `Makefile`, pass `--run "make ..."` so `c2blood` runs the build and records which `.c` files and flags go into `libcjson.a`. Upstream `Makefile`s often pass flags like `-fPIC` or `-fstack-protector-strong`, which strict import flags unless you pass `--allow-unverified`. Missing pure runtime modules (`math` and `scan`) are detected and enabled automatically while keeping `caps: []`:
 
@@ -179,7 +248,7 @@ c2blood build ./ports/cjson --dest ./packages/cjson
 c2blood test ./ports/cjson --dest ./packages/cjson
 ```
 
-### 3. Multi-file `./configure` library with a generated header, kept zero-permission (zlib)
+### 3. Multi-file configure library with a generated header, kept zero-permission (zlib)
 
 Larger C libraries run `./configure` (or CMake/Meson) to generate platform headers before compiling many `.c` files into one static library. Here, `./configure --static` generates `zconf.h` and `make libz.a` compiles 15 `.c` files; `--exclude "gz*.c"` drops the 4 optional file-I/O files so in-memory compression stays zero-permission (`caps: []`):
 
@@ -201,7 +270,7 @@ c2blood test ./ports/zlib --dest ./packages/zlib
 
 *Using CMake or Meson instead of `./configure`?* Pass the build command to `--run` the same way: `c2blood import ./upstream/foo --name foo --run "cmake -S . -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build" --target libfoo.a --dest ./packages/foo`. If you already have a `compile_commands.json` file, pass it directly: `c2blood import build/compile_commands.json --name foo --dest ./packages/foo`.
 
-### 4. Opting into real OS permissions for disk I/O (zlib `.gz` files)
+### 4. Opting into real OS permissions for disk I/O (zlib .gz files)
 
 Examples 1–3 all produced `caps: []` packages that can only touch memory buffers. `c2blood` never turns on OS permissions automatically: when you want a translated C library to open real files on disk (or use the clock, randomness, environment, sockets, or stdio), pass `--runtime <module>` explicitly (here `--runtime os_fs`), which writes `caps: [.Fs]` into `packages/zlib_fs/package.blood`.
 
@@ -223,6 +292,45 @@ c2blood test ./ports/zlib_fs --dest ./packages/zlib_fs
 ```
 
 Any downstream Blood package that imports `zlib_fs` must explicitly grant `.Fs` in its `Dep { name: "zlib_fs", ..., caps: [.Fs] }` entry—otherwise Blood refuses to compile the caller.
+
+### 5. Large C library with single-threaded atomics (SQLite 3.55.0)
+
+SQLite ships as one 276,609-line C amalgamation (`sqlite3.c` + `sqlite3.h`). It demonstrates two features you will see in larger C libraries:
+
+1. Even with threading disabled (`SQLITE_THREADSAFE=0`), SQLite still uses atomic load/store operations internally, so pass `--single-threaded-atomics` to lower them safely for single-threaded execution.
+2. SQLite's built-in Unix layer calls low-level OS functions (`fchown`, `readlink`, `utimes`) that sandboxed targets do not expose. To keep the package portable and sandboxed, you compile with `-D SQLITE_OS_OTHER=1` and include a small SQLite storage adapter file—either [recipes/sqlite/src/vfs.c](recipes/sqlite/src/vfs.c) for zero-permission in-memory databases (`caps: []`), or [recipes/sqlite_fs/src/vfs_disk.c](recipes/sqlite_fs/src/vfs_disk.c) for real `.db` files on disk (`caps: [.Clock, .Fs, .Random]`).
+
+Download the official SQLite 3.55.0 amalgamation, add `vfs.c`, and run `import`, `build`, and `test` (`c2blood` automatically detects and enables the `math` and `text` runtime modules):
+
+```sh
+curl -fsSL https://sqlite.org/2026/sqlite-autoconf-3550000.tar.gz | tar -xz
+mkdir -p upstream/sqlite
+cp sqlite-autoconf-3550000/sqlite3.c sqlite-autoconf-3550000/sqlite3.h upstream/sqlite/
+cp path/to/c2blood/recipes/sqlite/src/vfs.c upstream/sqlite/
+
+c2blood import ./upstream/sqlite \
+  --name sqlite \
+  --single-threaded-atomics \
+  -D SQLITE_OS_OTHER=1 \
+  -D SQLITE_THREADSAFE=0 \
+  -D SQLITE_OMIT_LOAD_EXTENSION=1 \
+  -D SQLITE_OMIT_WAL=1 \
+  -D SQLITE_TEMP_STORE=3 \
+  -D SQLITE_DISABLE_LFS=1 \
+  -D SQLITE_DEFAULT_MEMSTATUS=0 \
+  -D SQLITE_DQS=0 \
+  -D HAVE_STDINT_H=1 \
+  -D HAVE_INTTYPES_H=1 \
+  -D SQLITE_ENABLE_FTS5=1 \
+  -D SQLITE_ENABLE_RTREE=1 \
+  --exports sqlite3_libversion,sqlite3_open,sqlite3_close,sqlite3_exec,sqlite3_prepare_v2,sqlite3_step,sqlite3_finalize \
+  --dest ./packages/sqlite
+
+c2blood build ./ports/sqlite --dest ./packages/sqlite
+c2blood test ./ports/sqlite --dest ./packages/sqlite
+```
+
+For real `.db` files on disk instead of in-memory databases, copy [recipes/sqlite_fs/src/vfs_disk.c](recipes/sqlite_fs/src/vfs_disk.c) instead of `vfs.c` and add `--runtime os_fs --runtime os_clock --runtime os_random` to `c2blood import` (see the finished wrappers in [catalog/packages/sqlite/api.blood](catalog/packages/sqlite/api.blood) and [catalog/packages/sqlite_fs/api.blood](catalog/packages/sqlite_fs/api.blood)).
 
 ## How to develop on it
 
