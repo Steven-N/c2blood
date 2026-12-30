@@ -5664,3 +5664,170 @@ test "E2.3 declaration-bearing cross-arm tails, shadowing/init order, goto clean
         }
     }
 }
+
+test "E2.4 shape-partitioned callback dispatch, exhaustive FAULT_CALL matrix, >6-slot shapes, aliases, weak=0, and guarded finite-set devirtualization" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-e24-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        let r_dir = path_join(work, "rec")
+        let p_dir = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+
+        let c_src = "extern int weak_cb(int) __attribute__((weak));\n"
+        c_src.push("static int cmp_add(int a, int b) { return a + b; }\n")
+        c_src.push("static int cmp_sub(int a, int b) { return a - b; }\n")
+        c_src.push("static int cmp_mul(int a, int b) { return a * b; }\n")
+        c_src.push("static int cmp_xor(int a, int b) { return a ^ b; }\n")
+        c_src.push("int ext_bin(int a, int b) { return a * 10 + b; }\n")
+        c_src.push("int ext_bin_alias(int a, int b) __attribute__((alias(\"ext_bin\")));\n")
+        c_src.push("int pub_cmp_add(int a, int b) __attribute__((alias(\"cmp_add\")));\n")
+        c_src.push("static int unary_sq(int x) { return x * x; }\n")
+        c_src.push("static double dbl_fn(double x) { return x + 2.5; }\n")
+        c_src.push("static int wide7(int a, int b, int c, int d, int e, int f, int g) { return a + b*2 + c*3 + d*4 + e*5 + f*6 + g*7; }\n")
+        c_src.push("static int (*pick_cmp(int mode))(int, int) {\n")
+        c_src.push("    if (mode == 0) return cmp_add;\n")
+        c_src.push("    if (mode == 1) return cmp_sub;\n")
+        c_src.push("    if (mode == 2) return cmp_mul;\n")
+        c_src.push("    return 0;\n")
+        c_src.push("}\n")
+        c_src.push("static int apply_helper(int (*fn)(int, int), int x, int y) { return fn(x, y); }\n")
+        c_src.push("static int g_side = 0;\n")
+        c_src.push("static int bump(int v) { g_side += 1; return v; }\n")
+        c_src.push("int run_devirt(int mode, int x, int y, int *side_out) {\n")
+        c_src.push("    g_side = 0;\n")
+        c_src.push("    int (*fn)(int, int) = pick_cmp(mode);\n")
+        c_src.push("    int r1 = fn(bump(x), bump(y));\n")
+        c_src.push("    int r2 = apply_helper(fn, x + 1, y + 1);\n")
+        c_src.push("    *side_out = g_side;\n")
+        c_src.push("    return r1 * 100 + r2;\n")
+        c_src.push("}\n")
+        c_src.push("int run_dynamic_fallback(int use_fourth, int x, int y) {\n")
+        c_src.push("    int (*fn)(int, int) = use_fourth ? cmp_xor : pick_cmp(0);\n")
+        c_src.push("    return fn(x, y);\n")
+        c_src.push("}\n")
+        c_src.push("int run_wide(int a, int b, int c, int d, int e, int f, int g) {\n")
+        c_src.push("    int (*wf)(int,int,int,int,int,int,int) = wide7;\n")
+        c_src.push("    return wf(a, b, c, d, e, f, g);\n")
+        c_src.push("}\n")
+        c_src.push("unsigned get_id(int which) {\n")
+        c_src.push("    switch (which) {\n")
+        c_src.push("        case 0: return (unsigned)(void *)cmp_add;\n")
+        c_src.push("        case 1: return (unsigned)(void *)pub_cmp_add;\n")
+        c_src.push("        case 2: return (unsigned)(void *)ext_bin;\n")
+        c_src.push("        case 3: return (unsigned)(void *)ext_bin_alias;\n")
+        c_src.push("        case 4: return (unsigned)(void *)unary_sq;\n")
+        c_src.push("        case 5: return (unsigned)(void *)dbl_fn;\n")
+        c_src.push("        case 6: return (unsigned)(void *)wide7;\n")
+        c_src.push("        case 7: return (unsigned)(void *)weak_cb;\n")
+        c_src.push("        case 8: return (unsigned)(void *)cmp_xor;\n")
+        c_src.push("        default: return 0u;\n")
+        c_src.push("    }\n")
+        c_src.push("}\n")
+        c_src.push("int call_as_bin(unsigned id, int a, int b) { int (*f)(int, int) = (int (*)(int, int))(void *)id; return f(a, b); }\n")
+        c_src.push("int call_as_un(unsigned id, int a) { int (*f)(int) = (int (*)(int))(void *)id; return f(a); }\n")
+        c_src.push("double call_as_dbl(unsigned id, double x) { double (*f)(double) = (double (*)(double))(void *)id; return f(x); }\n")
+        c_src.push("int call_as_wide(unsigned id, int a, int b, int c, int d, int e, int f, int g) { int (*fn)(int,int,int,int,int,int,int) = (int (*)(int,int,int,int,int,int,int))(void *)id; return fn(a,b,c,d,e,f,g); }\n")
+
+        let exports = "[\"run_devirt\",\"run_dynamic_fallback\",\"run_wide\",\"get_id\",\"call_as_bin\",\"call_as_un\",\"call_as_dbl\",\"call_as_wide\",\"ext_bin\",\"ext_bin_alias\",\"pub_cmp_add\"]"
+        std.sys.write_text(path_join(r_dir, "src/cb.c"), c_src)?
+        std.sys.write_text(path_join(r_dir, "recipe.json"), "{\"schema\":2,\"package\":\"cbtest\",\"namespace\":\"cbtest\",\"files\":[\"cb.c\"],\"units\":[{\"path\":\"cb.c\"}],\"exports\":$exports,\"runtime\":[\"core\"]}\n")?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        // Verify Phase C guarded devirtualization emitted direct guarded calls in run_devirt & apply_helper.
+        let u_gen = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_cb.blood"))?
+        assert u_gen.contains("cmp_add(mut c") && u_gen.contains("cmp_sub(mut c") && u_gen.contains("cmp_mul(mut c")
+        assert !u_gen.contains("pub fn dispatch6(")
+        let call_gen = std.sys.Fs.read_text(path_join(p_dir, "generated/code_call.blood"))?
+        assert !call_gen.contains("outer6(") && !call_gen.contains("dispatch6(")
+
+        let t_src = "namespace cbtest\n"
+        t_src.push("fn chk_bin(id: u32) needs { cbtest.mem.World } {\n")
+        t_src.push("    let vm = machine()\n")
+        t_src.push("    let tripped = try { let _ = vm.call_as_bin(id, 1i32, 2i32)?; false } catch { cbtest.mem.Thrown { .. } => true }\n")
+        t_src.push("    assert tripped && vm.fault && vm.fault_code == cbtest.mem.FAULT_CALL && vm.exc_data == id\n")
+        t_src.push("}\n")
+        t_src.push("fn chk_un(id: u32) needs { cbtest.mem.World } {\n")
+        t_src.push("    let vm = machine()\n")
+        t_src.push("    let tripped = try { let _ = vm.call_as_un(id, 1i32)?; false } catch { cbtest.mem.Thrown { .. } => true }\n")
+        t_src.push("    assert tripped && vm.fault && vm.fault_code == cbtest.mem.FAULT_CALL && vm.exc_data == id\n")
+        t_src.push("}\n")
+        t_src.push("fn chk_dbl(id: u32) needs { cbtest.mem.World } {\n")
+        t_src.push("    let vm = machine()\n")
+        t_src.push("    let tripped = try { let _ = vm.call_as_dbl(id, 1.0f64)?; false } catch { cbtest.mem.Thrown { .. } => true }\n")
+        t_src.push("    assert tripped && vm.fault && vm.fault_code == cbtest.mem.FAULT_CALL && vm.exc_data == id\n")
+        t_src.push("}\n")
+        t_src.push("fn chk_wide(id: u32) needs { cbtest.mem.World } {\n")
+        t_src.push("    let vm = machine()\n")
+        t_src.push("    let tripped = try { let _ = vm.call_as_wide(id, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32)?; false } catch { cbtest.mem.Thrown { .. } => true }\n")
+        t_src.push("    assert tripped && vm.fault && vm.fault_code == cbtest.mem.FAULT_CALL && vm.exc_data == id\n")
+        t_src.push("}\n")
+        t_src.push("test \"e24 runtime dispatch, alias identity, weak=0, wide shapes, devirt, and exhaustive FAULT_CALL\" {\n")
+        t_src.push("    provide { cbtest.code.call.All } {\n")
+        t_src.push("        let vm = machine()\n")
+        t_src.push("        let id_add = vm.get_id(0i32)\n")
+        t_src.push("        let id_pub_add = vm.get_id(1i32)\n")
+        t_src.push("        let id_ext = vm.get_id(2i32)\n")
+        t_src.push("        let id_ext_al = vm.get_id(3i32)\n")
+        t_src.push("        let id_un = vm.get_id(4i32)\n")
+        t_src.push("        let id_dbl = vm.get_id(5i32)\n")
+        t_src.push("        let id_wide = vm.get_id(6i32)\n")
+        t_src.push("        let id_weak = vm.get_id(7i32)\n")
+        t_src.push("        let id_xor = vm.get_id(8i32)\n")
+        t_src.push("        // Alias identity and weak=0 invariants.\n")
+        t_src.push("        assert id_add == id_pub_add && id_add >= 0xf0000000u32\n")
+        t_src.push("        assert id_ext == id_ext_al && id_ext >= 0xf0000000u32\n")
+        t_src.push("        assert id_weak == 0u32\n")
+        t_src.push("        // Shape partitioning: same-shape IDs share group (>>12); distinct shapes differ.\n")
+        t_src.push("        assert ((id_add - 0xf0000000u32) >> 12u32) == ((id_ext - 0xf0000000u32) >> 12u32)\n")
+        t_src.push("        assert ((id_add - 0xf0000000u32) >> 12u32) != ((id_un - 0xf0000000u32) >> 12u32)\n")
+        t_src.push("        assert ((id_add - 0xf0000000u32) >> 12u32) != ((id_dbl - 0xf0000000u32) >> 12u32)\n")
+        t_src.push("        assert ((id_add - 0xf0000000u32) >> 12u32) != ((id_wide - 0xf0000000u32) >> 12u32)\n")
+        t_src.push("        // Valid calls across all shapes + wide >6-slot shape.\n")
+        t_src.push("        assert vm.call_as_bin(id_add, 3i32, 4i32)? == 7i32\n")
+        t_src.push("        assert vm.call_as_bin(id_ext, 3i32, 4i32)? == 34i32\n")
+        t_src.push("        assert vm.call_as_bin(id_xor, 6i32, 3i32)? == 5i32\n")
+        t_src.push("        assert vm.call_as_un(id_un, 9i32)? == 81i32\n")
+        t_src.push("        assert vm.call_as_dbl(id_dbl, 1.5f64)? == 4.0f64\n")
+        t_src.push("        assert vm.run_wide(1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32)? == 140i32\n")
+        t_src.push("        assert vm.call_as_wide(id_wide, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32)? == 140i32\n")
+        t_src.push("        // Guarded finite-set devirt: all 3 targets + side-effecting args evaluated ONCE!\n")
+        t_src.push("        let sp = vm.malloc(4u32)\n")
+        t_src.push("        assert vm.run_devirt(0i32, 5i32, 3i32, sp)? == 810i32 && vm.i32(sp) == 2i32\n")
+        t_src.push("        assert vm.run_devirt(1i32, 5i32, 3i32, sp)? == 202i32 && vm.i32(sp) == 2i32\n")
+        t_src.push("        assert vm.run_devirt(2i32, 5i32, 3i32, sp)? == 1524i32 && vm.i32(sp) == 2i32\n")
+        t_src.push("        // Fallback when 4th target is mixed with 3-target fn_ret_targets.\n")
+        t_src.push("        assert vm.run_dynamic_fallback(1i32, 10i32, 6i32)? == 12i32\n")
+        t_src.push("        assert vm.run_dynamic_fallback(0i32, 10i32, 6i32)? == 16i32\n")
+        t_src.push("        // Devirt NULL fallback triggers exact FAULT_CALL with exc_data == 0.\n")
+        t_src.push("        let vm_null = machine()\n")
+        t_src.push("        let p_null = vm_null.malloc(4u32)\n")
+        t_src.push("        let null_tripped = try { let _ = vm_null.run_devirt(99i32, 1i32, 2i32, p_null)?; false } catch { cbtest.mem.Thrown { .. } => true }\n")
+        t_src.push("        assert null_tripped && vm_null.fault && vm_null.fault_code == cbtest.mem.FAULT_CALL && vm_null.exc_data == 0u32\n")
+        t_src.push("        // Exhaustive (target, wrong_sig), null, weak=0, out-of-range in-group, and bogus ID FAULT_CALL matrix!\n")
+        t_src.push("        let bad_ids: Vec<u32> = [0u32, id_weak, 0x1234u32, 0xefffffffu32, id_add + 50u32, (id_add & 0xfffff000u32) + 4095u32, id_wide + 1u32, 0xffffffffu32]\n")
+        t_src.push("        for bid in bad_ids {\n")
+        t_src.push("            chk_bin(bid); chk_un(bid); chk_dbl(bid); chk_wide(bid)\n")
+        t_src.push("        }\n")
+        t_src.push("        // Cross-shape mismatches (including <=6 vs >6 wide!).\n")
+        t_src.push("        chk_bin(id_un); chk_bin(id_dbl); chk_bin(id_wide)\n")
+        t_src.push("        chk_un(id_add); chk_un(id_wide)\n")
+        t_src.push("        chk_dbl(id_add)\n")
+        t_src.push("        chk_wide(id_add); chk_wide(id_un)\n")
+        t_src.push("    }\n}\n")
+        std.sys.write_text(path_join(p_dir, "cb_test.blood"), t_src)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+    }
+}

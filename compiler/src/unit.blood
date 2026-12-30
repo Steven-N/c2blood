@@ -2787,6 +2787,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     g.hoist_sp = "c.sp"
     g.fn_slice_cur = sm
     g.called_slice_sp = false
+    g.local_fn_targets = Map.new<u64, Vec<u32>>()
     g.label_goto_count = Map.new<u64, u32>()
     g.hoist_local_labels = Set.new<u64>()
     g.words = Set.new<u64>()
@@ -2931,6 +2932,7 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
         }
     }
     if q.variadic { params.push(", va: u32") }
+    g.prepare_fn_local_targets(k, body)
     g.allow_lazy_spill = !g.has_frame && !g.has_leap && !g.has_alloca && !g.has_vla && !g.has_cleanup &&
         !q.variadic && !g.body_needs_persistent_frame(body)
     if g.tangled(body) {
@@ -3390,8 +3392,329 @@ pub fn G.new(move t: Tree, unit: str, path: str, move natives: Map<str, Native>)
     }
 }
 
-/// How many functions one `dispatch` can call.
-const PART: u64 = 512u64
+/// Merges two small sorted deduplicated function-index sets (returns `.None` if result exceeds 3).
+priv fn merge_fn_target_sets(a: Vec<u32>, b: Vec<u32>) -> Option<Vec<u32>> {
+    let out = a.clone()
+    for v in b {
+        let seen = for e in out { if e == v { break true } } else { false }
+        if !seen {
+            if out.len() >= 3u64 { return .None }
+            out.push(v)
+        }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+/// Evaluates conservative intra-unit finite candidate target set (`0..=3` same-unit defined
+/// non-variadic functions; empty vector means only NULL observed) for a function-pointer expression.
+pub fn G.expr_fn_targets(
+    mut g: G,
+    n: u32,
+    local_map: Map<u64, Vec<u32>>,
+    fn_rets: Map<u32, Vec<u32>>
+) -> Option<Vec<u32>> {
+    if n == 0u32 { return .None }
+    let k = g.bare(n)
+    while g.t.at(k).kind == .Implicit || g.t.at(k).kind == .Cast {
+        let kd = g.t.raw(g.t.at(k).val)
+        if kd == b"FunctionToPointerDecay" || kd == b"LValueToRValue" || kd == b"BitCast" ||
+           kd == b"NullToPointer" || kd == b"NoOp" || kd == b"IntegralToPointer" || kd == b"IntegralCast" {
+            k = g.bare(g.t.at(k).child)
+            continue
+        }
+        break
+    }
+    let x = g.t.at(k)
+    match x.kind {
+        .NullPtr | .ImplicitInit => .Some([])
+        .Int => if g.t.raw(x.val) == b"0" { .Some([]) } else { .None }
+        .Unary => {
+            if g.t.raw(x.val) == b"&" {
+                return g.expr_fn_targets(x.child, local_map, fn_rets)
+            }
+            .None
+        }
+        .Ref => {
+            if x.to_kind == .Function {
+                let raw_name = g.t.text(x.name)
+                let target = g.resolve_local_fn_alias(raw_name)
+                let .Some(fk) = g.func_named.lookup(target) else { return .None }
+                if !g.is_local_defined(fk) || g.funcs[fk.to_u64()].variadic { return .None }
+                return .Some([fk])
+            }
+            if x.to_kind == .Var || x.to_kind == .Parm {
+                return local_map.get_cloned(x.to)
+            }
+            .None
+        }
+        .Cond => {
+            let yes = g.t.at(x.child).next
+            let no = g.t.at(yes).next
+            let .Some(a) = g.expr_fn_targets(yes, local_map, fn_rets) else { return .None }
+            let .Some(b) = g.expr_fn_targets(no, local_map, fn_rets) else { return .None }
+            merge_fn_target_sets(a, b)
+        }
+        .Call => {
+            let cname = g.callee(k)
+            if cname.is_empty() || g.natives.contains(cname) { return .None }
+            let target = g.resolve_local_fn_alias(cname)
+            let .Some(fk) = g.func_named.lookup(target) else { return .None }
+            fn_rets.get_cloned(fk)
+        }
+        _ => .None
+    }
+}
+
+priv fn G.is_fn_ptr_type(mut g: G, ty: u32) -> bool {
+    let q = g.y.at(ty)
+    q.shape == .Ptr && g.y.at(q.of).shape == .Fun
+}
+
+/// Fast syntactic check for function-pointer local/expr nodes without invoking `g.type_of`
+/// (which would cache incomplete unnamed local record types before `G.declare` registers them).
+priv fn G.node_is_fn_ptr_syntax(g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    g.t.text(x.ty).contains("(*") || g.t.text(x.dty).contains("(*")
+}
+
+priv fn G.collect_fn_ptr_info(
+    mut g: G,
+    n: u32,
+    mut addressed: Set<u64>,
+    mut assigns: Map<u64, Vec<u32>>,
+    mut rets: Vec<u32>
+) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    match x.kind {
+        .Unary => {
+            if g.t.raw(x.val) == b"&" {
+                let inner = g.t.at(g.bare(x.child))
+                if inner.kind == .Ref && (inner.to_kind == .Var || inner.to_kind == .Parm) {
+                    addressed.insert(inner.to)
+                }
+            }
+        }
+        .Var => {
+            if x.has(F_INIT) && x.child != 0u32 && g.node_is_fn_ptr_syntax(n) {
+                let list = assigns.remove(x.id) ?? Vec.new<u32>()
+                list.push(x.child)
+                assigns.insert(x.id, move list)
+            }
+        }
+        .Binary => {
+            let op = g.t.raw(x.val)
+            if op == b"=" {
+                let lhs = g.t.at(g.bare(x.child))
+                let rhs = g.t.at(x.child).next
+                if lhs.kind == .Ref && (lhs.to_kind == .Var || lhs.to_kind == .Parm) && g.node_is_fn_ptr_syntax(x.child) {
+                    let list = assigns.remove(lhs.to) ?? Vec.new<u32>()
+                    list.push(rhs)
+                    assigns.insert(lhs.to, move list)
+                }
+            }
+        }
+        .Return => {
+            if x.child != 0u32 { rets.push(x.child) }
+        }
+        _ => {}
+    }
+    let ch = x.child
+    while ch != 0u32 {
+        g.collect_fn_ptr_info(ch, mut addressed, mut assigns, mut rets)
+        ch = g.t.at(ch).next
+    }
+}
+
+priv fn G.solve_local_fn_map(
+    mut g: G,
+    fn_idx: u32,
+    body: u32,
+    fn_rets: Map<u32, Vec<u32>>,
+    seed_params: bool
+) -> (Map<u64, Vec<u32>>, Vec<u32>) {
+    let addressed = Set.new<u64>()
+    let assigns = Map.new<u64, Vec<u32>>()
+    let rets: Vec<u32> = []
+    g.collect_fn_ptr_info(body, mut addressed, mut assigns, mut rets)
+    let local_map = Map.new<u64, Vec<u32>>()
+    if seed_params {
+        let fn_node = g.funcs[fn_idx.to_u64()].node
+        let pi: u64 = 0u64
+        for ch in g.children(fn_node) {
+            let p = g.t.at(ch)
+            if p.kind != .Parm { continue }
+            if !addressed.contains(p.id) && !assigns.contains(p.id) {
+                let pkey = (fn_idx.to_u64() << 16u64) | pi
+                if g.param_fn_targets.get_cloned(pkey) is .Some(tv) {
+                    local_map.insert(p.id, move tv)
+                }
+            }
+            pi += 1u64
+        }
+    }
+    // Two passes propagate `v1 = get_cb(); v2 = v1;` cleanly in O(vars).
+    let ids = assigns.keys()
+    ids.sort()
+    for _pass in 0u32..2u32 {
+        for vid in ids {
+            if addressed.contains(vid) { continue }
+            let .Some(rhss) = assigns.get_view(vid) else { continue }
+            let acc: Vec<u32> = []
+            let ok = !rhss.is_empty()
+            for r in rhss {
+                if g.expr_fn_targets(r, local_map, fn_rets) is .Some(tv) {
+                    if merge_fn_target_sets(acc, tv) is .Some(m) { acc = move m } else { ok = false; break }
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if ok && !acc.is_empty() {
+                local_map.insert(vid, move acc)
+            } else {
+                let _ = local_map.remove(vid)
+            }
+        }
+    }
+    (move local_map, move rets)
+}
+
+priv fn G.scan_call_param_targets(
+    mut g: G,
+    n: u32,
+    local_map: Map<u64, Vec<u32>>,
+    fn_rets: Map<u32, Vec<u32>>,
+    mut param_acc: Map<u64, Vec<u32>>,
+    mut param_poison: Set<u64>
+) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    if x.kind == .Call {
+        let cname = g.callee(n)
+        if !cname.is_empty() && !g.natives.contains(cname) {
+            let target = g.resolve_local_fn_alias(cname)
+            if g.func_named.lookup(target) is .Some(fk) {
+                if g.funcs[fk.to_u64()].is_static && g.funcs[fk.to_u64()].node != 0u32 && !g.funcs[fk.to_u64()].variadic {
+                    let fq = g.y.at(g.funcs[fk.to_u64()].ty)
+                    if fq.shape == .Fun {
+                        let ai: u64 = 0u64
+                        let ak = g.t.at(x.child).next
+                        while ak != 0u32 && ai < fq.count.to_u64() {
+                            let pt = g.y.params[fq.first.to_u64() + ai]
+                            if g.is_fn_ptr_type(pt) {
+                                let pkey = (fk.to_u64() << 16u64) | ai
+                                if !param_poison.contains(pkey) {
+                                    if g.expr_fn_targets(ak, local_map, fn_rets) is .Some(tv) {
+                                        let cur = param_acc.remove(pkey) ?? Vec.new<u32>()
+                                        if merge_fn_target_sets(cur, tv) is .Some(m) {
+                                            param_acc.insert(pkey, move m)
+                                        } else {
+                                            param_poison.insert(pkey)
+                                        }
+                                    } else {
+                                        param_poison.insert(pkey)
+                                    }
+                                }
+                            }
+                            ai += 1u64
+                            ak = g.t.at(ak).next
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ch = x.child
+    while ch != 0u32 {
+        g.scan_call_param_targets(ch, local_map, fn_rets, mut param_acc, mut param_poison)
+        ch = g.t.at(ch).next
+    }
+}
+
+/// Computes conservative intra-unit finite target sets (`1..=3` functions) for function-pointer
+/// return values and static-helper function-pointer parameters (`E2.4` Phase C).
+priv fn G.compute_fn_ptr_targets(mut g: G, reach: Reach) {
+    g.fn_ret_targets = Map.new<u32, Vec<u32>>()
+    g.param_fn_targets = Map.new<u64, Vec<u32>>()
+    // Pass 1: functions returning a finite set of 1..=3 same-unit targets (2 rounds for wrappers).
+    for _round in 0u32..2u32 {
+        for i in 0u64..g.funcs.len() {
+            let fk = i.to_u32()
+            let f = g.funcs[i]
+            if !reach.funcs.contains(f.name) || !g.is_local_defined(fk) || f.variadic { continue }
+            let fq = g.y.at(f.ty)
+            if fq.shape != .Fun || !g.is_fn_ptr_type(fq.of) { continue }
+            let body = g.body_of(f.node)
+            if body == 0u32 { continue }
+            let (lmap, rets) = g.solve_local_fn_map(fk, body, g.fn_ret_targets, false)
+            if rets.is_empty() { continue }
+            let acc: Vec<u32> = []
+            let ok = for r in rets {
+                if g.expr_fn_targets(r, lmap, g.fn_ret_targets) is .Some(tv) {
+                    if merge_fn_target_sets(acc, tv) is .Some(m) { acc = move m } else { break false }
+                } else {
+                    break false
+                }
+            } else { true }
+            if ok && !acc.is_empty() {
+                g.fn_ret_targets.insert(fk, move acc)
+            }
+        }
+    }
+    // Pass 2: collect function-pointer parameter target sets for static callees across all callers.
+    let param_acc = Map.new<u64, Vec<u32>>()
+    let param_poison = Set.new<u64>()
+    for i in 0u64..g.funcs.len() {
+        let fk = i.to_u32()
+        let f = g.funcs[i]
+        if !reach.funcs.contains(f.name) || f.node == 0u32 { continue }
+        let body = g.body_of(f.node)
+        if body == 0u32 { continue }
+        let (lmap, _) = g.solve_local_fn_map(fk, body, g.fn_ret_targets, false)
+        g.scan_call_param_targets(body, lmap, g.fn_ret_targets, mut param_acc, mut param_poison)
+    }
+    for pkey in param_acc.keys() {
+        if param_poison.contains(pkey) { continue }
+        if param_acc.get_cloned(pkey) is .Some(tv) {
+            if !tv.is_empty() && tv.len() <= 3u64 {
+                g.param_fn_targets.insert(pkey, move tv)
+            }
+        }
+    }
+}
+
+priv fn G.prepare_fn_local_targets(mut g: G, fn_idx: u32, body: u32) {
+    let (lmap, _) = g.solve_local_fn_map(fn_idx, body, g.fn_ret_targets, true)
+    g.local_fn_targets = move lmap
+}
+
+/// Writes a unit-local static callback function body into `o`, promoting `fn <mangled>(mut c:`
+/// to `// c2blood: static_cb\npub fn <mangled>(mut c:` so `c2gen.call` can invoke it directly
+/// without `scaffold.blood` mistaking it for an exported C API symbol.
+priv fn push_static_cb_pub(mut o: std.bytes.Bytes, body: str, mangled: str) {
+    let marker = "// c2blood: static_cb\npub fn $mangled(mut c:"
+    if body.contains(marker) {
+        o.push_str(body)
+        return
+    }
+    let needle = "\nfn $mangled(mut c:"
+    let pos = body.find(needle) catch { NotFound => body.len() }
+    if pos < body.len() {
+        o.push_str(body[0u64..pos])
+        o.push_str("\n$marker")
+        o.push_str(body[pos + needle.len()..body.len()])
+        return
+    }
+    let head = "fn $mangled(mut c:"
+    if body.starts_with(head) {
+        o.push_str(marker)
+        o.push_str(body[head.len()..body.len()])
+        return
+    }
+    o.push_str(body)
+}
 
 /// Everything a unit becomes.
 pub struct Done { code: str, link: str, ro: Vec<u8>, rw: Vec<u8>, troubles: Vec<str> }
@@ -4614,6 +4937,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     g.compute_nocapture(reach)
     g.compute_ipa_sra(reach)
     g.compute_slice_modes(reach)
+    g.compute_fn_ptr_targets(reach)
     // extern functions first (or named roots when `C2BLOOD_ROOTS` is set), and whatever they lead to
     for i in 0u64..g.funcs.len() {
         if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
@@ -4724,7 +5048,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     o.push_str("// Translated by c2blood from ${g.path}. Do not edit.\n")
     if !spdx.is_empty() { o.push_str("// SPDX-License-Identifier: $spdx\n") }
     if !g.notes.is_empty() { for l in note_lines(g.notes[0].text) { o.push_str(if l.is_empty() { "//\n" } else { "//   $l\n" }) } }
-    o.push_str("\nnamespace c2gen.${g.unit}\n\nconst S: u32 = c2gen.at.${g.unit}_ro\nconst D: u32 = c2gen.at.${g.unit}_rw\nconst F: u32 = c2gen.at.${g.unit}_fn\n")
+    o.push_str("\nnamespace c2gen.${g.unit}\n\nconst S: u32 = c2gen.at.${g.unit}_ro\nconst D: u32 = c2gen.at.${g.unit}_rw\n")
     o.push_str("\n")
     for i in 0u64..g.globals.len() {
         if !g.globals[i].placed || g.globals[i].is_static { continue }
@@ -4734,14 +5058,19 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     // functions in the order of the C file
     for i in 0u64..g.funcs.len() {
         let s = texts.get_view(i.to_u32())
-        if s is .Some(body) {
+        if s is .Some(raw_body) {
+            let ours = g.is_ours(i.to_u32())
             // Mark non-static functions so the linker can strip losing weak / native-overridden bodies.
-            let shared = !g.is_ours(i.to_u32())
+            let shared = !ours
             if shared { o.push_str("\x05${g.funcs[i].name}\n") }
             o.push_byte('\n')
             let at = g.t.at(g.funcs[i].node)
             if g.main_file != 0u16 && at.file == g.main_file { for l in g.leading(at.line) { o.push_str(if l.is_empty() { "///\n" } else { "/// $l\n" }) } }
-            o.push_str(body)
+            if ours && g.funcs[i].taken && !g.funcs[i].pub_local {
+                push_static_cb_pub(mut o, raw_body, fn_mangled(g.funcs[i].name))
+            } else {
+                o.push_str(raw_body)
+            }
             if shared { o.push_str("\x06\n") }
             if sra_texts.get_view(i.to_u32()) is .Some(sbody) {
                 o.push_byte('\n')
@@ -4753,68 +5082,6 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     for cg in g.cleanup_guards {
         o.push_str("\n@overflow(wrap)\npriv fn ${cg.guard_name}(mut c: rt.Cx, p: u32) needs { rt.World }\x0e${cg.guard_key}\x04 {\n")
         o.push_str("    if c.exc_group == 0u32 {\n        ${cg.call_stmt}\n    }\n}\n")
-    }
-    // static functions that are called through pointers (with always-on WebAssembly calling-shape checks)
-    let count = g.taken_static.len()
-    let max_arity: u64 = 0u64
-    for i in 0u64..count {
-        let name = g.taken_static[i].clone()
-        if g.func_named.lookup(name) is .Some(k) {
-            let sig = signature(g.y, g.funcs[k.to_u64()].ty)
-            let arity = sig.split(",").len() - 1u64
-            if arity > max_arity { max_arity = arity }
-        }
-    }
-    let parts = (count + PART - 1u64) / PART
-    if max_arity <= 6u64 {
-        let head6 = "mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n"
-        o.push_str("\n/// Calls function `k` of this file through a pointer (register fast path).\n@overflow(wrap)\npub fn dispatch6($head6")
-        if parts > 1u64 {
-            o.push_str("    let _ = sig\n    match k / $PART {\n")
-            for p in 0u64..parts { o.push_str("        $p => dispatch6_$p(mut c, ks, a0, a1, a2, a3, a4, a5)?\n") }
-            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
-        }
-        for p in 0u64..std.num.max(parts, 1u64) {
-            if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch6_$p($head6") }
-            if count == 0u64 { o.push_str("    let _ = sig\n") }
-            o.push_str("    match k {\n")
-            for i in p * PART..std.num.min((p + 1u64) * PART, count) {
-                let name = g.taken_static[i].clone()
-                let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
-                let ty = g.funcs[k.to_u64()].ty
-                let (shape, _) = wasm_call_shape_from_type(g.y, ty)
-                let body = thunk_marked_reg6(g.y, ty, "${fn_mangled(name)}(mut c", true, "${g.unit}:$name")
-                o.push_str("        ${i}u32 => if sig == ${shape}u32 { $body } else { c.bad_call(F + k)? }\n")
-            }
-            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
-        }
-        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
-        o.push_str("    dispatch6(mut c, ks, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
-    } else {
-        let head = "mut c: rt.Cx, ks: u64, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n"
-        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch($head")
-        if parts > 1u64 {
-            // Blood's checks take very long for a `match` with thousands of arms
-            o.push_str("    let _ = sig\n    match k / $PART {\n")
-            for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, ks, a)?\n") }
-            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
-        }
-        for p in 0u64..std.num.max(parts, 1u64) {
-            if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch_$p($head") }
-            if count == 0u64 { o.push_str("    let _ = sig\n") }
-            o.push_str("    match k {\n")
-            for i in p * PART..std.num.min((p + 1u64) * PART, count) {
-                let name = g.taken_static[i].clone()
-                let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
-                let ty = g.funcs[k.to_u64()].ty
-                let (shape, _) = wasm_call_shape_from_type(g.y, ty)
-                let body = thunk_marked(g.y, ty, "${fn_mangled(name)}(mut c", true, "${g.unit}:$name")
-                o.push_str("        ${i}u32 => if sig == ${shape}u32 { $body } else { c.bad_call(F + k)? }\n")
-            }
-            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
-        }
-        o.push_str("\n@overflow(wrap)\npub fn dispatch6(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
-        o.push_str("    dispatch(mut c, ks, [a0, a1, a2, a3, a4, a5])?\n}\n")
     }
     // what the linker has to know (strict link-v2 format, docs/production-spec.md §7.1)
     let l = std.bytes.Bytes.new()
@@ -5217,9 +5484,19 @@ pub fn outer_thunk(sig: str, start: str, fails: bool) -> str {
     thunk_of(sig, start, false, fails)
 }
 
+/// Builds a register-6 (`a0..a5`) callback thunk from a `link-v2` signature and call prefix.
+pub fn outer_thunk_reg6(sig: str, start: str, fails: bool) -> str {
+    thunk_with(sig, start, false, if fails { "?" } else { "" }, true)
+}
+
 /// Builds a callback thunk calling a package-visible unit function `c2gen.<unit>.<fn>(mut c, ...)`.
 pub fn outer_thunk_unit(sig: str, start: str, fails: bool) -> str {
     thunk_of(sig, start, true, fails)
+}
+
+/// Builds a register-6 (`a0..a5`) callback thunk calling `c2gen.<unit>.<fn>(mut c, ...)`.
+pub fn outer_thunk_unit_reg6(sig: str, start: str, fails: bool) -> str {
+    thunk_with(sig, start, true, if fails { "?" } else { "" }, true)
 }
 
 priv fn thunk_of(sig: str, start: str, comma: bool, fails: bool) -> str {

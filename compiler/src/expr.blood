@@ -544,7 +544,7 @@ priv fn with_type(s: str, name: str) -> str {
     let end = from
     while end < b.len() && (b[end] >= '0' && b[end] <= '9' || b[end] == '.' || b[end] == 'e' || (b[end] == '-' || b[end] == '+') && b[end - 1u64] == 'e') { end += 1u64 }
     if end == from { return s.clone() }
-    for ch in b { if ch >= 'a' && ch <= 'z' && ch != 'e' || ch >= 'A' && ch <= 'Z' { return s.clone() } }
+    for ch in b { if ch == '_' || ch >= 'a' && ch <= 'z' && ch != 'e' || ch >= 'A' && ch <= 'Z' { return s.clone() } }
     "${s[0u64..end]}$name${s[end..s.len()]}"
 }
 
@@ -2029,8 +2029,7 @@ pub fn G.callee(g: G, n: u32) -> str {
 }
 
 /// An argument as a 64-bit slot.
-fn G.slot(mut g: G, n: u32) -> str {
-    let e = g.value(n)
+fn G.slot_of(mut g: G, e: E) -> str {
     let q = g.y.at(e.ty)
     if q.shape == .Float {
         let d = g.convert(e, T_F64)
@@ -2040,6 +2039,11 @@ fn G.slot(mut g: G, n: u32) -> str {
     if e.lit { if e.rank == 0u8 { return "${e.s}u64" } ; return "(${e.typed(g.y)}).to_u64()" }
     if g.y.blood(e.ty) == "u64" { return e.s.clone() }
     "${e.within(0u8)}.to_u64()"
+}
+
+fn G.slot(mut g: G, n: u32) -> str {
+    let e = g.value(n)
+    g.slot_of(e)
 }
 
 /// Bit-preserving conversion between two same-sized scalar Blood register types.
@@ -2363,7 +2367,6 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         if fq.variadic && args.len() < fixed {
             g.trouble(n, "variadic call requires at least $fixed fixed parameters but received ${args.len()} arguments")
         }
-        let f = g.value(x.child)
         let shape_u32 = if fq.shape == .Fun && (fq.variadic || fq.count > 0u32 || args.is_empty()) {
             let (sh, _) = wasm_call_shape_from_type(g.y, ft)
             sh
@@ -2373,6 +2376,15 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             let (sh, _) = wasm_call_shape_from_call(g.y, ty, arg_tys, false)
             sh
         }
+        // Guarded finite-set devirtualization (E2.4 Phase C): when conservative intra-unit
+        // points-to yields 1..=3 matching local targets, guard on exact callback IDs and call
+        // directly, falling back to `c.call6(...)` for NULL, unknown IDs, or shape mismatches.
+        if !ret_rec && !fq.variadic && args.len() <= 6u64 && (g.y.is_scalar(ty) || g.y.at(ty).shape == .Void) {
+            if g.try_devirt_indirect_call(x.child, args, ty, shape_u32) is .Some(dev_e) {
+                return move dev_e
+            }
+        }
+        let f = g.value(x.child)
         let slot_vec: Vec<str> = []
         if ret_rec { slot_vec.push("$list.to_u64()") }
         for i in 0u64..args.len() {
@@ -2752,8 +2764,99 @@ priv fn G.function_type(mut g: G, n: u32) -> u32 {
     if q.shape == .Ptr { q.of } else { ty }
 }
 
+/// Emits a guarded finite-set direct-call chain when conservative intra-unit points-to proves
+/// an indirect callee has `1..=3` matching same-unit targets. Always preserves exact evaluation
+/// order (callee + args evaluated once) and exact `c.call6` / `FAULT_CALL` fallback.
+priv fn G.try_devirt_indirect_call(
+    mut g: G,
+    callee_node: u32,
+    args: Vec<u32>,
+    ret_ty: u32,
+    shape_u32: u32
+) -> Option<E> {
+    let .Some(cands) = g.expr_fn_targets(callee_node, g.local_fn_targets, g.fn_ret_targets) else { return .None }
+    if cands.is_empty() || cands.len() > 3u64 { return .None }
+    let valid: Vec<u32> = []
+    for tk in cands {
+        if !g.is_local_defined(tk) { continue }
+        let fi = tk.to_u64()
+        let fty = g.funcs[fi].ty
+        let fq = g.y.at(fty)
+        if fq.shape != .Fun || fq.variadic || fq.count.to_u64() != args.len() { continue }
+        if g.y.at(fq.of).shape == .Rec { continue }
+        let (tsh, _) = wasm_call_shape_from_type(g.y, fty)
+        if tsh != shape_u32 { continue }
+        let params_ok = for pi in 0u64..args.len() {
+            let pt = g.y.params[fq.first.to_u64() + pi]
+            if !g.y.is_scalar(pt) { break false }
+        } else { true }
+        if !params_ok { continue }
+        valid.push(tk)
+    }
+    if valid.is_empty() || valid.len() > 3u64 { return .None }
+    // Verify all actual argument expressions have scalar types before emitting bindings.
+    for i in 0u64..args.len() {
+        if !g.y.is_scalar(g.type_of(args[i])) { return .None }
+    }
+    let f_val = g.value(callee_node)
+    let f_tmp = g.fresh()
+    let pre = "let $f_tmp: u32 = ${f_val.typed_addr()}; "
+    let arg_tmps: Vec<(str, u32)> = []
+    let slot_vec: Vec<str> = []
+    for i in 0u64..args.len() {
+        let ae = g.value(args[i])
+        let aty = ae.ty
+        let atmp = g.fresh()
+        let abt = g.y.blood(aty)
+        pre.push("let $atmp: $abt = ${ae.typed(g.y)}; ")
+        arg_tmps.push((atmp.clone(), aty))
+        slot_vec.push(g.slot_of(atom(atmp, aty)))
+    }
+    g.note_direct_throw()
+    let is_void = g.y.at(ret_ty).shape == .Void
+    let chain = ""
+    for ci in 0u64..valid.len() {
+        let tk = valid[ci]
+        let tname = g.funcs[tk.to_u64()].name.clone()
+        let tq = g.y.at(g.funcs[tk.to_u64()].ty)
+        let id_expr = if g.take_function(tname) is .Some(slot) {
+            "c2gen.at.${g.unit}_f$slot"
+        } else {
+            "c2gen.f.${safe(tname)}"
+        }
+        let call_args: Vec<str> = []
+        for ai in 0u64..arg_tmps.len() {
+            let (atmp, aty) = arg_tmps[ai]
+            let pt = g.y.params[tq.first.to_u64() + ai]
+            call_args.push(g.convert(atom(atmp.clone(), aty), pt).s.clone())
+        }
+        let direct = g.call_named_arity(tname, std.text.join(call_args, ", "), tq.of, true)
+        let arm_body = if is_void {
+            if g.y.at(tq.of).shape == .Void { direct.s } else { "let _ = ${direct.s}" }
+        } else {
+            g.convert(direct, ret_ty).typed(g.y)
+        }
+        if ci == 0u64 {
+            chain.push("if $f_tmp == $id_expr { $arm_body }")
+        } else {
+            chain.push(" else if $f_tmp == $id_expr { $arm_body }")
+        }
+    }
+    let n_slots = slot_vec.len()
+    let a0 = if n_slots > 0u64 { slot_vec[0].clone() } else { "0u64" }
+    let a1 = if n_slots > 1u64 { slot_vec[1].clone() } else { "0u64" }
+    let a2 = if n_slots > 2u64 { slot_vec[2].clone() } else { "0u64" }
+    let a3 = if n_slots > 3u64 { slot_vec[3].clone() } else { "0u64" }
+    let a4 = if n_slots > 4u64 { slot_vec[4].clone() } else { "0u64" }
+    let a5 = if n_slots > 5u64 { slot_vec[5].clone() } else { "0u64" }
+    let fb_call = "c.call6($f_tmp, ${shape_u32}u32, $a0, $a1, $a2, $a3, $a4, $a5)?"
+    let fb_body = if is_void { "let _ = $fb_call" } else { g.from_slot(fb_call, ret_ty).typed(g.y) }
+    chain.push(" else { $fb_body }")
+    .Some(atom("{ $pre$chain }", ret_ty))
+}
+
 /// Registers a function whose address is taken. Returns `.Some(slot)` for an internal static
-/// function in this unit (inlined as `F + slot`), or `.None` for an external function (`c2gen.f.*`).
+/// function in this unit (inlined as `c2gen.at.<unit>_f<slot>`), or `.None` for an external function (`c2gen.f.*`).
 pub fn G.take_function(mut g: G, name: str) -> Option<u32> {
     let target = g.resolve_local_fn_alias(name)
     let f = g.func_named.lookup(target)
@@ -2773,11 +2876,11 @@ pub fn G.take_function(mut g: G, name: str) -> Option<u32> {
     .None
 }
 
-/// The place of a function pointer: static functions inline as `F + slot`; external ones use `c2gen.f.*`.
+/// The place of a function pointer: static functions use `c2gen.at.<unit>_f<slot>`; external ones use `c2gen.f.*`.
 pub fn G.function_place(mut g: G, name: str, ty: u32) -> Place {
     let target = g.resolve_local_fn_alias(name)
     if g.take_function(target) is .Some(slot) {
-        return .Mem { base: "F", rank: 0u8, off: slot, ty }
+        return .Mem { base: "c2gen.at.${g.unit}_f$slot", rank: 0u8, off: 0u32, ty }
     }
     .Mem { base: "c2gen.f.${safe(target)}", rank: 0u8, off: 0u32, ty }
 }

@@ -1194,9 +1194,11 @@ test "link_with_needs_rt enforces weak-zero, mixed weak+strong error, alias shar
 
         let f_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/f.blood"))?
         assert f_txt.contains("pub const opt_fn: u32 = 0u32\n")
-        // `tgt` and `al_tgt` share the exact same callback ID!
-        assert f_txt.contains("pub const tgt: u32 = 4026531840\n")
-        assert f_txt.contains("pub const al_tgt: u32 = 4026531840\n")
+        // `tgt` and `al_tgt` share the exact same shape-partitioned callback ID!
+        // Shape group 0 (`()` void-void, 3 static hooks) occupies slot 0 (0xf0000000..0xf0000002);
+        // shape group 1 (`i32,i32`, `tgt`/`al_tgt`) occupies slot 1 (0xf0001000 = 4026535936).
+        assert f_txt.contains("pub const tgt: u32 = 4026535936u32\n")
+        assert f_txt.contains("pub const al_tgt: u32 = 4026535936u32\n")
 
         let bind_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/bind.blood"))?
         assert bind_txt.contains("pub fn rt.Cx.opt_fn(mut c: rt.Cx, a0: i32) -> i32 needs { rt.World } fails { rt.Thrown } { let _ = a0; let _ = c.bad_call(0u32)?; 0i32 }")
@@ -1206,15 +1208,15 @@ test "link_with_needs_rt enforces weak-zero, mixed weak+strong error, alias shar
         let call_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/call.blood"))?
         // Losing weak ctor `bad_weak` was dropped; u2:st_init (prio 150) precedes u1:st_init (prio 300).
         assert !call_txt.contains("c2gen.f.bad_weak")
-        let p_u2 = call_txt.find("c2gen.at.u2_fn + 0") catch { NotFound => 999999u64 }
-        let p_u1 = call_txt.find("c2gen.at.u1_fn + 0") catch { NotFound => 0u64 }
+        let p_u2 = call_txt.find("c2gen.at.u2_f0") catch { NotFound => 999999u64 }
+        let p_u1 = call_txt.find("c2gen.at.u1_f0") catch { NotFound => 0u64 }
         assert p_u2 < p_u1
         // Destructors in run_destructors sort descending: u1:st_fini (prio 300) before u2:st_init (prio 150).
         let d_pos = call_txt.find("pub fn run_destructors") catch { NotFound => 0u64 }
         assert d_pos > 0u64
         let d_tail = call_txt[d_pos..call_txt.len()]
-        let d_u1 = d_tail.find("c2gen.at.u1_fn + 1") catch { NotFound => 999999u64 }
-        let d_u2 = d_tail.find("c2gen.at.u2_fn + 0") catch { NotFound => 0u64 }
+        let d_u1 = d_tail.find("c2gen.at.u1_f1") catch { NotFound => 999999u64 }
+        let d_u2 = d_tail.find("c2gen.at.u2_f0") catch { NotFound => 0u64 }
         assert d_u1 < d_u2
 
         // Check static relocations in image.bin: rw+0 == 0 (opt_var), rw+4 == 0 (opt_fn), rw+8 == u2.rw + 4.
@@ -1305,5 +1307,70 @@ test "link_with_needs_rt seeds --dl-spec as root dl, emits linked/dl.blood, and 
         let rc_bad = link_with_needs_rt(["link", bad_dir.clone(), bufile, "--dl-spec", bspec], [], rt_dir)?
         assert rc_bad == 1u8
         assert !path_exists_nofollow(path_join(bad_dir, "linked"))
+    }
+}
+
+test "E2.4 shape-partitioned callback IDs, >6-slot wide separation, alias identity, and weak=0" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-e24-link-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let rt_dir = path_join(work, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(path_join(rt_dir, "core.blood"), "namespace rt\n")?
+
+        let d = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(d)?
+        let u1 = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 16 3 16 16\n"
+        u1.push("fn u1:st_a st_a strong hidden i32,i32\n")
+        u1.push("fn u1:st_b st_b strong hidden i32,i32\n")
+        u1.push("fn u1:st_wide st_wide strong hidden i32,i32,i32,i32,i32,i32,i32,i32\n")
+        u1.push("alias u1:_0 u1:st_a strong fn\n")
+        u1.push("alias u1:_1 u1:st_b strong fn\n")
+        u1.push("alias u1:_2 u1:st_wide strong fn\n")
+        u1.push("alias pub_st_a u1:st_a strong fn\n")
+        u1.push("fn ext_c ext_c strong default i32,i32\n")
+        u1.push("alias al_ext_c ext_c strong fn\n")
+        u1.push("want fn weak_missing weak\nsig weak_missing i32,i32\n")
+        u1.push("take 0 pub_st_a strong\ntake 1 ext_c strong\ntake 2 al_ext_c strong\ntake 3 weak_missing weak\n")
+        u1.push("reloc rw 0 5 4 0 - -\nreloc rw 4 4 4 0 pub_st_a strong\nreloc rw 8 5 4 2 - -\nreloc rw 12 4 4 0 weak_missing weak\n")
+        u1.push("ef u1:st_a 0\nef u1:st_b 0\nef u1:st_wide 0\nef u1:ext_c 0\n")
+        std.sys.write_text(path_join(d, "u1.link"), u1)?
+        std.sys.Fs.write(path_join(d, "u1.ro"), [])?
+        std.sys.Fs.write(path_join(d, "u1.rw"), Vec.filled<u8>(16u64, 0u8))?
+        let ufile = path_join(d, "units")
+        std.sys.write_text(ufile, "u1\n")?
+
+        let rc = link_with_needs_rt(["link", d.clone(), ufile], [], rt_dir)?
+        assert rc == 0u8
+
+        let at_txt = std.sys.Fs.read_text(path_join(d, "linked/at.blood"))?
+        let f_txt = std.sys.Fs.read_text(path_join(d, "linked/f.blood"))?
+        let call_txt = std.sys.Fs.read_text(path_join(d, "linked/call.blood"))?
+
+        // All 3 `i32,i32` targets (`st_a`, `st_b`, `ext_c`) share group 0 (0xf0000000..0xf0000002).
+        // Wide 7-arg `st_wide` occupies group 1 (0xf0001000 = 4026535936) in `table`, not `table6`.
+        assert at_txt.contains("pub const u1_f0: u32 = 4026531840u32\n")
+        assert at_txt.contains("pub const u1_f1: u32 = 4026531841u32\n")
+        assert at_txt.contains("pub const u1_f2: u32 = 4026535936u32\n")
+        assert f_txt.contains("pub const pub_st_a: u32 = 4026531840u32\n")
+        assert f_txt.contains("pub const ext_c: u32 = 4026531842u32\n")
+        assert f_txt.contains("pub const al_ext_c: u32 = 4026531842u32\n")
+        assert f_txt.contains("pub const weak_missing: u32 = 0u32\n")
+
+        // Flattened zero-hop dispatch: no unit.dispatch6, no outer6; table6 uses registers only,
+        // and table handles the >6-slot wide target separately.
+        assert !call_txt.contains("dispatch6(")
+        assert !call_txt.contains("outer6(")
+        assert call_txt.contains("c2gen.u1.st_a(mut c, a0.to_i32()).to_u64()")
+        assert call_txt.contains("c2gen.u1.st_wide(mut c, rt.arg(a, 0).to_i32()")
+
+        // Static relocations match exact shape-partitioned IDs (&pub_st_a == &st_a, weak_missing == 0).
+        let img = std.sys.Fs.read(path_join(d, "linked/image.bin"))?
+        assert std.bytes.load_u32_le(img.view_of(), 0u64) == 4026531840u32
+        assert std.bytes.load_u32_le(img.view_of(), 4u64) == 4026531840u32
+        assert std.bytes.load_u32_le(img.view_of(), 8u64) == 4026535936u32
+        assert std.bytes.load_u32_le(img.view_of(), 12u64) == 0u32
     }
 }

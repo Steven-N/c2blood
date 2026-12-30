@@ -61,13 +61,22 @@ priv enum ResolvedSym {
 @derive(Copy, Eq)
 priv enum FnPtrSlot {
     Zero
-    OuterSlot { idx: u32 }
-    LocalSlot { unit: u64, slot: u32 }
+    Assigned { id: u32 }
 }
 
 priv struct OuterEntry {
     canon_key: str
     target: ResolvedSym
+}
+
+priv struct ShapeGroup {
+    shape: u32
+    n_slots: u64
+    is_wide: bool
+    base_slot: u32
+    slot_count: u32
+    base_id: u32
+    entries: Vec<u32>
 }
 
 priv struct LiveHook {
@@ -200,7 +209,11 @@ pub fn Linker.new(data_lo: u32 = DEFAULT_LINK_DATA_LO) -> Linker {
     }
 }
 
-priv const PER_SLOT: u32 = 16384u32
+priv const SHAPE_STRIDE_BITS: u32 = 12u32
+priv const SHAPE_STRIDE: u32 = 4096u32
+priv const SHAPE_MASK: u32 = 4095u32
+priv const SHAPE_MAX_SLOTS: u32 = 65536u32
+priv const DISP_PART: u64 = 512u64
 priv const FN_BASE: u32 = 0xf0000000u32
 pub const DEFAULT_LINK_DATA_LO: u32 = 0x810000u32
 pub const MIN_LINK_DATA_LO: u32 = 0x20000u32
@@ -816,11 +829,53 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         }
     }
 
-    // 6. Assign callback slots (`&alias == &target`; unresolved weak -> 0u32, excluded from table).
-    let outer_entries: Vec<OuterEntry> = []
-    let canon_to_outer = Map.new<str, u32>()
+    // 6. Collect all canonical callback targets across units and external references
+    // (`&alias == &target`; unresolved weak -> 0u32, excluded from dispatch tables).
+    let canon_entries: Vec<OuterEntry> = []
+    let canon_to_idx = Map.new<str, u32>()
+    let local_slot_canon: Vec<Vec<u32>> = []
+    let take_canon_idx = Map.new<str, Option<u32>>()
     k.take_fn = []
     k.take_seen = Map.new<str, u32>()
+
+    for ui in 0u64..k.units.len() {
+        let slots_v: Vec<u32> = []
+        let uname = k.units[ui].name.clone()
+        for s in 0u32..k.units[ui].taken {
+            let skey = "$uname:_$s"
+            if k.local_slot_target.lookup(skey) is .Some(fn_key) {
+                if k.local_fns.get_view(fn_key) is .Some(lf) {
+                    let ci = if canon_to_idx.lookup(fn_key) is .Some(existing) {
+                        existing
+                    } else {
+                        let ni = canon_entries.len().to_u32()
+                        canon_to_idx.insert(fn_key.clone(), ni)
+                        k.take_fn.push(fn_key.clone())
+                        canon_entries.push(OuterEntry {
+                            canon_key: fn_key.clone(),
+                            target: ResolvedSym.LocalStaticFn {
+                                key: fn_key.clone(), unit: lf.unit,
+                                mangled: lf.mangled.clone(), sig: lf.sig.clone(),
+                                local_slot: .Some(s)
+                            }
+                        })
+                        ni
+                    }
+                    slots_v.push(ci)
+                } else {
+                    say("E_LINK_RELOC: $uname: local callback slot $s target $fn_key not defined")
+                    invalid = true
+                    slots_v.push(0u32)
+                }
+            } else {
+                say("E_LINK_RELOC: $uname: missing local callback slot $s alias")
+                invalid = true
+                slots_v.push(0u32)
+            }
+        }
+        local_slot_canon.push(move slots_v)
+    }
+
     for w in k.take_order {
         let is_strong = k.strong_take_fn.contains(w)
         let res = resolve_sym(k, winners, w, .Some(.Fn))
@@ -830,24 +885,21 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
                     say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved callback $w")
                     invalid = true
                 } else {
-                    k.fn_ptrs.insert(w.clone(), FnPtrSlot.Zero)
+                    take_canon_idx.insert(w.clone(), .None)
                 }
             }
-            .LocalStaticFn { unit, local_slot: .Some(slot), .. } => {
-                k.fn_ptrs.insert(w.clone(), FnPtrSlot.LocalSlot { unit, slot })
-            }
-            .CFn { key, .. } | .LocalStaticFn { key, local_slot: .None, .. } | .NativeFn { key, .. } => {
-                let idx = if canon_to_outer.lookup(key) is .Some(existing) {
+            .CFn { key, .. } | .LocalStaticFn { key, .. } | .NativeFn { key, .. } => {
+                let ci = if canon_to_idx.lookup(key) is .Some(existing) {
                     existing
                 } else {
-                    let ni = outer_entries.len().to_u32()
-                    canon_to_outer.insert(key.clone(), ni)
+                    let ni = canon_entries.len().to_u32()
+                    canon_to_idx.insert(key.clone(), ni)
                     k.take_fn.push(key.clone())
-                    outer_entries.push(OuterEntry { canon_key: key.clone(), target: res })
+                    canon_entries.push(OuterEntry { canon_key: key.clone(), target: res })
                     ni
                 }
-                k.take_seen.insert(w.clone(), idx)
-                k.fn_ptrs.insert(w.clone(), FnPtrSlot.OuterSlot { idx })
+                k.take_seen.insert(w.clone(), ci)
+                take_canon_idx.insert(w.clone(), .Some(ci))
             }
             .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
             .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
@@ -910,7 +962,9 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         }
     }
 
-    // 8. Check zero collisions across all >6-slot WebAssembly calling shapes & build outer thunks.
+    // 8. Check zero collisions across all >6-slot WebAssembly calling shapes, build per-target
+    // thunks, partition callback targets by canonical calling shape, and assign shape-partitioned
+    // callback IDs (`f = FN_BASE + (group_slot << 12) + in_group_idx`, unresolved weak = 0).
     let long_shapes = Map.new<u32, str>()
     for sym in win_keys {
         if winners.get_view(sym) is .Some(w) {
@@ -928,44 +982,171 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         }
     }
 
-    let outer_bodies: Vec<str> = []
-    let outer_shapes: Vec<u32> = []
-    let outer_reg6 = true
+    let canon_bodies: Vec<str> = []
+    let canon_shapes: Vec<u32> = []
+    let canon_nslots: Vec<u64> = []
+    let canon_wide: Vec<bool> = []
     if !invalid {
-        for i in 0u64..outer_entries.len() {
-            let ent = outer_entries[i]
-            let (body, shape_u32) = match ent.target {
+        for i in 0u64..canon_entries.len() {
+            let ent = canon_entries[i]
+            let (body, shape_u32, n_slots, is_wide) = match ent.target {
                 .NativeFn { name, fails, .. } => {
                     if k.signatures.lookup(name) is .Some(sig) {
                         let (sh, _) = wasm_call_shape_from_sig(sig)
-                        (outer_thunk(sig, "c.${method(name)}(", fails), sh)
+                        let wide = (sh & 0x80000000u32) != 0u32
+                        let ns = sig.split(",").len() - 1u64
+                        let b = if wide {
+                            outer_thunk(sig, "c.${method(name)}(", fails)
+                        } else {
+                            outer_thunk_reg6(sig, "c.${method(name)}(", fails)
+                        }
+                        (b, sh, ns, wide)
                     } else {
                         say("E_LINK_TYPE: missing callback signature for $name")
                         invalid = true
-                        ("", 0u32)
+                        ("", 0u32, 0u64, false)
                     }
                 }
                 .CFn { c_name, unit, mangled, sig, .. } => {
                     let impl_key = "${k.units[unit].name}:$c_name"
                     let (sh, _) = wasm_call_shape_from_sig(sig)
-                    (outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", !non_throwing.contains(impl_key)), sh)
+                    let wide = (sh & 0x80000000u32) != 0u32
+                    let ns = sig.split(",").len() - 1u64
+                    let fails = !non_throwing.contains(impl_key)
+                    let b = if wide {
+                        outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", fails)
+                    } else {
+                        outer_thunk_unit_reg6(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", fails)
+                    }
+                    (b, sh, ns, wide)
                 }
                 .LocalStaticFn { key, unit, mangled, sig, .. } => {
                     let (sh, _) = wasm_call_shape_from_sig(sig)
-                    (outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", !non_throwing.contains(key)), sh)
+                    let wide = (sh & 0x80000000u32) != 0u32
+                    let ns = sig.split(",").len() - 1u64
+                    let fails = !non_throwing.contains(key)
+                    let b = if wide {
+                        outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", fails)
+                    } else {
+                        outer_thunk_unit_reg6(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", fails)
+                    }
+                    (b, sh, ns, wide)
                 }
                 _ => {
                     say("E_LINK_UNRESOLVED: unresolved callback ${ent.canon_key}")
                     invalid = true
-                    ("", 0u32)
+                    ("", 0u32, 0u64, false)
                 }
             }
-            if !thunk_fits_reg6(body) { outer_reg6 = false }
-            outer_bodies.push(move body)
-            outer_shapes.push(shape_u32)
+            canon_bodies.push(move body)
+            canon_shapes.push(shape_u32)
+            canon_nslots.push(n_slots)
+            canon_wide.push(is_wide)
         }
     }
     if invalid { return 1u8 }
+
+    // Partition canonical callback targets by Wasm calling shape into `<= 6`-slot (`groups6`)
+    // and `> 6`-slot (`groups_wide`) groups, sorted deterministically by shape ID.
+    let groups6: Vec<ShapeGroup> = []
+    let groups_wide: Vec<ShapeGroup> = []
+    let shape_to_g6 = Map.new<u32, u64>()
+    let shape_to_gw = Map.new<u32, u64>()
+    for ci in 0u64..canon_entries.len() {
+        let sh = canon_shapes[ci]
+        let ns = canon_nslots[ci]
+        let wide = canon_wide[ci]
+        if !wide {
+            if shape_to_g6.lookup(sh) is .Some(gi) {
+                groups6[gi].entries.push(ci.to_u32())
+            } else {
+                let gi = groups6.len()
+                shape_to_g6.insert(sh, gi)
+                groups6.push(ShapeGroup {
+                    shape: sh, n_slots: ns, is_wide: false,
+                    base_slot: 0u32, slot_count: 0u32, base_id: 0u32,
+                    entries: [ci.to_u32()]
+                })
+            }
+        } else {
+            if shape_to_gw.lookup(sh) is .Some(gi) {
+                groups_wide[gi].entries.push(ci.to_u32())
+            } else {
+                let gi = groups_wide.len()
+                shape_to_gw.insert(sh, gi)
+                groups_wide.push(ShapeGroup {
+                    shape: sh, n_slots: ns, is_wide: true,
+                    base_slot: 0u32, slot_count: 0u32, base_id: 0u32,
+                    entries: [ci.to_u32()]
+                })
+            }
+        }
+    }
+    groups6.sort_by { a, b =>
+        if a.shape < b.shape { .Less } else if a.shape > b.shape { .Greater } else { .Equal }
+    }
+    groups_wide.sort_by { a, b =>
+        if a.shape < b.shape { .Less } else if a.shape > b.shape { .Greater } else { .Equal }
+    }
+
+    let canon_ids: Vec<u32> = Vec.filled<u32>(canon_entries.len(), 0u32)
+    let next_slot: u32 = 0u32
+    let total_targets6: u64 = 0u64
+    for gi in 0u64..groups6.len() {
+        let cnt = groups6[gi].entries.len()
+        total_targets6 += cnt
+        let chunks = ((cnt + (SHAPE_STRIDE - 1u32).to_u64()) / SHAPE_STRIDE.to_u64()).to_u32()
+        if next_slot.to_u64() + chunks.to_u64() > SHAPE_MAX_SLOTS.to_u64() {
+            say("callback address space exhausted")
+            return 1u8
+        }
+        let base_id = FN_BASE + (next_slot << SHAPE_STRIDE_BITS)
+        groups6[gi].base_slot = next_slot
+        groups6[gi].slot_count = chunks
+        groups6[gi].base_id = base_id
+        for j in 0u64..cnt {
+            canon_ids[groups6[gi].entries[j].to_u64()] = base_id + j.to_u32()
+        }
+        next_slot += chunks
+    }
+    let slots6_total = next_slot
+    let total_targets_wide: u64 = 0u64
+    for gi in 0u64..groups_wide.len() {
+        let cnt = groups_wide[gi].entries.len()
+        total_targets_wide += cnt
+        let chunks = ((cnt + (SHAPE_STRIDE - 1u32).to_u64()) / SHAPE_STRIDE.to_u64()).to_u32()
+        if next_slot.to_u64() + chunks.to_u64() > SHAPE_MAX_SLOTS.to_u64() {
+            say("callback address space exhausted")
+            return 1u8
+        }
+        let base_id = FN_BASE + (next_slot << SHAPE_STRIDE_BITS)
+        groups_wide[gi].base_slot = next_slot
+        groups_wide[gi].slot_count = chunks
+        groups_wide[gi].base_id = base_id
+        for j in 0u64..cnt {
+            canon_ids[groups_wide[gi].entries[j].to_u64()] = base_id + j.to_u32()
+        }
+        next_slot += chunks
+    }
+
+    // Materialize final shape-partitioned callback IDs for external references & local slots.
+    let local_slot_ids: Vec<Vec<u32>> = []
+    for ui in 0u64..k.units.len() {
+        let ids_v: Vec<u32> = []
+        for ci in local_slot_canon[ui] {
+            ids_v.push(canon_ids[ci.to_u64()])
+        }
+        local_slot_ids.push(move ids_v)
+    }
+    for w in k.take_order {
+        if take_canon_idx.lookup(w) is .Some(opt_ci) {
+            match opt_ci {
+                .None => { k.fn_ptrs.insert(w.clone(), FnPtrSlot.Zero) }
+                .Some(ci) => { k.fn_ptrs.insert(w.clone(), FnPtrSlot.Assigned { id: canon_ids[ci.to_u64()] }) }
+            }
+        }
+    }
+
     if !k.place() { return 1u8 }
     // Lay out static data of all units and apply all relocations in memory before creating outputs.
     for i in 0u64..k.units.len() {
@@ -980,7 +1161,7 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         k.lay(k.units[i].rw, rw)
     }
     for i in 0u64..parsed_units.len() {
-        if !k.relocate_parsed(i, parsed_units[i].relocs, native_vars) { return 1u8 }
+        if !k.relocate_parsed(i, parsed_units[i].relocs, native_vars, local_slot_ids) { return 1u8 }
     }
 
     // All validation, placement, and relocations succeeded: create outputs now.
@@ -988,9 +1169,15 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     write_scratch("$linked_dir/image.bin", k.image.view_of())?
 
     let o = std.bytes.Bytes.new()
-    o.push_str("$NOTICE\n/// Where the static data of each unit is, and the numbers of its functions.\nnamespace c2gen.at\n\n")
+    o.push_str("$NOTICE\n/// Where the static data of each unit is, and the shape-partitioned numbers of its static callbacks.\nnamespace c2gen.at\n\n")
     o.push_str("pub const RO_LO: u32 = ${k.ro_lo}u32\npub const RO_HI: u32 = ${k.ro_hi}u32\n")
-    for u in k.units { o.push_str("pub const ${u.name}_ro: u32 = ${u.ro}\npub const ${u.name}_rw: u32 = ${u.rw}\npub const ${u.name}_fn: u32 = ${FN_BASE + u.slot * PER_SLOT}\n") }
+    for ui in 0u64..k.units.len() {
+        let u = k.units[ui]
+        o.push_str("pub const ${u.name}_ro: u32 = ${u.ro}\npub const ${u.name}_rw: u32 = ${u.rw}\n")
+        for s in 0u64..local_slot_ids[ui].len() {
+            o.push_str("pub const ${u.name}_f$s: u32 = ${local_slot_ids[ui][s]}u32\n")
+        }
+    }
     write_scratch("$linked_dir/at.blood", o.view_of())?
 
     let g = std.bytes.Bytes.new()
@@ -1014,15 +1201,14 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     }
     write_scratch("$linked_dir/g.blood", g.view_of())?
 
-    // Functions pointed to across C files (aliases share target callback ID; unresolved weak -> 0u32).
+    // Functions pointed to across C files (shape-partitioned IDs; aliases share target ID; unresolved weak -> 0u32).
     let f = std.bytes.Bytes.new()
     f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
     for w in k.take_order {
         if k.fn_ptrs.get_view(w) is .Some(slot_kind) {
             match slot_kind {
                 .Zero => { f.push_str("pub const ${safe(w)}: u32 = 0u32\n") }
-                .OuterSlot { idx } => { f.push_str("pub const ${safe(w)}: u32 = ${FN_BASE + idx}\n") }
-                .LocalSlot { unit, slot } => { f.push_str("pub const ${safe(w)}: u32 = c2gen.at.${k.units[unit].name}_fn + $slot\n") }
+                .Assigned { id } => { f.push_str("pub const ${safe(w)}: u32 = ${id}u32\n") }
             }
         }
     }
@@ -1073,6 +1259,7 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     }
     write_scratch("$linked_dir/bind.blood", bind.view_of())?
 
+    // Emit flattened shape-partitioned indirect-call dispatch (`linked/call.blood` + optional `linked/call<P>.blood`).
     let layer_needs = layer_needs_clause(extra_needs)
     let world_needs = world_needs_clause(extra_needs)
     let call = std.bytes.Bytes.new()
@@ -1080,33 +1267,126 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     call.push_str("    fn call(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, fs, a)? } }\n")
     call.push_str("    fn call6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { provide { All } { table6(mut c, fs, a0, a1, a2, a3, a4, a5)? } }\n")
     call.push_str("}\n")
-    let parts = (outer_entries.len() + 999u64) / 1000u64
-    let slots = (outer_entries.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
-    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig_hi = fs & 0xffffffff00000000u64\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    let _ = (k, sig_hi)\n    match d >> 14 {\n")
-    for s in 0u32..slots {
-        if outer_reg6 { call.push_str("        $s => outer6(mut c, sig_hi | d.to_u64(), a0, a1, a2, a3, a4, a5)?\n") }
-        else { call.push_str("        $s => outer(mut c, sig_hi | d.to_u64(), [a0, a1, a2, a3, a4, a5])?\n") }
-    }
-    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, sig_hi | (k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}).to_u64(), a0, a1, a2, a3, a4, a5)?\n") } } }
-    call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
-    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig_hi = fs & 0xffffffff00000000u64\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    let _ = (k, sig_hi)\n    match d >> 14 {\n")
-    for s in 0u32..slots {
-        if outer_reg6 { call.push_str("        $s => outer6(mut c, sig_hi | d.to_u64(), rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
-        else { call.push_str("        $s => outer(mut c, sig_hi | d.to_u64(), a)?\n") }
-    }
-    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, sig_hi | (k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}).to_u64(), a)?\n") } } }
-    call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
-    if parts > 0u64 {
-        if outer_reg6 {
-            call.push_str("\npriv fn outer6(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    match k / 1000 {\n")
-            for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, ks, a0, a1, a2, a3, a4, a5)?\n") }
-            call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
+
+    let helper_files: Vec<(str, str)> = []
+    let cur_helper = std.bytes.Bytes.new()
+    let cur_helper_arms: u64 = 0u64
+    let next_file_idx: u64 = 0u64
+
+    let table6_inl = if total_targets6 <= 8u64 { "@inline " } else { "" }
+    call.push_str("\n${table6_inl}@overflow(wrap)\nfn table6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n")
+    if groups6.is_empty() {
+        call.push_str("    let _ = (a0, a1, a2, a3, a4, a5)\n    let f = (fs & 0xffffffffu64).to_u32()\n    c.bad_call(f)?\n}\n")
+    } else if groups6.len() == 1u64 {
+        let sg = groups6[0]
+        call.push_str("    let _ = (a0, a1, a2, a3, a4, a5)\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig = (fs >> 32u64).to_u32()\n    if sig == ${sg.shape}u32 {\n        let idx = f - ${sg.base_id}u32\n")
+        if sg.entries.len() <= 64u64 {
+            emit_inline_group_dispatch(mut call, sg, canon_bodies, "idx", "f", "        ")
         } else {
-            call.push_str("\npriv fn outer(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    match k / 1000 {\n")
-            for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, ks, a)?\n") }
-            call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
+            let pass = reg6_arg_pass(sg.n_slots)
+            call.push_str("        disp6_g0(mut c, idx$pass)?\n")
+            emit_shape_group_helper(mut helper_files, mut cur_helper, mut cur_helper_arms, mut next_file_idx, "disp6_g0", sg, canon_bodies, world_needs, false)
+        }
+        call.push_str("    } else {\n        c.bad_call(f)?\n    }\n}\n")
+    } else {
+        let inline_all6 = total_targets6 <= 64u64
+        let use_shape_lut = !inline_all6 && slots6_total <= 256u32
+        if use_shape_lut {
+            call.push_str("    let _ = (a0, a1, a2, a3, a4, a5)\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig = (fs >> 32u64).to_u32()\n    let d = f - 4026531840u32\n    let grp = d >> ${SHAPE_STRIDE_BITS}u32\n    if grp >= ${slots6_total}u32 || sig != SHAPE6_LUT[grp.to_u64()] { return c.bad_call(f)? }\n    let idx = d & ${SHAPE_MASK}u32\n    match grp {\n")
+        } else {
+            call.push_str("    let _ = (a0, a1, a2, a3, a4, a5)\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig = (fs >> 32u64).to_u32()\n    let d = f - 4026531840u32\n    let idx = d & ${SHAPE_MASK}u32\n    match d >> ${SHAPE_STRIDE_BITS}u32 {\n")
+        }
+        for gi in 0u64..groups6.len() {
+            let sg = groups6[gi]
+            let pat = slot_match_pattern(sg.base_slot, sg.slot_count)
+            let cnt = sg.entries.len()
+            let can_inline = sg.slot_count == 1u32 && inline_all6
+            if can_inline {
+                if cnt == 1u64 {
+                    let b0 = canon_bodies[sg.entries[0].to_u64()]
+                    call.push_str("        $pat => if sig == ${sg.shape}u32 && idx == 0u32 { $b0 } else { c.bad_call(f)? }\n")
+                } else {
+                    call.push_str("        $pat => if sig == ${sg.shape}u32 {\n")
+                    emit_inline_group_dispatch(mut call, sg, canon_bodies, "idx", "f", "            ")
+                    call.push_str("        } else { c.bad_call(f)? }\n")
+                }
+            } else {
+                let hname = "disp6_g$gi"
+                let pass = reg6_arg_pass(sg.n_slots)
+                let idx_expr = if sg.slot_count == 1u32 { "idx" } else { "f - ${sg.base_id}u32" }
+                if use_shape_lut {
+                    call.push_str("        $pat => $hname(mut c, $idx_expr$pass)?\n")
+                } else {
+                    call.push_str("        $pat => if sig == ${sg.shape}u32 { $hname(mut c, $idx_expr$pass)? } else { c.bad_call(f)? }\n")
+                }
+                emit_shape_group_helper(mut helper_files, mut cur_helper, mut cur_helper_arms, mut next_file_idx, hname, sg, canon_bodies, world_needs, false)
+            }
+        }
+        call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
+        if use_shape_lut {
+            let lut_items: Vec<str> = []
+            for gi in 0u64..groups6.len() {
+                for _s in 0u32..groups6[gi].slot_count {
+                    lut_items.push("${groups6[gi].shape}u32")
+                }
+            }
+            call.push_str("\npriv const SHAPE6_LUT: [u32; ${slots6_total}] = [${std.text.join(lut_items, ", ")}]\n")
         }
     }
+
+    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n")
+    if groups_wide.is_empty() {
+        if groups6.is_empty() {
+            call.push_str("    let _ = a\n    let f = (fs & 0xffffffffu64).to_u32()\n    c.bad_call(f)?\n}\n")
+        } else {
+            call.push_str("    table6(mut c, fs, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
+        }
+    } else {
+        call.push_str("    let f = (fs & 0xffffffffu64).to_u32()\n    let sig = (fs >> 32u64).to_u32()\n    if (sig & 2147483648u32) == 0u32 {\n        return table6(mut c, fs, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n    }\n")
+        if groups_wide.len() == 1u64 {
+            let sg = groups_wide[0]
+            call.push_str("    if sig == ${sg.shape}u32 {\n        let idx = f - ${sg.base_id}u32\n")
+            if sg.entries.len() <= 64u64 {
+                emit_inline_group_dispatch(mut call, sg, canon_bodies, "idx", "f", "        ")
+            } else {
+                call.push_str("        dispW_g0(mut c, idx, a)?\n")
+                emit_shape_group_helper(mut helper_files, mut cur_helper, mut cur_helper_arms, mut next_file_idx, "dispW_g0", sg, canon_bodies, world_needs, true)
+            }
+            call.push_str("    } else {\n        c.bad_call(f)?\n    }\n}\n")
+        } else {
+            call.push_str("    let d = f - 4026531840u32\n    let idx = d & ${SHAPE_MASK}u32\n    match d >> ${SHAPE_STRIDE_BITS}u32 {\n")
+            let inline_all_w = total_targets_wide <= 64u64
+            let inline_w_used: u64 = 0u64
+            for gi in 0u64..groups_wide.len() {
+                let sg = groups_wide[gi]
+                let pat = slot_match_pattern(sg.base_slot, sg.slot_count)
+                let cnt = sg.entries.len()
+                let can_inline = sg.slot_count == 1u32 && (inline_all_w || (cnt <= 4u64 && inline_w_used + cnt <= 64u64))
+                if can_inline {
+                    inline_w_used += cnt
+                    if cnt == 1u64 {
+                        let b0 = canon_bodies[sg.entries[0].to_u64()]
+                        call.push_str("        $pat => if sig == ${sg.shape}u32 && idx == 0u32 { $b0 } else { c.bad_call(f)? }\n")
+                    } else {
+                        call.push_str("        $pat => if sig == ${sg.shape}u32 {\n")
+                        emit_inline_group_dispatch(mut call, sg, canon_bodies, "idx", "f", "            ")
+                        call.push_str("        } else { c.bad_call(f)? }\n")
+                    }
+                } else {
+                    let hname = "dispW_g$gi"
+                    let idx_expr = if sg.slot_count == 1u32 { "idx" } else { "f - ${sg.base_id}u32" }
+                    call.push_str("        $pat => if sig == ${sg.shape}u32 { $hname(mut c, $idx_expr, a)? } else { c.bad_call(f)? }\n")
+                    emit_shape_group_helper(mut helper_files, mut cur_helper, mut cur_helper_arms, mut next_file_idx, hname, sg, canon_bodies, world_needs, true)
+                }
+            }
+            call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
+        }
+    }
+    if cur_helper_arms > 0u64 {
+        let cname = "call$next_file_idx.blood"
+        helper_files.push((cname, cur_helper.into_str_lossy()))
+    }
+
     call.push_str("\n/// What C runs before `main`.\n")
     if live_ctors.is_empty() {
         call.push_str("@inline pub fn rt.Cx.run_constructors(mut c: rt.Cx) fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 2u8\n}\n")
@@ -1129,20 +1409,8 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
     }
     write_scratch("$linked_dir/call.blood", call.view_of())?
 
-    for p in 0u64..parts {
-        let b = std.bytes.Bytes.new()
-        if outer_reg6 {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n    match k {\n")
-        } else {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n    match k {\n")
-        }
-        for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, outer_entries.len()) {
-            let body = if outer_reg6 { thunk_to_reg6(outer_bodies[i]) } else { outer_bodies[i].clone() }
-            b.push_str("        $i => if sig == ${outer_shapes[i]}u32 { $body } else { c.bad_call(k + 4026531840u32)? }\n")
-        }
-        b.push_str("        _ => c.bad_call(k + 4026531840u32)?\n    }\n}\n")
-        let cname = "call$p.blood"
-        write_scratch("$linked_dir/$cname", b.view_of())?
+    for (cname, body_txt) in helper_files {
+        write_scratch("$linked_dir/$cname", std.bytes.of_str(body_txt))?
     }
 
     // Emit compile-time static `dl` lookup table (`linked/dl.blood`) whenever `dl` runtime
@@ -1190,7 +1458,7 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         }
         write_scratch("$linked_dir/dl.blood", dl_out.view_of())?
     }
-    std.sys.Stdio.eprintln("${k.units.len()} units, $shared_fn_count shared functions, ${outer_entries.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
+    std.sys.Stdio.eprintln("${k.units.len()} units, $shared_fn_count shared functions, ${canon_entries.len()} pointed to (${groups6.len() + groups_wide.len()} shapes), ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
     if deliver_pkg is .Some(pkg_dir) {
         let names: Vec<str> = []
         for u in k.units { names.push(u.name.clone()) }
@@ -1332,7 +1600,7 @@ priv fn validate_and_register_hook(
                     }
                 }
             }
-            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${unit_name}_fn + $slot" })
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${unit_name}_f$slot" })
             return true
         }
         match resolve_sym(k, winners, rc.key, .Some(.Fn)) {
@@ -1346,7 +1614,7 @@ priv fn validate_and_register_hook(
                     say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
                     return false
                 }
-                out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_fn + $slot" })
+                out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_f$slot" })
                 return true
             }
             .BadType { msg } => { say("E_LINK_TYPE: $msg"); return false }
@@ -1375,7 +1643,7 @@ priv fn validate_and_register_hook(
                 return false
             }
             k.take_strong(rc.key)
-            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_fn + $slot" })
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_f$slot" })
             true
         }
         .LocalStaticFn { sig, local_slot: .None, .. } => {
@@ -2563,31 +2831,123 @@ pub fn sig_compatible(a: str, b: str) -> bool {
     sig_nodes_compat(ta, ra, tb, rb, mut seen)
 }
 
-/// Whether a generated callback thunk references only argument indices `0..5`.
-priv fn thunk_fits_reg6(t: str) -> bool {
-    let from = 0u64
-    while true {
-        let at = t.find_from("rt.arg(a, ", from) catch { NotFound => { return true } }
-        let p = at + 10u64
-        let idx = 0u64
-        while p < t.len() && t.byte(p) >= '0' && t.byte(p) <= '9' {
-            idx = idx * 10u64 + (t.byte(p) - '0').to_u64()
-            p += 1u64
-        }
-        if idx >= 6u64 { return false }
-        from = p
+priv fn slot_match_pattern(base_slot: u32, slot_count: u32) -> str {
+    if slot_count <= 1u32 { return "${base_slot}u32" }
+    let s = "${base_slot}u32"
+    for off in 1u32..slot_count {
+        s.push(" | ${base_slot + off}u32")
     }
-    true
+    s
 }
 
-/// Rewrites `rt.arg(a, 0..5)` into direct register arguments `a0..a5`.
-priv fn thunk_to_reg6(t: str) -> str {
-    let s = t.replace("rt.arg(a, 0)", "a0")
-    s = s.replace("rt.arg(a, 1)", "a1")
-    s = s.replace("rt.arg(a, 2)", "a2")
-    s = s.replace("rt.arg(a, 3)", "a3")
-    s = s.replace("rt.arg(a, 4)", "a4")
-    s.replace("rt.arg(a, 5)", "a5")
+priv fn reg6_arg_params(n_slots: u64) -> str {
+    let s = ""
+    for i in 0u64..n_slots { s.push(", a$i: u64") }
+    s
+}
+
+priv fn reg6_arg_pass(n_slots: u64) -> str {
+    let s = ""
+    for i in 0u64..n_slots { s.push(", a$i") }
+    s
+}
+
+priv fn emit_inline_group_dispatch(
+    mut out: std.bytes.Bytes,
+    sg: ShapeGroup,
+    canon_bodies: Vec<str>,
+    idx_var: str,
+    f_expr: str,
+    indent: str
+) {
+    let cnt = sg.entries.len()
+    if cnt <= 4u64 {
+        for j in 0u64..cnt {
+            let b = canon_bodies[sg.entries[j].to_u64()]
+            if j == 0u64 {
+                out.push_str("${indent}if $idx_var == 0u32 { $b }\n")
+            } else {
+                out.push_str("${indent}else if $idx_var == ${j}u32 { $b }\n")
+            }
+        }
+        out.push_str("${indent}else { c.bad_call($f_expr)? }\n")
+        return
+    }
+    out.push_str("${indent}match $idx_var {\n")
+    for j in 0u64..cnt {
+        let b = canon_bodies[sg.entries[j].to_u64()]
+        out.push_str("${indent}    ${j}u32 => $b\n")
+    }
+    out.push_str("${indent}    _ => c.bad_call($f_expr)?\n${indent}}\n")
+}
+
+priv fn emit_shape_group_helper(
+    mut files: Vec<(str, str)>,
+    mut cur: std.bytes.Bytes,
+    mut cur_arms: u64,
+    mut next_file_idx: u64,
+    hname: str,
+    sg: ShapeGroup,
+    canon_bodies: Vec<str>,
+    world_needs: str,
+    is_wide: bool
+) {
+    let cnt = sg.entries.len()
+    let parts = (cnt + DISP_PART - 1u64) / DISP_PART
+    let extra_params = if is_wide { ", a: [u64]" } else { reg6_arg_params(sg.n_slots) }
+    let extra_pass = if is_wide { ", a" } else { reg6_arg_pass(sg.n_slots) }
+    if cur_arms > 0u64 && cur_arms + cnt > DISP_PART {
+        let cname = "call$next_file_idx.blood"
+        files.push((cname, cur.into_str_lossy()))
+        cur = std.bytes.Bytes.new()
+        cur_arms = 0u64
+        next_file_idx += 1u64
+    }
+    if cur_arms == 0u64 {
+        cur.push_str("$NOTICE\nnamespace c2gen.call\n")
+    }
+    if parts <= 1u64 {
+        cur.push_str("\n@inline(never) @overflow(wrap)\nfn $hname(mut c: rt.Cx, idx: u32$extra_params) -> u64 $world_needs fails { rt.Thrown } {\n")
+        if cnt <= 4u64 {
+            emit_inline_group_dispatch(mut cur, sg, canon_bodies, "idx", "${sg.base_id}u32 + idx", "    ")
+        } else {
+            cur.push_str("    match idx {\n")
+            for j in 0u64..cnt {
+                let b = canon_bodies[sg.entries[j].to_u64()]
+                cur.push_str("        ${j}u32 => $b\n")
+            }
+            cur.push_str("        _ => c.bad_call(${sg.base_id}u32 + idx)?\n    }\n")
+        }
+        cur.push_str("}\n")
+        cur_arms += cnt
+        return
+    }
+    cur.push_str("\n@inline(never) @overflow(wrap)\nfn $hname(mut c: rt.Cx, idx: u32$extra_params) -> u64 $world_needs fails { rt.Thrown } {\n    match idx / ${DISP_PART}u32 {\n")
+    for p in 0u64..parts {
+        cur.push_str("        ${p}u32 => ${hname}_p$p(mut c, idx$extra_pass)?\n")
+    }
+    cur.push_str("        _ => c.bad_call(${sg.base_id}u32 + idx)?\n    }\n}\n")
+    cur_arms += parts
+    for p in 0u64..parts {
+        let lo = p * DISP_PART
+        let hi = std.num.min((p + 1u64) * DISP_PART, cnt)
+        let pcnt = hi - lo
+        if cur_arms > 0u64 && cur_arms + pcnt > DISP_PART {
+            let cname = "call$next_file_idx.blood"
+            files.push((cname, cur.into_str_lossy()))
+            cur = std.bytes.Bytes.new()
+            cur.push_str("$NOTICE\nnamespace c2gen.call\n")
+            cur_arms = 0u64
+            next_file_idx += 1u64
+        }
+        cur.push_str("\n@overflow(wrap)\nfn ${hname}_p$p(mut c: rt.Cx, idx: u32$extra_params) -> u64 $world_needs fails { rt.Thrown } {\n    match idx {\n")
+        for j in lo..hi {
+            let b = canon_bodies[sg.entries[j].to_u64()]
+            cur.push_str("        ${j}u32 => $b\n")
+        }
+        cur.push_str("        _ => c.bad_call(${sg.base_id}u32 + idx)?\n    }\n}\n")
+        cur_arms += pcnt
+    }
 }
 
 /// Conservative whole-program fixpoint computing the maximal set of translated functions
@@ -2803,7 +3163,6 @@ fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
     let base = k.data_lo
     let at = base
     let total_ro: u64 = 0u64
-    let slot = (k.take_fn.len() + 16383u64) / 16384u64
     for i in 0u64..k.units.len() {
         let used = (at - base).to_u64() + k.units[i].ro_len.to_u64()
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
@@ -2820,10 +3179,6 @@ fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
         k.units[i].rw = at
         at = round_up(at + k.units[i].rw_len, 16u32)
-        let count = (k.units[i].taken.to_u64() + 16383u64) / 16384u64
-        if slot + count > 16384u64 { say("${k.units[i].name}: callback address space exhausted"); return false }
-        k.units[i].slot = if count == 0u64 { 0u32 } else { slot.to_u32() }
-        slot += count
     }
     k.image = Vec.filled<u8>((at - base).to_u64(), 0u8)
     true
@@ -2834,10 +3189,15 @@ fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
     for i in 0u64..data.len() { k.image[o + i] = data[i] }
 }
 
-fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native_vars: Map<str, u32>) -> bool needs { std.sys.Stdio } {
+fn Linker.relocate_parsed(
+    mut k: Linker,
+    me: u64,
+    relocs: Vec<LinkReloc>,
+    native_vars: Map<str, u32>,
+    local_slot_ids: Vec<Vec<u32>>
+) -> bool needs { std.sys.Stdio } {
     let ro = k.units[me].ro
     let rw = k.units[me].rw
-    let own = FN_BASE + k.units[me].slot * PER_SLOT
     for rel in relocs {
         let length = if rel.ro { k.units[me].ro_len } else { k.units[me].rw_len }
         if rel.width != 4u8 || rel.off.to_u64() + 4u64 > length.to_u64() {
@@ -2873,8 +3233,7 @@ fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native
                 if k.fn_ptrs.get_view(rel.sym) is .Some(slot_kind) {
                     match slot_kind {
                         .Zero => 0u32
-                        .OuterSlot { idx } => FN_BASE + idx
-                        .LocalSlot { unit, slot } => FN_BASE + k.units[unit].slot * PER_SLOT + slot
+                        .Assigned { id } => id
                     }
                 } else {
                     say("E_LINK_UNRESOLVED: unresolved callback ${rel.sym} in relocation")
@@ -2882,8 +3241,8 @@ fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native
                 }
             }
             5u8 => {
-                if add >= k.units[me].taken { say("E_LINK_RELOC: invalid local callback index $add"); return false }
-                own + add
+                if add.to_u64() >= local_slot_ids[me].len() { say("E_LINK_RELOC: invalid local callback index $add"); return false }
+                local_slot_ids[me][add.to_u64()]
             }
             _ => { say("E_LINK_RELOC: unknown relocation kind ${rel.kind}"); return false }
         }
