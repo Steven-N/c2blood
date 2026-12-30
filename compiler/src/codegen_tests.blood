@@ -137,26 +137,32 @@ test "__builtin_constant_p folds integer constants and suppresses side effects" 
     assert done.code.contains("return 1i32 + 0 + 0")
 }
 
-test "embed_image_with_needs chunks static data at 4 KiB boundaries and trims zero spans" {
+test "embed_image_with_needs chunks static data directly into c.m, trims zero runs, and emits reset_machine_raw" {
     let img = Vec.filled<u8>(10000u64, 0xabu8)
     let code = embed_image_with_needs(img.view_of(), "demo", false, [])
     let calls = 0u64
     for l in code.lines() {
-        if l.contains("data.copy_from_slice(") { calls += 1u64 }
+        if l.contains("c.m.copy_from_slice(") { calls += 1u64 }
     }
-    // 10000 bytes / 4096 = 3 chunks (4096 + 4096 + 1808), vs 40 chunks at 256 B.
+    // 10000 bytes / 4096 = 3 chunks (4096 + 4096 + 1808), direct into c.m (zero temp Vec copy).
     assert calls == 3u64
-    assert code.contains("data.copy_from_slice(0u64, b\"")
-    assert code.contains("data.copy_from_slice(4096u64, b\"")
-    assert code.contains("data.copy_from_slice(8192u64, b\"")
+    assert !code.contains("Vec.zeroed_u8(")
+    assert code.contains("demo.mem.Cx.new_machine_empty(10000u64)")
+    assert code.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64(), b\"")
+    assert code.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64() + 4096u64, b\"")
+    assert code.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64() + 8192u64, b\"")
+    assert code.contains("priv fn reset_machine_raw(mut c: demo.mem.Cx) -> bool")
 
-    // Sparse image trims leading and trailing zeros within each 4 KiB chunk.
+    // Sparse image trims leading, trailing, and >=16-byte interior zeros, and emits safe printable ASCII compactly.
     let sparse = Vec.filled<u8>(5000u64, 0u8)
     sparse[100u64] = 0x5au8
+    sparse[140u64] = 'H'
+    sparse[141u64] = 'i'
     sparse[4500u64] = 0x7fu8
     let scode = embed_image_with_needs(sparse.view_of(), "demo", false, [])
-    assert scode.contains("data.copy_from_slice(100u64, b\"\\x5a\", 0u64, 1u64)")
-    assert scode.contains("data.copy_from_slice(4500u64, b\"\\x7f\", 0u64, 1u64)")
+    assert scode.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64() + 100u64, b\"Z\", 0u64, 1u64)")
+    assert scode.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64() + 140u64, b\"Hi\", 0u64, 2u64)")
+    assert scode.contains("c.m.copy_from_slice(demo.mem.DATA_LO.to_u64() + 4500u64, b\"\\x7f\", 0u64, 1u64)")
 }
 
 test "TargetProfile JSON, fingerprint determinism, and unified frontend phase builder" {

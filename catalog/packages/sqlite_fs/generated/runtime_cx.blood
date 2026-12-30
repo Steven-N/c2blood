@@ -118,6 +118,7 @@ pub struct Mark {
     pub frame: u32
     pub sp: u32
     pub dyn_len: u64
+    pub idx: u32 = 0u32
 }
 
 pub struct Cx {
@@ -155,11 +156,15 @@ pub struct Cx {
     pub exit_status: i32 = 0i32
     /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
     pub dyn_gen: u32 = 0u32
+    /// High-water shadow-stack pointer seen since creation or last `reset_dirty`.
+    pub sp_hi: u32 = STACK_LO
     /// Read-only static data bounds `[ro_lo, ro_hi)`; empty when `ro_lo == ro_hi`.
     pub ro_lo: u32 = 0u32
     pub ro_hi: u32 = 0u32
     /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
     pub frames: Vec<u32> = []
+    /// Starting `c.marks.len()` for each active Tier-3 frame (parallel to `frames`) for O(1) mark-cap checks.
+    pub frame_mark_bases: Vec<u64> = []
     /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
     pub dyn: Vec<DynAlloc> = []
     /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
@@ -479,6 +484,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     let top = fp + ((n + 15u32) & 0xfffffff0u32)
     if top > STACK_HI { return c.stack_full()? }
     c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     fp
 }
 @inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
@@ -491,8 +497,11 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     let rounded = (bytes + 15u32) & 0xfffffff0u32
     let alloc = if rounded < 16u32 { 16u32 } else { rounded }
     if alloc > STACK_HI - fp { return c.stack_full()? }
-    c.sp = fp + alloc
+    let top = fp + alloc
+    c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     c.frames.push(fp)
+    c.frame_mark_bases.push(c.marks.len())
     fp
 }
 
@@ -500,9 +509,20 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
 /// and restores `c.sp = fp`.
 @inline pub fn Cx.leave_frame(mut c: Cx, fp: u32, dyn0: u64) {
     if c.dyn.len() > dyn0 { c.dyn.truncate(dyn0) }
-    while !c.frames.is_empty() {
-        let popped = c.frames.pop() catch { NotFound => { break } }
-        if popped == fp { break }
+    let flen = c.frames.len()
+    if flen > 0u64 && c.frames[flen - 1u64] == fp {
+        let _ = c.frames.pop() catch { NotFound => 0u32 }
+        if c.frame_mark_bases.len() >= flen {
+            c.frame_mark_bases.truncate(flen - 1u64)
+        }
+    } else {
+        while !c.frames.is_empty() {
+            let popped = c.frames.pop() catch { NotFound => { break } }
+            if popped == fp { break }
+        }
+        if c.frame_mark_bases.len() > c.frames.len() {
+            c.frame_mark_bases.truncate(c.frames.len())
+        }
     }
     c.sp = fp
 }
@@ -554,6 +574,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     }
     let end = base + aligned64.to_u32()
     c.sp = end
+    if end > c.sp_hi { c.sp_hi = end }
     c.dyn_gen = c.dyn_gen + 1u32
     if c.dyn_gen == 0u32 { c.dyn_gen = 1u32 }
     let gen = c.dyn_gen

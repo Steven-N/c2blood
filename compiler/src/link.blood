@@ -545,10 +545,13 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
             }
         }
         pnames.sort()
+        let all_pin = std.bytes.Bytes.with_capacity(4096u64)
         for pname in pnames {
             let txt = std.text.from_utf8_lossy(std.sys.Fs.read("$pdir/$pname")?)
-            k.read_pinned_calls(txt)
+            all_pin.push_str(txt)
+            all_pin.push_byte('\n')
         }
+        k.read_pinned_calls(all_pin.into_str_lossy())
     }
 
     // Seed all `dl_symbols` and `dl_plugins` entries as `root dl` in link-v2 (deduplicated).
@@ -3057,19 +3060,69 @@ fn Linker.read_own(mut k: Linker, text: str) {
 /// Scans handwritten package wrapper files solely for `recv.method(...)?` calls so compiler
 /// optimizations that prove a C function non-throwing never break existing `?` call sites.
 fn Linker.read_pinned_calls(mut k: Linker, text: str) {
+    let nonfailing = Set.new<str>()
+    for l in text.replace("\n(", "(").lines() {
+        let trimmed = l.trim()
+        if trimmed.starts_with("//") { continue }
+        for w in nonfailing_vm_calls_in(l) {
+            nonfailing.insert(w.clone())
+        }
+    }
     for l in text.replace("\n(", "(").lines() {
         let trimmed = l.trim()
         if trimmed.starts_with("//") { continue }
         for w in failing_method_calls_in(l) {
+            if nonfailing.contains(w) { continue }
             k.pinned_failing.insert(w.clone())
             if w.ends_with("_") && w.len() > 1u64 { k.pinned_failing.insert(w[0u64..w.len() - 1u64].clone()) }
         }
     }
 }
 
+/// Extracts method names called directly on `.vm.<m>(...)` without `?` or `catch` on the line,
+/// so wrapper-level `ctx.<m>(...)?` calls in tests never falsely force `Cx.<m>` to become throwing.
+priv fn nonfailing_vm_calls_in(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cut = l.find("//") catch { NotFound => l.len() }
+    let s = l[0u64..cut]
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != '.' { i += 1u64; continue }
+        if i < 2u64 || !is_word(b[i - 1u64]) { i += 1u64; continue }
+        let rs = i
+        while rs > 0u64 && is_word(b[rs - 1u64]) { rs -= 1u64 }
+        if s[rs..i] != "vm" { i += 1u64; continue }
+        let from = i + 1u64
+        let end = from
+        while end < b.len() && is_word(b[end]) { end += 1u64 }
+        if end > from && end < b.len() && b[end] == '(' {
+            let depth: u32 = 0u32
+            let j = end
+            while j < b.len() {
+                if b[j] == '(' { depth += 1u32 }
+                else if b[j] == ')' {
+                    depth -= 1u32
+                    if depth == 0u32 {
+                        let rest = s[j + 1u64..s.len()].trim()
+                        if !rest.starts_with("?") && !rest.starts_with("catch") {
+                            out.push(s[from..end].clone())
+                        }
+                        break
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i = end
+    }
+    out
+}
+
 /// Extracts method call names invoked on lowercase receivers with `?` (e.g. `c.foo(...)?`) on a
 /// non-comment line (including inside `${...}` string interpolations). Non-`?` calls (`c.bar()`)
-/// must not pin the target as failing.
+/// and `Context` wrapper calls (`ctx.foo(...)?`, as opposed to `ctx.vm.foo(...)?`) do not pin
+/// the underlying `Cx` method as failing.
 pub fn failing_method_calls_in(l: str) -> Vec<str> {
     let out: Vec<str> = []
     let cut = l.find("//") catch { NotFound => l.len() }
@@ -3084,7 +3137,7 @@ pub fn failing_method_calls_in(l: str) -> Vec<str> {
         let r0 = b[rs]
         if !(r0 >= 'a' && r0 <= 'z' || r0 == '_') { i += 1u64; continue }
         let recv = s[rs..i]
-        if recv == "rt" || recv == "std" { i += 1u64; continue }
+        if recv == "rt" || recv == "std" || recv == "ctx" { i += 1u64; continue }
         let from = i + 1u64
         let end = from
         while end < b.len() && is_word(b[end]) { end += 1u64 }

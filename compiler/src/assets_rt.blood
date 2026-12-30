@@ -931,11 +931,112 @@ pub const IMAGE_MAX_SIZE: u64 = HEAP_MAX - 65536u64 - 8u64 - DATA_LO.to_u64()
 
 /// The same from data that is in memory already.
 pub fn Cx.new_machine(data: [u8]) -> Cx {
-    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
-    let c = empty_machine_sized(DATA_LO.to_u64() + data.len() + headroom)
+    let c = Cx.new_machine_empty(data.len())
     c.m.copy_from_slice(DATA_LO.to_u64(), data, 0u64, data.len())
     start_machine(mut c, data.len())
     c
+}
+
+/// Allocates a fresh zero-initialized machine sized for `size` bytes of static data without copying.
+pub fn Cx.new_machine_empty(size: u64) -> Cx {
+    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
+    empty_machine_sized(DATA_LO.to_u64() + size + headroom)
+}
+
+/// Finalizes heap initialization behind `size` bytes of static data copied directly into `c.m`.
+pub fn Cx.finish_machine(mut c: Cx, size: u64) {
+    start_machine(mut c, size)
+}
+
+/// Resets an existing machine in place by zeroing only dirty resident ranges (null/RT page, used
+/// shadow stack up to `sp_hi`, and static+heap up to `brk`) plus all host-owned `Cx` fields.
+/// Fails closed (`false`, no mutation) if any unborrowed host descriptor or dirty stdio buffer is live.
+pub fn Cx.reset_dirty(mut c: Cx, size: u64) -> bool {
+    if !c.can_restore_snapshot() || size > IMAGE_MAX_SIZE { return false }
+    let mem_len = c.m.len()
+    let rt_end = std.num.min(RT_HI.to_u64(), mem_len)
+    if rt_end > 0u64 {
+        let s = c.m.slice_mut(0u64, rt_end)
+        std.slice.fill(mut s, 0u8)
+    }
+    let stack_hi = std.num.min(std.num.max(c.sp_hi, c.sp), STACK_HI)
+    if stack_hi > STACK_LO {
+        let s_hi = std.num.min(stack_hi.to_u64(), mem_len)
+        if s_hi > STACK_LO.to_u64() {
+            let s = c.m.slice_mut(STACK_LO.to_u64(), s_hi)
+            std.slice.fill(mut s, 0u8)
+        }
+    }
+    // Sweep any stack pages dirtied by inline Tier-1 / SLICE_SP frames without faulting clean pages.
+    let scan = (std.num.max(stack_hi, STACK_LO).to_u64() + 4095u64) & ~4095u64
+    let stack_limit = std.num.min(STACK_HI.to_u64(), mem_len)
+    let clean_run = 0u64
+    while scan + 4096u64 <= stack_limit && clean_run < 65536u64 {
+        let dirty = false
+        {
+            let mv = c.m.view_of()
+            let off = scan
+            let page_end = scan + 4096u64
+            while off < page_end {
+                if mv.load_u64_le(off) != 0u64 {
+                    dirty = true
+                    break
+                }
+                off += 8u64
+            }
+        }
+        if dirty {
+            let s = c.m.slice_mut(scan, scan + 4096u64)
+            std.slice.fill(mut s, 0u8)
+            clean_run = 0u64
+        } else {
+            clean_run += 4096u64
+        }
+        scan += 4096u64
+    }
+    let old_brk = std.num.min(c.brk, mem_len)
+    if old_brk > DATA_LO.to_u64() {
+        let s = c.m.slice_mut(DATA_LO.to_u64(), old_brk)
+        std.slice.fill(mut s, 0u8)
+    }
+    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
+    let min_need = DATA_LO.to_u64() + size + headroom
+    if (DYN_MEM || std.os.target() is .Windows) && min_need > c.m.len() {
+        c.m.resize_u8(win_round_mem(min_need), 0u8)
+    }
+    c.brk = 0u64
+    c.limit = 0u64
+    c.fuel = 0u64
+    c.sp = STACK_LO
+    c.sp_hi = STACK_LO
+    c.fault_addr = 0u32
+    c.fault = false
+    c.fault_code = FAULT_NONE
+    c.finalized = false
+    c.finalizing = 0u8
+    c.exited = false
+    c.ctor_state = 0u8
+    c.jump_seq = 0u64
+    c.jump_target_seq = 0u64
+    c.exc_group = 0u32
+    c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    c.exit_status = 0i32
+    c.dyn_gen = 0u32
+    c.ro_lo = 0u32
+    c.ro_hi = 0u32
+    c.frames.clear()
+    c.frame_mark_bases.clear()
+    c.dyn.clear()
+    c.marks.clear()
+    if track_alloc() {
+        c.alloc_meta = Map.new<u32, AllocMeta>()
+        c.quarantine.clear()
+    }
+    c.res = HostResources {}
+    c.host = Host.new()
+    true
 }
 
 /// The heap begins behind `size` bytes of static data.
@@ -965,9 +1066,9 @@ priv fn empty_machine_sized(win_min: u64) -> Cx {
         finalized: false, finalizing: 0u8, exited: false, ctor_state: 0u8,
         jump_seq: 0u64, jump_target_seq: 0u64,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
-        exit_status: 0i32, dyn_gen: 0u32,
+        exit_status: 0i32, dyn_gen: 0u32, sp_hi: STACK_LO,
         ro_lo: 0u32, ro_hi: 0u32,
-        frames: [], dyn: [], marks: [],
+        frames: [], frame_mark_bases: [], dyn: [], marks: [],
         alloc_meta: Map.new<u32, AllocMeta>(), quarantine: [],
         res: HostResources {}
     }
@@ -1755,12 +1856,18 @@ priv const MAX_MARKS_PER_FRAME: u64 = 256u64
             0u32
         }
     }
-    let active = 0u64
-    let i = c.marks.len()
-    while i > 0u64 {
-        i -= 1u64
-        if c.marks[i].frame != top { break }
-        active += 1u64
+    let active = if !c.frame_mark_bases.is_empty() {
+        let base = c.frame_mark_bases[c.frame_mark_bases.len() - 1u64]
+        if c.marks.len() >= base { c.marks.len() - base } else { 0u64 }
+    } else {
+        let cnt = 0u64
+        let i = c.marks.len()
+        while i > 0u64 {
+            i -= 1u64
+            if c.marks[i].frame != top { break }
+            cnt += 1u64
+        }
+        cnt
     }
     if active >= MAX_MARKS_PER_FRAME {
         let _ = c.stack_full()?
@@ -1768,14 +1875,19 @@ priv const MAX_MARKS_PER_FRAME: u64 = 256u64
     c.jump_seq = c.jump_seq + 1u64
     if c.jump_seq == 0u64 { c.jump_seq = 1u64 }
     let seq = c.jump_seq
-    c.set_u32(env, JMP_MAGIC)
-    c.set_u32(env + 4u32, (seq & 0xffffffffu64).to_u32())
-    c.set_u32(env + 8u32, (seq >> 32u64).to_u32())
-    c.set_u32(env + 12u32, 0u32)
+    {
+        let m = c.all_mut()
+        let base_off = env.to_u64()
+        std.bytes.store_u32_le_slice(mut m, base_off, JMP_MAGIC)
+        std.bytes.store_u32_le_slice(mut m, base_off + 4u64, (seq & 0xffffffffu64).to_u32())
+        std.bytes.store_u32_le_slice(mut m, base_off + 8u64, (seq >> 32u64).to_u32())
+        std.bytes.store_u32_le_slice(mut m, base_off + 12u64, 0u32)
+    }
     let dyn_len = c.dyn.len()
     let sp = c.sp
+    let idx = c.marks.len().to_u32()
     c.marks.push(MarkSlot { env, seq, frame: top, sp, dyn_len })
-    Mark { env, seq, frame: top, sp, dyn_len }
+    Mark { env, seq, frame: top, sp, dyn_len, idx }
 }
 
 /// Matches a `Thrown` exception against an active `setjmp` mark `k`, restoring stack and dynamic
@@ -1789,17 +1901,12 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
         || k.env != env || k.frame != top {
         fail Thrown {}
     }
-    let found_idx = c.marks.len()
-    let i = c.marks.len()
-    while i > 0u64 {
-        i -= 1u64
-        let slot = c.marks[i]
-        if slot.seq == k.seq && slot.env == env && slot.frame == top {
-            found_idx = i
-            break
-        }
+    let found_idx = k.idx.to_u64()
+    if found_idx >= c.marks.len() {
+        fail Thrown {}
     }
-    if found_idx == c.marks.len() {
+    let slot = c.marks[found_idx]
+    if slot.seq != k.seq || slot.env != env || slot.frame != top {
         fail Thrown {}
     }
     let val = c.exc_code.to_i32()
@@ -2238,6 +2345,7 @@ pub struct Mark {
     pub frame: u32
     pub sp: u32
     pub dyn_len: u64
+    pub idx: u32 = 0u32
 }
 
 pub struct Cx {
@@ -2275,11 +2383,15 @@ pub struct Cx {
     pub exit_status: i32 = 0i32
     /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
     pub dyn_gen: u32 = 0u32
+    /// High-water shadow-stack pointer seen since creation or last `reset_dirty`.
+    pub sp_hi: u32 = STACK_LO
     /// Read-only static data bounds `[ro_lo, ro_hi)`; empty when `ro_lo == ro_hi`.
     pub ro_lo: u32 = 0u32
     pub ro_hi: u32 = 0u32
     /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
     pub frames: Vec<u32> = []
+    /// Starting `c.marks.len()` for each active Tier-3 frame (parallel to `frames`) for O(1) mark-cap checks.
+    pub frame_mark_bases: Vec<u64> = []
     /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
     pub dyn: Vec<DynAlloc> = []
     /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
@@ -2599,6 +2711,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     let top = fp + ((n + 15u32) & 0xfffffff0u32)
     if top > STACK_HI { return c.stack_full()? }
     c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     fp
 }
 @inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
@@ -2611,8 +2724,11 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     let rounded = (bytes + 15u32) & 0xfffffff0u32
     let alloc = if rounded < 16u32 { 16u32 } else { rounded }
     if alloc > STACK_HI - fp { return c.stack_full()? }
-    c.sp = fp + alloc
+    let top = fp + alloc
+    c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     c.frames.push(fp)
+    c.frame_mark_bases.push(c.marks.len())
     fp
 }
 
@@ -2620,9 +2736,20 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
 /// and restores `c.sp = fp`.
 @inline pub fn Cx.leave_frame(mut c: Cx, fp: u32, dyn0: u64) {
     if c.dyn.len() > dyn0 { c.dyn.truncate(dyn0) }
-    while !c.frames.is_empty() {
-        let popped = c.frames.pop() catch { NotFound => { break } }
-        if popped == fp { break }
+    let flen = c.frames.len()
+    if flen > 0u64 && c.frames[flen - 1u64] == fp {
+        let _ = c.frames.pop() catch { NotFound => 0u32 }
+        if c.frame_mark_bases.len() >= flen {
+            c.frame_mark_bases.truncate(flen - 1u64)
+        }
+    } else {
+        while !c.frames.is_empty() {
+            let popped = c.frames.pop() catch { NotFound => { break } }
+            if popped == fp { break }
+        }
+        if c.frame_mark_bases.len() > c.frames.len() {
+            c.frame_mark_bases.truncate(c.frames.len())
+        }
     }
     c.sp = fp
 }
@@ -2674,6 +2801,7 @@ pub fn Cx.restore_snapshot(mut c: Cx, snap: [u8]) -> bool {
     }
     let end = base + aligned64.to_u32()
     c.sp = end
+    if end > c.sp_hi { c.sp_hi = end }
     c.dyn_gen = c.dyn_gen + 1u32
     if c.dyn_gen == 0u32 { c.dyn_gen = 1u32 }
     let gen = c.dyn_gen
@@ -5530,6 +5658,8 @@ pub fn Cx.va(mut c: Cx, args: [u64]) -> u32 fails { Thrown } {
         return c.stack_full()?
     }
     let at = c.sp + 16u32
+    let va_end = at + (args.len() * 8u64).to_u32()
+    if va_end > c.sp_hi { c.sp_hi = va_end }
     let m = c.all_mut()
     std.bytes.store_u64_le_slice(mut m, (at - 8u32).to_u64(), args.len())
     let i: u64 = 0u64
@@ -5562,8 +5692,11 @@ pub fn Cx.enter_va(mut c: Cx, va: u32, n: u32) -> u32 fails { Thrown } {
     let rounded = (bytes + 15u32) & 0xfffffff0u32
     let alloc = if rounded < 16u32 { 16u32 } else { rounded }
     if base > STACK_HI || alloc > STACK_HI - base { return c.stack_full()? }
-    c.sp = base + alloc
+    let top = base + alloc
+    c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     c.frames.push(va - 16u32)
+    c.frame_mark_bases.push(c.marks.len())
     base
 }
 
@@ -6296,6 +6429,12 @@ pub fn Cx.sleep(mut c: Cx, sec: u32) -> u32 needs { std.sys.Clock } {
     0u32
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_1(name: str) -> Option<str> {
+    match name {
         "os_env.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -6364,12 +6503,6 @@ priv const OS_ENV_NAME_MAX: u32 = 4096u32
     dst
 }
 "#)
-        _ => .None
-    }
-}
-
-priv fn embedded_runtime_part_1(name: str) -> Option<str> {
-    match name {
         "os_fd.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 

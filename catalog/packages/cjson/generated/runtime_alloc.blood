@@ -878,11 +878,112 @@ pub const IMAGE_MAX_SIZE: u64 = HEAP_MAX - 65536u64 - 8u64 - DATA_LO.to_u64()
 
 /// The same from data that is in memory already.
 pub fn Cx.new_machine(data: [u8]) -> Cx {
-    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
-    let c = empty_machine_sized(DATA_LO.to_u64() + data.len() + headroom)
+    let c = Cx.new_machine_empty(data.len())
     c.m.copy_from_slice(DATA_LO.to_u64(), data, 0u64, data.len())
     start_machine(mut c, data.len())
     c
+}
+
+/// Allocates a fresh zero-initialized machine sized for `size` bytes of static data without copying.
+pub fn Cx.new_machine_empty(size: u64) -> Cx {
+    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
+    empty_machine_sized(DATA_LO.to_u64() + size + headroom)
+}
+
+/// Finalizes heap initialization behind `size` bytes of static data copied directly into `c.m`.
+pub fn Cx.finish_machine(mut c: Cx, size: u64) {
+    start_machine(mut c, size)
+}
+
+/// Resets an existing machine in place by zeroing only dirty resident ranges (null/RT page, used
+/// shadow stack up to `sp_hi`, and static+heap up to `brk`) plus all host-owned `Cx` fields.
+/// Fails closed (`false`, no mutation) if any unborrowed host descriptor or dirty stdio buffer is live.
+pub fn Cx.reset_dirty(mut c: Cx, size: u64) -> bool {
+    if !c.can_restore_snapshot() || size > IMAGE_MAX_SIZE { return false }
+    let mem_len = c.m.len()
+    let rt_end = std.num.min(RT_HI.to_u64(), mem_len)
+    if rt_end > 0u64 {
+        let s = c.m.slice_mut(0u64, rt_end)
+        std.slice.fill(mut s, 0u8)
+    }
+    let stack_hi = std.num.min(std.num.max(c.sp_hi, c.sp), STACK_HI)
+    if stack_hi > STACK_LO {
+        let s_hi = std.num.min(stack_hi.to_u64(), mem_len)
+        if s_hi > STACK_LO.to_u64() {
+            let s = c.m.slice_mut(STACK_LO.to_u64(), s_hi)
+            std.slice.fill(mut s, 0u8)
+        }
+    }
+    // Sweep any stack pages dirtied by inline Tier-1 / SLICE_SP frames without faulting clean pages.
+    let scan = (std.num.max(stack_hi, STACK_LO).to_u64() + 4095u64) & ~4095u64
+    let stack_limit = std.num.min(STACK_HI.to_u64(), mem_len)
+    let clean_run = 0u64
+    while scan + 4096u64 <= stack_limit && clean_run < 65536u64 {
+        let dirty = false
+        {
+            let mv = c.m.view_of()
+            let off = scan
+            let page_end = scan + 4096u64
+            while off < page_end {
+                if mv.load_u64_le(off) != 0u64 {
+                    dirty = true
+                    break
+                }
+                off += 8u64
+            }
+        }
+        if dirty {
+            let s = c.m.slice_mut(scan, scan + 4096u64)
+            std.slice.fill(mut s, 0u8)
+            clean_run = 0u64
+        } else {
+            clean_run += 4096u64
+        }
+        scan += 4096u64
+    }
+    let old_brk = std.num.min(c.brk, mem_len)
+    if old_brk > DATA_LO.to_u64() {
+        let s = c.m.slice_mut(DATA_LO.to_u64(), old_brk)
+        std.slice.fill(mut s, 0u8)
+    }
+    let headroom = if DYN_MEM { 0x100000u64 } else { WIN_HEADROOM }
+    let min_need = DATA_LO.to_u64() + size + headroom
+    if (DYN_MEM || std.os.target() is .Windows) && min_need > c.m.len() {
+        c.m.resize_u8(win_round_mem(min_need), 0u8)
+    }
+    c.brk = 0u64
+    c.limit = 0u64
+    c.fuel = 0u64
+    c.sp = STACK_LO
+    c.sp_hi = STACK_LO
+    c.fault_addr = 0u32
+    c.fault = false
+    c.fault_code = FAULT_NONE
+    c.finalized = false
+    c.finalizing = 0u8
+    c.exited = false
+    c.ctor_state = 0u8
+    c.jump_seq = 0u64
+    c.jump_target_seq = 0u64
+    c.exc_group = 0u32
+    c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    c.exit_status = 0i32
+    c.dyn_gen = 0u32
+    c.ro_lo = 0u32
+    c.ro_hi = 0u32
+    c.frames.clear()
+    c.frame_mark_bases.clear()
+    c.dyn.clear()
+    c.marks.clear()
+    if track_alloc() {
+        c.alloc_meta = Map.new<u32, AllocMeta>()
+        c.quarantine.clear()
+    }
+    c.res = HostResources {}
+    c.host = Host.new()
+    true
 }
 
 /// The heap begins behind `size` bytes of static data.
@@ -912,9 +1013,9 @@ priv fn empty_machine_sized(win_min: u64) -> Cx {
         finalized: false, finalizing: 0u8, exited: false, ctor_state: 0u8,
         jump_seq: 0u64, jump_target_seq: 0u64,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
-        exit_status: 0i32, dyn_gen: 0u32,
+        exit_status: 0i32, dyn_gen: 0u32, sp_hi: STACK_LO,
         ro_lo: 0u32, ro_hi: 0u32,
-        frames: [], dyn: [], marks: [],
+        frames: [], frame_mark_bases: [], dyn: [], marks: [],
         alloc_meta: Map.new<u32, AllocMeta>(), quarantine: [],
         res: HostResources {}
     }

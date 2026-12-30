@@ -467,7 +467,7 @@ priv fn sanitize_param_name(name: str) -> str {
 
 pub fn is_reserved_scaffold_method(name: str) -> bool {
     match name {
-        "new" | "fault" | "finalize" | "is_terminal"
+        "new" | "reset" | "fault" | "finalize" | "is_terminal"
         | "enter_dyn" | "release_dyn" | "enter_frame" | "leave_frame"
         | "mark" | "mark_floor" | "release_marks" | "landed"
         | "write_ok" | "bad_call" | "unreachable" | "fault_name" => true
@@ -621,6 +621,51 @@ priv fn render_wrapper_source(recipe: Recipe, model: ScaffoldModel, for_starter_
     out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("}\n\n")
+    out.push_str("/// Resets guest memory and state in place for fast reuse without reallocating the backing arena.\n")
+    out.push_str("/// Fails closed (`false` / `.Runtime`) if any unborrowed host handle or dirty stdio buffer is still open.\n")
+    if constructors {
+        out.push_str("pub fn Context.reset(mut ctx: Context)$world_needs fails { Error } {\n")
+        out.push_str("    if !reset_machine_raw(mut ctx.vm) { fail .Runtime }\n")
+        out.push_str("    provide { $ns.code.call.All } {\n")
+        out.push_str("        ctx.vm.run_constructors() catch {\n")
+        out.push_str("            $ns.mem.Thrown { .. } => {\n")
+        out.push_str("                ctx.vm.finalized = true\n")
+        out.push_str("                $ns.mem.host_close_all(mut ctx.vm)\n")
+        out.push_str("                let fault: Option<FaultInfo> = if ctx.vm.fault {\n")
+        out.push_str("                    .Some(FaultInfo { code: ctx.vm.fault_code, addr: ctx.vm.fault_addr })\n")
+        out.push_str("                } else {\n")
+        out.push_str("                    .None\n")
+        out.push_str("                }\n")
+        out.push_str("                let exit_status: Option<i32> = if ctx.vm.exited {\n")
+        out.push_str("                    .Some(ctx.vm.exit_status)\n")
+        out.push_str("                } else {\n")
+        out.push_str("                    .None\n")
+        out.push_str("                }\n")
+        out.push_str("                fail .InitFailed(InitFailure { fault, exit_status })\n")
+        out.push_str("            }\n")
+        out.push_str("        }\n")
+        out.push_str("    }\n")
+        out.push_str("    if ctx.vm.fault || ctx.vm.exited {\n")
+        out.push_str("        ctx.vm.finalized = true\n")
+        out.push_str("        $ns.mem.host_close_all(mut ctx.vm)\n")
+        out.push_str("        let fault: Option<FaultInfo> = if ctx.vm.fault {\n")
+        out.push_str("            .Some(FaultInfo { code: ctx.vm.fault_code, addr: ctx.vm.fault_addr })\n")
+        out.push_str("        } else {\n")
+        out.push_str("            .None\n")
+        out.push_str("        }\n")
+        out.push_str("        let exit_status: Option<i32> = if ctx.vm.exited {\n")
+        out.push_str("            .Some(ctx.vm.exit_status)\n")
+        out.push_str("        } else {\n")
+        out.push_str("            .None\n")
+        out.push_str("        }\n")
+        out.push_str("        fail .InitFailed(InitFailure { fault, exit_status })\n")
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+    } else {
+        out.push_str("pub fn Context.reset(mut ctx: Context) -> bool {\n")
+        out.push_str("    reset_machine_raw(mut ctx.vm)\n")
+        out.push_str("}\n\n")
+    }
 
     out.push_str("// Quick reference for converting Blood values to/from C memory inside `ctx.vm`:\n")
     out.push_str("//   - Copy a Blood `str` into C memory:   `let .Some(p) = $ns.mem.alloc_str(mut ctx.vm, s) else { fail .NoMemory }; defer ctx.vm.free(p)`\n")

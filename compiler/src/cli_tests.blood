@@ -6109,3 +6109,94 @@ test "E2.5 buffered os_stdio differential parity, setvbuf/ungetc/fseek/fflush(NU
         assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
     }
 }
+
+test "Wave 2B E2.6 end-to-end: direct compact image, O(1) setjmp, Context.reset dirty-state fuzz, and live-handle refusal" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-e26-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let r_dir = path_join(work, "recipe")
+        let p_dir = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        std.sys.Fs.make_dir_all(p_dir)?
+
+        let c_src = "#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n#include <fcntl.h>\n#include <unistd.h>\n"
+        c_src.push("static const char banner[] = \"hello-c2blood-compact-image-literal-0123456789\";\n")
+        c_src.push("static int g_counter = 7;\n")
+        c_src.push("static uint8_t g_zero_gap[128] = {1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99};\n")
+        c_src.push("int step_and_dirty(int add) {\n")
+        c_src.push("    char stack_buf[512];\n")
+        c_src.push("    memset(stack_buf, 0x5a, sizeof(stack_buf));\n")
+        c_src.push("    g_counter += add;\n")
+        c_src.push("    char *h = (char *)malloc(2048);\n")
+        c_src.push("    if (!h) return -1;\n")
+        c_src.push("    memset(h, 0x7b, 2048);\n")
+        c_src.push("    int res = g_counter + (int)g_zero_gap[0] + (int)g_zero_gap[24] + (int)banner[0] + (int)stack_buf[511];\n")
+        c_src.push("    g_zero_gap[24] = 0;\n")
+        c_src.push("    return res;\n")
+        c_src.push("}\n")
+        c_src.push("int open_leak_fd(const char *p) { return open(p, O_RDWR | O_CREAT | O_TRUNC, 0644); }\n")
+        c_src.push("int close_leak_fd(int fd) { return close(fd); }\n")
+        std.sys.write_text(path_join(r_dir, "src/rst26.c"), c_src)?
+
+        let rj = "{\"schema\":2,\"package\":\"rst26\",\"namespace\":\"rst26\",\"files\":[\"rst26.c\"],\"units\":[{\"path\":\"rst26.c\"}],"
+        rj.push("\"exports\":[\"step_and_dirty\",\"open_leak_fd\",\"close_leak_fd\"],\"runtime\":[\"core\",\"os_fs\"],\"debug_safety\":true,\"alloc_canary\":true}\n")
+        std.sys.write_text(path_join(r_dir, "recipe.json"), rj)?
+
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        let img_txt = std.sys.Fs.read_text(path_join(p_dir, "generated/image.blood"))?
+        assert img_txt.contains("hello-c2blood-compact-image-literal-0123456789")
+        assert !img_txt.contains("Vec.zeroed_u8(")
+        assert img_txt.contains("priv fn reset_machine_raw(mut c: rst26.mem.Cx) -> bool")
+
+        let probe_file = escape_blood_str_lit(path_join(work, "live_fd.tmp"))
+        let t_src = "namespace rst26\n"
+        t_src.push("test \"e26 Context.reset 100-iter dirty-state isolation + live-handle refusal\" {\n")
+        t_src.push("    provide { std.sys.Host } {\n")
+        t_src.push("        let ctx = Context.new()\n")
+        t_src.push("        // First call establishes exact expected result on fresh machine.\n")
+        t_src.push("        let first = ctx.step_and_dirty(5i32)?\n")
+        t_src.push("        assert first == 12i32 + 1i32 + 99i32 + 104i32 + 90i32\n")
+        t_src.push("        // Second call without reset sees mutated static state.\n")
+        t_src.push("        let dirty = ctx.step_and_dirty(5i32)?\n")
+        t_src.push("        assert dirty != first\n")
+        t_src.push("        // 100 consecutive resets under DEBUG_SAFETY + ALLOC_CANARY must restore clean state every time.\n")
+        t_src.push("        for _ in 0u32..100u32 {\n")
+        t_src.push("            assert ctx.reset()\n")
+        t_src.push("            assert !ctx.is_terminal()\n")
+        t_src.push("            assert ctx.step_and_dirty(5i32)? == first\n")
+        t_src.push("        }\n")
+        t_src.push("        // Live unborrowed OS file handle MUST cause reset() to fail closed (return false)!\n")
+        t_src.push("        assert ctx.reset()\n")
+        t_src.push("        let .Some(pp) = rst26.mem.alloc_str(mut ctx.vm, \"$probe_file\") else { assert false; return }\n")
+        t_src.push("        let fd = ctx.open_leak_fd(pp)?\n")
+        t_src.push("        assert fd >= 0i32\n")
+        t_src.push("        assert !ctx.reset()\n")
+        t_src.push("        assert ctx.close_leak_fd(fd)? == 0i32\n")
+        t_src.push("        assert ctx.reset()\n")
+        t_src.push("        assert ctx.step_and_dirty(5i32)? == first\n")
+        t_src.push("    }\n")
+        t_src.push("}\n")
+        std.sys.write_text(path_join(p_dir, "rst26_test.blood"), t_src)?
+
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        if rc_t != 0u8 { std.sys.Stdio.eprintln("E26 TEST FAIL out=$out_t err=$err_t") }
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+    }
+}
