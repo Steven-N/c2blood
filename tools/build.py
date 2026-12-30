@@ -111,6 +111,8 @@ class Builder:
         want_phases = cmd == "build"
         if want_phases:
             argv.append("--phases")
+        else:
+            argv.append("--json")
         raw = run(argv, cwd=ROOT,
                   env={"C2BLOOD_BLOOD": TOOLS["blood"], "C2BLOOD_CLANG": TOOLS["clang"]},
                   timeout=600).decode().strip()

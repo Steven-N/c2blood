@@ -312,11 +312,11 @@ def check():
         ext.mkdir(parents=True)
         run([cli, "init", "greet"], cwd=ext, env=env)
         run([cli, "analyze", "./ports/greet"], cwd=ext, env=env)
-        ext_b1 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        ext_b1 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet", "--json"], cwd=ext, env=env).decode())
         run([cli, "verify", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env)
-        ext_t = json.loads(run([cli, "test", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        ext_t = json.loads(run([cli, "test", "./ports/greet", "--dest", "./packages/greet", "--json"], cwd=ext, env=env).decode())
         require("passed=1 failed=0" in ext_t["blood_tests"], f"external init test failed: {ext_t}")
-        ext_b2 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet"], cwd=ext, env=env).decode())
+        ext_b2 = json.loads(run([cli, "build", "./ports/greet", "--dest", "./packages/greet", "--json"], cwd=ext, env=env).decode())
         require(ext_b1["tree_sha256"] == ext_b2["tree_sha256"], "external rebuild was nondeterministic")
         (ext / "stray").mkdir()
         (ext / "stray/note.txt").write_text("keep")
@@ -390,10 +390,10 @@ def check():
                 "standalone --help mismatch")
         run([str(solo_bin), "init", "solo"], cwd=solo_work, env=solo_env)
         run([str(solo_bin), "analyze", "./ports/solo"], cwd=solo_work, env=solo_env)
-        solo_b = json.loads(run([str(solo_bin), "build", "./ports/solo", "--dest", "./packages/solo"],
+        solo_b = json.loads(run([str(solo_bin), "build", "./ports/solo", "--dest", "./packages/solo", "--json"],
                                 cwd=solo_work, env=solo_env).decode())
         run([str(solo_bin), "verify", "./ports/solo", "--dest", "./packages/solo"], cwd=solo_work, env=solo_env)
-        solo_t = json.loads(run([str(solo_bin), "test", "./ports/solo", "--dest", "./packages/solo"],
+        solo_t = json.loads(run([str(solo_bin), "test", "./ports/solo", "--dest", "./packages/solo", "--json"],
                                 cwd=solo_work, env=solo_env).decode())
         require("passed=1 failed=0" in solo_t["blood_tests"], f"standalone test failed: {solo_t}")
         # Confirm standalone binary output matches checkout build byte-for-byte on generated files.

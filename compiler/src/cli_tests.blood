@@ -4526,3 +4526,106 @@ test "import --run, header-only .h, directory + --exclude, auto pure runtime, --
         assert rc_3b == 0u8 && err_3b.is_empty()
     }
 }
+
+test "build --dest auto-generates starter api.blood and README.md, preserves edits, and prints plain-English next steps" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-ux-guide-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let src_dir = path_join(work, "upstream_ux")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text(
+            path_join(src_dir, "uxlib.h"),
+            "#pragma once\n#include <stdint.h>\ntypedef struct { int32_t a; int32_t b; } ux_pair;\nint32_t ux_add(int32_t x, int32_t y);\nint32_t ux_sum_pair(const ux_pair *p);\n"
+        )?
+        std.sys.write_text(
+            path_join(src_dir, "uxlib.c"),
+            "#include \"uxlib.h\"\nint32_t ux_add(int32_t x, int32_t y) { return x + y; }\nint32_t ux_sum_pair(const ux_pair *p) { return p ? (p->a + p->b) : 0; }\n"
+        )?
+
+        let r_dir = path_join(work, "ports/uxlib")
+        let p_dir = path_join(work, "packages/uxlib")
+
+        // 1. Human-readable `c2blood import` output prints clear summary + next step.
+        let (rc_imp, out_imp, _) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "import", src_dir,
+            "--name", "uxlib",
+            "--layout", "uxlib.h",
+            "--recipe", r_dir.clone(),
+            "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_imp == 0u8
+        assert out_imp.contains("Imported C project `uxlib`")
+        assert out_imp.contains("What to do next:")
+        assert out_imp.contains("c2blood build ")
+
+        // 2. First `c2blood build --dest` creates starter `api.blood` and `README.md` + plain-English next steps.
+        let (rc_b1, out_b1, err_b1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_b1 == 0u8 && err_b1.is_empty()
+        assert out_b1.contains("Built Blood package `uxlib`")
+        assert out_b1.contains("created starter wrapper")
+        assert out_b1.contains("created step-by-step guide")
+        assert out_b1.contains("What to do next:")
+        assert out_b1.contains("c2blood test ")
+
+        let api_path = path_join(p_dir, "api.blood")
+        let readme_path = path_join(p_dir, "README.md")
+        assert is_file_nofollow(api_path)
+        assert is_file_nofollow(readme_path)
+        let api_text = std.sys.Fs.read_text(api_path)?
+        assert api_text.contains("Starter Blood wrapper for `uxlib`")
+        assert api_text.contains("TODO:") && !api_text.contains("TODO(marshal)")
+        assert api_text.contains("test \"uxlib initializes\"")
+        let readme_text = std.sys.Fs.read_text(readme_path)?
+        assert readme_text.contains("## What you need to do next")
+        assert readme_text.contains("`ux_add`") && readme_text.contains("`ux_sum_pair`")
+        assert readme_text.contains("Workspace { members:")
+
+        // 3. `c2blood test` passes immediately on the auto-generated starter `api.blood`!
+        let (rc_t1, out_t1, err_t1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "test", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_t1 == 0u8 && err_t1.is_empty()
+        assert out_t1.contains("PASS `uxlib`")
+        assert out_t1.contains("passed=1 failed=0")
+
+        // 4. Editing `api.blood` and `README.md`, then rebuilding, leaves BOTH untouched!
+        let custom_api = "${api_text}\n// user-owned marker\n"
+        let custom_readme = "# My custom uxlib guide\n"
+        std.sys.write_text(api_path, custom_api)?
+        std.sys.write_text(readme_path, custom_readme)?
+
+        let (rc_b2, out_b2, err_b2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_b2 == 0u8 && err_b2.is_empty()
+        assert out_b2.contains("kept existing wrapper")
+        assert out_b2.contains("kept existing guide")
+        assert std.sys.Fs.read_text(api_path)? == custom_api
+        assert std.sys.Fs.read_text(readme_path)? == custom_readme
+
+        // 5. `--json` build mode still returns a strict single JSON envelope with empty stderr.
+        let (rc_bj, out_bj, err_bj) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "build", r_dir, "--dest", p_dir, "--json"
+        ], work, extra_env)?
+        assert rc_bj == 0u8 && err_bj.is_empty()
+        let j_bj = parse_json_strict(out_bj.trim(), "ux-build-json")?
+        assert json_get(j_bj, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(j_bj, "starter_api_created") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(j_bj, "readme_created") == .Some(std.json.Value.Bool { value: false })
+    }
+}

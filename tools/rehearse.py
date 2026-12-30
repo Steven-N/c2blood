@@ -342,20 +342,20 @@ def gate3_semantic_parity(root, installed_bin, inst_env, inst_state, work, other
 
         checkout_meta = json.loads(
             _run_step(
-                [root / "c2blood", "build", recipe_copy, "--dest", checkout_dest],
+                [root / "c2blood", "build", recipe_copy, "--dest", checkout_dest, "--json"],
                 cwd=other,
                 env=child_env,
                 steps=steps,
-                display=f"./c2blood build <{name}> --dest <checkout/{name}>",
+                display=f"./c2blood build <{name}> --dest <checkout/{name}> --json",
             )
         )
         installed_meta = json.loads(
             _run_step(
-                [installed_bin, "build", recipe_copy, "--dest", installed_dest],
+                [installed_bin, "build", recipe_copy, "--dest", installed_dest, "--json"],
                 cwd=other,
                 env=inst_env,
                 steps=steps,
-                display=f"<installed>/c2blood build <{name}> --dest <installed/{name}>",
+                display=f"<installed>/c2blood build <{name}> --dest <installed/{name}> --json",
             )
         )
 
@@ -454,11 +454,11 @@ def gate3_semantic_parity(root, installed_bin, inst_env, inst_state, work, other
         encoding="utf-8",
     )
     test_out = _run_step(
-        [installed_bin, "test", oracle_recipe, "--dest", oracle_dest],
+        [installed_bin, "test", oracle_recipe, "--dest", oracle_dest, "--json"],
         cwd=other,
         env=inst_env,
         steps=steps,
-        display="<installed>/c2blood test <oracle_probe> --dest <installed/oracle_probe>",
+        display="<installed>/c2blood test <oracle_probe> --dest <installed/oracle_probe> --json",
     )
     test_json = json.loads(test_out)
     require(test_json.get("oracle_extracted") is True, f"oracle probe test failed: {test_json}")
@@ -589,7 +589,7 @@ def exercise(root, manifest, *, include_catalog=True):
         expected = hashes(installed)
         for label in ("fresh A", "fresh B"):
             dest = f"{label}/{key}"
-            metadata = json.loads(execute("build", key, "--out", dest))
+            metadata = json.loads(execute("build", key, "--out", dest, "--json"))
             generated = state / "exports" / dest
             require(hashes(generated) == expected, f"fresh {key} package differs")
             require(metadata["tree_sha256"] == fingerprint(hashes(installed / "generated")),

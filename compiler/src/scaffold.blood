@@ -359,62 +359,90 @@ priv fn is_by_value_record(abi_ty: str) -> bool {
 
 priv fn abi_param_todo(ns: str, pname: str, abi_ty: str, layout_names: Set<str>) -> Option<str> {
     if abi_ty == "ptr(i8)" {
-        return .Some("TODO(marshal): `$pname` is `ptr(i8)` (C string/char buffer) — copy `str`/`[u8]` with NUL terminator via `marshal` helpers (or `vm.malloc` + `defer vm.free`).")
+        return .Some("TODO: `$pname` is a C string pointer — copy a Blood `str` in with `$ns.mem.alloc_str(mut ctx.vm, text)` and free it with `defer ctx.vm.free(p)`.")
     }
     if abi_ty == "ptr(u8)" || abi_ty == "ptr(void)" || abi_ty == "ptr(())" {
-        return .Some("TODO(marshal): `$pname` is `$abi_ty` (byte buffer/opaque pointer) — marshal `[u8]` via `marshal` helpers and bound buffer lengths.")
+        return .Some("TODO: `$pname` is a C byte pointer — copy a Blood `[u8]` in with `$ns.mem.alloc_bytes(mut ctx.vm, bytes)` (check the C library's docs for the expected length).")
     }
     if extract_ptr_record_tag(abi_ty) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
-            return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate `$ns.code.layout.$size_const` bytes, populate via layout offsets / `marshal` helpers, and document ownership.")
+            return .Some("TODO: `$pname` is a pointer to C struct `$tag` — allocate `$ns.code.layout.$size_const` bytes with `$ns.mem.alloc_zeroed` and fill fields using the `$ns.code.layout.*` offsets listed below.")
         }
-        return .Some("TODO(marshal): `$pname` is `ptr(record:$tag)` — allocate/populate guest struct (add header to `layouts` for offsets) and document pointer ownership.")
+        return .Some("TODO: `$pname` is a pointer to C struct `$tag` — pass `--layout <header.h>` on import (or add the header to `layouts`) to get exact struct sizes and field offsets.")
     }
     if extract_val_record_tag(abi_ty) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
-            return .Some("TODO(marshal): `$pname` is by-value `record:$tag` — pass guest pointer to `$ns.code.layout.$size_const`-byte struct.")
+            return .Some("TODO: `$pname` is C struct `$tag` — allocate `$ns.code.layout.$size_const` bytes and populate its fields using `$ns.code.layout.*`.")
         }
-        return .Some("TODO(marshal): `$pname` is by-value `record:$tag` — pass guest pointer to populated struct (add header to `layouts` for size/offsets).")
+        return .Some("TODO: `$pname` is C struct `$tag` — add its header to `layouts` to get exact struct size and field offsets.")
+    }
+    if abi_ty == "ptr(struct)" || abi_ty == "ptr(union)" {
+        return .Some("TODO: `$pname` is a pointer to a C struct — allocate its size (`$ns.code.layout.size_*`) with `$ns.mem.alloc_zeroed` and read/write its fields using the `$ns.code.layout.*` offsets listed below.")
     }
     if abi_ty.starts_with("ptr(fn(") {
-        return .Some("TODO(callback): `$pname` is function pointer `$abi_ty` — wire a `cb_*` callback or pass `0u32` if optional.")
+        return .Some("TODO: `$pname` is a C callback function pointer — pass `0u32` if optional, or wire a callback helper.")
     }
     if abi_ty.starts_with("ptr(") {
-        return .Some("TODO(marshal): `$pname` is `$abi_ty` — allocate guest slot/out-param via `marshal` helpers, read back after call, and clarify ownership.")
+        return .Some("TODO: `$pname` is a C output/value pointer — allocate a slot with `$ns.mem.alloc_zeroed(mut ctx.vm, 1u32, 4u32)` and read back the result after the call.")
     }
     .None
 }
 
 priv fn abi_return_todo(ns: str, abi_ret: str, layout_names: Set<str>) -> Option<str> {
     if abi_ret == "ptr(i8)" {
-        return .Some("TODO(ownership): returns `ptr(i8)` (C string) — check for `0u32` (NULL), bound against `vm.brk`, decode UTF-8 via `marshal` helpers, and free if caller-owned.")
+        return .Some("TODO: returns a C string pointer (`0u32` means NULL) — read a Blood `str` with `$ns.mem.read_cstr(ctx.vm, out, max_len)` and check the C library's docs for whether you must call `ctx.vm.free(out)`.")
     }
     if abi_ret == "ptr(u8)" || abi_ret == "ptr(void)" || abi_ret == "ptr(())" {
-        return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate range against `vm.brk`, copy owned bytes out, and free if caller-owned.")
+        return .Some("TODO: returns a C byte pointer (`0u32` means NULL) — copy bytes out with `$ns.mem.read_bytes(ctx.vm, out, len, max_len)` and check the C library's docs for the output length and whether you must call `ctx.vm.free(out)`.")
     }
     if extract_ptr_record_tag(abi_ret) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
-            return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate `p + $ns.code.layout.$size_const <= vm.brk`, read fields or wrap handle, and free/destroy cleanly.")
+            return .Some("TODO: returns a pointer to C struct `$tag` (`0u32` means NULL) — read fields via `$ns.code.layout.*` (size `$ns.code.layout.$size_const`) and check the C library's docs for cleanup/free rules.")
         }
-        return .Some("TODO(ownership): returns `ptr(record:$tag)` — check for `0u32`, validate bounds against `vm.brk`, and define lifetime/cleanup ownership.")
+        return .Some("TODO: returns a pointer to C struct `$tag` (`0u32` means NULL) — check the C library's docs for how to read and free/destroy it.")
     }
     if extract_val_record_tag(abi_ret) is .Some(tag) {
         let size_const = safe("size_$tag")
         if layout_names.contains(size_const) {
-            return .Some("TODO(sret): returns `record:$tag` by value via first sret buffer parameter (`$ns.code.layout.$size_const` bytes).")
+            return .Some("TODO: returns C struct `$tag` into the first output-buffer parameter (`$ns.code.layout.$size_const` bytes).")
         }
-        return .Some("TODO(sret): returns `record:$tag` by value via first sret buffer parameter (add header to `layouts` for struct size).")
+        return .Some("TODO: returns C struct `$tag` into the first output-buffer parameter (add its header to `layouts` for struct size).")
+    }
+    if abi_ret == "ptr(struct)" || abi_ret == "ptr(union)" {
+        return .Some("TODO: returns a pointer to a C struct (`0u32` means NULL) — read its fields via `$ns.code.layout.*` and check the C library's docs for cleanup/free rules.")
     }
     if abi_ret.starts_with("ptr(") {
-        return .Some("TODO(ownership): returns `$abi_ret` — check for `0u32` (NULL), validate bounds against `vm.brk`, and clarify caller vs library ownership.")
-    }
-    if abi_ret == "i32" || abi_ret == "i64" || abi_ret == "u32" {
-        return .Some("TODO(error): map C status/error codes returned as `$abi_ret` to typed `Error` variants.")
+        return .Some("TODO: returns a C pointer (`0u32` means NULL) — read the result from `ctx.vm` and check the C library's docs for whether you must free it.")
     }
     .None
+}
+
+/// Returns `true` if the exported C function takes or returns any C pointer or by-value struct.
+pub fn fn_uses_pointers(f: ExportedFnSig) -> bool {
+    if f.abi_sig.is_empty() { return false }
+    let def_tags = Map.new<str, str>()
+    collect_def_tags(f.abi_sig, mut def_tags)
+    let .Some((raw_ret, raw_args, variadic)) = parse_abi_fn_parts(f.abi_sig) else { return false }
+    if variadic { return true }
+    let r = summarize_abi_type(raw_ret, def_tags, 0u32)
+    if r.starts_with("ptr(") || is_by_value_record(r) { return true }
+    for a in raw_args {
+        let s = summarize_abi_type(a, def_tags, 0u32)
+        if s.starts_with("ptr(") || is_by_value_record(s) { return true }
+    }
+    false
+}
+
+/// Counts exported functions that take or return C pointers or structs.
+pub fn count_pointer_functions(model: ScaffoldModel) -> u64 {
+    let n = 0u64
+    for f in model.fns {
+        if fn_uses_pointers(f) { n += 1u64 }
+    }
+    n
 }
 
 priv fn sanitize_param_name(name: str) -> str {
@@ -440,8 +468,7 @@ priv fn sanitize_wrapper_method(c_name: str) -> str {
     if is_reserved_scaffold_method(m) { "c_$m" } else { m }
 }
 
-/// Renders a clean, non-overwriting `api.scaffold.blood` starter wrapper file.
-pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
+priv fn render_wrapper_source(recipe: Recipe, model: ScaffoldModel, for_starter_api: bool) -> str {
     let fns = model.fns
     let globals = model.globals
     let layouts = model.layouts
@@ -453,9 +480,22 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     for lc in layouts { layout_names.insert(lc.name.clone()) }
 
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("// Starter API wrapper generated by `c2blood scaffold` for package `${recipe.package}`.\n")
-    out.push_str("// Rename to `api.blood` (or merge into your existing wrapper) and replace the TODOs.\n")
-    out.push_str("// Note: Remove or rename this file before `blood check` if `api.blood` already defines `Error`/`Context` in `$ns`.\n\n")
+    if for_starter_api {
+        out.push_str("// Starter Blood wrapper for `${recipe.package}`, generated by `c2blood`.\n")
+        out.push_str("// `c2blood build` will NOT overwrite this file once it exists — edit it freely.\n")
+        out.push_str("//\n")
+        out.push_str("// Why this file exists:\n")
+        out.push_str("//   The translated C code lives in `generated/`. Because C passes memory positions\n")
+        out.push_str("//   (`u32` pointers) instead of Blood `str`/`[u8]` values, edit the functions below\n")
+        out.push_str("//   to expose the clean Blood API you want your app to call.\n")
+        out.push_str("//\n")
+        out.push_str("// Read `README.md` in this folder for step-by-step instructions.\n\n")
+    } else {
+        out.push_str("// Starter Blood wrapper generated by `c2blood scaffold` for `${recipe.package}`.\n")
+        out.push_str("// Rename to `api.blood` (or copy functions you want into `api.blood`) and remove this file\n")
+        out.push_str("// before running `blood check` so Blood does not compile two wrappers.\n")
+        out.push_str("// Read `README.md` in this folder for step-by-step instructions.\n\n")
+    }
     out.push_str("namespace $ns\n\n")
 
     out.push_str("/// Structured first guest fault captured on a `Context`.\n")
@@ -487,7 +527,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("}\n\n")
 
     out.push_str("/// Domain error type for `$ns` wrappers.\n")
-    out.push_str("// TODO(error): tailor variants to upstream C library error codes.\n")
+    out.push_str("// TODO: customize error cases to match the C library if needed.\n")
     out.push_str("@derive(Copy, Eq)\n")
     out.push_str("pub enum Error {\n")
     out.push_str("    InvalidInput\n")
@@ -497,7 +537,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("    InitFailed(InitFailure)\n")
     out.push_str("}\n\n")
 
-    out.push_str("/// Reusable guest VM context. Reuse one instance across calls to amortize allocation.\n")
+    out.push_str("/// Holds the isolated memory and state for the translated C library. Reuse one Context across calls when possible.\n")
     out.push_str("pub struct Context {\n")
     out.push_str("    priv vm: $ns.mem.Cx\n")
     out.push_str("}\n\n")
@@ -570,10 +610,11 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("    }\n")
     out.push_str("}\n\n")
 
-    out.push_str("// Marshaling checklist:\n")
-    out.push_str("// - Use `marshal` helpers (or `vm.malloc`/`vm.free` + `vm.m.copy_from_slice`) to move `str` and `[u8]` across guest memory.\n")
-    out.push_str("// - Validate guest pointers and byte ranges against `vm.brk` and inspect `ctx.fault()` on runtime failure.\n")
-    out.push_str("// - Save `vm.sp` with `defer vm.leave(sp)` so shadow-stack frames unwind on early errors.\n\n")
+    out.push_str("// Quick reference for converting Blood values to/from C memory inside `ctx.vm`:\n")
+    out.push_str("//   - Copy a Blood `str` into C memory:   `let .Some(p) = $ns.mem.alloc_str(mut ctx.vm, s) else { fail .NoMemory }; defer ctx.vm.free(p)`\n")
+    out.push_str("//   - Copy a Blood `[u8]` into C memory:  `let .Some(p) = $ns.mem.alloc_bytes(mut ctx.vm, bytes) else { fail .NoMemory }; defer ctx.vm.free(p)`\n")
+    out.push_str("//   - Read a C string back to Blood:      `$ns.mem.read_cstr(ctx.vm, ptr, max_len)`\n")
+    out.push_str("//   - Read C bytes back to Blood:         `$ns.mem.read_bytes(ctx.vm, ptr, len, max_len)`\n\n")
 
     let used_methods = Set.new<str>()
     used_methods.insert("new")
@@ -631,7 +672,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
                 }
             }
             if variadic {
-                out.push_str("// TODO(va): variadic C function — pack variadic arguments with `ctx.vm.va([...])?`.\n")
+                out.push_str("// TODO: this C function takes a variable number of arguments — pack extra arguments with `ctx.vm.va([...])?`.\n")
                 wrote_todo = true
             }
             if abi_return_todo(ns, abi_ret, layout_names) is .Some(todo) {
@@ -640,7 +681,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
             }
         }
         if !wrote_todo {
-            out.push_str("// TODO(error): review return value and guest fault handling for `${f.c_name}`.\n")
+            out.push_str("// Ready to call directly from Blood (uses only plain numbers — no pointer wrapping needed).\n")
         }
 
         let base_wrapper = sanitize_wrapper_method(f.c_name)
@@ -746,6 +787,121 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
             out.push_str("//   $ns.code.macros.${mc.name}: ${mc.ty} = ${mc.value}\n")
         }
     }
+    if for_starter_api && (!constructors || world_svcs.is_empty()) {
+        out.push_str("\n// Starter smoke test — replace or expand this with tests for your wrapped functions.\n")
+        out.push_str("test \"${recipe.package} initializes\" {\n")
+        if constructors {
+            out.push_str("    let ctx = Context.new()?\n")
+        } else {
+            out.push_str("    let ctx = Context.new()\n")
+        }
+        out.push_str("    assert !ctx.is_terminal()\n")
+        out.push_str("}\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Renders a clean, non-overwriting `api.scaffold.blood` starter wrapper file.
+pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
+    render_wrapper_source(recipe, model, false)
+}
+
+/// Renders an initial `api.blood` starter wrapper created automatically on first `c2blood build --dest`.
+pub fn render_starter_api(recipe: Recipe, model: ScaffoldModel) -> str {
+    render_wrapper_source(recipe, model, true)
+}
+
+/// Renders a plain-English `README.md` inside a newly ported Blood package directory.
+pub fn render_package_readme(
+    recipe: Recipe,
+    model: ScaffoldModel,
+    plan: RuntimePlan
+) -> str {
+    let pkg = recipe.package
+    let ns = recipe.ns
+    let caps_list = std.text.join(plan.caps, ", ")
+    let caps_desc = if plan.caps.is_empty() {
+        "`caps: []` — zero OS permissions, runs only on data in memory"
+    } else {
+        "`caps: [$caps_list]`"
+    }
+    let ptr_count = count_pointer_functions(model)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+
+    out.push_str("# `$pkg` (Blood package generated by `c2blood`)\n\n")
+    out.push_str("This folder is a self-contained Blood library translated from C. Once built, your Blood app only needs this folder—not `c2blood`, `ports/`, or the original C source files.\n\n")
+
+    out.push_str("## What is in this folder\n\n")
+    out.push_str("| File / Folder | Purpose |\n")
+    out.push_str("| --- | --- |\n")
+    out.push_str("| `generated/` | The translated C code in pure Blood. **Do not edit** — `c2blood build` updates this automatically. |\n")
+    out.push_str("| `package.blood` | Blood package manifest (permissions: $caps_desc). |\n")
+    out.push_str("| `api.blood` | Starter Blood wrapper generated for you. **Edit this file** to expose clean Blood functions to your app (`c2blood build` will never overwrite it). |\n")
+    out.push_str("| `README.md` | This guide. |\n\n")
+
+    out.push_str("## What you need to do next\n\n")
+    if ptr_count > 0u64 {
+        out.push_str("Because C functions pass raw memory positions (`u32` pointers) instead of Blood `str` or `[u8]` values, C headers do not specify buffer lengths or who is responsible for freeing returned memory. ")
+        out.push_str("That is why `$ptr_count` of the `${model.fns.len()}` exported C function(s) below have `TODO` comments in `api.blood`.\n\n")
+    } else {
+        out.push_str("All `${model.fns.len()}` exported C function(s) below take simple values with no C pointers, so you can call them right away or rename them in `api.blood`.\n\n")
+    }
+
+    out.push_str("### 1. Edit `api.blood`\n\n")
+    out.push_str("Open `api.blood` and wrap the C functions you want your app to call:\n\n")
+    out.push_str("- Copy Blood strings in with `$ns.mem.alloc_str(mut ctx.vm, text)` and byte slices in with `$ns.mem.alloc_bytes(mut ctx.vm, bytes)`.\n")
+    out.push_str("- Free temporary buffers with `defer ctx.vm.free(p)`.\n")
+    out.push_str("- Check the upstream C library's documentation for output buffer lengths and whether you should call `ctx.vm.free(...)` on returned pointers.\n")
+    out.push_str("- Copy results back out to Blood with `$ns.mem.read_bytes(...)` or `$ns.mem.read_cstr(...)`.\n")
+    if !model.layouts.is_empty() {
+        out.push_str("- Exact C struct sizes and field offsets are listed at the bottom of `api.blood` under `$ns.code.layout.*`.\n")
+    }
+    out.push_str("\n")
+
+    out.push_str("### 2. Test this package\n\n")
+    out.push_str("Add tests to `api.blood` (a starter smoke test is already included at the bottom) and run:\n\n")
+    out.push_str("```sh\n")
+    out.push_str("blood test\n")
+    out.push_str("```\n\n")
+    out.push_str("Or from your workspace root, run `c2blood test` to both verify `generated/` is up to date and run your Blood tests.\n\n")
+
+    out.push_str("### 3. Use `$pkg` from your Blood app\n\n")
+    out.push_str("Put both this package and your app in a Blood `workspace.blood`:\n\n")
+    out.push_str("```blood\n")
+    out.push_str("Workspace { members: [\"packages/*\", \"my_app\"] }\n")
+    out.push_str("```\n\n")
+    out.push_str("Add `$pkg` to `my_app/package.blood`:\n\n")
+    out.push_str("```blood\n")
+    out.push_str("Package {\n")
+    out.push_str("    name: \"my_app\"\n")
+    out.push_str("    entry: \"my_app.main\"\n")
+    let app_caps: Vec<str> = [".Stdio"]
+    for c in plan.caps {
+        if c != ".Stdio" { app_caps.push(c.clone()) }
+    }
+    out.push_str("    caps: [${std.text.join(app_caps, ", ")}]\n")
+    out.push_str("    deps: [\n")
+    out.push_str("        Dep { name: \"$pkg\", source: .Path { path: \"../packages/$pkg\" }, caps: [$caps_list] }\n")
+    out.push_str("    ]\n")
+    out.push_str("}\n")
+    out.push_str("```\n\n")
+    out.push_str("Then call your functions from `my_app/main.blood` as `$ns.<function>(...)`.\n\n")
+
+    out.push_str("## Exported C functions\n\n")
+    if model.fns.is_empty() {
+        out.push_str("No exported C functions were listed in `recipe.json`.\n")
+    } else {
+        out.push_str("| C Function | Wrapper Status in `api.blood` |\n")
+        out.push_str("| --- | --- |\n")
+        for f in model.fns {
+            let status = if fn_uses_pointers(f) {
+                "Takes/returns C pointers — see `TODO` comments in `api.blood`"
+            } else {
+                "Plain numbers only — ready to call"
+            }
+            out.push_str("| `${f.c_name}` | $status |\n")
+        }
+    }
     out.into_str_lossy()
 }
 
@@ -773,12 +929,14 @@ pub fn validate_scaffold_target(
 }
 
 /// Resolves the scaffold output destination and writes `api.scaffold.blood` without touching `api.blood`.
+/// Also creates `<dest>/README.md` if it does not already exist.
 pub fn write_api_scaffold(
     ws: Workspace,
     recipe: Recipe,
     dest_opt: Option<str>,
     force: bool,
-    model: ScaffoldModel
+    model: ScaffoldModel,
+    plan: RuntimePlan
 ) -> std.json.Value needs { std.sys.Fs } fails { CliError } {
     let (dest_dir, out_file) = validate_scaffold_target(ws, recipe, dest_opt, force)?
 
@@ -788,11 +946,26 @@ pub fn write_api_scaffold(
         e => { fail io_err(e, "cannot write api.scaffold.blood") }
     }
 
+    let readme_file = checked_in(dest_dir, "README.md")?
+    let readme_created = false
+    if !path_exists_nofollow(readme_file) {
+        let readme_text = render_package_readme(recipe, model, plan)
+        std.sys.Fs.write_atomic(readme_file, std.bytes.of_str(readme_text)) catch {
+            e => { fail io_err(e, "cannot write README.md") }
+        }
+        readme_created = true
+    }
+
+    let ptr_fns = count_pointer_functions(model)
     json_obj([
         ("package", std.json.Value.Str { value: recipe.package.clone() }),
         ("namespace", std.json.Value.Str { value: recipe.ns.clone() }),
+        ("dest", std.json.Value.Str { value: dest_dir }),
         ("file", std.json.Value.Str { value: out_file }),
+        ("readme_file", std.json.Value.Str { value: readme_file }),
+        ("readme_created", std.json.Value.Bool { value: readme_created }),
         ("exported_functions", std.json.Value.from_i64(model.fns.len().to_i64())),
+        ("pointer_functions", std.json.Value.from_i64(ptr_fns.to_i64())),
         ("exported_globals", std.json.Value.from_i64(model.globals.len().to_i64())),
         ("layout_constants", std.json.Value.from_i64(model.layouts.len().to_i64())),
         ("recovered_macros", std.json.Value.from_i64(model.macros.len().to_i64())),

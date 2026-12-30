@@ -62,6 +62,18 @@ pub struct BuildResult {
     pub phases: BuildPhases
     pub blood_version: str
     pub clang_version: str
+    pub package_name: str = ""
+    pub recipe_dir: str = ""
+    pub dest_dir: Option<str> = .None
+    pub external: bool = false
+    pub caps: Vec<str> = []
+    pub unit_count: u64 = 0u64
+    pub export_count: u64 = 0u64
+    pub exported_functions: u64 = 0u64
+    pub pointer_functions: u64 = 0u64
+    pub starter_api_created: bool = false
+    pub readme_created: bool = false
+    pub has_readme: bool = false
 }
 
 pub fn output_for(ws: Workspace, recipe: Recipe, out: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
@@ -2266,40 +2278,18 @@ pub fn analyze_recipe_suggest(
     build_suggest_report(ws, recipe, cu.src, inspect, link_ok, static_bytes, image_sha)
 }
 
-pub fn scaffold_recipe(
-    ws: Workspace,
-    recipe: Recipe,
-    dest: Option<str>,
-    force: bool,
-    cache_mode: CacheMode,
-    output: DriverOutput = .Normal
-) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
-    let _ = validate_scaffold_target(ws, recipe, dest, force)?
-
-    let work = make_temp_dir(ws.build, "scaffold-")?
-    defer { let _ = try std.sys.Fs.remove_tree(work) }
-
-    let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
-    let link_argv = make_link_argv(ws, recipe, cu.objects, cu.units_file, cu.linked)?
-    let _ = run_cmd(ws, link_argv, cu.src, cu.rt_env, 180u64, .None) catch {
-        e => {
-            let hint = suggest_link_failure_hint(ws, recipe, cu.src, e.msg)
-            let suffix = if hint.is_empty() { "" } else { "\n$hint" }
-            fail CliError { msg: "linking ${std.text.join(cu.files, ", ")}: ${e.msg}$suffix" }
+priv fn has_user_blood_files(dir: str) -> bool needs { std.sys.Fs } {
+    if !is_dir_nofollow(dir) { return false }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return false } }
+    for e in entries {
+        if e.name != "package.blood" && e.name.ends_with(".blood") && is_file_nofollow(path_join(dir, e.name)) {
+            return true
         }
     }
-    generate_layout_file(ws, recipe, cu)?
-    generate_macros_file(recipe, cu.src, cu.linked)?
+    false
+}
 
-    let absent: Vec<str> = []
-    for sym in recipe.exports {
-        if !cu.exports_found.contains(sym) { absent.push(sym.clone()) }
-    }
-    if !absent.is_empty() {
-        absent.sort()
-        fail CliError { msg: "${std.text.join(cu.files, ", ")}: missing declared exports ${std.text.join(absent, ", ")}" }
-    }
-
+priv fn build_scaffold_model(recipe: Recipe, cu: CompiledUnits) -> ScaffoldModel needs { std.sys.Fs } fails { CliError } {
     let inspect = inspect_link_files(cu.objects, cu.names, cu.rt)?
     let sig_by_method = Map.new<str, ExportedFnSig>()
     let bind_file = path_join(cu.linked, "bind.blood")
@@ -2387,14 +2377,52 @@ pub fn scaffold_recipe(
         []
     }
 
-    let model = ScaffoldModel {
+    ScaffoldModel {
         fns: exported_fns,
         globals: exported_globals,
         layouts,
         macros,
         constructors: cu.constructors
     }
-    write_api_scaffold(ws, recipe, dest, force, model)?
+}
+
+pub fn scaffold_recipe(
+    ws: Workspace,
+    recipe: Recipe,
+    dest: Option<str>,
+    force: bool,
+    cache_mode: CacheMode,
+    output: DriverOutput = .Normal
+) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let _ = validate_scaffold_target(ws, recipe, dest, force)?
+
+    let work = make_temp_dir(ws.build, "scaffold-")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+    let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
+    let link_argv = make_link_argv(ws, recipe, cu.objects, cu.units_file, cu.linked)?
+    let _ = run_cmd(ws, link_argv, cu.src, cu.rt_env, 180u64, .None) catch {
+        e => {
+            let hint = suggest_link_failure_hint(ws, recipe, cu.src, e.msg)
+            let suffix = if hint.is_empty() { "" } else { "\n$hint" }
+            fail CliError { msg: "linking ${std.text.join(cu.files, ", ")}: ${e.msg}$suffix" }
+        }
+    }
+    generate_layout_file(ws, recipe, cu)?
+    generate_macros_file(recipe, cu.src, cu.linked)?
+
+    let absent: Vec<str> = []
+    for sym in recipe.exports {
+        if !cu.exports_found.contains(sym) { absent.push(sym.clone()) }
+    }
+    if !absent.is_empty() {
+        absent.sort()
+        fail CliError { msg: "${std.text.join(cu.files, ", ")}: missing declared exports ${std.text.join(absent, ", ")}" }
+    }
+
+    let model = build_scaffold_model(recipe, cu)?
+    let plan = resolve_runtime_plan(recipe.modules)?
+    write_api_scaffold(ws, recipe, dest, force, model, plan)?
 }
 
 pub fn translate_recipe(
@@ -2473,7 +2501,6 @@ pub fn translate_recipe(
     let link_ns = std.perf.now_ns() - link_start
 
     generate_layout_file(ws, recipe, cu)?
-    generate_macros_file(recipe, cu.src, cu.linked)?
     generate_macros_file(recipe, src, linked)?
 
     let absent: Vec<str> = []
@@ -2547,7 +2574,14 @@ pub fn translate_recipe(
             summary: json_obj(summary_fields),
             phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns: 0u64, check_ns: 0u64, total_ns, cache_hits, cache_misses },
             blood_version: blood_ver,
-            clang_version: clang_ver
+            clang_version: clang_ver,
+            package_name: recipe.package.clone(),
+            recipe_dir: recipe.path.clone(),
+            dest_dir: .None,
+            external,
+            caps: plan.caps.clone(),
+            unit_count: files.len(),
+            export_count: recipe.exports.len()
         }
     }
 
@@ -2556,6 +2590,33 @@ pub fn translate_recipe(
     let package = path_join(work, "package")
     let gen = make_candidate_package(ws, recipe, dest_dir, package, external)?
     emit_generated(ws, recipe, src, rt, linked, image.view_of(), gen, constructors)?
+
+    let starter_api_created = false
+    let readme_created = false
+    let starter_api_text = ""
+    let readme_text = ""
+    let exported_fn_count = 0u64
+    let pointer_fn_count = 0u64
+    if mode == .Build && external {
+        let model = build_scaffold_model(recipe, cu)?
+        exported_fn_count = model.fns.len()
+        pointer_fn_count = count_pointer_functions(model)
+        if !has_user_blood_files(dest_dir) {
+            starter_api_text = render_starter_api(recipe, model)
+            write_scratch_text(path_join(package, "api.blood"), starter_api_text) catch {
+                e => { fail io_err(e, "cannot write starter api.blood") }
+            }
+            starter_api_created = true
+        }
+        let dest_readme = checked_in(dest_dir, "README.md")?
+        if !path_exists_nofollow(dest_readme) {
+            readme_text = render_package_readme(recipe, model, plan)
+            write_scratch_text(path_join(package, "README.md"), readme_text) catch {
+                e => { fail io_err(e, "cannot write package README.md") }
+            }
+            readme_created = true
+        }
+    }
 
     let patch_hashes: Vec<(str, str)> = []
     for p in recipe.patches {
@@ -2643,15 +2704,50 @@ pub fn translate_recipe(
                 "${recipe.package}: generated files are out of date")?
     } else {
         install_package(package, dest_dir)?
+        if starter_api_created {
+            let dest_api = checked_in(dest_dir, "api.blood")?
+            if !path_exists_nofollow(dest_api) {
+                std.sys.Fs.write_atomic(dest_api, std.bytes.of_str(starter_api_text)) catch {
+                    e => { fail io_err(e, "cannot install starter api.blood") }
+                }
+            }
+        }
+        if readme_created {
+            let dest_readme = checked_in(dest_dir, "README.md")?
+            if !path_exists_nofollow(dest_readme) {
+                std.sys.Fs.write_atomic(dest_readme, std.bytes.of_str(readme_text)) catch {
+                    e => { fail io_err(e, "cannot install package README.md") }
+                }
+            }
+        }
     }
 
     let total_ns = std.perf.now_ns() - total_start
     let tree_sha = fingerprint(hashes(path_join(dest_dir, "generated"))?)
     summary_fields.push(("tree_sha256", std.json.Value.Str { value: tree_sha }))
+    if mode == .Build && external {
+        summary_fields.push(("starter_api_created", std.json.Value.Bool { value: starter_api_created }))
+        summary_fields.push(("readme_created", std.json.Value.Bool { value: readme_created }))
+        summary_fields.push(("exported_functions", std.json.Value.from_i64(exported_fn_count.to_i64())))
+        summary_fields.push(("pointer_functions", std.json.Value.from_i64(pointer_fn_count.to_i64())))
+    }
+    let has_readme = path_exists_nofollow(checked_in(dest_dir, "README.md")?)
     BuildResult {
         summary: json_obj(summary_fields),
         phases: BuildPhases { clang_ns, unit_ns, units_wall_ns, link_ns, emit_ns, check_ns, total_ns, cache_hits, cache_misses },
         blood_version: blood_ver,
-        clang_version: clang_ver
+        clang_version: clang_ver,
+        package_name: recipe.package.clone(),
+        recipe_dir: recipe.path.clone(),
+        dest_dir: .Some(dest_dir),
+        external,
+        caps: plan.caps.clone(),
+        unit_count: files.len(),
+        export_count: recipe.exports.len(),
+        exported_functions: exported_fn_count,
+        pointer_functions: pointer_fn_count,
+        starter_api_created,
+        readme_created,
+        has_readme
     }
 }

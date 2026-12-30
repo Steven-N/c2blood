@@ -954,6 +954,231 @@ pub fn run_dev_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     res
 }
 
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1u64 { "$n $one" } else { "$n $many" }
+}
+
+priv fn fmt_caps_plain(caps: Vec<str>) -> str {
+    if caps.is_empty() {
+        "none (caps: [] — runs only on data in memory)"
+    } else {
+        "caps: [${std.text.join(caps, ", ")}]"
+    }
+}
+
+priv fn json_str_list_field(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_get(v, key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items.get(i) is .Str { value: s } { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn json_str_field(v: std.json.Value, key: str, fallback: str) -> str {
+    match json_get(v, key) {
+        .Some(.Str { value: s }) => s
+        _ => fallback
+    }
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_get(v, key) {
+        .Some(.Bool { value: b }) => b
+        _ => fallback
+    }
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match json_get(v, key) {
+        .Some(n) => match n.as_i64() {
+            .Some(i) if i >= 0i64 => i.to_u64()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn format_init_summary(res: std.json.Value, recipe_opt: Option<str>, dest_opt: Option<str>) -> str {
+    let pkg = json_str_field(res, "package", "")
+    let recipe_label = recipe_opt ?? "ports/$pkg"
+    let dest_label = dest_opt ?? "packages/$pkg"
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("Created starter C project and Blood package `$pkg`:\n")
+    out.push_str("  Recipe:   $recipe_label\n")
+    out.push_str("  Package:  $dest_label (starter api.blood included)\n\n")
+    out.push_str("What to do next:\n")
+    out.push_str("  1. Translate the C code into a Blood package:\n")
+    out.push_str("       c2blood build $recipe_label --dest $dest_label\n")
+    out.push_str("  2. Run tests:\n")
+    out.push_str("       c2blood test $recipe_label --dest $dest_label\n")
+    out.into_str_lossy()
+}
+
+priv fn format_import_summary(res: std.json.Value, recipe_opt: Option<str>, dest_opt: Option<str>) -> str {
+    let pkg = json_str_field(res, "package", "")
+    let recipe_label = recipe_opt ?? "ports/$pkg"
+    let dest_label = dest_opt ?? "packages/$pkg"
+    let units = json_str_list_field(res, "units")
+    let exports = json_str_list_field(res, "exports")
+    let caps = json_str_list_field(res, "package_caps")
+    let auto_rt = json_str_list_field(res, "auto_added_runtime")
+    let placeholder = json_bool_field(res, "exports_placeholder", false)
+    let unverified = json_bool_field(res, "unverified", false)
+
+    let exp_desc = if placeholder {
+        "exports not auto-detected yet"
+    } else {
+        plural(exports.len(), "exported function", "exported functions")
+    }
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("Imported C project `$pkg`:\n")
+    out.push_str("  Recipe:       $recipe_label/recipe.json (${plural(units.len(), "C file", "C files")}, $exp_desc)\n")
+    out.push_str("  Permissions:  ${fmt_caps_plain(caps)}\n")
+    if !auto_rt.is_empty() {
+        out.push_str("  Runtime:      auto-enabled pure modules: ${std.text.join(auto_rt, ", ")}\n")
+    }
+    if dest_opt is .Some(d) {
+        out.push_str("  Package dir:  $d (package.blood ready)\n")
+    }
+    if unverified {
+        out.push_str("  Warning:      marked unverified due to C compiler flags or ABI differences (run with --json for details)\n")
+    }
+    out.push_str("\nWhat to do next:\n")
+    if placeholder {
+        out.push_str("  1. Set \"exports\" in $recipe_label/recipe.json (run `c2blood analyze $recipe_label --suggest` to list candidates).\n")
+        out.push_str("  2. Translate the C code and generate starter files:\n")
+        out.push_str("       c2blood build $recipe_label --dest $dest_label\n")
+    } else {
+        out.push_str("  1. Translate the C code and generate starter files (api.blood and README.md):\n")
+        out.push_str("       c2blood build $recipe_label --dest $dest_label\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn format_translate_summary(
+    mode: TranslateMode,
+    recipe_arg: str,
+    dest_opt: Option<str>,
+    built: BuildResult
+) -> str {
+    let pkg = built.package_name
+    let caps_plain = fmt_caps_plain(built.caps)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    match mode {
+        .Analyze => {
+            out.push_str("Analyzed `$pkg`: ${plural(built.unit_count, "C file", "C files")}, ${plural(built.export_count, "export", "exports")}, permissions: $caps_plain.\n")
+            out.push_str("Next step:\n")
+            out.push_str("  c2blood build $recipe_arg --dest packages/$pkg\n")
+        }
+        .Verify => {
+            let dest_label = dest_opt ?? (built.dest_dir ?? "catalog/packages/$pkg")
+            out.push_str("Verified `$pkg`: generated files in $dest_label/generated/ match byte-for-byte.\n")
+        }
+        .Build => {
+            let dest_label = dest_opt ?? (built.dest_dir ?? "packages/$pkg")
+            if !built.external {
+                let short_caps = "caps: [${std.text.join(built.caps, ", ")}]"
+                out.push_str("Built Blood package `$pkg` in $dest_label (${plural(built.unit_count, "C file", "C files")}, ${plural(built.export_count, "export", "exports")}, $short_caps).\n")
+                return out.into_str_lossy()
+            }
+            let fn_detail = if built.exported_functions > 0u64 {
+                if built.pointer_functions > 0u64 {
+                    "${plural(built.exported_functions, "exported function", "exported functions")}; ${built.pointer_functions} take/return C pointers"
+                } else {
+                    "${plural(built.exported_functions, "exported function", "exported functions")}; all use plain numbers"
+                }
+            } else {
+                plural(built.export_count, "export", "exports")
+            }
+            out.push_str("Built Blood package `$pkg` in $dest_label:\n")
+            out.push_str("  Translated:   ${plural(built.unit_count, "C file", "C files")} ($fn_detail)\n")
+            out.push_str("  Permissions:  $caps_plain\n")
+            out.push_str("  Files:\n")
+            out.push_str("    $dest_label/generated/     translated C code (do not edit)\n")
+            out.push_str("    $dest_label/package.blood  Blood package manifest\n")
+            if built.starter_api_created {
+                out.push_str("    $dest_label/api.blood      created starter wrapper — edit this file\n")
+            } else {
+                out.push_str("    $dest_label/api.blood      kept existing wrapper (never overwritten)\n")
+            }
+            if built.readme_created {
+                out.push_str("    $dest_label/README.md      created step-by-step guide\n")
+            } else if built.has_readme {
+                out.push_str("    $dest_label/README.md      kept existing guide (never overwritten)\n")
+            }
+            out.push_str("\nWhat to do next:\n")
+            if built.starter_api_created {
+                out.push_str("  1. Read $dest_label/README.md for the list of exported functions and how to use `$pkg` in your Blood app.\n")
+                if built.pointer_functions > 0u64 {
+                    out.push_str("  2. Open $dest_label/api.blood and wrap the C functions you want your app to call\n")
+                    out.push_str("     (follow the TODO comments on functions that take or return C pointers).\n")
+                } else {
+                    out.push_str("  2. Open $dest_label/api.blood — all exported functions take plain numbers and are ready to call.\n")
+                }
+                out.push_str("  3. Run tests whenever you make changes:\n")
+                out.push_str("       c2blood test $recipe_arg --dest $dest_label\n")
+            } else {
+                let step = 1u32
+                if built.readme_created {
+                    out.push_str("  $step. Read $dest_label/README.md for usage and import instructions.\n")
+                    step += 1u32
+                }
+                out.push_str("  $step. Run tests to verify your wrapper and translated code:\n")
+                out.push_str("       c2blood test $recipe_arg --dest $dest_label\n")
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn format_scaffold_summary(res: std.json.Value, dest_opt: Option<str>) -> str {
+    let pkg = json_str_field(res, "package", "")
+    let dest_label = dest_opt ?? json_str_field(res, "dest", "packages/$pkg")
+    let fns = json_u64_field(res, "exported_functions", 0u64)
+    let ptrs = json_u64_field(res, "pointer_functions", 0u64)
+    let readme_created = json_bool_field(res, "readme_created", false)
+    let fn_desc = if ptrs > 0u64 {
+        "${plural(fns, "exported function", "exported functions")}; $ptrs take/return C pointers"
+    } else {
+        "${plural(fns, "exported function", "exported functions")}; all use plain numbers"
+    }
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("Created starter wrapper for `$pkg`:\n")
+    out.push_str("  Wrapper:  $dest_label/api.scaffold.blood ($fn_desc)\n")
+    if readme_created {
+        out.push_str("  Guide:    $dest_label/README.md (created)\n")
+    } else {
+        out.push_str("  Guide:    $dest_label/README.md (existing — untouched)\n")
+    }
+    out.push_str("\nWhat to do next:\n")
+    out.push_str("  1. Read $dest_label/README.md for an overview of the exported functions.\n")
+    out.push_str("  2. Copy the functions you want from $dest_label/api.scaffold.blood into $dest_label/api.blood,\n")
+    out.push_str("     then delete api.scaffold.blood so Blood does not compile two wrappers.\n")
+    out.push_str("  3. Run `blood test` inside $dest_label.\n")
+    out.into_str_lossy()
+}
+
+priv fn format_test_summary(res: std.json.Value) -> str {
+    let pkg = json_str_field(res, "package", "")
+    let tests = json_str_field(res, "blood_tests", "passed")
+    let oracle_opt = json_get(res, "oracle")
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("PASS `$pkg`\n")
+    out.push_str("  Generated files:  verified byte-for-byte\n")
+    out.push_str("  Blood tests:      $tests\n")
+    match oracle_opt {
+        .Some(.Str { value: s }) => {
+            out.push_str("  Native oracle:    $s\n")
+        }
+        _ => {
+            out.push_str("  Native oracle:    passed\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
 priv fn run_translate_batch(
     ws: Workspace,
     label: str,
@@ -1017,7 +1242,7 @@ priv fn run_translate_batch(
             ])
             write_stdout("${json_encode_compact(wrapped)}\n")?
         } else {
-            write_stdout("${json_encode_compact(built.summary)}\n")?
+            write_stdout(format_translate_summary(mode, key, dest, built))?
         }
     }
 }
@@ -1143,7 +1368,7 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
             if json_mode {
                 write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
             } else {
-                write_stdout("${json_encode_compact(res)}\n")?
+                write_stdout(format_init_summary(res, recipe, dest))?
             }
         }
         .Import {
@@ -1178,7 +1403,7 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
             if json_mode {
                 write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
             } else {
-                write_stdout(json_encode_pretty(res))?
+                write_stdout(format_import_summary(res, recipe, dest))?
             }
         }
         .Fetch { all, source, recipes, .. } => {
@@ -1287,7 +1512,7 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
             if json_mode {
                 write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
             } else {
-                write_stdout(json_encode_pretty(res))?
+                write_stdout(format_scaffold_summary(res, dest))?
             }
         }
         .Verify { source, dest, no_cache, recipes, .. } => {
@@ -1315,7 +1540,7 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                 if json_mode {
                     results.push(res)
                 } else {
-                    write_stdout("${json_encode_compact(res)}\n")?
+                    write_stdout(format_test_summary(res))?
                 }
             }
             if json_mode {
