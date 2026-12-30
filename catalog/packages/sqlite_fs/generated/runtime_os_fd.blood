@@ -44,7 +44,24 @@ priv const OS_F_GETFD: i32 = 1i32
 priv const OS_F_SETFD: i32 = 2i32
 priv const OS_F_GETFL: i32 = 3i32
 priv const OS_F_SETFL: i32 = 4i32
+priv const OS_F_GETLK: i32 = 7i32
+priv const OS_F_SETLK: i32 = 8i32
+priv const OS_F_SETLKW: i32 = 9i32
+priv const OS_F_OFD_SETLK: i32 = 90i32
+priv const OS_F_OFD_SETLKW: i32 = 91i32
+priv const OS_F_OFD_GETLK: i32 = 92i32
 priv const OS_FD_CLOEXEC: i32 = 1i32
+
+// struct flock constants and ILP32 byte offsets (24 bytes total, matching include/fcntl.h).
+priv const OS_F_RDLCK: i16 = 1i16
+priv const OS_F_UNLCK: i16 = 2i16
+priv const OS_F_WRLCK: i16 = 3i16
+priv const FLOCK_SIZE: u32 = 24u32
+priv const FLOCK_OFF_START: u32 = 0u32
+priv const FLOCK_OFF_LEN: u32 = 8u32
+priv const FLOCK_OFF_PID: u32 = 16u32
+priv const FLOCK_OFF_TYPE: u32 = 20u32
+priv const FLOCK_OFF_WHENCE: u32 = 22u32
 
 /// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
 pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
@@ -251,6 +268,41 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
         let set_bits = uarg & (OS_O_NONBLOCK | OS_O_APPEND)
         os_fd_set_flags(mut c, fd, keep | set_bits)
         return 0i32
+    }
+    if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
+        cmd == OS_F_OFD_SETLK || cmd == OS_F_OFD_SETLKW || cmd == OS_F_OFD_GETLK {
+        let bound = std.num.min(c.brk, c.mem_len())
+        if va < RT_LO || va.to_u64() + 4u64 > bound {
+            c.set_errno(EFAULT)
+            return -1i32
+        }
+        let fp = c.u32(va)
+        if fp < RT_LO || fp.to_u64() + FLOCK_SIZE.to_u64() > bound {
+            c.set_errno(EFAULT)
+            return -1i32
+        }
+        let l_start = c.i64(fp + FLOCK_OFF_START)
+        let l_len = c.i64(fp + FLOCK_OFF_LEN)
+        let l_pid = c.i32(fp + FLOCK_OFF_PID)
+        let l_type = c.i16(fp + FLOCK_OFF_TYPE)
+        let l_whence = c.i16(fp + FLOCK_OFF_WHENCE)
+        let valid_type = l_type == OS_F_RDLCK || l_type == OS_F_UNLCK || l_type == OS_F_WRLCK
+        let valid_whence = l_whence == 0i16 || l_whence == 1i16 || l_whence == 2i16
+        if !valid_type || !valid_whence {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
+            cmd == OS_F_OFD_SETLKW || cmd == OS_F_OFD_GETLK {
+            c.set_errno(ENOSYS)
+            return -1i32
+        }
+        // POSIX.1-2024 F_OFD_SETLK: requires regular file descriptor and l_pid == 0.
+        if kind != OS_FD_FILE || l_pid != 0i32 {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        return os_fs_fcntl_ofd_setlk(mut c, fd, l_type, l_whence, l_start, l_len)
     }
     c.set_errno(EINVAL)
     -1i32

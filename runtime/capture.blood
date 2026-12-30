@@ -1,44 +1,120 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
 namespace rt
 
-// Optional test support. Guest stdout never leaves the address space.
+// Optional pure in-memory output capture sink (zero OS permissions).
+// Guest stdout and stderr both write into the captured byte buffer so callers
+// can inspect diagnostics (e.g., getopt messages) without host I/O capabilities.
 priv const RESULT_BASE: u32 = 0x1050u32
 priv const RESULT_N: u32 = 0x1054u32
 priv const RESULT_CAP: u32 = 1048576u32
 
+// Opaque distinct sentinel FILE* addresses strictly inside RT_CAPTURE [0x1050, 0x1058).
+// C code never dereferences struct __sFILE directly; it passes &(__c2_stdout/__c2_stderr).
+pub const var___c2_stdin: u32 = 0x1050u32
+pub const var___c2_stdout: u32 = 0x1051u32
+pub const var___c2_stderr: u32 = 0x1052u32
+
+priv fn capture_writable_fp(fp: u32) -> bool {
+    fp == var___c2_stdout || fp == var___c2_stderr
+}
+
 priv fn reserve_output(mut c: Cx) -> u32 {
-    if c.u32(RESULT_BASE) == 0 {
-        let p = c.malloc(RESULT_CAP + 1)
-        if p == 0 { c.trip(FAULT_HEAP, 0u32); return 0 }
+    if c.u32(RESULT_BASE) == 0u32 {
+        let p = c.malloc(RESULT_CAP + 1u32)
+        if p == 0u32 { c.trip(FAULT_HEAP, 0u32); return 0u32 }
         c.set_u32(RESULT_BASE, p)
     }
     c.u32(RESULT_BASE) + c.u32(RESULT_N)
 }
 
 pub fn Cx.captured(c: Cx) -> Vec<u8> {
-    let p = c.u32(RESULT_BASE).to_u64()
-    c.m[p..p+c.u32(RESULT_N).to_u64()].to_vec()
+    let base = c.u32(RESULT_BASE)
+    let len = c.u32(RESULT_N)
+    if base == 0u32 || len == 0u32 { return [] }
+    let p = base.to_u64()
+    c.m[p..p + len.to_u64()].to_vec()
 }
 
 pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
     let at = reserve_output(mut c)
     let used = c.u32(RESULT_N)
-    if at == 0 { return -1 }
-    let n = c.vsnprintf(at, RESULT_CAP - used + 1, fmt, va)
-    if n < 0 || n.to_u32() > RESULT_CAP - used { c.trip(FAULT_OOB, at); return -1 }
+    if at == 0u32 { return -1i32 }
+    let n = c.vsnprintf(at, RESULT_CAP - used + 1u32, fmt, va)
+    if n < 0i32 || n.to_u32() > RESULT_CAP - used { c.trip(FAULT_OOB, at); return -1i32 }
     c.set_u32(RESULT_N, used + n.to_u32())
     n
 }
 pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
+
+pub fn Cx.vfprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    c.vprintf(fmt, va)
+}
+pub fn Cx.fprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 { c.vfprintf(fp, fmt, va) }
+
 pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
     let at = reserve_output(mut c)
     let used = c.u32(RESULT_N)
-    if at == 0 || used == RESULT_CAP { c.trip(FAULT_OOB, at); return -1 }
+    if at == 0u32 || used == RESULT_CAP { c.trip(FAULT_OOB, at); return -1i32 }
     c.set_u8(at, ch.to_u8())
-    c.set_u32(RESULT_N, used + 1)
+    c.set_u32(RESULT_N, used + 1u32)
     ch.to_u8().to_i32()
 }
-pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
-    let n = c.strlen(p)
-    for i in 0u32..n { let ch = c.u8(p+i); let _ = c.putchar(ch.to_i32()) }
-    c.putchar(10)
+pub fn Cx.putchar_unlocked(mut c: Cx, ch: i32) -> i32 { c.putchar(ch) }
+
+pub fn Cx.fputc(mut c: Cx, ch: i32, fp: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    c.putchar(ch)
 }
+pub fn Cx.putc(mut c: Cx, ch: i32, fp: u32) -> i32 { c.fputc(ch, fp) }
+pub fn Cx.putc_unlocked(mut c: Cx, ch: i32, fp: u32) -> i32 { c.fputc(ch, fp) }
+
+@overflow(wrap) priv fn capture_write_bytes(mut c: Cx, ptr: u32, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let at = reserve_output(mut c)
+    let used = c.u32(RESULT_N)
+    if at == 0u32 { return 0u32 }
+    let room = RESULT_CAP - used
+    let take = std.num.min(n, room)
+    if take > 0u32 {
+        copy(mut c, at, ptr, take)
+        c.set_u32(RESULT_N, used + take)
+    }
+    if take < n { c.trip(FAULT_OOB, at + take) }
+    take
+}
+
+pub fn Cx.fputs(mut c: Cx, p: u32, fp: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    if p == 0u32 { return 0i32 }
+    let n = c.strlen(p)
+    let wrote = capture_write_bytes(mut c, p, n)
+    if wrote == n { 0i32 } else { -1i32 }
+}
+
+pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
+    if c.fputs(p, var___c2_stdout) < 0i32 { return -1i32 }
+    if c.putchar(10i32) < 0i32 { return -1i32 }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.fwrite(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return 0u32 }
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let wrote = capture_write_bytes(mut c, ptr, want)
+    (wrote.to_u64() / size.to_u64()).to_u32()
+}
+
+pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 {
+    if fp == 0u32 || capture_writable_fp(fp) { return 0i32 }
+    c.set_errno(EBADF)
+    -1i32
+}
+
+pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
+pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = c; let _ = fp; 0i32 }
+pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }

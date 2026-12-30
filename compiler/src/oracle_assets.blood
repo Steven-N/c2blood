@@ -2463,6 +2463,7 @@ RECIPE_V2_KEYS = RECIPE_V1_KEYS | frozenset({
     "alloc_canary", "alloc_quarantine",
     "stack_size", "macro_ops", "include_paths", "forced_includes",
     "public_headers", "generated", "macro_recovery", "auto_layouts",
+    "dl_symbols", "dl_plugins",
 })
 UNIT_V1_KEYS = "name path flags includes defines isolate"
 UNIT_V2_KEYS = "name path flags includes defines isolate include_paths forced_includes macro_ops"
@@ -2534,6 +2535,7 @@ RUNTIME_REGISTRY = {
         "conflicts": [],
         "services": [],
         "caps": [],
+        "notices": ["BSD-3-Clause-UCB.txt"],
     },
     "math": {
         "mode": "pure",
@@ -2550,6 +2552,7 @@ RUNTIME_REGISTRY = {
         "conflicts": [],
         "services": [],
         "caps": [],
+        "notices": ["BSD-3-Clause-UCB.txt"],
     },
     "control": {
         "mode": "pure",
@@ -2594,6 +2597,14 @@ RUNTIME_REGISTRY = {
     "st_pthread": {
         "mode": "pure",
         "files": ["st_pthread"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "dl": {
+        "mode": "pure",
+        "files": ["dl"],
         "requires": ["core"],
         "conflicts": [],
         "services": [],
@@ -2647,6 +2658,56 @@ RUNTIME_REGISTRY = {
         "services": ["std.sys.Fs", "std.sys.Stdio"],
         "caps": [".Fs", ".Stdio"],
     },
+    "os_process": {
+        "mode": "os",
+        "files": ["os_process"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": ["std.sys.Process"],
+        "caps": [".Process"],
+    },
+    "fnmatch": {
+        "mode": "pure",
+        "files": [],
+        "requires": ["core", "text", "wchar"],
+        "requires_any_of": [],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+        "libc_units": [
+            {
+                "name": "c2libc_fnmatch",
+                "source_asset": "1.2.6/src/regex/fnmatch.c",
+                "private_dir": "1.2.6/private/fnmatch",
+                "flags": [],
+            },
+        ],
+        "notices": ["musl.txt"],
+    },
+    "getopt": {
+        "mode": "pure",
+        "files": [],
+        "requires": ["core", "text", "wchar"],
+        "requires_any_of": [["stdio", "os_stdio", "capture"]],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+        "libc_units": [
+            {
+                "name": "c2libc_getopt",
+                "source_asset": "1.2.6/src/misc/getopt.c",
+                "private_dir": "1.2.6/private/getopt",
+                "flags": [],
+            },
+            {
+                "name": "c2libc_getopt_long",
+                "source_asset": "1.2.6/src/misc/getopt_long.c",
+                "private_dir": "1.2.6/private/getopt",
+                "flags": [],
+            },
+        ],
+        "notices": ["musl.txt"],
+    },
 }
 
 MODULES = {name: list(spec["files"]) for name, spec in RUNTIME_REGISTRY.items()}
@@ -2674,10 +2735,18 @@ def resolve_runtime_plan(modules):
         spec = RUNTIME_REGISTRY[mod]
         for req in spec["requires"]:
             require(req in present, f"E_RECIPE: runtime module {mod} requires {req}")
+        for group in spec.get("requires_any_of", ()):
+            require(
+                any(alt in present for alt in group),
+                f"E_RECIPE: runtime module {mod} requires one of: {', '.join(group)}",
+            )
         for conf in spec["conflicts"]:
             require(conf not in present, f"E_RECIPE: runtime cannot include both {mod} and {conf}")
     files = []
     seen_files = set()
+    libc_units = []
+    seen_libc = set()
+    notices = set()
     services = set()
     caps = set()
     valid_caps = set(PACKAGE_CAPS)
@@ -2687,6 +2756,11 @@ def resolve_runtime_plan(modules):
             if stem not in seen_files:
                 seen_files.add(stem)
                 files.append(stem)
+        for lu in spec.get("libc_units", ()):
+            if lu["name"] not in seen_libc:
+                seen_libc.add(lu["name"])
+                libc_units.append(dict(lu))
+        notices.update(spec.get("notices", ()))
         services.update(spec["services"])
         for cap in spec["caps"]:
             require(cap in valid_caps, f"E_INTERNAL: unknown package capability token {cap!r}")
@@ -2698,6 +2772,8 @@ def resolve_runtime_plan(modules):
         stubs.append("os_net_stub.blood")
     if has_net and not has_fs:
         stubs.append("os_fs_stub.blood")
+    if "stdio" in seen_files or "os_stdio" in seen_files or "os_process" in seen_files:
+        stubs.append("popen_stub.blood")
     stubs.append("host_close_stub.blood")
     if "control" not in seen_files:
         stubs.append("control_fini_stub.blood")
@@ -2710,6 +2786,8 @@ def resolve_runtime_plan(modules):
         "services": sorted_svcs,
         "caps": sorted_caps,
         "downgrade_calls": services_require_calls_downgrade(sorted_svcs),
+        "libc_units": libc_units,
+        "notices": sorted(notices),
     }
 
 
@@ -2852,6 +2930,47 @@ def parse_macro_ops(group):
                 f"E_RECIPE: invalid value for define {k}")
         ops.append({"op": "define", "name": k, "value": str(v)})
     return ops
+
+
+def parse_dl_symbols(node):
+    out = []
+    seen = set()
+    for item in array(node, "dl_symbols"):
+        require(isinstance(item, str) and re.fullmatch(IDENT, item),
+                f"E_RECIPE: invalid dl_symbols identifier {item!r}")
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def parse_dl_plugins(node):
+    raw = node.get("dl_plugins")
+    if raw is None:
+        return {}
+    require(isinstance(raw, dict),
+            "E_RECIPE: dl_plugins must be an object mapping plugin names to identifier lists")
+    require(len(raw) <= 64, f"E_RECIPE: dl_plugins supports at most 64 plugins (got {len(raw)})")
+    out = {}
+    for pname in sorted(raw):
+        require(
+            isinstance(pname, str) and 1 <= len(pname) <= 255
+            and all(0x20 <= ord(ch) < 0x7F for ch in pname),
+            f"E_RECIPE: invalid dl_plugins name {pname!r}",
+        )
+        syms_raw = raw[pname]
+        require(isinstance(syms_raw, list),
+                f"E_RECIPE: dl_plugins[{pname!r}] must be a list of C identifier strings")
+        syms = []
+        seen = set()
+        for item in syms_raw:
+            require(isinstance(item, str) and re.fullmatch(IDENT, item),
+                    f"E_RECIPE: invalid dl_plugins[{pname!r}] identifier {item!r}")
+            if item not in seen:
+                seen.add(item)
+                syms.append(item)
+        out[pname] = syms
+    return out
 
 
 def parse_generated(node):
@@ -3032,6 +3151,8 @@ class Recipe(Source):
         self.auto_layouts = m.get("auto_layouts", False)
         self.public_headers = [relative(p) for p in array(m, "public_headers")]
         self.generated = parse_generated(m)
+        self.dl_symbols = parse_dl_symbols(m) if self.schema >= 2 else []
+        self.dl_plugins = parse_dl_plugins(m) if self.schema >= 2 else {}
         self.include_paths = parse_include_paths(m)
         self.forced_includes = parse_forced_includes(m)
         self.macro_ops = parse_macro_ops(m)

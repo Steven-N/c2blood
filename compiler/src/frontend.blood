@@ -32,6 +32,8 @@ pub fn FeatureSet.default() -> FeatureSet {
 @derive(Copy, Eq)
 pub enum FrontendPhase {
     AstDump,
+    AstDumpText,
+    AstPrint,
     Preprocess,
     PreprocessMacros,
     EmitLlvm,
@@ -75,6 +77,8 @@ pub struct FrontendUnit {
     pub flags: Vec<str>
     pub ast_out: str
     pub depfile: Option<str>
+    pub work_dir: Option<str> = .None
+    pub overlay: Option<str> = .None
 }
 
 /// Target ABI flags for `wasm32-ilp32-ld64-v1` (ILP32, IEEE 754 binary64 `long double`).
@@ -113,6 +117,8 @@ pub fn frontend_base_flags() -> Vec<str> {
 pub fn frontend_phase_flags(phase: FrontendPhase) -> Vec<str> {
     match phase {
         .AstDump => ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+        .AstDumpText => ["-fsyntax-only", "-Xclang", "-ast-dump"]
+        .AstPrint => ["-fsyntax-only", "-Xclang", "-ast-print"]
         .Preprocess => ["-E"]
         .PreprocessMacros => ["-E", "-dM"]
         .EmitLlvm => ["-emit-llvm", "-S", "-O0", "-o", "-"]
@@ -257,31 +263,383 @@ pub fn frontend_probe(ws: Workspace) -> FrontendInfo needs { std.sys.Fs, std.sys
     }
 }
 
-/// Writes a redirect-only VFS overlay under `work` listing every staged file in `src`,
-/// preventing `#include` directives from escaping the isolated source tree.
-pub fn frontend_write_vfs_overlay(src: str, work: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let staged_files = list_files_sorted(src)?
+/// Writes a redirect-only VFS overlay JSON file at `out_path` from explicit sorted
+/// `(virtual_abs_path, external_abs_path)` mappings, preventing `#include` directives
+/// from escaping the mapped file set.
+pub fn frontend_write_mapped_vfs_overlay(mappings: Vec<(str, str)>, out_path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let sorted = mappings.clone()
+    sorted.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
     let vfs_roots: Vec<std.json.Value> = []
-    for rel in staged_files {
-        let full = path_join(src, rel)
+    for (vname, ext) in sorted {
         vfs_roots.push(json_obj([
             ("type", std.json.Value.Str { value: "file" }),
-            ("name", std.json.Value.Str { value: full.clone() }),
-            ("external-contents", std.json.Value.Str { value: full })
+            ("name", std.json.Value.Str { value: vname.clone() }),
+            ("external-contents", std.json.Value.Str { value: ext.clone() })
         ]))
     }
-    let overlay = path_join(work, "headers.json")
-    save_json(overlay, json_obj([
+    save_json(out_path, json_obj([
         ("version", std.json.Value.from_i64(0i64)),
         ("use-external-names", std.json.Value.Bool { value: false }),
         ("redirecting-with", std.json.Value.Str { value: "redirect-only" }),
         ("roots", json_arr(vfs_roots))
     ]))?
-    overlay
+    out_path.clone()
+}
+
+/// Writes a redirect-only VFS overlay under `work` listing every staged file in `src`,
+/// preventing `#include` directives from escaping the isolated source tree.
+pub fn frontend_write_vfs_overlay(src: str, work: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let staged_files = list_files_sorted(src)?
+    let mappings: Vec<(str, str)> = []
+    for rel in staged_files {
+        let full = path_join(src, rel)
+        mappings.push((full.clone(), full))
+    }
+    frontend_write_mapped_vfs_overlay(mappings, path_join(work, "headers.json"))?
 }
 
 priv fn clang_ast_argv(flags: Vec<str>, overlay: str, depfile: Option<str>, src_path: str) -> Vec<str> {
     frontend_phase_argv(.AstDump, FeatureSet.default(), flags, .Some(overlay.clone()), depfile, src_path)
+}
+
+priv fn bytes_contains_needle(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    let first = needle[0u64]
+    let i = 0u64
+    while i < limit {
+        if hay[i] == first {
+            let ok = for j in 1u64..needle.len() {
+                if hay[i + j] != needle[j] { break false }
+            } else { true }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses `(kind, priority)` pairs for every `ConstructorAttr` / `DestructorAttr` line
+/// from `clang -fsyntax-only -Xclang -ast-dump` text output in exact AST DFS order.
+pub fn parse_text_ast_ctor_dtor_priorities(text: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for line in text.lines() {
+        let b = std.bytes.of_str(line)
+        let i = 0u64
+        while i < b.len() {
+            let ch = b[i]
+            if ch == ' ' || ch == '|' || ch == '-' || ch == '`' { i += 1u64; continue }
+            break
+        }
+        if i >= b.len() { continue }
+        let rest = line[i..line.len()]
+        let kind = if rest.starts_with("ConstructorAttr 0x") {
+            "ConstructorAttr"
+        } else if rest.starts_with("DestructorAttr 0x") {
+            "DestructorAttr"
+        } else {
+            continue
+        }
+        let lt = rest.find("<") catch { NotFound => rest.len() }
+        let after = if lt < rest.len() {
+            let depth = 0i64
+            let p = lt
+            let rb = std.bytes.of_str(rest)
+            while p < rb.len() {
+                if rb[p] == '<' { depth += 1i64 }
+                else if rb[p] == '>' {
+                    depth -= 1i64
+                    if depth == 0i64 { p += 1u64; break }
+                }
+                p += 1u64
+            }
+            rest[p..rest.len()].trim()
+        } else {
+            ""
+        }
+        let prio = 65535u32
+        if !after.is_empty() {
+            let parts = after.split(" ")
+            let last = parts[parts.len() - 1u64].trim()
+            if parse_strict_u32(last) is .Some(v) {
+                prio = v
+            }
+        }
+        out.push((kind, prio))
+    }
+    out
+}
+
+/// Injects `"priority":<u32>` into every `ConstructorAttr` / `DestructorAttr` JSON object
+/// whose `kind` matches `attrs` in exact 1-to-1 AST traversal order.
+pub fn inject_json_attr_priorities(raw: [u8], attrs: Vec<(str, u32)>) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(raw.len() + attrs.len() * 20u64)
+    let n = raw.len()
+    let i = 0u64
+    let idx = 0u64
+    while i < n {
+        if raw[i] != '"' {
+            out.push(raw[i])
+            i += 1u64
+            continue
+        }
+        let s_start = i
+        i += 1u64
+        while i < n && raw[i] != '"' {
+            i += if raw[i] == '\\' && i + 1u64 < n { 2u64 } else { 1u64 }
+        }
+        if i >= n { return .None }
+        i += 1u64
+        let s_end = i
+        out.push_bytes(raw[s_start..s_end])
+        if raw[s_start..s_end] != b"\"kind\"" { continue }
+        let p = i
+        while p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r') { p += 1u64 }
+        if p >= n || raw[p] != ':' { continue }
+        p += 1u64
+        while p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r') { p += 1u64 }
+        if p >= n || raw[p] != '"' { continue }
+        let v_start = p
+        p += 1u64
+        while p < n && raw[p] != '"' {
+            p += if raw[p] == '\\' && p + 1u64 < n { 2u64 } else { 1u64 }
+        }
+        if p >= n { return .None }
+        p += 1u64
+        let v_end = p
+        let v = raw[v_start..v_end]
+        out.push_bytes(raw[i..v_end])
+        i = v_end
+        if v == b"\"ConstructorAttr\"" || v == b"\"DestructorAttr\"" {
+            let want_kind = if v == b"\"ConstructorAttr\"" { "ConstructorAttr" } else { "DestructorAttr" }
+            if idx >= attrs.len() || attrs[idx].0 != want_kind { return .None }
+            let inj = ",\"priority\":${attrs[idx].1}"
+            out.push_bytes(std.bytes.of_str(inj))
+            idx += 1u64
+        }
+    }
+    if idx != attrs.len() { return .None }
+    .Some(move out)
+}
+
+/// Normalizes Clang's JSON AST dump by populating `"priority"` on `ConstructorAttr` and
+/// `DestructorAttr` nodes (which Clang's JSONNodeDumper omits) via an on-demand text AST
+/// pass when and only when the unit contains constructor or destructor attributes.
+priv fn enrich_ctor_dtor_priorities(
+    ws: Workspace,
+    src: str,
+    overlay: str,
+    flags: Vec<str>,
+    src_path: str,
+    ast_out: str
+) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let raw = std.sys.Fs.read(ast_out) catch { e => { fail io_err(e, "cannot read dumped AST JSON") } }
+    if !bytes_contains_needle(raw.view_of(), b"ConstructorAttr") &&
+        !bytes_contains_needle(raw.view_of(), b"DestructorAttr") {
+        return
+    }
+    let argv = frontend_phase_argv(.AstDumpText, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
+    let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
+    let attrs = parse_text_ast_ctor_dtor_priorities(txt)
+    if attrs.is_empty() { return }
+    let .Some(patched) = inject_json_attr_priorities(raw.view_of(), attrs) else {
+        fail CliError { msg: "E_FRONTEND: failed to align ConstructorAttr/DestructorAttr priorities in $src_path" }
+    }
+    write_scratch(ast_out, patched.view_of()) catch { e => { fail io_err(e, "cannot write normalized AST JSON") } }
+}
+
+/// Extracts every canonical `GCCAsmStmt` statement from `clang -fsyntax-only -Xclang -ast-print`
+/// output in exact AST DFS order, ignoring string/char literals, comments, `FileScopeAsmDecl`
+/// (`__asm`), and `AsmLabelAttr` (`int x asm("...")`).
+pub fn parse_ast_print_gcc_asms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i = 0u64
+    let brace_depth: i64 = 0i64
+    let line_start = true
+    while i < n {
+        let ch = b[i]
+        if ch == '\n' {
+            line_start = true
+            i += 1u64
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1u64
+            continue
+        }
+        if ch == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if ch == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch
+            i += 1u64
+            while i < n && b[i] != quote {
+                i += if b[i] == '\\' && i + 1u64 < n { 2u64 } else { 1u64 }
+            }
+            if i < n { i += 1u64 }
+            line_start = false
+            continue
+        }
+        if ch == '{' {
+            brace_depth += 1i64
+            line_start = false
+            i += 1u64
+            continue
+        }
+        if ch == '}' {
+            brace_depth -= 1i64
+            line_start = false
+            i += 1u64
+            continue
+        }
+        if line_start && brace_depth > 0i64 && i + 4u64 <= n &&
+            b[i] == 'a' && b[i + 1u64] == 's' && b[i + 2u64] == 'm' &&
+            (b[i + 3u64] == ' ' || b[i + 3u64] == '\t' || b[i + 3u64] == '(') {
+            let start = i
+            let saw_open = false
+            let pdepth: i64 = 0i64
+            while i < n {
+                let c = b[i]
+                if c == '"' || c == '\'' {
+                    let quote = c
+                    i += 1u64
+                    while i < n && b[i] != quote {
+                        i += if b[i] == '\\' && i + 1u64 < n { 2u64 } else { 1u64 }
+                    }
+                    if i < n { i += 1u64 }
+                    continue
+                }
+                if c == '(' {
+                    saw_open = true
+                    pdepth += 1i64
+                    i += 1u64
+                    continue
+                }
+                if c == ')' && saw_open {
+                    pdepth -= 1i64
+                    i += 1u64
+                    if pdepth == 0i64 {
+                        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+                        if i < n && b[i] == ';' { i += 1u64 }
+                        break
+                    }
+                    continue
+                }
+                if !saw_open && (c == ';' || c == '\n') {
+                    break
+                }
+                i += 1u64
+            }
+            if saw_open && pdepth == 0i64 {
+                out.push(std.text.from_utf8_lossy(b[start..i]).trim())
+            }
+            line_start = false
+            continue
+        }
+        line_start = false
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_json_escaped(mut out: Vec<u8>, s: str) {
+    for ch in std.bytes.of_str(s) {
+        if ch == '"' { out.push('\\'); out.push('"') }
+        else if ch == '\\' { out.push('\\'); out.push('\\') }
+        else if ch == '\n' { out.push('\\'); out.push('n') }
+        else if ch == '\r' { out.push('\\'); out.push('r') }
+        else if ch == '\t' { out.push('\\'); out.push('t') }
+        else { out.push(ch) }
+    }
+}
+
+/// Injects `"asmText":"..."` into every `GCCAsmStmt` JSON object in exact 1-to-1 AST DFS order.
+pub fn inject_json_gcc_asm_texts(raw: [u8], asms: Vec<str>) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(raw.len() + asms.len() * 48u64)
+    let n = raw.len()
+    let i = 0u64
+    let idx = 0u64
+    while i < n {
+        if raw[i] != '"' {
+            out.push(raw[i])
+            i += 1u64
+            continue
+        }
+        let s_start = i
+        i += 1u64
+        while i < n && raw[i] != '"' {
+            i += if raw[i] == '\\' && i + 1u64 < n { 2u64 } else { 1u64 }
+        }
+        if i >= n { return .None }
+        i += 1u64
+        let s_end = i
+        out.push_bytes(raw[s_start..s_end])
+        if raw[s_start..s_end] != b"\"kind\"" { continue }
+        let p = i
+        while p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r') { p += 1u64 }
+        if p >= n || raw[p] != ':' { continue }
+        p += 1u64
+        while p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r') { p += 1u64 }
+        if p >= n || raw[p] != '"' { continue }
+        let v_start = p
+        p += 1u64
+        while p < n && raw[p] != '"' {
+            p += if raw[p] == '\\' && p + 1u64 < n { 2u64 } else { 1u64 }
+        }
+        if p >= n { return .None }
+        p += 1u64
+        let v_end = p
+        let v = raw[v_start..v_end]
+        out.push_bytes(raw[i..v_end])
+        i = v_end
+        if v == b"\"GCCAsmStmt\"" {
+            if idx >= asms.len() { return .None }
+            out.push_bytes(b",\"asmText\":\"")
+            push_json_escaped(mut out, asms[idx])
+            out.push('"')
+            idx += 1u64
+        }
+    }
+    if idx != asms.len() { return .None }
+    .Some(move out)
+}
+
+/// Normalizes Clang's JSON AST dump by populating `"asmText"` on `GCCAsmStmt` nodes (which
+/// Clang's JSONNodeDumper omits) via an on-demand `-ast-print` pass when and only when the
+/// unit contains `GCCAsmStmt`.
+priv fn enrich_gcc_asm(
+    ws: Workspace,
+    src: str,
+    overlay: str,
+    flags: Vec<str>,
+    src_path: str,
+    ast_out: str
+) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let raw = std.sys.Fs.read(ast_out) catch { e => { fail io_err(e, "cannot read dumped AST JSON") } }
+    if !bytes_contains_needle(raw.view_of(), b"GCCAsmStmt") {
+        return
+    }
+    let argv = frontend_phase_argv(.AstPrint, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
+    let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
+    let asms = parse_ast_print_gcc_asms(txt)
+    let .Some(patched) = inject_json_gcc_asm_texts(raw.view_of(), asms) else {
+        fail CliError { msg: "E_FRONTEND: failed to align GCCAsmStmt nodes in $src_path" }
+    }
+    write_scratch(ast_out, patched.view_of()) catch { e => { fail io_err(e, "cannot write normalized AST JSON") } }
 }
 
 /// Dumps a single translation unit's normalized AST JSON to `unit.ast_out`, returning elapsed nanoseconds.
@@ -291,9 +649,13 @@ pub fn frontend_dump_unit(
     overlay: str,
     unit: FrontendUnit
 ) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let argv = clang_ast_argv(unit.flags, overlay, unit.depfile, unit.path)
+    let wd = unit.work_dir ?? src
+    let ov = unit.overlay ?? overlay
+    let argv = clang_ast_argv(unit.flags, ov, unit.depfile, unit.path)
     let t0 = std.perf.now_ns()
-    let _ = run_cmd(ws, argv, src, [], 180u64, .Some(unit.ast_out.clone()))?
+    let _ = run_cmd(ws, argv, wd, [], 180u64, .Some(unit.ast_out.clone()))?
+    enrich_ctor_dtor_priorities(ws, wd, ov, unit.flags, unit.path, unit.ast_out)?
+    enrich_gcc_asm(ws, wd, ov, unit.flags, unit.path, unit.ast_out)?
     std.perf.now_ns() - t0
 }
 
@@ -314,7 +676,8 @@ pub fn frontend_dump_batch(
     }
     let sizes: Vec<u64> = []
     for u in units {
-        let sz = try { std.sys.Fs.lstat(path_join(src, u.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+        let wd = u.work_dir ?? src
+        let sz = try { std.sys.Fs.lstat(path_join(wd, u.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
         sizes.push(sz)
     }
     let order: Vec<u64> = []
@@ -327,8 +690,10 @@ pub fn frontend_dump_batch(
     let arg_lists: Vec<Vec<str>> = []
     for idx in order {
         let u = units[idx]
-        let argv = clang_ast_argv(u.flags, overlay, u.depfile, u.path)
-        let cmd = build_command(ws, argv, src, [], 180u64, .Some(u.ast_out.clone()))?
+        let wd = u.work_dir ?? src
+        let ov = u.overlay ?? overlay
+        let argv = clang_ast_argv(u.flags, ov, u.depfile, u.path)
+        let cmd = build_command(ws, argv, wd, [], 180u64, .Some(u.ast_out.clone()))?
         progs.push(cmd.program.clone())
         arg_lists.push(cmd.args.clone())
         cmds.push(move cmd)
@@ -353,7 +718,13 @@ pub fn frontend_dump_batch(
         if !(out_k.status is .Code { code: 0u8 }) {
             fail format_cmd_failure(progs[k], arg_lists[k], out_k)
         }
-        elapsed.push(out_k.elapsed_ms * 1_000_000u64)
+        let u = units[i]
+        let wd = u.work_dir ?? src
+        let ov = u.overlay ?? overlay
+        let t_enr = std.perf.now_ns()
+        enrich_ctor_dtor_priorities(ws, wd, ov, u.flags, u.path, u.ast_out)?
+        enrich_gcc_asm(ws, wd, ov, u.flags, u.path, u.ast_out)?
+        elapsed.push(out_k.elapsed_ms * 1_000_000u64 + (std.perf.now_ns() - t_enr))
     }
     elapsed
 }

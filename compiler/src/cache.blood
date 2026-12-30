@@ -220,11 +220,23 @@ pub struct StageFingerprintInput {
     pub alloc_quarantine: u32
     pub macro_recovery: str
     pub target_profile_fp: str
+    pub dl_symbols: Vec<str> = []
+    pub dl_plugins: Vec<(str, Vec<str>)> = []
+    pub libc_unit_hashes: Vec<(str, str)> = []
+    pub private_shim_hashes: Vec<(str, str)> = []
+}
+
+priv fn json_dl_plugins(plugins: Vec<(str, Vec<str>)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    for (pname, syms) in plugins {
+        fields.push((pname.clone(), json_str_list(syms)))
+    }
+    json_obj(fields)
 }
 
 /// Computes consuming-stage specialization fingerprint for link-stage outputs (`at.blood`,
-/// `image.bin`, `call*.blood`) incorporating `link_order`, `runtime_closure`, `stack_size`,
-/// and `compact_memory` (§3.4 rule 4).
+/// `image.bin`, `call*.blood`, `dl.blood`) incorporating `link_order`, `runtime_closure`, `stack_size`,
+/// `dl_symbols`, `dl_plugins`, and `compact_memory` (§3.4 rule 4).
 pub fn link_stage_fingerprint(input: StageFingerprintInput) -> str {
     let payload = json_obj([
         ("stage", std.json.Value.Str { value: "link-v2" }),
@@ -234,14 +246,18 @@ pub fn link_stage_fingerprint(input: StageFingerprintInput) -> str {
         ("runtime_hashes", json_hash_pairs(input.runtime_hashes)),
         ("stack_size", std.json.Value.from_i64(input.stack_size.to_i64())),
         ("data_lo", std.json.Value.from_i64((STACK_LO_ADDR + input.stack_size).to_i64())),
-        ("compact_memory", std.json.Value.Bool { value: input.compact_memory })
+        ("compact_memory", std.json.Value.Bool { value: input.compact_memory }),
+        ("dl_symbols", json_str_list(input.dl_symbols)),
+        ("dl_plugins", json_dl_plugins(input.dl_plugins)),
+        ("libc_unit_hashes", json_hash_pairs(input.libc_unit_hashes)),
+        ("private_shim_hashes", json_hash_pairs(input.private_shim_hashes))
     ])
     sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
 }
 
 /// Computes consuming-stage specialization fingerprint for emission-stage outputs
-/// (specialized `cx.blood`, `alloc.blood`, `image.blood`, `code_macros.blood`) incorporating
-/// `link_order`, `runtime_closure`, `stack_size`, `compact_memory`, safety flags, and generated inputs (§3.4 rule 4).
+/// (specialized `cx.blood`, `alloc.blood`, `image.blood`, `code_macros.blood`, `code_dl.blood`) incorporating
+/// `link_order`, `runtime_closure`, `stack_size`, `compact_memory`, safety flags, dl tables, and generated inputs (§3.4 rule 4).
 pub fn emit_stage_fingerprint(input: StageFingerprintInput) -> str {
     let payload = json_obj([
         ("stage", std.json.Value.Str { value: "emit-v2" }),
@@ -256,7 +272,11 @@ pub fn emit_stage_fingerprint(input: StageFingerprintInput) -> str {
         ("debug_safety", std.json.Value.Bool { value: input.debug_safety }),
         ("alloc_canary", std.json.Value.Bool { value: input.alloc_canary }),
         ("alloc_quarantine", std.json.Value.from_i64(input.alloc_quarantine.to_i64())),
-        ("macro_recovery", std.json.Value.Str { value: input.macro_recovery.clone() })
+        ("macro_recovery", std.json.Value.Str { value: input.macro_recovery.clone() }),
+        ("dl_symbols", json_str_list(input.dl_symbols)),
+        ("dl_plugins", json_dl_plugins(input.dl_plugins)),
+        ("libc_unit_hashes", json_hash_pairs(input.libc_unit_hashes)),
+        ("private_shim_hashes", json_hash_pairs(input.private_shim_hashes))
     ])
     sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
 }
@@ -372,6 +392,43 @@ priv fn normalize_dep_rel(raw: str, src_root: str) -> str {
     if norm.starts_with("./") { norm[2u64..norm.len()].clone() } else { norm }
 }
 
+priv fn check_private_path_segments(path: str, owner_unit: Option<str>, label: str) fails { CliError } {
+    let segs = path.replace("\\", "/").split("/")
+    let i = 0u64
+    while i < segs.len() {
+        if segs[i] == "__c2private__" {
+            let .Some(own) = owner_unit else {
+                fail CliError { msg: "E_UNSAFE_PATH: user unit depfile references private header overlay '$label'" }
+            }
+            require(i + 2u64 < segs.len(),
+                    "E_UNSAFE_PATH: malformed private header overlay path '$label'")?
+            let target_owner = segs[i + 1u64]
+            require(target_owner == own,
+                    "E_UNSAFE_PATH: unit '$own' depfile references foreign private overlay '__c2private__/$target_owner/' in '$label'")?
+            for j in (i + 2u64)..segs.len() {
+                require(segs[j] != ".." && segs[j] != "__c2private__",
+                        "E_UNSAFE_PATH: unsafe traversal inside private overlay path '$label'")?
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Validates that no depfile entry references another unit's `__c2private__/<other_unit>/`
+/// overlay directory, and that non-private (user) units never reference any `__c2private__/` path.
+pub fn validate_depfile_private_isolation(
+    dep_paths: Vec<str>,
+    src_root: str,
+    owner_unit: Option<str>
+) fails { CliError } {
+    for raw in dep_paths {
+        check_private_path_segments(raw, owner_unit, raw)?
+        let rel = normalize_dep_rel(raw, src_root)
+        check_private_path_segments(rel, owner_unit, raw)?
+    }
+}
+
 /// Attempts to restore a unit's four lowered outputs (`.blood`, `.link`, `.ro`, `.rw`)
 /// from `<ws.cache>/units/v2/<base_key>/` after verifying schema, mandatory TU source and all
 /// depfile dependency hashes, all four artifact SHA-256s, AND strict `parse_link_v2` validation
@@ -446,11 +503,13 @@ pub struct UnitCacheStoreReq {
     pub depfile_path: str
     pub src_root: str
     pub obj_prefix: str
+    pub owner_unit: Option<str> = .None
 }
 
 /// Stores a freshly lowered unit's four artifacts and depfile-derived dependency hashes
 /// atomically into `<ws.cache>/units/v2/<base_key>/`. Returns `false` (leaving cache clean)
-/// if any dependency path is missing/outside `src_hashes` or if `.link` fails strict `parse_link_v2`.
+/// if any dependency path is missing/outside `src_hashes`, violates private overlay isolation,
+/// or if `.link` fails strict `parse_link_v2`.
 pub fn unit_cache_store(
     ws: Workspace,
     req: UnitCacheStoreReq,
@@ -460,6 +519,9 @@ pub fn unit_cache_store(
         std.sys.IoError { .. } | std.Malformed { .. } => { return false }
     }
     let .Some(raw_deps) = parse_depfile(dep_text) else { return false }
+    validate_depfile_private_isolation(raw_deps, req.src_root, req.owner_unit) catch {
+        CliError { .. } => { return false }
+    }
     let deps_seen = Set.new<str>()
     let dep_pairs: Vec<(str, str)> = []
     for raw in raw_deps {

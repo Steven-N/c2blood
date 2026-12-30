@@ -9,6 +9,10 @@ priv fn structural_sig(mut y: Types, t: Tree, ty: u32) -> str {
     sig
 }
 
+priv fn parse_link_v2(text: str, label: str) -> ParsedLink fails { LinkError } {
+    parse_link_v2_bytes(std.bytes.of_str(text), label)?
+}
+
 priv fn read_v2_unit(mut k: Linker, text: str) fails { LinkError } {
     k.read_parsed(parse_link_v2(text, "link")?)
 }
@@ -19,7 +23,8 @@ test "Node flags are distinct u32 bits without collision" {
     let flags: Vec<u32> = [
         F_ARROW, F_POSTFIX, F_STATIC, F_EXTERN, F_INLINE, F_COMPLETE, F_BITFIELD,
         F_ELSE, F_INIT, F_VARIADIC, F_UNION, F_RANGE, F_FILLER, F_MACRO, F_CONDVAR,
-        F_MACRO_ARG, F_OWN_COPY, F_STARTS, F_ALWAYS_INLINE, F_NO_INLINE, F_THREAD_LOCAL, F_UNSUPPORTED_ATTR
+        F_MACRO_ARG, F_OWN_COPY, F_STARTS, F_ALWAYS_INLINE, F_NO_INLINE, F_THREAD_LOCAL, F_UNSUPPORTED_ATTR,
+        F_WEAK, F_ALIAS, F_DTOR, F_HIDDEN, F_INHERITED
     ]
     let seen: u32 = 0u32
     for f in flags {
@@ -79,22 +84,23 @@ test "compute_non_throwing handles leaves, chains, cycles, throws, natives, pinn
     assert !pure.contains("dup_ext")
 }
 
-test "fn_throw_info detects direct throw sources and ignores ? inside comments" {
-    let pure_body = "@inline(always) @overflow(wrap)\nfn pntohu16(mut c: rt.Cx, p: u32) -> u16 needs { rt.World }\x0eu:pntohu16\x04 {\n    return rt.swap16(c.u16(p))  // \"what?\"\n}\n"
-    let (d1, c1) = fn_throw_info(pure_body)
-    assert !d1 && c1.is_empty()
-
-    let chain_body = "@overflow(wrap)\nfn helper(mut c: rt.Cx) needs { rt.World }\x0eu:helper\x04 {\n    leaf(mut c)\x03u:leaf\x04\n    c.strlen(0)\x03strlen\x04\n    leaf(mut c)\x03u:leaf\x04\n}\n"
-    let (d2, c2) = fn_throw_info(chain_body)
-    assert !d2 && c2.len() == 2u64 && c2[0] == "u:leaf" && c2[1] == "strlen"
-
-    let frame_body = "@overflow(wrap)\nfn framed(mut c: rt.Cx) needs { rt.World }\x0eu:framed\x04 {\n    let fp = c.enter(4)?\n    c.leave(fp)\n}\n"
-    let (d3, _) = fn_throw_info(frame_body)
-    assert d3
-
-    let try_body = "@overflow(wrap)\nfn tries(mut c: rt.Cx) needs { rt.World }\x0eu:tries\x04 {\n    try {\n        c.may_throw()?\n        leaf(mut c)\x03u:leaf\x04\n    } catch { rt.Thrown { .. } => { c.caught(m, e)?; _1 = 1 } }\n    c.endtry(_1, e)?\n}\n"
-    let (d4, _) = fn_throw_info(try_body)
-    assert d4
+test "settled_with resolves ef_catch witness markers and strips dropped weak implementations" {
+    let raw = "\x05loser\n@overflow(wrap)\npub fn loser(mut c: rt.Cx) -> i32 needs { rt.World }\x0eu:loser\x04 {\n    return 1i32\n}\n\x06\n"
+    raw.push("\x05tries\n@overflow(wrap)\npub fn tries(mut c: rt.Cx) needs { rt.World }\x0eu:tries\x04 {\n    try {\n        \x0fu:tries#0\x04\n        leaf(mut c)\x03u:leaf\x04\n    } catch { rt.Thrown { .. } => { c.landed(m, e)? } }\n}\n\x06\n")
+    raw.push("@overflow(wrap)\nfn leaf(mut c: rt.Cx) needs { rt.World }\x0eu:leaf\x04 {\n}\n")
+    let natives = Map.new<str, Native>()
+    let nt = Set.new<str>()
+    nt.insert("u:leaf")
+    let drops = Set.new<str>()
+    drops.insert("loser")
+    let may_t = Set.new<str>()
+    may_t.insert("u:tries#0")
+    let out = std.text.from_utf8_lossy(settled(std.bytes.of_str(raw), natives, nt, drops, may_t))
+    assert !out.contains("pub fn loser")
+    assert out.contains("pub fn tries(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {")
+    assert out.contains("c.may_throw()?")
+    assert out.contains("leaf(mut c)\n")
+    assert out.contains("fn leaf(mut c: rt.Cx) needs { rt.World } {")
 }
 
 test "settled strips fails and ? for proven non-throwing extern/static functions and dispatch thunks" {
@@ -384,7 +390,7 @@ test "reachability-scoped validation skips dead static inline helpers and honors
     let g1 = G.new(move t1, "u", "u.c", Map.new<str, Native>())
     let d1 = g1.run_unit_with_roots("u.c", Set.new<str>())
     assert d1.troubles.is_empty()
-    assert d1.code.contains("pub fn rt.Cx.answer")
+    assert d1.code.contains("pub fn answer(mut c: rt.Cx")
     assert !d1.code.contains("dead_asm")
 
     // With an exported non-static function containing inline asm: default mode rejects it,
@@ -403,7 +409,7 @@ test "reachability-scoped validation skips dead static inline helpers and honors
     let g3 = G.new(move t3, "u", "u.c", Map.new<str, Native>())
     let d3 = g3.run_unit_with_roots("u.c", parse_roots("answer"))
     assert d3.troubles.is_empty()
-    assert d3.code.contains("pub fn rt.Cx.answer")
+    assert d3.code.contains("pub fn answer(mut c: rt.Cx")
     assert !d3.code.contains("other_asm")
 }
 
@@ -627,6 +633,9 @@ priv fn registered_runtime_allocs() -> Vec<MemAlloc> {
         // capture
         MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "RESULT_BASE", addr: 0x1050u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
         MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "RESULT_N", addr: 0x1054u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "var___c2_stdin", addr: 0x1050u32, width: 1u32, align: 1u32, count: 1u32, stride: 1u32, is_alias: true },
+        MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "var___c2_stdout", addr: 0x1051u32, width: 1u32, align: 1u32, count: 1u32, stride: 1u32, is_alias: true },
+        MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "var___c2_stderr", addr: 0x1052u32, width: 1u32, align: 1u32, count: 1u32, stride: 1u32, is_alias: true },
         // fp / thread locale
         MemAlloc { owner: "math", zone: "RT_FP", name: "FP_FLAGS", addr: 0x1194u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
         MemAlloc { owner: "format", zone: "RT_FP", name: "THREAD_LOCALE", addr: 0x119cu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
@@ -725,7 +734,12 @@ priv fn registered_runtime_allocs() -> Vec<MemAlloc> {
         MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_IN_POS", addr: 0xdd00u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
         MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_IN_LEN", addr: 0xdd04u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
         // st_pthread
-        MemAlloc { owner: "st_pthread", zone: "RT_ST_PTHREAD", name: "PTHREAD_KEYS_BASE", addr: 0xe000u32, width: 16u32, align: 4u32, count: 64u32, stride: 16u32, is_alias: false }
+        MemAlloc { owner: "st_pthread", zone: "RT_ST_PTHREAD", name: "PTHREAD_KEYS_BASE", addr: 0xe000u32, width: 16u32, align: 4u32, count: 64u32, stride: 16u32, is_alias: false },
+        // dl (RT_DL [0xec00, 0xf000))
+        MemAlloc { owner: "dl", zone: "RT_DL", name: "DL_ERR_PENDING", addr: 0xec00u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "dl", zone: "RT_DL", name: "DL_DEFAULT_REFS", addr: 0xec04u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "dl", zone: "RT_DL", name: "DL_PLUGIN_REFS", addr: 0xec10u32, width: 4u32, align: 4u32, count: 64u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "dl", zone: "RT_DL", name: "DL_ERR_BUF", addr: 0xed10u32, width: 752u32, align: 4u32, count: 1u32, stride: 752u32, is_alias: false }
     ]
 }
 
@@ -802,9 +816,9 @@ test "validate_memmap enforces contiguous partition, zone ownership, strides, va
         // Property 3: Zero duplicate `var_*` names in every valid staged runtime closure,
         // while conflicting providers (`stdio`+`os_stdio`, `time`+`os_clock`) are rejected.
         let valid_closures: Vec<Vec<str>> = [
-            ["core", "text", "scan", "math", "sort", "control", "stdio", "time", "wchar", "st_pthread"],
-            ["core", "text", "scan", "math", "sort", "control", "capture", "time", "wchar", "st_pthread"],
-            ["core", "text", "scan", "math", "sort", "control", "wchar", "st_pthread", "os_clock", "os_random", "os_env", "os_fs", "os_net", "os_stdio"]
+            ["core", "text", "scan", "math", "sort", "control", "stdio", "time", "wchar", "st_pthread", "dl", "fnmatch", "getopt"],
+            ["core", "text", "scan", "math", "sort", "control", "capture", "time", "wchar", "st_pthread", "dl", "fnmatch", "getopt"],
+            ["core", "text", "scan", "math", "sort", "control", "wchar", "st_pthread", "dl", "fnmatch", "getopt", "os_clock", "os_random", "os_env", "os_fs", "os_net", "os_stdio", "os_process"]
         ]
         for mods in valid_closures {
             let plan = resolve_runtime_plan(mods)?
@@ -986,7 +1000,7 @@ test "link_with_needs fails closed BEFORE creating linked/ outputs for every E_L
 // §3.2 Coordinated `--data-lo` linker placement & validation tests
 // ============================================================================
 
-test "parse_data_lo_value and parse_link_cli_args enforce 4096-aligned bounds in 0x20000..=0x4010000" {
+test "parse_data_lo_value and parse_link_cli_opts enforce 4096-aligned bounds in 0x20000..=0x4010000 and --dl-spec" {
     assert parse_data_lo_value("131072") == .Some(0x20000u32)
     assert parse_data_lo_value("0x20000") == .Some(0x20000u32)
     assert parse_data_lo_value("196608") == .Some(0x30000u32)
@@ -1003,25 +1017,28 @@ test "parse_data_lo_value and parse_link_cli_args enforce 4096-aligned bounds in
         assert parse_data_lo_value(bv).is_none()
     }
 
-    let (pos0, d0) = parse_link_cli_args(["link", "obj", "units"])?
-    assert pos0 == ["obj", "units"] && d0 == DEFAULT_LINK_DATA_LO
+    let o0 = parse_link_cli_opts(["link", "obj", "units"])?
+    assert o0.pos == ["obj", "units"] && o0.data_lo == DEFAULT_LINK_DATA_LO && o0.dl_spec.is_none()
 
-    let (pos1, d1) = parse_link_cli_args(["link", "obj", "units", "pkg", "--data-lo", "196608"])?
-    assert pos1 == ["obj", "units", "pkg"] && d1 == 0x30000u32
+    let o1 = parse_link_cli_opts(["link", "obj", "units", "pkg", "--data-lo", "196608", "--dl-spec", "dl.json"])?
+    assert o1.pos == ["obj", "units", "pkg"] && o1.data_lo == 0x30000u32 && o1.dl_spec == .Some("dl.json")
 
-    let (pos2, d2) = parse_link_cli_args(["link", "--data-lo=0x1010000", "obj", "units"])?
-    assert pos2 == ["obj", "units"] && d2 == 0x1010000u32
+    let o2 = parse_link_cli_opts(["link", "--data-lo=0x1010000", "--dl-spec=s.json", "obj", "units"])?
+    assert o2.pos == ["obj", "units"] && o2.data_lo == 0x1010000u32 && o2.dl_spec == .Some("s.json")
 
     let bad_cli: Vec<Vec<str>> = [
         ["link", "obj"],
         ["link", "obj", "units", "--data-lo"],
         ["link", "obj", "units", "--data-lo", "0x20001"],
         ["link", "obj", "units", "--data-lo", "0x30000", "--data-lo", "0x30000"],
+        ["link", "obj", "units", "--dl-spec"],
+        ["link", "obj", "units", "--dl-spec="],
+        ["link", "obj", "units", "--dl-spec", "a.json", "--dl-spec", "b.json"],
         ["link", "obj", "units", "--bogus"]
     ]
     for argv in bad_cli {
         let rej = try {
-            let _ = parse_link_cli_args(argv)?
+            let _ = parse_link_cli_opts(argv)?
             false
         } catch {
             LinkError { code, .. } => code == "E_USAGE"
@@ -1071,5 +1088,225 @@ test "link_with_needs_rt relocates RO_LO, RO_HI, sections, and static pointer re
         assert img.len() == 4112u64
         let ptr_val = std.bytes.load_u32_le(img.view_of(), 4096u64)
         assert ptr_val == 196612u32
+    }
+}
+
+// ============================================================================
+// Milestone v0.4 Wave 1: Calling-Shape Encoding & Full link-v2 Resolution Tests
+// ============================================================================
+
+test "wasm_call_shape_from_sig encodes <=6-slot bit-packed shapes and >6-slot FNV-1a hashes deterministically" {
+    let (sh_void0, _) = wasm_call_shape_from_sig("()")
+    assert sh_void0 == SHAPE_VOID_0
+    let (sh_cmp2, _) = wasm_call_shape_from_sig("i32,u32,u32")
+    assert sh_cmp2 == SHAPE_CMP2
+    let (sh_cmp3, _) = wasm_call_shape_from_sig("i32,u32,u32,u32")
+    assert sh_cmp3 == SHAPE_CMP3
+
+    // Signed/unsigned same-width integers and pointers share identical WebAssembly calling shape.
+    let (sh_u32_u32, _) = wasm_call_shape_from_sig("u32,u32")
+    let (sh_i32_i32, _) = wasm_call_shape_from_sig("i32,i32")
+    let (sh_i8_u16, _) = wasm_call_shape_from_sig("i8,u16")
+    assert sh_u32_u32 == sh_i32_i32 && sh_i32_i32 == sh_i8_u16
+
+    // i64/u64 agree with each other, and differ from i32/f32/f64.
+    let (sh_i64, _) = wasm_call_shape_from_sig("i64,i64")
+    let (sh_u64, _) = wasm_call_shape_from_sig("u64,u64")
+    let (sh_f64, _) = wasm_call_shape_from_sig("f64,f64")
+    let (sh_f32, _) = wasm_call_shape_from_sig("f32,f32")
+    assert sh_i64 == sh_u64
+    assert sh_i64 != sh_i32_i32 && sh_f64 != sh_i64 && sh_f32 != sh_f64
+
+    // sret bit (bit 3) separates `struct S (void)` from `void (void*)` and `void* (void*)` and `void (void)`.
+    let (sh_sret, _) = wasm_call_shape_from_sig("sret,u32")
+    let (sh_v_ptr, _) = wasm_call_shape_from_sig("(),u32")
+    let (sh_p_ptr, _) = wasm_call_shape_from_sig("u32,u32")
+    assert sh_sret != sh_void0 && sh_sret != sh_v_ptr && sh_sret != sh_p_ptr
+    assert (sh_sret & 8u32) == 8u32 && (sh_p_ptr & 8u32) == 0u32
+
+    // variadic bit (bit 4) separates `int (int, ...)` from `int (int)` and `int (int, void*)`.
+    let (sh_va, _) = wasm_call_shape_from_sig("i32,i32,*")
+    let (sh_nonva1, _) = wasm_call_shape_from_sig("i32,i32")
+    let (sh_nonva2, _) = wasm_call_shape_from_sig("i32,i32,u32")
+    assert sh_va != sh_nonva1 && sh_va != sh_nonva2
+    assert (sh_va & 16u32) == 16u32 && (sh_nonva2 & 16u32) == 0u32
+
+    // >6 slots sets bit 31 (0x80000000) with deterministic FNV-1a hash and distinguishes slot types.
+    let (sh7_a, c7_a) = wasm_call_shape_from_sig("i32,i32,i32,i32,i32,i32,i32,i32")
+    let (sh7_b, c7_b) = wasm_call_shape_from_sig("i32,i32,i32,i32,i32,i32,i32,f64")
+    let (sh7_a2, _) = wasm_call_shape_from_sig("u32,u32,i32,u8,i16,u32,i32,u32")
+    assert (sh7_a & 0x80000000u32) != 0u32 && (sh7_b & 0x80000000u32) != 0u32
+    assert sh7_a == sh7_a2 && c7_a != c7_b && sh7_a != sh7_b
+}
+
+test "link_with_needs_rt enforces weak-zero, mixed weak+strong error, alias sharing, losing weak ctor filter, and ef_catch" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-linkv2-wave1-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let rt_dir = path_join(work, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(path_join(rt_dir, "empty.blood"), "namespace rt\n")?
+
+        // Case 1: Unresolved weak-only references resolve to 0u32 (excluded from call.blood),
+        // alias shares target callback ID, losing weak ctor with invalid shape is filtered before
+        // validation, surviving ctors/dtors sort in exact order, and ef_catch injects may_throw.
+        let ok_dir = path_join(work, "ok")
+        std.sys.Fs.make_dir_all(ok_dir)?
+        let u1_link = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 16 2 16 16\n"
+        u1_link.push("var g_shared rw 0 g_shared weak default\n")
+        u1_link.push("fn tgt tgt strong default i32,i32\n")
+        u1_link.push("fn bad_weak bad_weak weak default i32,i32\n")
+        u1_link.push("fn u1:st_init st_init strong hidden ()\nfn u1:st_fini st_fini strong hidden ()\n")
+        u1_link.push("alias u1:_0 u1:st_init strong fn\nalias u1:_1 u1:st_fini strong fn\n")
+        u1_link.push("alias al_tgt tgt strong fn\n")
+        u1_link.push("want fn opt_fn weak\nsig opt_fn i32,i32\n")
+        u1_link.push("want var opt_var weak\n")
+        u1_link.push("take 0 opt_fn weak\ntake 1 tgt strong\ntake 2 al_tgt strong\n")
+        u1_link.push("ctor 200 0 bad_weak\nctor 300 1 u1:st_init\ndtor 300 0 u1:st_fini\n")
+        u1_link.push("reloc rw 0 3 4 0 opt_var weak\nreloc rw 4 4 4 0 opt_fn weak\n")
+        u1_link.push("reloc rw 8 3 4 0 g_shared weak\n")
+        u1_link.push("ef u1:tgt 0\nef u1:bad_weak 1\nef u1:st_init 0\nef u1:st_fini 0\n")
+        u1_link.push("ef_catch u1:tgt 0 u1:st_init\n")
+        let u2_link = "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 8 1 16 16\n"
+        u2_link.push("var g_shared rw 4 g_shared strong default\n")
+        u2_link.push("fn bad_weak bad_weak strong default ()\n")
+        u2_link.push("fn u2:st_init st_init strong hidden ()\n")
+        u2_link.push("alias u2:_0 u2:st_init strong fn\n")
+        u2_link.push("ctor 150 0 u2:st_init\ndtor 150 0 u2:st_init\n")
+        u2_link.push("ef u2:bad_weak 0\nef u2:st_init 0\n")
+
+        std.sys.write_text(path_join(ok_dir, "u1.link"), u1_link)?
+        std.sys.write_text(path_join(ok_dir, "u2.link"), u2_link)?
+        std.sys.write_text(path_join(ok_dir, "u1.blood"), "\x05bad_weak\npub fn bad_weak(mut c: rt.Cx) {}\n\x06\n\x05tgt\npub fn tgt(mut c: rt.Cx) {\n    \x0fu1:tgt#0\x04\n}\n\x06\n")?
+        std.sys.write_text(path_join(ok_dir, "u2.blood"), "\x05bad_weak\npub fn bad_weak(mut c: rt.Cx) {}\n\x06\n")?
+        std.sys.Fs.write(path_join(ok_dir, "u1.ro"), [])?
+        std.sys.Fs.write(path_join(ok_dir, "u1.rw"), Vec.filled<u8>(16u64, 0u8))?
+        std.sys.Fs.write(path_join(ok_dir, "u2.ro"), [])?
+        std.sys.Fs.write(path_join(ok_dir, "u2.rw"), Vec.filled<u8>(8u64, 0u8))?
+        let ufile = path_join(ok_dir, "units")
+        std.sys.write_text(ufile, "u1\nu2\n")?
+        let pkg_out = path_join(work, "delivered")
+        let rc_ok = link_with_needs_rt(["link", ok_dir.clone(), ufile, pkg_out.clone()], [], rt_dir)?
+        assert rc_ok == 0u8
+
+        let g_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/g.blood"))?
+        assert g_txt.contains("pub const opt_var: u32 = 0u32\n")
+        assert g_txt.contains("pub const g_shared: u32 = c2gen.at.u2_rw + 4\n")
+
+        let f_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/f.blood"))?
+        assert f_txt.contains("pub const opt_fn: u32 = 0u32\n")
+        // `tgt` and `al_tgt` share the exact same callback ID!
+        assert f_txt.contains("pub const tgt: u32 = 4026531840\n")
+        assert f_txt.contains("pub const al_tgt: u32 = 4026531840\n")
+
+        let bind_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/bind.blood"))?
+        assert bind_txt.contains("pub fn rt.Cx.opt_fn(mut c: rt.Cx, a0: i32) -> i32 needs { rt.World } fails { rt.Thrown } { let _ = a0; let _ = c.bad_call(0u32)?; 0i32 }")
+        assert bind_txt.contains("pub fn rt.Cx.al_tgt(mut c: rt.Cx, a0: i32) -> i32 needs { rt.World } { c2gen.u1.tgt(mut c, a0) }")
+        assert bind_txt.contains("pub fn rt.Cx.bad_weak(mut c: rt.Cx) needs { rt.World } { c2gen.u2.bad_weak(mut c) }")
+
+        let call_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/call.blood"))?
+        // Losing weak ctor `bad_weak` was dropped; u2:st_init (prio 150) precedes u1:st_init (prio 300).
+        assert !call_txt.contains("c2gen.f.bad_weak")
+        let p_u2 = call_txt.find("c2gen.at.u2_fn + 0") catch { NotFound => 999999u64 }
+        let p_u1 = call_txt.find("c2gen.at.u1_fn + 0") catch { NotFound => 0u64 }
+        assert p_u2 < p_u1
+        // Destructors in run_destructors sort descending: u1:st_fini (prio 300) before u2:st_init (prio 150).
+        let d_pos = call_txt.find("pub fn run_destructors") catch { NotFound => 0u64 }
+        assert d_pos > 0u64
+        let d_tail = call_txt[d_pos..call_txt.len()]
+        let d_u1 = d_tail.find("c2gen.at.u1_fn + 1") catch { NotFound => 999999u64 }
+        let d_u2 = d_tail.find("c2gen.at.u2_fn + 0") catch { NotFound => 0u64 }
+        assert d_u1 < d_u2
+
+        // Check static relocations in image.bin: rw+0 == 0 (opt_var), rw+4 == 0 (opt_fn), rw+8 == u2.rw + 4.
+        let img = std.sys.Fs.read(path_join(ok_dir, "linked/image.bin"))?
+        assert std.bytes.load_u32_le(img.view_of(), 0u64) == 0u32
+        assert std.bytes.load_u32_le(img.view_of(), 4u64) == 0u32
+        assert std.bytes.load_u32_le(img.view_of(), 8u64) == DEFAULT_LINK_DATA_LO + 16u32 + 4u32
+
+        // Delivered u1.blood stripped losing weak `bad_weak` AND injected `c.may_throw()?` for `ef_catch u1:tgt 0`.
+        let del_u1 = std.sys.Fs.read_text(path_join(pkg_out, "u1.blood"))?
+        assert !del_u1.contains("pub fn bad_weak")
+        assert del_u1.contains("c.may_throw()?")
+
+        // Case 2: Mixed weak + strong unresolved references MUST fail closed with E_LINK_UNRESOLVED!
+        let mix_cases: Vec<(str, str, str)> = [
+            ("mix_fn", "want fn absent_fn weak\nsig absent_fn ()\n", "want fn absent_fn strong\n"),
+            ("mix_var", "want var absent_var weak\n", "want var absent_var strong\n"),
+            ("mix_take", "take 0 absent_cb weak\nsig absent_cb ()\n", "take 0 absent_cb strong\nsig absent_cb ()\n")
+        ]
+        for (cname, r1, r2) in mix_cases {
+            let mdir = path_join(work, cname)
+            std.sys.Fs.make_dir_all(mdir)?
+            std.sys.write_text(path_join(mdir, "u1.link"), "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n$r1")?
+            std.sys.write_text(path_join(mdir, "u2.link"), "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n$r2")?
+            std.sys.Fs.write(path_join(mdir, "u1.ro"), [])?
+            std.sys.Fs.write(path_join(mdir, "u1.rw"), [])?
+            std.sys.Fs.write(path_join(mdir, "u2.ro"), [])?
+            std.sys.Fs.write(path_join(mdir, "u2.rw"), [])?
+            let munits = path_join(mdir, "units")
+            std.sys.write_text(munits, "u1\nu2\n")?
+            let rc_m = link_with_needs_rt(["link", mdir.clone(), munits], [], rt_dir)?
+            assert rc_m == 1u8
+            assert !path_exists_nofollow(path_join(mdir, "linked"))
+        }
+    }
+}
+
+test "link_with_needs_rt seeds --dl-spec as root dl, emits linked/dl.blood, and fails closed on unresolved dl root" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-link-dl-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let rt_dir = path_join(work, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(path_join(rt_dir, "dl.blood"), "namespace rt\n")?
+
+        let ok_dir = path_join(work, "ok")
+        std.sys.Fs.make_dir_all(ok_dir)?
+        let u1_link = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 8 0 16 16\n"
+        u1_link.push("var g_val rw 0 g_val strong default\n")
+        u1_link.push("fn add_one add_one strong default i32,i32\n")
+        u1_link.push("fn mul_two mul_two strong default i32,i32\n")
+        u1_link.push("ef u1:add_one 0\nef u1:mul_two 0\n")
+        std.sys.write_text(path_join(ok_dir, "u1.link"), u1_link)?
+        std.sys.Fs.write(path_join(ok_dir, "u1.ro"), [])?
+        std.sys.Fs.write(path_join(ok_dir, "u1.rw"), Vec.filled<u8>(8u64, 0u8))?
+        let ufile = path_join(ok_dir, "units")
+        std.sys.write_text(ufile, "u1\n")?
+        let spec_file = path_join(ok_dir, "dl_spec.json")
+        std.sys.write_text(spec_file, "{\"dl_symbols\":[\"add_one\",\"g_val\"],\"dl_plugins\":{\"math$1\":[\"mul_two\"]}}\n")?
+
+        let rc = link_with_needs_rt(["link", ok_dir.clone(), ufile.clone(), "--dl-spec", spec_file], [], rt_dir)?
+        assert rc == 0u8
+
+        let dl_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/dl.blood"))?
+        assert dl_txt.contains("pub fn plugin_count() -> u32 { 1u32 }")
+        assert dl_txt.contains("\"math\\$1\" => 1i32")
+        assert dl_txt.contains("\"add_one\" => c2gen.f.add_one")
+        assert dl_txt.contains("\"g_val\" => c2gen.g.g_val")
+        assert dl_txt.contains("\"mul_two\" => c2gen.f.mul_two")
+        let f_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/f.blood"))?
+        assert f_txt.contains("pub const add_one: u32 = ")
+        assert f_txt.contains("pub const mul_two: u32 = ")
+        let g_txt = std.sys.Fs.read_text(path_join(ok_dir, "linked/g.blood"))?
+        assert g_txt.contains("pub const g_val: u32 = c2gen.at.u1_rw + 0")
+
+        // Unresolved dl_symbols entry must fail closed BEFORE creating linked/.
+        let bad_dir = path_join(work, "bad")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.write_text(path_join(bad_dir, "u1.link"), u1_link)?
+        std.sys.Fs.write(path_join(bad_dir, "u1.ro"), [])?
+        std.sys.Fs.write(path_join(bad_dir, "u1.rw"), Vec.filled<u8>(8u64, 0u8))?
+        let bufile = path_join(bad_dir, "units")
+        std.sys.write_text(bufile, "u1\n")?
+        let bspec = path_join(bad_dir, "dl_spec.json")
+        std.sys.write_text(bspec, "{\"dl_symbols\":[\"nonexistent_sym\"],\"dl_plugins\":{}}\n")?
+        let rc_bad = link_with_needs_rt(["link", bad_dir.clone(), bufile, "--dl-spec", bspec], [], rt_dir)?
+        assert rc_bad == 1u8
+        assert !path_exists_nofollow(path_join(bad_dir, "linked"))
     }
 }

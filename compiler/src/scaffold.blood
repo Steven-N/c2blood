@@ -93,6 +93,74 @@ pub fn parse_linked_unit_sigs(text: str) -> Vec<ExportedFnSig> {
     out
 }
 
+/// Parses package-visible unit implementation headers (`pub fn <name>(mut c: rt.Cx, ...)`)
+/// to recover original C parameter names and doc comments for `bind.blood` wrappers.
+pub fn parse_unit_impl_sigs(text: str) -> Vec<ExportedFnSig> {
+    let out: Vec<ExportedFnSig> = []
+    let pending_docs: Vec<str> = []
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("///") {
+            let doc = trimmed[3u64..trimmed.len()].trim()
+            if !doc.is_empty() { pending_docs.push(doc) }
+            continue
+        }
+        if trimmed.starts_with("@") {
+            continue
+        }
+        if !trimmed.starts_with("pub fn ") || trimmed.starts_with("pub fn rt.Cx.") {
+            pending_docs = []
+            continue
+        }
+        let open = trimmed.find("(") catch { NotFound => { pending_docs = []; continue } }
+        let close = trimmed.find_from(")", open) catch { NotFound => { pending_docs = []; continue } }
+        let fn_name = trimmed[7u64..open].trim()
+        if fn_name == "dispatch" || fn_name == "dispatch6" || fn_name.contains(".") || fn_name.contains(" ") {
+            pending_docs = []
+            continue
+        }
+        let param_str = trimmed[open + 1u64..close].clone()
+        if !param_str.starts_with("mut c: rt.Cx") {
+            pending_docs = []
+            continue
+        }
+        let params: Vec<(str, str)> = []
+        let p_idx = 0u64
+        for part in param_str.split(",") {
+            let piece = part.trim()
+            if p_idx > 0u64 && !piece.is_empty() {
+                let colon = piece.find(":") catch { NotFound => { p_idx += 1u64; continue } }
+                let pname = piece[0u64..colon].trim()
+                let pty = piece[colon + 1u64..piece.len()].trim()
+                params.push((pname, pty))
+            }
+            p_idx += 1u64
+        }
+        let tail = trimmed[close + 1u64..trimmed.len()]
+        let ret_type: Option<str> = if tail.starts_with(" -> ") {
+            let rest = tail[4u64..tail.len()]
+            let end = rest.find(" ") catch { NotFound => rest.len() }
+            .Some(rest[0u64..end].clone())
+        } else {
+            .None
+        }
+        let fails = tail.contains("fails {")
+        let base_c = if fn_name.starts_with("c2fn_") { fn_name[5u64..fn_name.len()].clone() } else { fn_name.clone() }
+        let bmeth = method(base_c)
+        out.push(ExportedFnSig {
+            c_name: base_c,
+            blood_method: bmeth,
+            params,
+            ret_type,
+            fails,
+            abi_sig: "",
+            docs: pending_docs
+        })
+        pending_docs = []
+    }
+    out
+}
+
 /// Parses generated `layout.blood` constants (`size_*`, `align_*`, field offsets, enum values).
 pub fn parse_layout_consts(text: str) -> Vec<LayoutConst> {
     let out: Vec<LayoutConst> = []

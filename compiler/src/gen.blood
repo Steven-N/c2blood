@@ -24,6 +24,9 @@ pub struct Global {
     init: u32
     is_static: bool
     is_const: bool
+    is_weak: bool = false
+    is_hidden: bool = false
+    alias_target: str = ""
     defined: bool
     used: bool
     placed: bool
@@ -40,6 +43,11 @@ pub struct Func {
     ty: u32
     is_static: bool
     is_inline: bool
+    is_weak: bool = false
+    is_hidden: bool = false
+    alias_target: str = ""
+    /// True when a TU-local static function is targeted by a non-static alias and must be `pub fn`.
+    pub_local: bool = false
     inline_mode: InlineMode
     variadic: bool
     used: bool
@@ -47,6 +55,28 @@ pub struct Func {
     noreturn: bool
     /// Its number among the unit's functions whose address is taken.
     slot: u32
+}
+
+pub struct CatchRegion {
+    id: u32
+    direct_throw: bool
+    callees: Vec<str>
+    callee_set: Set<str>
+}
+
+pub struct FnEffect {
+    direct_throw: bool
+    callees: Vec<str>
+    catches: Vec<(u32, Vec<str>)>
+}
+
+/// Co-located same-file guard helper emitted for `__attribute__((cleanup(fn)))`.
+pub struct CleanupGuard {
+    guard_name: str
+    guard_key: str
+    callee_key: str
+    call_stmt: str
+    direct_throw: bool
 }
 
 /// A hand-written function: whether it can fail and so needs a `?`.
@@ -69,6 +99,7 @@ pub struct G {
     path: str
     enums: Map<u64, i64>
     enum_names: Map<u64, str>
+    enum_const_names: Set<str> = Set.new<str>()
     globals: Vec<Global>
     global_of: Map<u64, u32>
     global_named: Map<str, u32>
@@ -105,6 +136,17 @@ pub struct G {
     frame: u32
     has_frame: bool
     has_alloca: bool
+    has_vla: bool = false
+    has_cleanup: bool = false
+    emitted_cleanup: bool = false
+    has_r1_barrier: bool = false
+    /// AST decl IDs of VLA locals in the current function (suppresses raw-slice hoisting).
+    vla_ids: Set<u64> = Set.new<u64>()
+    /// Live VLA metadata in the current function: decl id -> `(base_var, bound_i64_var, elem_size)`.
+    vla_bounds: Map<u64, (str, str, u32)> = Map.new<u64, (str, str, u32)>()
+    /// Deduplicated per-unit cleanup guard helpers (`priv fn c2_cleanup_N`).
+    cleanup_guards: Vec<CleanupGuard> = []
+    cleanup_guard_of: Map<str, u64> = Map.new<str, u64>()
     ret: u32
     ret_struct: bool
     temps: u64
@@ -153,6 +195,74 @@ pub struct G {
     step_budget: bool = false
     /// Opt-in debug safety mode: disables hoisted raw-slice fast paths so writes hit Cx barriers.
     pub debug_safety: bool = false
+    /// Active pruning roots for this compilation pass (empty when pruning is disabled).
+    active_roots: Set<str> = Set.new<str>()
+    /// Static globals targeted by a non-static alias in this TU (must emit qualified `var <unit>:<name>`).
+    static_aliased_vars: Set<u32> = Set.new<u32>()
+    /// Qualified key (`<unit>:<name>`) of the function currently being lowered.
+    fn_key: str = ""
+    /// Structural throw tracking for the function currently being lowered.
+    fn_direct_throw: bool = false
+    fn_unguarded_callees: Vec<str> = []
+    fn_unguarded_set: Set<str> = Set.new<str>()
+    fn_catch_regions: Vec<CatchRegion> = []
+    catch_stack: Vec<CatchRegion> = []
+    next_catch_id: u32 = 0u32
+    /// Recorded structural throw graphs (`ef` + `ef_catch`) per emitted function index.
+    fn_effects: Map<u32, FnEffect> = Map.new<u32, FnEffect>()
+}
+
+/// Records an unguarded direct throw (`?`) in the innermost open `try` region, or in the function.
+pub fn G.note_direct_throw(mut g: G) {
+    if !g.catch_stack.is_empty() {
+        let top = g.catch_stack.len() - 1u64
+        g.catch_stack[top].direct_throw = true
+    } else {
+        g.fn_direct_throw = true
+    }
+}
+
+/// Records a direct call edge `key` in the innermost open `try` region, or in the function.
+pub fn G.note_callee(mut g: G, key: str) {
+    if key.is_empty() { return }
+    if !g.catch_stack.is_empty() {
+        let top = g.catch_stack.len() - 1u64
+        if g.catch_stack[top].callee_set.insert(key.clone()) {
+            g.catch_stack[top].callees.push(key.clone())
+        }
+    } else {
+        if g.fn_unguarded_set.insert(key.clone()) {
+            g.fn_unguarded_callees.push(key.clone())
+        }
+    }
+}
+
+/// Whether `name` refers to an undefined weak external variable declaration in this TU.
+pub fn G.is_weak_ext_var(g: G, name: str) -> bool {
+    if g.global_named.lookup(name) is .Some(k) {
+        let gv = g.globals[k.to_u64()]
+        return !gv.defined && gv.alias_target.is_empty() && gv.is_weak
+    }
+    false
+}
+
+/// Whether `name` refers to an undefined weak external function declaration in this TU.
+pub fn G.is_weak_ext_fn(g: G, name: str) -> bool {
+    if g.func_named.lookup(name) is .Some(k) {
+        let fv = g.funcs[k.to_u64()]
+        return fv.node == 0u32 && fv.alias_target.is_empty() && fv.is_weak
+    }
+    false
+}
+
+/// Package-visible function identifier inside `namespace c2gen.<unit>`, avoiding collisions
+/// with unit-level dispatcher functions (`dispatch`, `dispatch6`, `dispatch_*`, `dispatch6_*`).
+pub fn fn_mangled(name: str) -> str {
+    let s = safe(name)
+    if s == "dispatch" || s == "dispatch6" || s.starts_with("dispatch_") || s.starts_with("dispatch6_") {
+        return "fn_$s"
+    }
+    s
 }
 
 /// A comment of the C file.
@@ -412,9 +522,14 @@ pub fn G.constant(mut g: G, n: u32) -> Option<i64> {
             if kind == b"LValueToRValue" || kind == b"ArrayToPointerDecay" || kind == b"FunctionToPointerDecay" || kind == b"ToVoid" { return .None }
             let child = x.child
             if g.folding && kind == b"PointerToBoolean" {
-                // A resolved data or function address is non-null. Its truth
-                // value occupies one byte, independent of the address bits.
-                if g.address_constant(child) is .Some(_) { return .Some(1i64) }
+                // A resolved data or function address is non-null unless it is an undefined weak reference
+                // (which may resolve to NULL at link time).
+                if g.address_constant(child) is .Some((rk, rname, _)) {
+                    if (rk == R_VAR && g.is_weak_ext_var(rname)) || (rk == R_FN && g.is_weak_ext_fn(rname)) {
+                        return .None
+                    }
+                    return .Some(1i64)
+                }
             }
             if g.folding && kind == b"FloatingToBoolean" {
                 if g.float_constant(child) is .Some(v) { return yes(v != 0.0) }
@@ -510,7 +625,7 @@ fn G.constant_variable(mut g: G, n: u32) -> Option<i64> {
     let k = g.global_of.lookup(x.to)
     if k is .Some(i) {
         let idx = i.to_u64()
-        if !g.globals[idx].defined { return .None }
+        if !g.globals[idx].defined || g.globals[idx].is_weak || !g.globals[idx].alias_target.is_empty() { return .None }
         let ty = g.globals[idx].ty
         if !g.y.is_readonly_object(ty) { return .None }
         let q = g.y.at(ty)

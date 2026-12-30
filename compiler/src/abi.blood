@@ -115,3 +115,142 @@ pub fn G.external_data(mut g: G, mut out: std.bytes.Bytes) {
         }
     }
 }
+
+// ============================================================================
+// WebAssembly-style calling-shape encoding for always-on indirect call checks
+// ============================================================================
+//
+// <= 6 slots (counting hidden sret pointer in slot 0 and trailing va_list in last slot):
+//   bit  31    : 0
+//   bit  30    : 1  (0x4000_0000)
+//   bits 0..2  : return class (0=void, 1=i32/ptr, 2=i64, 3=f32, 4=f64)
+//   bit  3     : sret (1 = hidden struct-return pointer in slot 0)
+//   bit  4     : variadic (1 = trailing va_list pointer in last slot)
+//   bits 5..7  : n_slots (0..6)
+//   bits 8..19 : 2 bits per slot i in 0..6 (0=i32/ptr, 1=i64, 2=f32, 3=f64)
+// > 6 slots:
+//   bit  31    : 1  (0x8000_0000)
+//   bits 0..30 : deterministic 31-bit FNV-1a hash of canonical Wasm shape string
+
+pub const SHAPE_VOID_0: u32 = 0x40000000u32
+pub const SHAPE_CMP2: u32 = 0x40000041u32
+pub const SHAPE_CMP3: u32 = 0x40000061u32
+
+@overflow(wrap)
+pub fn fnv1a_32_shape(s: str) -> u32 {
+    let h: u32 = 2166136261u32
+    for b in std.bytes.of_str(s) {
+        h = (h ^ b.to_u32()) * 16777619u32
+    }
+    h
+}
+
+priv fn wasm_ret_class_of_atom(s: str) -> (u32, bool) {
+    match s {
+        "()" => (0u32, false)
+        "sret" => (1u32, true)
+        "i64" | "u64" => (2u32, false)
+        "f32" => (3u32, false)
+        "f64" => (4u32, false)
+        _ => (1u32, false)
+    }
+}
+
+priv fn wasm_slot_class_of_atom(s: str) -> u32 {
+    match s {
+        "i64" | "u64" => 1u32
+        "f32" => 2u32
+        "f64" => 3u32
+        _ => 0u32
+    }
+}
+
+priv fn wasm_ret_tag(rc: u32) -> str {
+    match rc {
+        0u32 => "v"
+        1u32 => "i"
+        2u32 => "l"
+        3u32 => "f"
+        _ => "d"
+    }
+}
+
+priv fn wasm_slot_tag(sc: u32) -> str {
+    match sc {
+        0u32 => "i"
+        1u32 => "l"
+        2u32 => "f"
+        _ => "d"
+    }
+}
+
+priv fn wasm_call_shape_encode(
+    ret_class: u32,
+    is_sret: bool,
+    is_variadic: bool,
+    slots: Vec<u32>
+) -> (u32, str) {
+    let canon = std.bytes.Bytes.with_capacity(32u64)
+    canon.push_str(wasm_ret_tag(ret_class))
+    canon.push_byte(':')
+    canon.push_byte(if is_sret { '1' } else { '0' })
+    canon.push_byte(':')
+    canon.push_byte(if is_variadic { '1' } else { '0' })
+    canon.push_byte(':')
+    for i in 0u64..slots.len() {
+        if i > 0u64 { canon.push_byte(',') }
+        canon.push_str(wasm_slot_tag(slots[i]))
+    }
+    let canon_str = canon.into_str_lossy()
+    if slots.len() <= 6u64 {
+        let v = 0x40000000u32
+            | (ret_class & 7u32)
+            | (if is_sret { 8u32 } else { 0u32 })
+            | (if is_variadic { 16u32 } else { 0u32 })
+            | (slots.len().to_u32() << 5u32)
+        for i in 0u64..slots.len() {
+            v = v | ((slots[i] & 3u32) << (8u32 + i.to_u32() * 2u32))
+        }
+        return (v, canon_str)
+    }
+    let h = fnv1a_32_shape(canon_str)
+    (0x80000000u32 | (h & 0x7fffffffu32), canon_str)
+}
+
+/// Computes `(shape_u32, canonical_wasm_shape_str)` from an encoded `link-v2` `enc_sig`.
+pub fn wasm_call_shape_from_sig(sig: str) -> (u32, str) {
+    let parts = sig.split(",")
+    if parts.is_empty() { return (SHAPE_VOID_0, "v:0:0:") }
+    let (ret_class, is_sret) = wasm_ret_class_of_atom(parts[0])
+    let is_variadic = false
+    let slots: Vec<u32> = []
+    for i in 1u64..parts.len() {
+        if parts[i] == "*" { is_variadic = true }
+        slots.push(wasm_slot_class_of_atom(parts[i]))
+    }
+    wasm_call_shape_encode(ret_class, is_sret, is_variadic, slots)
+}
+
+/// Computes `(shape_u32, canonical_wasm_shape_str)` from a prototyped C function type.
+pub fn wasm_call_shape_from_type(y: Types, ty: u32) -> (u32, str) {
+    wasm_call_shape_from_sig(signature(y, ty))
+}
+
+/// Computes `(shape_u32, canonical_wasm_shape_str)` for an unprototyped indirect call
+/// using the call expression's return type and promoted argument types.
+pub fn wasm_call_shape_from_call(
+    y: Types,
+    ret_ty: u32,
+    arg_tys: Vec<u32>,
+    is_variadic: bool
+) -> (u32, str) {
+    let is_sret = y.at(ret_ty).shape == .Rec
+    let (ret_class, _) = if is_sret { (1u32, true) } else { wasm_ret_class_of_atom(y.blood(ret_ty)) }
+    let slots: Vec<u32> = []
+    if is_sret { slots.push(0u32) }
+    for at in arg_tys {
+        slots.push(wasm_slot_class_of_atom(y.blood(at)))
+    }
+    if is_variadic { slots.push(0u32) }
+    wasm_call_shape_encode(ret_class, is_sret, is_variadic, slots)
+}

@@ -21,26 +21,82 @@ priv const LIFE_FINALIZING: u32 = 0x9110u32
 priv const LIFE_FINALIZED: u32 = 0x9114u32
 priv const LIFE_CTOR_STATE: u32 = 0x9118u32
 
-@derive(Copy)
-pub struct Mark { sp: u32, seq: u32 }
+/// Magic tag stored at offset 0 of a 16-byte guest `jmp_buf` header (`"JMP2"`).
+pub const JMP_MAGIC: u32 = 0x4a4d5032u32
+/// Hard cap on active `setjmp` marks within a single activation (§1.2, §7.2).
+priv const MAX_MARKS_PER_FRAME: u64 = 256u64
 
-/// Arms a `setjmp` site, recording its dynamic invocation ID in `env[0]`.
-@inline @overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark {
-    c.jump_seq = c.jump_seq + 1u32
-    if c.jump_seq == 0u32 { c.jump_seq = 1u32 }
+/// Arms an activation-scoped `setjmp` site, storing a 16-byte header
+/// (`JMP_MAGIC`, 64-bit `seq` low/high, reserved `0`) in `env[0..16]`.
+/// Enforces `<= 256` active marks per activation (`FAULT_STACK` on overflow).
+@overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark fails { Thrown } {
+    if env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) || !c.write_ok(env, 16u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => {
+            fail_bad_jmp(mut c, env)?
+            0u32
+        }
+    }
+    let active = 0u64
+    let i = c.marks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.marks[i].frame != top { break }
+        active += 1u64
+    }
+    if active >= MAX_MARKS_PER_FRAME {
+        let _ = c.stack_full()?
+    }
+    c.jump_seq = c.jump_seq + 1u64
+    if c.jump_seq == 0u64 { c.jump_seq = 1u64 }
     let seq = c.jump_seq
-    if env >= RT_LO { c.set_u32(env, seq) }
-    Mark { sp: c.sp, seq }
+    c.set_u32(env, JMP_MAGIC)
+    c.set_u32(env + 4u32, (seq & 0xffffffffu64).to_u32())
+    c.set_u32(env + 8u32, (seq >> 32u64).to_u32())
+    c.set_u32(env + 12u32, 0u32)
+    let dyn_len = c.dyn.len()
+    let sp = c.sp
+    c.marks.push(MarkSlot { env, seq, frame: top, sp, dyn_len })
+    Mark { env, seq, frame: top, sp, dyn_len }
 }
 
-pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
-    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
+/// Matches a `Thrown` exception against an active `setjmp` mark `k`, restoring stack and dynamic
+/// allocations while retaining `k` and truncating inner marks. Returns `longjmp`'s value (`0 -> 1`).
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => { fail Thrown {} }
+    }
+    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.jump_target_seq != k.seq
+        || k.env != env || k.frame != top {
+        fail Thrown {}
+    }
+    let found_idx = c.marks.len()
+    let i = c.marks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let slot = c.marks[i]
+        if slot.seq == k.seq && slot.env == env && slot.frame == top {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx == c.marks.len() {
+        fail Thrown {}
+    }
+    let val = c.exc_code.to_i32()
     c.sp = k.sp
+    if c.dyn.len() > k.dyn_len { c.dyn.truncate(k.dyn_len) }
+    c.marks.truncate(found_idx + 1u64)
     c.exc_group = 0u32
-    c.exc_data = 0u32
-    c.exc_msg = 0u32
     c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
     c.jump_target_seq = 0u64
+    if val == 0i32 { 1i32 } else { val }
 }
 
 /// Type-level throw witness for `try` regions whose body may not syntactically throw.
@@ -59,20 +115,52 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 }
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
-    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 4u64 > c.brk || !fits(c, env, 4u32) {
+    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) {
         fail_bad_jmp(mut c, env)?
     }
-    let seq = c.u32(env)
-    if seq == 0u32 { fail_bad_jmp(mut c, env)? }
+    let magic = c.u32(env)
+    let lo = c.u32(env + 4u32).to_u64()
+    let hi = c.u32(env + 8u32).to_u64()
+    let resv = c.u32(env + 12u32)
+    let seq = lo | (hi << 32u64)
+    if magic != JMP_MAGIC || seq == 0u64 || resv != 0u32 {
+        fail_bad_jmp(mut c, env)?
+    }
+    let target_frame = 0u32
+    let found_mark = false
+    let mi = c.marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let slot = c.marks[mi]
+        if slot.seq == seq && slot.env == env {
+            target_frame = slot.frame
+            found_mark = true
+            break
+        }
+    }
+    if !found_mark {
+        fail_bad_jmp(mut c, env)?
+    }
+    let frame_live = false
+    let fi = c.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if c.frames[fi] == target_frame {
+            frame_live = true
+            break
+        }
+    }
+    if !frame_live {
+        fail_bad_jmp(mut c, env)?
+    }
     c.exc_group = JUMP_GROUP
     c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
-    c.exc_msg = seq
-    c.jump_target_seq = seq.to_u64()
+    c.exc_msg = (seq & 0xffffffffu64).to_u32()
+    c.jump_target_seq = seq
     fail Thrown {}
 }
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
-@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 @overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
     if c.finalizing == 2u8 || c.finalized || c.exited {
@@ -110,12 +198,13 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
         let f = c.u32(ATEXIT_TABLE + n * 4u32)
         ran = ran + 1u32
         if f != 0u32 {
-            let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+            let _ = c.call6(f, SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
         }
     }
     c.finalizing = 2u8
     c.set_u32(ATEXIT_RUNNING, 0u32)
     c.set_u32(LIFE_FINALIZING, 2u32)
+    lz4.code.call.run_destructors(mut c)?
 }
 
 @cold pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {

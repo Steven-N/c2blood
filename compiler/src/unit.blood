@@ -28,6 +28,11 @@ pub fn G.collect(mut g: G, n: u32) {
                 if ty == T_BAD { if g.y.enum_of.lookup(owned) is .Some(e) { ty = g.y.read_with_owned(g.t, written, e) } }
             }
             if ty == T_BAD { ty = g.y.read_of(g.t, x.ty, x.dty) }
+            if x.has(F_VM) || g.has_vm_child(n) {
+                if ty == T_BAD || g.type_has_zero_array(ty) {
+                    g.trouble(n, "E_UNSUPPORTED: variable-length array typedef is unsupported")
+                }
+            }
             if ty != T_BAD {
                 let forced: u32 = 0u32
                 for k in g.children(n) {
@@ -70,11 +75,21 @@ pub fn G.collect(mut g: G, n: u32) {
             let ty = g.type_of(n)
             g.y.spare = T_BAD
             let init = g.initializer(n)
+            let alias_tgt = g.extract_alias_target(n)
+            let is_weak = x.has(F_WEAK)
+            let is_hidden = x.has(F_HIDDEN)
             if k is .Some(i) {
                 g.global_of.insert(x.id, i)
                 let v = i.to_u64()
                 if init != 0u32 { g.globals[v].init = init }
-                if !x.has(F_EXTERN) { g.globals[v].defined = true }
+                if is_weak { g.globals[v].is_weak = true }
+                if is_hidden { g.globals[v].is_hidden = true }
+                if !alias_tgt.is_empty() {
+                    g.globals[v].alias_target = alias_tgt
+                    g.globals[v].defined = false
+                } else if !x.has(F_EXTERN) && g.globals[v].alias_target.is_empty() {
+                    g.globals[v].defined = true
+                }
                 // a later declaration may complete `int a[]`
                 if g.y.size(g.t, ty) > 0u32 {
                     g.globals[v].ty = ty
@@ -85,7 +100,8 @@ pub fn G.collect(mut g: G, n: u32) {
             let text = g.t.text(x.ty)
             let i = g.globals.len().to_u32()
             let ro_obj = g.y.is_readonly_object(ty)
-            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: ro_obj, defined: !x.has(F_EXTERN) || init != 0u32, used: false, placed: false, ro: false, off: 0u32 })
+            let defined = (!x.has(F_EXTERN) || init != 0u32) && alias_tgt.is_empty()
+            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: ro_obj, is_weak, is_hidden, alias_target: alias_tgt, defined, used: false, placed: false, ro: false, off: 0u32 })
             g.global_named.insert(name, i)
             g.global_of.insert(x.id, i)
         }
@@ -95,17 +111,23 @@ pub fn G.collect(mut g: G, n: u32) {
             g.y.spare = T_BAD
             let ty = g.y.read_of(g.t, x.ty, x.dty)
             if body != 0u32 { ty = g.with_parameters(n, ty) }
+            let alias_tgt = g.extract_alias_target(n)
+            let is_weak = x.has(F_WEAK)
+            let is_hidden = x.has(F_HIDDEN)
             if g.func_named.lookup(name) is .Some(k) {
                 let i = k.to_u64()
                 if x.has(F_STATIC) { g.funcs[i].is_static = true }
                 if !own_copy(x) { g.funcs[i].is_inline = false }
                 if gnu_copy(x) { g.funcs[i].is_static = true }
+                if is_weak { g.funcs[i].is_weak = true }
+                if is_hidden { g.funcs[i].is_hidden = true }
+                if !alias_tgt.is_empty() { g.funcs[i].alias_target = alias_tgt }
                 g.funcs[i].inline_mode = merge_inline(g.funcs[i].inline_mode, inline_of(x))
                 if body != 0u32 { g.funcs[i].node = n; g.funcs[i].ty = ty }
                 return
             }
             let k = g.funcs.len().to_u32()
-            g.funcs.push(Func { name: name.clone(), node: if body != 0u32 { n } else { 0u32 }, ty, is_static: x.has(F_STATIC) || gnu_copy(x), is_inline: own_copy(x), inline_mode: inline_of(x), variadic: x.has(F_VARIADIC), used: false, taken: false, noreturn: false, slot: 0u32 })
+            g.funcs.push(Func { name: name.clone(), node: if body != 0u32 { n } else { 0u32 }, ty, is_static: x.has(F_STATIC) || gnu_copy(x), is_inline: own_copy(x), is_weak, is_hidden, alias_target: alias_tgt, pub_local: false, inline_mode: inline_of(x), variadic: x.has(F_VARIADIC), used: false, taken: false, noreturn: false, slot: 0u32 })
             g.func_named.insert(name, k)
         }
         _ => {}
@@ -185,6 +207,8 @@ priv fn G.enum_storage(mut g: G, n: u32) -> u32 {
             next = g.enum_value(c.child) ?? { g.trouble(k, "unsupported enum initializer"); return T_BAD }
         }
         g.enums.insert(c.id, next)
+        let ec_name = g.t.text(c.name)
+        if !ec_name.is_empty() { g.enum_const_names.insert(ec_name) }
         if next < lo { lo = next }
         if next > hi { hi = next }
         next = next.wrapping_add(1i64)
@@ -234,27 +258,120 @@ pub fn G.global(mut g: G, x: Node) -> u32 {
     i
 }
 
-/// The place of a global: file-private static globals inline directly as `S/D + off`;
-/// extern globals remain named (`data_name` or `c2gen.g.<name>`).
+/// True iff declaration node `n` carries a direct `WeakRefAttr` child.
+priv fn G.has_weakref_attr(g: G, n: u32) -> bool {
+    let k = g.t.at(n).child
+    while k != 0u32 {
+        if g.t.at(k).kind == .WeakRef { return true }
+        k = g.t.at(k).next
+    }
+    false
+}
+
+/// Extracts the target symbol name from a direct `AliasAttr` child (ignoring `weakref`,
+/// which Clang lowers with both `WeakRefAttr` and `AliasAttr` and must fail closed).
+priv fn G.extract_alias_target(g: G, n: u32) -> str {
+    if g.has_weakref_attr(n) { return "" }
+    let k = g.t.at(n).child
+    while k != 0u32 {
+        let c = g.t.at(k)
+        if c.kind == .Alias && c.val.len > 0u32 { return g.t.text(c.val) }
+        k = c.next
+    }
+    ""
+}
+
+/// Extracts and validates an integer priority `0..65535` (default `65535`) from a
+/// `ConstructorAttr` or `DestructorAttr` AST node.
+priv fn G.extract_ctor_dtor_priority(mut g: G, attr_node: u32, owner: str) -> u32 {
+    let ax = g.t.at(attr_node)
+    if ax.val.len > 0u32 {
+        let raw = g.t.text(ax.val).trim()
+        if parse_strict_u32(raw) is .Some(v) && v <= 65535u32 {
+            return v
+        }
+        g.trouble(attr_node, "E_UNSUPPORTED: $owner: invalid constructor/destructor priority '$raw' (expected 0..65535)")
+        return 65535u32
+    }
+    if ax.at == ax.end && !ax.has(F_MACRO) {
+        return 65535u32
+    }
+    // Fallback for un-normalized direct unit JSON invocations: parse literal `(N)` from source if non-macro.
+    if !ax.has(F_MACRO) && ax.file != 0u16 && ax.file.to_u64() < g.t.files.len() {
+        let path = g.t.files[ax.file.to_u64()].clone()
+        if g.sources.get_view(path) is .Some(s) {
+            let a = ax.at.to_u64()
+            let b = ax.end.to_u64() + ax.end_len.to_u64()
+            if b <= s.len() && a < b {
+                let text = std.text.from_utf8_lossy(s.view_of()[a..b])
+                let open = text.find("(") catch { NotFound => text.len() }
+                let close = text.find(")") catch { NotFound => text.len() }
+                if open < close && close < text.len() {
+                    let inner = text[open + 1u64..close].trim()
+                    if parse_strict_u32(inner) is .Some(v) && v <= 65535u32 {
+                        return v
+                    }
+                }
+            }
+        }
+    }
+    g.trouble(attr_node, "E_UNSUPPORTED: $owner: unresolved constructor/destructor priority")
+    65535u32
+}
+
+/// Resolves TU-local `static` variable alias chains without bypassing non-static or weak aliases.
+priv fn G.resolve_local_var_alias(mut g: G, k: u32) -> u32 {
+    let cur = k
+    let seen = Set.new<u32>()
+    for _ in 0u32..16u32 {
+        let gv = g.globals[cur.to_u64()]
+        if !gv.is_static || gv.alias_target.is_empty() { return cur }
+        if !seen.insert(cur) {
+            g.trouble(0u32, "cyclic static variable alias involving ${gv.name}")
+            return cur
+        }
+        let .Some(next_k) = g.global_named.lookup(gv.alias_target) else { return cur }
+        cur = next_k
+    }
+    cur
+}
+
+/// The place of a global: strong file-private static globals inline directly as `S/D + off`;
+/// weak globals, aliased globals, and extern globals ALWAYS route through `c2gen.g.<name>`
+/// so static initializers and accesses target the linker winner.
 pub fn G.global_place(mut g: G, k: u32, ty: u32) -> Place {
-    let i = k.to_u64()
-    if g.globals[i].defined {
-        g.use_global(k)
+    let rk = g.resolve_local_var_alias(k)
+    let i = rk.to_u64()
+    if g.globals[i].defined && !g.globals[i].is_weak && g.globals[i].alias_target.is_empty() {
+        g.use_global(rk)
         if g.globals[i].is_static {
             let base: str = if g.globals[i].ro { "S" } else { "D" }
             return .Mem { base, rank: 0u8, off: g.globals[i].off, ty }
         }
-        return .Mem { base: g.data_name(k), rank: 0u8, off: 0u32, ty }
+        return .Mem { base: g.data_name(rk), rank: 0u8, off: 0u32, ty }
     }
     let name = g.globals[i].name.clone()
-    if !g.globals[i].used { g.globals[i].used = true; g.wants.push(name.clone()) }
+    if g.globals[i].defined && g.globals[i].is_weak {
+        if g.active_roots.is_empty() || g.active_roots.contains(name) {
+            g.use_global(rk)
+        }
+    } else {
+        g.globals[i].used = true
+    }
+    if !g.wants.contains(name) { g.wants.push(name.clone()) }
     .Mem { base: "c2gen.g.${safe(name)}", rank: 0u8, off: 0u32, ty }
 }
 
 /// A name for the data that no function, constant or local has.
 fn G.data_name(g: G, k: u32) -> str {
-    let name = safe(g.globals[k.to_u64()].name)
-    if g.func_named.contains(g.globals[k.to_u64()].name) { "${name}_data" } else { name }
+    let raw = g.globals[k.to_u64()].name.clone()
+    let name = safe(raw)
+    if g.func_named.contains(raw) || name == "dispatch" || name == "dispatch6" ||
+        name.starts_with("dispatch_") || name.starts_with("dispatch6_") {
+        "${name}_data"
+    } else {
+        name
+    }
 }
 
 priv fn G.use_global(mut g: G, k: u32) {
@@ -702,15 +819,18 @@ priv fn G.place_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
         .Predefined => { let name = g.own_name(n); .Some((R_RO, "", g.string_at(name, std.bytes.of_str(name)))) }
         .Ref => {
             if x.to_kind == .Function {
-                let name = g.t.text(x.name)
-                if g.take_function(name) is .Some(slot) { return .Some((R_OWN, "", slot)) }
-                return .Some((R_FN, name, 0u32))
+                let target = g.resolve_local_fn_alias(g.t.text(x.name))
+                if g.take_function(target) is .Some(slot) { return .Some((R_OWN, "", slot)) }
+                return .Some((R_FN, target, 0u32))
             }
             if g.locals.contains(x.to) { return .None }
-            let k = g.global(x)
+            let k = g.resolve_local_var_alias(g.global(x))
             let _ = g.global_place(k, T_U32)
             let i = k.to_u64()
-            if g.globals[i].defined { return .Some((if g.globals[i].ro { R_RO } else { R_RW }, "", g.globals[i].off)) }
+            // Never fold weak or aliased globals to unit-local R_RO/R_RW; emit R_VAR so static initializers target the linker winner.
+            if g.globals[i].defined && !g.globals[i].is_weak && g.globals[i].alias_target.is_empty() {
+                return .Some((if g.globals[i].ro { R_RO } else { R_RW }, "", g.globals[i].off))
+            }
             .Some((R_VAR, g.globals[i].name.clone(), 0u32))
         }
         .Member => {
@@ -891,6 +1011,13 @@ priv fn G.scan_one(mut g: G, k: u32, void_ctx: bool) {
         if is_atomic_type(g.t.text(x.ty)) || is_atomic_type(g.t.text(x.dty)) {
             g.mem_ids.insert(x.id)
         }
+        if x.has(F_CLEANUP) {
+            g.mem_ids.insert(x.id)
+            g.has_cleanup = true
+        }
+    }
+    if x.kind == .Asm {
+        g.has_r1_barrier = true
     }
     if x.kind == .Implicit && g.t.raw(x.val) == b"ArrayToPointerDecay" {
         let r = g.base_ref(x.child)
@@ -1036,13 +1163,13 @@ pub fn G.reg_memcpy_target(mut g: G, arg: u32, n_node: u32) -> u64 {
     rx.to
 }
 
-/// Whether `n` contains any direct `setjmp`/`_setjmp`/`sigsetjmp` call.
-priv fn G.contains_setjmp(g: G, n: u32) -> bool {
+/// Whether `n` contains any direct `setjmp`/`_setjmp` call.
+pub fn G.contains_setjmp(g: G, n: u32) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     if x.kind == .Call {
         let name = g.callee(n)
-        if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { return true }
+        if name == "setjmp" || name == "_setjmp" { return true }
     }
     let c = x.child
     while c != 0u32 {
@@ -1245,6 +1372,13 @@ pub fn G.function(mut g: G, k: u32) -> str {
     let ty = g.funcs[i].ty
     let q = g.y.at(ty)
     g.fname = name.clone()
+    g.fn_key = "${g.unit}:$name"
+    g.fn_direct_throw = false
+    g.fn_unguarded_callees = []
+    g.fn_unguarded_set = Set.new<str>()
+    g.fn_catch_regions = []
+    g.catch_stack = []
+    g.next_catch_id = 0u32
     g.y.forget(0u64)
     g.locals = Map.new<u64, Local>()
     g.array_sizes = Map.new<u64, str>()
@@ -1275,6 +1409,12 @@ pub fn G.function(mut g: G, k: u32) -> str {
     g.frame = 0u32
     g.has_frame = false
     g.has_alloca = false
+    g.has_vla = false
+    g.has_cleanup = false
+    g.emitted_cleanup = false
+    g.has_r1_barrier = false
+    g.vla_ids = Set.new<u64>()
+    g.vla_bounds = Map.new<u64, (str, str, u32)>()
     g.temps = 0u64
     g.brk = .Nowhere
     g.cont = .Nowhere
@@ -1346,6 +1486,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
     }
     if q.variadic { params.push(", va: u32") }
     if g.tangled(body) { g.flatten(body) } else { let kids = g.children(body); g.list(kids, 0u64) }
+    g.validate_scoped_jumps(body)
     g.hoist_mem = false
     g.hoist_var = ""
     if g.frame > 8388608 { g.trouble(n, "static frame exceeds the 8 MiB guest stack") }
@@ -1355,12 +1496,50 @@ pub fn G.function(mut g: G, k: u32) -> str {
     let ret = if g.ret_struct { "u32" } else { g.y.blood(g.ret) }
     let arrow = if shape == .Void && !g.ret_struct { "" } else { " -> $ret" }
     let ours = g.is_ours(k)
-    let head = if ours { "fn ${safe(name)}(mut c: rt.Cx$params)" } else { "pub fn rt.Cx.${method(name)}(mut c: rt.Cx$params)" }
-    let fn_key = if ours { "${g.unit}:$name" } else { name.clone() }
+    let pub_kw = if !ours || g.funcs[i].pub_local { "pub " } else { "" }
+    let head = "${pub_kw}fn ${fn_mangled(name)}(mut c: rt.Cx$params)"
+    let fn_key = g.fn_key.clone()
     let whole = text.to_str() ?? std.text.from_utf8_lossy(text.view_of())
     let inl = g.inline_attr(k, body, whole)
     o.push_str("${inl}@overflow(wrap)\n$head$arrow needs { rt.World }\x0e$fn_key\x04 {\n")
-    if g.has_frame || q.variadic {
+    // Three-tier frame prologue (§7.2):
+    //   Tier 1: plain static frame -> inline c.sp bump + inline c.sp restore (zero Vec/defer)
+    //   Tier 2: cleanup-only static frame -> inline c.sp bump + defer c.leave(fp) (zero Vec)
+    //   Tier 3: setjmp / VLA / alloca -> enter_frame + defer leave_frame (+ mark_floor/release_marks)
+    let tier3 = g.has_leap || g.has_alloca || g.has_vla
+    let tier2 = !tier3 && g.emitted_cleanup
+    let tier1 = !tier3 && !tier2 && (g.has_frame || q.variadic)
+    if tier3 {
+        g.fn_direct_throw = true
+        g.has_frame = true
+        let aligned_min_16 = if g.frame < 16u32 { 16u32 } else { (g.frame + 15u32) & 0xfffffff0u32 }
+        let dyn0 = g.fresh_hoist_var()
+        if q.variadic {
+            o.push_str("    let fp = c.enter_va_frame(va, ${aligned_min_16}u32)?\n")
+            o.push_str("    let $dyn0 = c.dyn.len()\n")
+            o.push_str("    defer c.leave_frame(va - 16u32, $dyn0)\n")
+        } else {
+            o.push_str("    let fp = c.enter_frame(${aligned_min_16}u32)?\n")
+            o.push_str("    let $dyn0 = c.dyn.len()\n")
+            o.push_str("    defer c.leave_frame(fp, $dyn0)\n")
+        }
+        if g.has_leap {
+            let mk0 = g.fresh_hoist_var()
+            o.push_str("    let $mk0 = c.mark_floor()\n")
+            o.push_str("    defer c.release_marks($mk0)\n")
+        }
+    } else if tier2 {
+        g.fn_direct_throw = true
+        g.has_frame = true
+        if q.variadic {
+            o.push_str("    let fp = c.enter_va(va, ${g.frame})?\n")
+            o.push_str("    defer c.leave(va - 16u32)\n")
+        } else {
+            let aligned = (g.frame + 15u32) & 0xfffffff0u32
+            o.push_str("    let fp = c.sp\n    if fp + ${aligned}u32 > rt.STACK_HI { let _ = c.stack_full()? }\n    c.sp = fp + ${aligned}u32\n    defer c.leave(fp)\n")
+        }
+    } else if tier1 {
+        g.fn_direct_throw = true
         if q.variadic {
             o.push_str("    let fp = c.enter_va(va, ${g.frame})?\n")
         } else {
@@ -1373,7 +1552,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
     if fn_hoist == 2u8 { o.push_str("    let $fn_hoist_var = c.m.slice_mut(0u64, c.mem_len())\n") }
     else if fn_hoist == 1u8 { o.push_str("    let $fn_hoist_var = c.m[0u64..c.mem_len()]\n") }
     for t in copies { o.push_str("    $t\n") }
-    // resolve the marks of `return`; the arguments of a variadic function go as well
+    // resolve the marks of `return`; Tier 2 & Tier 3 rewind via defer AFTER user cleanups
     let base = if q.variadic { "va - 16" } else { "fp" }
     let ends_returning = false
     let lines = joined_lets(whole.lines())
@@ -1392,17 +1571,26 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let mark = l.find("\x01") catch { NotFound => { o.push_str(l); o.push_byte('\n'); if !l.trim().is_empty() { ends_returning = false }; continue } }
         let pad = l[0u64..mark].clone()
         let v = l[mark + 1u64..l.len()].clone()
-        if !g.has_frame { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
+        if !tier1 { o.push_str(if v.is_empty() { "${pad}return\n" } else { "${pad}return $v\n" }) }
         else if v.is_empty() { o.push_str("${pad}c.sp = $base\n${pad}return\n") }
         else if is_plain(v) { o.push_str("${pad}c.sp = $base\n${pad}return $v\n") }
         else { o.push_str("${pad}let _r: $ret = $v\n${pad}c.sp = $base\n${pad}return _r\n") }
         ends_returning = mark <= 4u64
     }
     if !ends_returning {
-        if g.has_frame { o.push_str("    c.sp = $base\n") }
+        if tier1 { o.push_str("    c.sp = $base\n") }
         if g.ret_struct { o.push_str("    ret\n") } else if shape != .Void { o.push_str("    ${zero_of(g.y, g.ret)}\n") }
     }
     o.push_str("}\n")
+    let catches: Vec<(u32, Vec<str>)> = []
+    for cr in g.fn_catch_regions {
+        catches.push((cr.id, cr.callees.clone()))
+    }
+    g.fn_effects.insert(k, FnEffect {
+        direct_throw: g.fn_direct_throw,
+        callees: g.fn_unguarded_callees.clone(),
+        catches
+    })
     o.to_str() ?? std.text.from_utf8_lossy(o.view_of())
 }
 
@@ -1468,7 +1656,7 @@ priv fn G.inline_attr(g: G, k: u32, body: u32, emitted: str) -> str {
     if mode == .Hint {
         if !q.variadic && g.weight(body) <= 300u32 { return "@inline " }
     }
-    if g.is_ours(k) && !g.funcs[i].taken && !q.variadic && !self_rec && !g.has_leap && g.weight(body) <= 220u32 && emitted_code_len(emitted) <= 1200u64 {
+    if g.is_ours(k) && !g.funcs[i].taken && !q.variadic && !self_rec && !g.has_leap && !g.has_cleanup && !g.has_vla && !g.has_alloca && g.weight(body) <= 220u32 && emitted_code_len(emitted) <= 1200u64 {
         return "@inline "
     }
     ""
@@ -1839,6 +2027,14 @@ priv fn G.scan_reach_subtree(g: G, top: u32, idx: DeclIndex, mut r: Reach) {
             r.mark_var(idx, g.t.text(x.name))
         } else if x.kind == .Function && k != top {
             r.mark_func(idx, g.t.text(x.name))
+        } else if x.kind == .Cleanup && x.name.len > 0u32 {
+            r.mark_func(idx, g.t.text(x.name))
+        }
+        if (x.kind == .Function || x.kind == .Var) && x.has(F_ALIAS) && !g.has_weakref_attr(k) {
+            let tgt = g.extract_alias_target(k)
+            if !tgt.is_empty() {
+                if x.kind == .Function { r.mark_func(idx, tgt) } else { r.mark_var(idx, tgt) }
+            }
         }
         if x.to != 0u64 {
             if x.to_kind == .Record {
@@ -1875,14 +2071,20 @@ priv fn G.compute_reachable(g: G, idx: DeclIndex, roots: Set<str>) -> Reach {
         let x = g.t.at(n)
         if x.kind == .Function {
             let name = g.t.text(x.name)
-            if x.has(F_STARTS) || g.has_attr_named(n, b"DestructorAttr") {
+            if g.has_weakref_attr(n) && (g.main_file == 0u16 || x.file == g.main_file) {
                 r.mark_func(idx, name)
-            } else if !x.has(F_STATIC) && (g.has_attr_named(n, b"AliasAttr") || g.has_attr_named(n, b"IFuncAttr")) {
+            } else if x.has(F_STARTS) || x.has(F_DTOR) {
+                r.mark_func(idx, name)
+            } else if !x.has(F_STATIC) && (x.has(F_ALIAS) || g.has_attr_named(n, b"IFuncAttr")) {
                 if roots.is_empty() || roots.contains(name) { r.mark_func(idx, name) }
             }
-        } else if x.kind == .Var && !x.has(F_STATIC) && g.has_attr_named(n, b"AliasAttr") {
+        } else if x.kind == .Var {
             let name = g.t.text(x.name)
-            if roots.is_empty() || roots.contains(name) { r.mark_var(idx, name) }
+            if g.has_weakref_attr(n) && (g.main_file == 0u16 || x.file == g.main_file) {
+                r.mark_var(idx, name)
+            } else if !x.has(F_STATIC) && x.has(F_ALIAS) {
+                if roots.is_empty() || roots.contains(name) { r.mark_var(idx, name) }
+            }
         }
     }
     for i in 0u64..g.funcs.len() {
@@ -1910,17 +2112,24 @@ priv fn G.compute_reachable(g: G, idx: DeclIndex, roots: Set<str>) -> Reach {
 /// Validates a single AST node against the memory-model and language restrictions.
 priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
     if x.has(F_THREAD_LOCAL) { g.trouble(n, "thread-local storage is unsupported") }
-    if x.has(F_UNSUPPORTED_ATTR) {
+    if x.kind == .WeakRef {
+        g.trouble(n, "E_UNSUPPORTED: $owner: weakref attribute is unsupported (WeakRefAttr)")
+    } else if x.has(F_UNSUPPORTED_ATTR) {
         let attr = g.t.text(x.val)
         let detail = if attr.is_empty() { "" } else { " ($attr)" }
         g.trouble(n, "$owner: unsupported declaration or attribute$detail")
     }
-    if x.kind == .Constructor && (x.at != x.end || x.has(F_MACRO)) {
-        g.trouble(n, "$owner: constructor priorities and macro attributes are unsupported")
+    if x.kind == .Visibility {
+        let vis = g.t.raw(x.val)
+        if vis != b"default" && vis != b"hidden" {
+            g.trouble(n, "E_UNSUPPORTED: $owner: unsupported visibility '${g.t.text(x.val)}'")
+        }
     }
     if x.kind == .Call {
         let callee = g.callee(n)
-        if callee.starts_with("__sync_") || callee.starts_with("__atomic_") || callee.starts_with("__c11_atomic_") {
+        if callee == "sigsetjmp" || callee == "siglongjmp" {
+            g.trouble(n, "E_UNSUPPORTED: $owner: $callee is unsupported")
+        } else if callee.starts_with("__sync_") || callee.starts_with("__atomic_") || callee.starts_with("__c11_atomic_") {
             if !(g.single_threaded_atomics && is_supported_atomic_call(callee)) {
                 g.trouble(n, "$owner: unsupported builtin $callee")
             }
@@ -1931,7 +2140,22 @@ priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
         }
     }
     if x.kind == .MaxAlign { g.trouble(n, "$owner: unsupported pragma pack layout") }
-    if x.kind == .Asm { g.trouble(n, "$owner: inline assembly is unsupported") }
+    if x.kind == .Asm {
+        if !g.is_exact_r1_memory_barrier(n) {
+            g.trouble(n, "E_UNSUPPORTED: $owner: inline assembly is unsupported")
+        }
+    }
+    if x.kind == .Function {
+        g.validate_vla_param(n, owner)
+    }
+    if x.kind == .Var && x.has(F_CLEANUP) {
+        if x.has(F_STATIC) || x.has(F_EXTERN) {
+            g.trouble(n, "E_UNSUPPORTED: $owner: cleanup attribute is unsupported on static or extern variables")
+        }
+    }
+    if x.kind == .Cleanup && x.name.len == 0u32 {
+        g.trouble(n, "E_UNSUPPORTED: $owner: missing cleanup function target")
+    }
     if x.kind == .Aligned && attribute_value(g.t, n) > 16u32 {
         g.trouble(n, "$owner: required alignment exceeds 16 bytes")
     }
@@ -1980,6 +2204,10 @@ priv fn G.validate_subtree(mut g: G, n: u32, owner: str) {
 priv fn G.validate_reachable(mut g: G, idx: DeclIndex, reach: Reach) {
     for n in g.children(1u32) {
         if !reach.decls.contains(n) { continue }
+        let x = g.t.at(n)
+        if x.kind == .Var && x.has(F_CLEANUP) {
+            g.trouble(n, "E_UNSUPPORTED: ${g.t.text(x.name)}: cleanup attribute is unsupported on file-scope variables")
+        }
         if idx.decl_troubles.get_view(n) is .Some(ts) {
             for msg in ts { g.troubles.push(msg.clone()) }
         }
@@ -1990,18 +2218,570 @@ priv fn G.validate_reachable(mut g: G, idx: DeclIndex, reach: Reach) {
     }
 }
 
+/// True iff any descendant of AST node `n` carries Clang's `isVariablyModified` flag.
+priv fn G.has_vm_child(g: G, n: u32) -> bool {
+    let c = g.t.at(n).child
+    while c != 0u32 {
+        if g.t.at(c).has(F_VM) || g.has_vm_child(c) { return true }
+        c = g.t.at(c).next
+    }
+    false
+}
+
+/// True iff resolved type `ty` is or wraps an array with unresolved count 0.
+priv fn G.type_has_zero_array(g: G, ty: u32) -> bool {
+    let cur = ty
+    let depth = 0u32
+    while cur != T_BAD && depth < 64u32 {
+        let q = g.y.at(cur)
+        if q.shape == .Arr {
+            if q.count == 0u32 { return true }
+            cur = q.of
+            depth += 1u32
+            continue
+        }
+        if q.shape == .Ptr {
+            cur = q.of
+            depth += 1u32
+            continue
+        }
+        break
+    }
+    false
+}
+
+/// True iff type spelling `s` contains a non-empty, non-constant `[...]` VLA dimension (excluding `[0]`/`[]`).
+pub fn is_vla_type_spelling(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        if b[i] != '[' { i += 1u64; continue }
+        i += 1u64
+        let start = i
+        let depth = 1u32
+        while i < n && depth > 0u32 {
+            if b[i] == '[' { depth += 1u32 }
+            else if b[i] == ']' { depth -= 1u32; if depth == 0u32 { break } }
+            i += 1u64
+        }
+        let inner = s[start..i].trim()
+        if i < n { i += 1u64 }
+        if inner.is_empty() { continue }
+        if inner.starts_with("static ") { inner = inner[7u64..inner.len()].trim() }
+        if inner.is_empty() { continue }
+        let all_digits = for ch in std.bytes.of_str(inner) {
+            if ch < '0' || ch > '9' { break false }
+        } else { true }
+        if !all_digits { return true }
+    }
+    false
+}
+
+/// True iff parameter type spelling `s` has a bracket dimension that cannot be folded as a constant.
+priv fn G.has_vla_param_type(mut g: G, s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        if b[i] != '[' { i += 1u64; continue }
+        i += 1u64
+        let start = i
+        let depth = 1u32
+        while i < n && depth > 0u32 {
+            if b[i] == '[' { depth += 1u32 }
+            else if b[i] == ']' { depth -= 1u32; if depth == 0u32 { break } }
+            i += 1u64
+        }
+        let inner = s[start..i].trim()
+        if i < n { i += 1u64 }
+        if inner.is_empty() { continue }
+        if inner.starts_with("static ") { inner = inner[7u64..inner.len()].trim() }
+        if inner.is_empty() { continue }
+        let all_digits = for ch in std.bytes.of_str(inner) {
+            if ch < '0' || ch > '9' { break false }
+        } else { true }
+        if all_digits { continue }
+        if g.enum_const_names.contains(inner) { continue }
+        let saved_odd = g.y.odd.len()
+        let folded = g.y.eval_const_bound(g.t, inner)
+        while g.y.odd.len() > saved_odd { let _ = g.y.odd.pop() catch { NotFound => { break } } }
+        if folded is .Some(_) { continue }
+        return true
+    }
+    false
+}
+
+/// Checks for erased VLA parameters (`void f(int n, int a[n])`, `int a[static n]`, `int a[*]`)
+/// whose Clang AST type decayed to a pointer while source text retains the `[...]` VLA bound.
+priv fn G.validate_vla_param(mut g: G, fn_node: u32, owner: str) {
+    let param_names = Set.new<str>()
+    let parms: Vec<u32> = []
+    for ch in g.children(fn_node) {
+        let px = g.t.at(ch)
+        if px.kind == .Parm {
+            parms.push(ch)
+            let pn = g.t.text(px.name)
+            if !pn.is_empty() { param_names.insert(pn) }
+        }
+    }
+    for p_node in parms {
+        let px = g.t.at(p_node)
+        if g.has_vla_param_type(g.t.text(px.ty)) || g.has_vla_param_type(g.t.text(px.dty)) {
+            g.trouble(p_node, "E_UNSUPPORTED: $owner: erased VLA parameter is unsupported")
+            continue
+        }
+        if px.file == 0u16 || px.file.to_u64() >= g.t.files.len() { continue }
+        let path = g.t.files[px.file.to_u64()].clone()
+        let src_text = if g.sources.get_view(path) is .Some(s) {
+            let a = px.at.to_u64()
+            let b = px.end.to_u64() + px.end_len.to_u64()
+            if b <= s.len() && a < b { std.text.from_utf8_lossy(s.view_of()[a..b]) } else { "" }
+        } else { "" }
+        if !src_text.contains("[") || !src_text.trim().ends_with("]") { continue }
+        let sb = std.bytes.of_str(src_text)
+        let sn = sb.len()
+        let pos = 0u64
+        while pos < sn {
+            if sb[pos] != '[' { pos += 1u64; continue }
+            pos += 1u64
+            let bstart = pos
+            let depth = 1u32
+            while pos < sn && depth > 0u32 {
+                if sb[pos] == '[' { depth += 1u32 }
+                else if sb[pos] == ']' { depth -= 1u32; if depth == 0u32 { break } }
+                pos += 1u64
+            }
+            let inner = src_text[bstart..pos].trim()
+            if pos < sn { pos += 1u64 }
+            // Strip leading C99 array-parameter qualifiers (`static`, `const`, `volatile`, `restrict`).
+            while true {
+                let ib = std.bytes.of_str(inner)
+                let wi = 0u64
+                while wi < ib.len() && is_word(ib[wi]) { wi += 1u64 }
+                if wi == 0u64 { break }
+                let fw = inner[0u64..wi]
+                if fw == "static" || fw == "const" || fw == "volatile" || fw == "restrict" ||
+                    fw == "__restrict" || fw == "__restrict__" {
+                    inner = inner[wi..inner.len()].trim()
+                    continue
+                }
+                break
+            }
+            if inner.is_empty() { continue }
+            if inner == "*" {
+                g.trouble(p_node, "E_UNSUPPORTED: $owner: erased VLA parameter is unsupported")
+                break
+            }
+            if g.y.eval_const_bound(g.t, inner) is .Some(_) { continue }
+            if g.enum_const_names.contains(inner) { continue }
+            // Check whether the bracket expression references a parameter, global, call, or side effect.
+            let is_vla = inner.contains("++") || inner.contains("--") || inner.contains("=")
+            if !is_vla {
+                let ib = std.bytes.of_str(inner)
+                let j = 0u64
+                while j < ib.len() {
+                    if ib[j] >= 'a' && ib[j] <= 'z' || ib[j] >= 'A' && ib[j] <= 'Z' || ib[j] == '_' || ib[j] == '$' {
+                        let ws = j
+                        while j < ib.len() && is_word(ib[j]) { j += 1u64 }
+                        let w = inner[ws..j]
+                        if param_names.contains(w) || g.global_named.contains(w) {
+                            is_vla = true
+                            break
+                        }
+                        if j < ib.len() && ib[j] == '(' && w != "sizeof" && w != "_Alignof" && w != "__alignof" && w != "__alignof__" && w != "__builtin_offsetof" {
+                            is_vla = true
+                            break
+                        }
+                        continue
+                    }
+                    j += 1u64
+                }
+            }
+            if is_vla {
+                g.trouble(p_node, "E_UNSUPPORTED: $owner: erased VLA parameter is unsupported")
+                break
+            }
+        }
+    }
+}
+
+/// Strictly validates an `R1` compiler-level memory barrier statement text:
+/// `asm [volatile]("" ::: "memory")` (allowing `__asm`/`__asm__`/`__volatile`/`__volatile__`,
+/// adjacent empty string literals, optional trailing `;`, and strictly zero operands and one `"memory"` clobber).
+/// Rejects `R2` (`"+r"`/`"+g"`), any operand, non-empty template, non-`"memory"` or multiple clobbers, and `asm goto`.
+pub fn is_exact_r1_asm_text(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i = 0u64
+    // Token tags: 1 = ident, 2 = string (decoded), 3 = punct
+    let kinds: Vec<u8> = []
+    let vals: Vec<str> = []
+    while i < n {
+        let ch = b[i]
+        if ch <= 32u8 { i += 1u64; continue }
+        if ch == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if ch == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { return false }
+            continue
+        }
+        if ch == '"' {
+            let decoded = std.bytes.Bytes.new()
+            while true {
+                i += 1u64
+                while i < n && b[i] != '"' {
+                    if b[i] == '\\' {
+                        if i + 1u64 >= n { return false }
+                        let e = b[i + 1u64]
+                        i += 2u64
+                        if e == 'n' { decoded.push_byte('\n') }
+                        else if e == 't' { decoded.push_byte('\t') }
+                        else if e == 'r' { decoded.push_byte('\r') }
+                        else { decoded.push_byte(e) }
+                    } else {
+                        decoded.push_byte(b[i])
+                        i += 1u64
+                    }
+                }
+                if i >= n { return false }
+                i += 1u64
+                // Adjacent C string literal concatenation (`"" ""`).
+                let p = i
+                while p < n && b[p] <= 32u8 { p += 1u64 }
+                if p < n && b[p] == '"' { i = p; continue }
+                break
+            }
+            kinds.push(2u8)
+            vals.push(decoded.into_str_lossy())
+            continue
+        }
+        if ch == ':' || ch == '(' || ch == ')' || ch == ',' || ch == ';' {
+            kinds.push(3u8)
+            vals.push(std.text.from_utf8_lossy(b[i..i + 1u64]))
+            i += 1u64
+            continue
+        }
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' {
+            let start = i
+            while i < n && is_word(b[i]) { i += 1u64 }
+            kinds.push(1u8)
+            vals.push(std.text.from_utf8_lossy(b[start..i]))
+            continue
+        }
+        return false
+    }
+    let idx = 0u64
+    let cnt = kinds.len()
+    if idx >= cnt || kinds[idx] != 1u8 { return false }
+    let kw = vals[idx]
+    if kw != "asm" && kw != "__asm" && kw != "__asm__" { return false }
+    idx += 1u64
+    if idx < cnt && kinds[idx] == 1u8 {
+        let q = vals[idx]
+        if q == "volatile" || q == "__volatile" || q == "__volatile__" {
+            idx += 1u64
+        } else {
+            return false
+        }
+    }
+    // Expect: "(" "" ":" ":" ":" "memory" ")" [";"] EOF
+    if idx + 7u64 > cnt { return false }
+    if kinds[idx] != 3u8 || vals[idx] != "(" { return false }
+    if kinds[idx + 1u64] != 2u8 || !vals[idx + 1u64].is_empty() { return false }
+    if kinds[idx + 2u64] != 3u8 || vals[idx + 2u64] != ":" { return false }
+    if kinds[idx + 3u64] != 3u8 || vals[idx + 3u64] != ":" { return false }
+    if kinds[idx + 4u64] != 3u8 || vals[idx + 4u64] != ":" { return false }
+    if kinds[idx + 5u64] != 2u8 || vals[idx + 5u64] != "memory" { return false }
+    if kinds[idx + 6u64] != 3u8 || vals[idx + 6u64] != ")" { return false }
+    idx += 7u64
+    if idx < cnt && kinds[idx] == 3u8 && vals[idx] == ";" { idx += 1u64 }
+    idx == cnt
+}
+
+/// Checks whether AST node `n` is an exact `R1` compiler-level memory barrier with zero operands.
+pub fn G.is_exact_r1_memory_barrier(g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    if x.kind != .Asm || x.child != 0u32 { return false }
+    if x.val.len > 0u32 {
+        return is_exact_r1_asm_text(g.t.text(x.val))
+    }
+    if !x.has(F_MACRO) && x.file != 0u16 && x.file.to_u64() < g.t.files.len() {
+        let path = g.t.files[x.file.to_u64()].clone()
+        if g.sources.get_view(path) is .Some(s) {
+            let a = x.at.to_u64()
+            let b = x.end.to_u64() + x.end_len.to_u64()
+            if b <= s.len() && a < b {
+                return is_exact_r1_asm_text(std.text.from_utf8_lossy(s.view_of()[a..b]))
+            }
+        }
+    }
+    false
+}
+
+/// Deduplicates and registers a co-located same-file guard helper `priv fn c2_cleanup_N`
+/// for `__attribute__((cleanup(target_name)))`.
+pub fn G.ensure_cleanup_guard(mut g: G, attr_node: u32, target_name: str) -> (str, str) {
+    let target = g.resolve_local_fn_alias(target_name)
+    if g.cleanup_guard_of.lookup(target) is .Some(idx) {
+        let cg = g.cleanup_guards[idx]
+        return (cg.guard_name.clone(), cg.guard_key.clone())
+    }
+    let id = g.cleanup_guards.len()
+    let guard_name = "c2_cleanup_$id"
+    while g.func_named.contains(guard_name) || g.global_named.contains(guard_name) {
+        id += 1u64
+        guard_name = "c2_cleanup_$id"
+    }
+    let guard_key = "${g.unit}:$guard_name"
+    let callee_key = ""
+    let call_expr = ""
+    let ret_void = true
+    let direct_throw = false
+    let f_opt = g.func_named.lookup(target)
+    if f_opt is .Some(fk) {
+        let fq = g.y.at(g.funcs[fk.to_u64()].ty)
+        if fq.shape == .Fun {
+            ret_void = g.y.at(fq.of).shape == .Void
+            if fq.variadic { direct_throw = true }
+        }
+        if g.is_ours(fk) {
+            g.use_function(fk)
+            callee_key = "${g.unit}:$target"
+            let extra = if fq.shape == .Fun && fq.variadic { ", c.va(rt.NO_ARGS)?" } else { "" }
+            call_expr = "${fn_mangled(target)}(mut c, p$extra)\x03${callee_key}\x04"
+        } else {
+            g.outer.insert(target.clone())
+            callee_key = target.clone()
+            let extra = if fq.shape == .Fun && fq.variadic { ", c.va(rt.NO_ARGS)?" } else { "" }
+            call_expr = "c.${method(target)}(p$extra)\x03${target}\x04"
+        }
+    } else {
+        g.trouble(attr_node, "E_UNSUPPORTED: unknown cleanup function $target")
+        g.outer.insert(target.clone())
+        callee_key = target.clone()
+        call_expr = "c.${method(target)}(p)\x03${target}\x04"
+    }
+    let call_stmt = if ret_void { call_expr } else { "let _ = $call_expr" }
+    let idx = g.cleanup_guards.len()
+    g.cleanup_guards.push(CleanupGuard {
+        guard_name: guard_name.clone(),
+        guard_key: guard_key.clone(),
+        callee_key,
+        call_stmt,
+        direct_throw,
+    })
+    g.cleanup_guard_of.insert(target, idx)
+    (guard_name, guard_key)
+}
+
+priv struct ScopedWalk {
+    scope_decls: Map<u32, Vec<(u64, u32)>>
+    label_chains: Map<u64, Vec<(u32, u64)>>
+    gotos: Vec<(u32, u64, Vec<(u32, u64)>)>
+    first_cleanup: u32
+    first_vla: u32
+}
+
+priv fn G.is_vla_decl_node(g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    x.kind == .Var && !x.has(F_STATIC) && !x.has(F_EXTERN) && g.vla_ids.contains(x.id)
+}
+
+priv fn G.walk_scoped(mut g: G, n: u32, mut chain: Vec<(u32, u64)>, mut sw: ScopedWalk) {
+    if n == 0u32 { return }
+    let x = g.t.at(n)
+    match x.kind {
+        .Compound => {
+            let kids = g.children(n)
+            let decls: Vec<(u64, u32)> = []
+            let saw_non_decl = false
+            let has_live_label = false
+            for idx in 0u64..kids.len() {
+                if g.t.at(kids[idx]).kind == .LabelStmt && g.label_used(kids[idx]) {
+                    has_live_label = true
+                }
+            }
+            for idx in 0u64..kids.len() {
+                let st = kids[idx]
+                let sx = g.t.at(st)
+                if sx.kind == .DeclStmt {
+                    for d in g.children(st) {
+                        let dx = g.t.at(d)
+                        if dx.kind != .Var || dx.has(F_STATIC) || dx.has(F_EXTERN) { continue }
+                        let is_cl = dx.has(F_CLEANUP)
+                        let is_vl = g.is_vla_decl_node(d)
+                        if is_cl && sw.first_cleanup == 0u32 { sw.first_cleanup = d }
+                        if is_vl && sw.first_vla == 0u32 { sw.first_vla = d }
+                        if is_cl || is_vl {
+                            decls.push((idx, d))
+                            if has_live_label && saw_non_decl {
+                                g.trouble(d, "E_UNSUPPORTED: goto jumps across cleanup or VLA scope")
+                            }
+                        }
+                    }
+                } else {
+                    saw_non_decl = true
+                }
+            }
+            if !decls.is_empty() { sw.scope_decls.insert(n, move decls) }
+            for idx in 0u64..kids.len() {
+                chain.push((n, idx))
+                g.walk_scoped(kids[idx], mut chain, mut sw)
+                let _ = chain.pop() catch { NotFound => (0u32, 0u64) }
+            }
+        }
+        .Switch => {
+            let body = g.last_child(n)
+            if g.t.at(body).kind == .Compound {
+                for st in g.children(body) {
+                    let cur = st
+                    while cur != 0u32 && (g.t.at(cur).kind == .Case || g.t.at(cur).kind == .Default) {
+                        cur = g.last_child(cur)
+                    }
+                    if cur != 0u32 && g.t.at(cur).kind == .DeclStmt {
+                        for d in g.children(cur) {
+                            let dx = g.t.at(d)
+                            if dx.kind == .Var && !dx.has(F_STATIC) && !dx.has(F_EXTERN) && (dx.has(F_CLEANUP) || g.is_vla_decl_node(d)) {
+                                g.trouble(d, "E_UNSUPPORTED: switch jumps across cleanup or VLA scope")
+                            }
+                        }
+                    }
+                }
+            }
+            let c = x.child
+            while c != 0u32 { g.walk_scoped(c, mut chain, mut sw); c = g.t.at(c).next }
+        }
+        .For => {
+            let kids = g.children(n)
+            if kids.len() >= 5u64 && g.t.at(kids[0]).kind == .DeclStmt {
+                let decls: Vec<(u64, u32)> = []
+                for d in g.children(kids[0]) {
+                    let dx = g.t.at(d)
+                    if dx.kind != .Var || dx.has(F_STATIC) || dx.has(F_EXTERN) { continue }
+                    let is_cl = dx.has(F_CLEANUP)
+                    let is_vl = g.is_vla_decl_node(d)
+                    if is_cl && sw.first_cleanup == 0u32 { sw.first_cleanup = d }
+                    if is_vl && sw.first_vla == 0u32 { sw.first_vla = d }
+                    if is_cl || is_vl { decls.push((0u64, d)) }
+                }
+                if !decls.is_empty() { sw.scope_decls.insert(n, move decls) }
+            }
+            for idx in 0u64..kids.len() {
+                chain.push((n, idx))
+                g.walk_scoped(kids[idx], mut chain, mut sw)
+                let _ = chain.pop() catch { NotFound => (0u32, 0u64) }
+            }
+        }
+        .LabelStmt => {
+            let ccopy: Vec<(u32, u64)> = []
+            for item in chain { ccopy.push(item) }
+            if x.to != 0u64 { sw.label_chains.insert(x.to, ccopy.clone()) }
+            sw.label_chains.insert(x.id, move ccopy)
+            g.walk_scoped(g.last_child(n), mut chain, mut sw)
+        }
+        .Goto => {
+            let ccopy: Vec<(u32, u64)> = []
+            for item in chain { ccopy.push(item) }
+            sw.gotos.push((n, x.to, move ccopy))
+        }
+        .If | .While | .Do | .Case | .Default | .Attributed => {
+            let c = x.child
+            while c != 0u32 { g.walk_scoped(c, mut chain, mut sw); c = g.t.at(c).next }
+        }
+        _ => {}
+    }
+}
+
+/// Rejects cleanup variables, VLAs, and `setjmp` in flattened CFGs and rejects any `goto` or
+/// `switch` that jumps into, out of, or across a cleanup or VLA scope.
+priv fn G.validate_scoped_jumps(mut g: G, body: u32) {
+    if !g.has_cleanup && !g.has_vla && !g.has_leap { return }
+    let sw = ScopedWalk {
+        scope_decls: Map.new<u32, Vec<(u64, u32)>>(),
+        label_chains: Map.new<u64, Vec<(u32, u64)>>(),
+        gotos: [],
+        first_cleanup: 0u32,
+        first_vla: 0u32,
+    }
+    let chain: Vec<(u32, u64)> = []
+    g.walk_scoped(body, mut chain, mut sw)
+    if g.tangled(body) {
+        if sw.first_cleanup != 0u32 {
+            g.trouble(sw.first_cleanup, "E_UNSUPPORTED: cleanup variable in flattened control flow")
+        }
+        if sw.first_vla != 0u32 {
+            g.trouble(sw.first_vla, "E_UNSUPPORTED: variable-length array in flattened control flow")
+        }
+        return
+    }
+    if sw.first_cleanup == 0u32 && sw.first_vla == 0u32 { return }
+    for (goto_node, target_id, src_chain) in sw.gotos {
+        let .Some(dst_chain) = sw.label_chains.get_view(target_id) else { continue }
+        let lca = 0u64
+        while lca < src_chain.len() && lca < dst_chain.len() && src_chain[lca].0 == dst_chain[lca].0 {
+            lca += 1u64
+        }
+        let crossed = false
+        // Exiting scopes below LCA: any cleanup/VLA declared at or before src_idx is exited by goto.
+        for si in lca..src_chain.len() {
+            let (sc, sidx) = src_chain[si]
+            if sw.scope_decls.get_view(sc) is .Some(decls) {
+                for (didx, _) in decls {
+                    if didx <= sidx { crossed = true; break }
+                }
+            }
+            if crossed { break }
+        }
+        // Entering scopes below LCA: any cleanup/VLA declared at or before dst_idx is entered by goto.
+        if !crossed {
+            for di in lca..dst_chain.len() {
+                let (sc, didx) = dst_chain[di]
+                if sw.scope_decls.get_view(sc) is .Some(decls) {
+                    for (decl_idx, _) in decls {
+                        if decl_idx <= didx { crossed = true; break }
+                    }
+                }
+                if crossed { break }
+            }
+        }
+        // Same-scope jump in LCA: jumping forward past a decl OR backward across a decl.
+        if !crossed && lca > 0u64 {
+            let (sc, sidx) = src_chain[lca - 1u64]
+            let didx = dst_chain[lca - 1u64].1
+            if sw.scope_decls.get_view(sc) is .Some(decls) {
+                for (decl_idx, _) in decls {
+                    if sidx < didx {
+                        if decl_idx > sidx && decl_idx < didx { crossed = true; break }
+                    } else if didx <= sidx {
+                        if decl_idx >= didx && decl_idx <= sidx { crossed = true; break }
+                    }
+                }
+            }
+        }
+        if crossed {
+            g.trouble(goto_node, "E_UNSUPPORTED: goto jumps into, out of, or across cleanup or VLA scope")
+        }
+    }
+}
+
 priv fn G.enqueue_same_unit_outer(mut g: G) {
     let extra: Vec<u32> = []
     for w in g.outer.items_view() {
         if g.func_named.lookup(w) is .Some(fk) {
             let fi = fk.to_u64()
-            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used { extra.push(fk) }
+            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used && !g.funcs[fi].is_weak { extra.push(fk) }
         }
     }
     for w in g.taken.items_view() {
         if g.func_named.lookup(w) is .Some(fk) {
             let fi = fk.to_u64()
-            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used { extra.push(fk) }
+            if g.funcs[fi].node != 0u32 && !g.funcs[fi].used && !g.funcs[fi].is_weak { extra.push(fk) }
         }
     }
     for fk in extra { g.use_function(fk) }
@@ -2176,6 +2956,7 @@ pub fn G.run_unit(mut g: G, main: str) -> Done needs { std.sys.Env } {
 
 pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     g.y.single_threaded_atomics = g.single_threaded_atomics
+    g.active_roots = roots.clone()
     // the number of the main file among the tree's
     for i in 0u64..g.t.files.len() { if g.t.files[i] == main { g.main_file = i.to_u16() } }
     let idx = g.collect_all_tolerant()
@@ -2188,17 +2969,54 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         if !roots.is_empty() && !roots.contains(g.funcs[i].name) { continue }
         g.use_function(i.to_u32())
     }
-    let starts: Vec<str> = []
+    // Collect constructors & destructors with exact priorities (0..65535, default 65535) in source order.
+    let ctors: Vec<(u32, u32, str)> = []
+    let dtors: Vec<(u32, u32, str)> = []
+    let ctor_ord: u32 = 0u32
+    let dtor_ord: u32 = 0u32
     for n in g.children(1u32) {
         let x = g.t.at(n)
-        if x.kind != .Function || !x.has(F_STARTS) { continue }
+        if x.kind != .Function || (!x.has(F_STARTS) && !x.has(F_DTOR)) { continue }
         let name = g.t.text(x.name)
-        let k = g.func_named.lookup(name) ?? { g.trouble(n, "unknown constructor $name"); continue }
-        if g.funcs[k.to_u64()].node == 0u32 { g.trouble(n, "undefined constructor $name"); continue }
-        if starts.contains(name) { continue }
-        g.use_function(k)
-        let _ = g.take_function(name)
-        starts.push(name)
+        for ch in g.children(n) {
+            let cx = g.t.at(ch)
+            if cx.has(F_INHERITED) { continue }
+            if cx.kind != .Constructor && cx.kind != .Destructor { continue }
+            let prio = g.extract_ctor_dtor_priority(ch, name)
+            let k = g.func_named.lookup(name) ?? { g.trouble(n, "unknown constructor/destructor $name"); continue }
+            if g.funcs[k.to_u64()].node == 0u32 && g.funcs[k.to_u64()].alias_target.is_empty() {
+                g.trouble(n, "undefined constructor/destructor $name")
+                continue
+            }
+            if g.funcs[k.to_u64()].node != 0u32 { g.use_function(k) }
+            let _ = g.take_function(name)
+            if cx.kind == .Constructor {
+                ctors.push((prio, ctor_ord, name.clone()))
+                ctor_ord += 1u32
+            } else {
+                dtors.push((prio, dtor_ord, name.clone()))
+                dtor_ord += 1u32
+            }
+        }
+    }
+    if !g.troubles.is_empty() { return Done { code: "", link: "", ro: [], rw: [], troubles: std.mem.take(mut g.troubles) } }
+    // Enqueue reachable non-static function aliases and promote any static targets they point to.
+    let emitted_fn_aliases: Vec<u64> = []
+    for i in 0u64..g.funcs.len() {
+        if g.funcs[i].alias_target.is_empty() || g.funcs[i].is_static { continue }
+        if !roots.is_empty() && !roots.contains(g.funcs[i].name) { continue }
+        emitted_fn_aliases.push(i)
+        let tgt = g.resolve_local_fn_alias(g.funcs[i].alias_target.clone())
+        if g.func_named.lookup(tgt) is .Some(tk) {
+            let ti = tk.to_u64()
+            if g.funcs[ti].is_static && g.funcs[ti].node != 0u32 {
+                g.funcs[ti].pub_local = true
+                g.use_function(tk)
+                let _ = g.take_function(tgt)
+            } else if g.funcs[ti].node != 0u32 && (!g.funcs[ti].is_weak || roots.is_empty() || roots.contains(tgt)) {
+                g.use_function(tk)
+            }
+        }
     }
     // extern variables may be used from anywhere (scoped to `roots` when set)
     for i in 0u64..g.globals.len() {
@@ -2206,6 +3024,27 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             if !roots.is_empty() && !roots.contains(g.globals[i].name) { continue }
             g.fname = ""
             g.use_global(i.to_u32())
+        }
+    }
+    // Enqueue reachable non-static variable aliases and place any static targets they point to.
+    let emitted_var_aliases: Vec<u64> = []
+    for i in 0u64..g.globals.len() {
+        if g.globals[i].alias_target.is_empty() || g.globals[i].is_static { continue }
+        if !roots.is_empty() && !roots.contains(g.globals[i].name) { continue }
+        emitted_var_aliases.push(i)
+        g.globals[i].used = true
+        let tgt_name = g.globals[i].alias_target.clone()
+        if g.global_named.lookup(tgt_name) is .Some(raw_tk) {
+            let tk = g.resolve_local_var_alias(raw_tk)
+            let ti = tk.to_u64()
+            if g.globals[ti].is_static && g.globals[ti].defined {
+                g.fname = ""
+                g.use_global(tk)
+                g.static_aliased_vars.insert(tk)
+            } else if g.globals[ti].defined && (!g.globals[ti].is_weak || roots.is_empty() || roots.contains(g.globals[ti].name)) {
+                g.fname = ""
+                g.use_global(tk)
+            }
         }
     }
     if !roots.is_empty() { g.enqueue_same_unit_outer() }
@@ -2236,7 +3075,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     for i in 0u64..g.funcs.len() {
         let s = texts.get_view(i.to_u32())
         if s is .Some(body) {
-            // the linker leaves the function out when it is also written by hand
+            // Mark non-static functions so the linker can strip losing weak / native-overridden bodies.
             let shared = !g.is_ours(i.to_u32())
             if shared { o.push_str("\x05${g.funcs[i].name}\n") }
             o.push_byte('\n')
@@ -2246,7 +3085,12 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             if shared { o.push_str("\x06\n") }
         }
     }
-    // static functions that are called through pointers
+    // Co-located same-file cleanup guard helpers (`__attribute__((cleanup(fn)))`)
+    for cg in g.cleanup_guards {
+        o.push_str("\n@overflow(wrap)\npriv fn ${cg.guard_name}(mut c: rt.Cx, p: u32) needs { rt.World }\x0e${cg.guard_key}\x04 {\n")
+        o.push_str("    if c.exc_group == 0u32 {\n        ${cg.call_stmt}\n    }\n}\n")
+    }
+    // static functions that are called through pointers (with always-on WebAssembly calling-shape checks)
     let count = g.taken_static.len()
     let max_arity: u64 = 0u64
     for i in 0u64..count {
@@ -2259,110 +3103,171 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     }
     let parts = (count + PART - 1u64) / PART
     if max_arity <= 6u64 {
-        let head6 = "mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n"
+        let head6 = "mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n"
         o.push_str("\n/// Calls function `k` of this file through a pointer (register fast path).\n@overflow(wrap)\npub fn dispatch6($head6")
         if parts > 1u64 {
-            o.push_str("    match k / $PART {\n")
-            for p in 0u64..parts { o.push_str("        $p => dispatch6_$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
+            o.push_str("    let _ = sig\n    match k / $PART {\n")
+            for p in 0u64..parts { o.push_str("        $p => dispatch6_$p(mut c, ks, a0, a1, a2, a3, a4, a5)?\n") }
             o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         for p in 0u64..std.num.max(parts, 1u64) {
             if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch6_$p($head6") }
+            if count == 0u64 { o.push_str("    let _ = sig\n") }
             o.push_str("    match k {\n")
             for i in p * PART..std.num.min((p + 1u64) * PART, count) {
                 let name = g.taken_static[i].clone()
                 let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
                 let ty = g.funcs[k.to_u64()].ty
-                o.push_str("        ${i}u32 => ${thunk_marked_reg6(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
+                let (shape, _) = wasm_call_shape_from_type(g.y, ty)
+                let body = thunk_marked_reg6(g.y, ty, "${fn_mangled(name)}(mut c", true, "${g.unit}:$name")
+                o.push_str("        ${i}u32 => if sig == ${shape}u32 { $body } else { c.bad_call(F + k)? }\n")
             }
             o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
-        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
-        o.push_str("    dispatch6(mut c, k, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
+        o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
+        o.push_str("    dispatch6(mut c, ks, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
     } else {
-        let head = "mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n"
+        let head = "mut c: rt.Cx, ks: u64, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n"
         o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch($head")
         if parts > 1u64 {
             // Blood's checks take very long for a `match` with thousands of arms
-            o.push_str("    match k / $PART {\n")
-            for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, k, a)?\n") }
+            o.push_str("    let _ = sig\n    match k / $PART {\n")
+            for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, ks, a)?\n") }
             o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         for p in 0u64..std.num.max(parts, 1u64) {
             if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch_$p($head") }
+            if count == 0u64 { o.push_str("    let _ = sig\n") }
             o.push_str("    match k {\n")
             for i in p * PART..std.num.min((p + 1u64) * PART, count) {
                 let name = g.taken_static[i].clone()
                 let k = g.func_named.lookup(name) ?? { g.trouble(0, "unknown dispatcher target $name"); continue }
                 let ty = g.funcs[k.to_u64()].ty
-                o.push_str("        ${i}u32 => ${thunk_marked(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
+                let (shape, _) = wasm_call_shape_from_type(g.y, ty)
+                let body = thunk_marked(g.y, ty, "${fn_mangled(name)}(mut c", true, "${g.unit}:$name")
+                o.push_str("        ${i}u32 => if sig == ${shape}u32 { $body } else { c.bad_call(F + k)? }\n")
             }
             o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
-        o.push_str("\n@overflow(wrap)\npub fn dispatch6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
-        o.push_str("    dispatch(mut c, k, [a0, a1, a2, a3, a4, a5])?\n}\n")
+        o.push_str("\n@overflow(wrap)\npub fn dispatch6(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
+        o.push_str("    dispatch(mut c, ks, [a0, a1, a2, a3, a4, a5])?\n}\n")
     }
     // what the linker has to know (strict link-v2 format, docs/production-spec.md §7.1)
     let l = std.bytes.Bytes.new()
     l.push_str("version 2\nunit ${g.unit} $TARGET_PROFILE_ID\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()} 16 16\n")
-    if !roots.is_empty() {
-        let avail_fn_seen = Set.new<str>()
-        let avail_var_seen = Set.new<str>()
-        for i in 0u64..g.funcs.len() {
-            if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
-            if avail_fn_seen.insert(g.funcs[i].name.clone()) {
-                l.push_str("avail fn ${g.funcs[i].name} strong\n")
+    // Full pre-prune inventory of every eligible non-static definition & alias (`avail`).
+    let avail_fn_seen = Set.new<str>()
+    let avail_var_seen = Set.new<str>()
+    for i in 0u64..g.funcs.len() {
+        let f = g.funcs[i]
+        if f.is_static { continue }
+        if (f.node != 0u32 && !f.is_inline) || !f.alias_target.is_empty() {
+            if avail_fn_seen.insert(f.name.clone()) {
+                let st = if f.is_weak { "weak" } else { "strong" }
+                l.push_str("avail fn ${f.name} $st\n")
             }
         }
-        for i in 0u64..g.globals.len() {
-            if !g.globals[i].defined || g.globals[i].is_static { continue }
-            if avail_var_seen.insert(g.globals[i].name.clone()) {
-                l.push_str("avail var ${g.globals[i].name} strong\n")
-            }
-        }
-        for n in g.children(1u32) {
-            let x = g.t.at(n)
-            if x.kind == .Function && !x.has(F_STATIC) && (g.has_attr_named(n, b"AliasAttr") || g.has_attr_named(n, b"IFuncAttr")) {
-                let name = g.t.text(x.name)
-                if !name.is_empty() && avail_fn_seen.insert(name.clone()) { l.push_str("avail fn $name strong\n") }
-            } else if x.kind == .Var && !x.has(F_STATIC) && g.has_attr_named(n, b"AliasAttr") {
-                let name = g.t.text(x.name)
-                if !name.is_empty() && avail_var_seen.insert(name.clone()) { l.push_str("avail var $name strong\n") }
+    }
+    for i in 0u64..g.globals.len() {
+        let gv = g.globals[i]
+        if gv.is_static { continue }
+        if gv.defined || !gv.alias_target.is_empty() {
+            if avail_var_seen.insert(gv.name.clone()) {
+                let st = if gv.is_weak { "weak" } else { "strong" }
+                l.push_str("avail var ${gv.name} $st\n")
             }
         }
     }
     g.emit_external_data_types(mut l)
     for i in 0u64..g.globals.len() {
-        if g.globals[i].placed && !g.globals[i].is_static {
-            l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())} strong default\n")
+        let gv = g.globals[i]
+        if !gv.placed { continue }
+        let sec = if gv.ro { "ro" } else { "rw" }
+        if !gv.is_static {
+            let st = if gv.is_weak { "weak" } else { "strong" }
+            let vis = if gv.is_hidden { "hidden" } else { "default" }
+            l.push_str("var ${gv.name} $sec ${gv.off} ${g.data_name(i.to_u32())} $st $vis\n")
+        } else if g.static_aliased_vars.contains(i.to_u32()) {
+            l.push_str("var ${g.unit}:${gv.name} $sec ${gv.off} ${safe(gv.name)} strong hidden\n")
         }
     }
     let bad_ext_types = false
     for i in 0u64..g.funcs.len() {
-        if texts.contains(i.to_u32()) && !g.is_ours(i.to_u32()) {
-            let name = g.funcs[i].name.clone()
-            let ty = g.funcs[i].ty
+        if !texts.contains(i.to_u32()) { continue }
+        let f = g.funcs[i]
+        let name = f.name.clone()
+        let ty = f.ty
+        if !g.is_ours(i.to_u32()) {
             let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
             if bad { bad_ext_types = true }
-            l.push_str("type $name $sig\nfn $name ${method(name)} strong default ${signature(g.y, ty)}\n")
+            let st = if f.is_weak { "weak" } else { "strong" }
+            let vis = if f.is_hidden { "hidden" } else { "default" }
+            l.push_str("type $name $sig\nfn $name ${fn_mangled(name)} $st $vis ${signature(g.y, ty)}\n")
+        } else if f.pub_local || f.taken {
+            l.push_str("fn ${g.unit}:$name ${fn_mangled(name)} strong hidden ${signature(g.y, ty)}\n")
         }
     }
-    // Effect edges for functions (`ef <key> <direct_throw:0|1> [callees...]`).
+    // Bind unit-local callback slots (`<unit>:_<slot>`) to qualified static function identities (`<unit>:<name>`).
+    for i in 0u64..g.taken_static.len() {
+        l.push_str("alias ${g.unit}:_$i ${g.unit}:${g.taken_static[i]} strong fn\n")
+    }
+    // Emit non-static function & variable aliases.
+    let emitted_sigs = Set.new<str>()
+    for idx_i in emitted_fn_aliases {
+        let f = g.funcs[idx_i]
+        let st = if f.is_weak { "weak" } else { "strong" }
+        let tgt = g.resolve_local_fn_alias(f.alias_target.clone())
+        let tgt_key = if g.func_named.lookup(tgt) is .Some(tk) && g.funcs[tk.to_u64()].is_static {
+            "${g.unit}:$tgt"
+        } else {
+            tgt.clone()
+        }
+        let (tsig, bad) = structural_sig_checked(mut g.y, g.t, f.ty)
+        if bad { bad_ext_types = true }
+        l.push_str("alias ${f.name} $tgt_key $st fn\ntype ${f.name} $tsig\n")
+        if emitted_sigs.insert(f.name.clone()) {
+            l.push_str("sig ${f.name} ${signature(g.y, f.ty)}\n")
+        }
+    }
+    for idx_i in emitted_var_aliases {
+        let gv = g.globals[idx_i]
+        let st = if gv.is_weak { "weak" } else { "strong" }
+        let tgt_key = if g.global_named.lookup(gv.alias_target) is .Some(raw_tk) {
+            let tk = g.resolve_local_var_alias(raw_tk)
+            let tv = g.globals[tk.to_u64()]
+            if tv.is_static { "${g.unit}:${tv.name}" } else { tv.name.clone() }
+        } else {
+            gv.alias_target.clone()
+        }
+        l.push_str("alias ${gv.name} $tgt_key $st var\n")
+    }
+    // Structural effect edges (`ef` + `ef_catch`) for every emitted function (no `?` text scanning).
     for i in 0u64..g.funcs.len() {
-        if texts.get_view(i.to_u32()) is .Some(body) {
-            let (direct_throw, callees) = fn_throw_info(body)
-            let key = if g.is_ours(i.to_u32()) { "${g.unit}:${g.funcs[i].name}" } else { g.funcs[i].name.clone() }
-            l.push_str("ef $key ${if direct_throw { "1" } else { "0" }}")
-            for ce in callees { l.push_byte(' '); l.push_str(ce) }
+        if g.fn_effects.get_view(i.to_u32()) is .Some(eff) {
+            let key = "${g.unit}:${g.funcs[i].name}"
+            l.push_str("ef $key ${if eff.direct_throw { "1" } else { "0" }}")
+            for ce in eff.callees { l.push_byte(' '); l.push_str(ce) }
             l.push_byte('\n')
+            for (rid, rcallees) in eff.catches {
+                l.push_str("ef_catch $key $rid")
+                for ce in rcallees { l.push_byte(' '); l.push_str(ce) }
+                l.push_byte('\n')
+            }
         }
     }
-    let ctor_ord: u32 = 0u32
-    for w in starts {
+    for cg in g.cleanup_guards {
+        l.push_str("ef ${cg.guard_key} ${if cg.direct_throw { "1" } else { "0" }} ${cg.callee_key}\n")
+    }
+    for (prio, ord, w) in ctors {
         if g.func_named.lookup(w) is .Some(k) {
-            let key = if g.funcs[k.to_u64()].is_static { "${g.unit}:_${g.funcs[k.to_u64()].slot}" } else { w.clone() }
-            l.push_str("ctor 65535 $ctor_ord $key\n")
-            ctor_ord += 1u32
+            let key = if g.funcs[k.to_u64()].is_static { "${g.unit}:$w" } else { w.clone() }
+            l.push_str("ctor $prio $ord $key\nroot ctor $key\n")
+        }
+    }
+    for (prio, ord, w) in dtors {
+        if g.func_named.lookup(w) is .Some(k) {
+            let key = if g.funcs[k.to_u64()].is_static { "${g.unit}:$w" } else { w.clone() }
+            l.push_str("dtor $prio $ord $key\nroot dtor $key\n")
         }
     }
     let located = Set.new<str>()
@@ -2375,22 +3280,33 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         let loc = if loc_file.is_empty() { "${g.path}:${x.line}:${x.col}" } else { "$loc_file:${x.line}:${x.col}" }
         l.push_str("site $name $loc\n")
     }
-    for w in g.wants { l.push_str("want var $w strong\n") }
-    for w in g.outer.items_view() { l.push_str("want fn $w strong\n") }
+    for w in g.wants {
+        let st = if g.is_weak_ext_var(w) { "weak" } else { "strong" }
+        l.push_str("want var $w $st\n")
+    }
+    for w in g.outer.items_view() {
+        let st = if g.is_weak_ext_fn(w) { "weak" } else { "strong" }
+        l.push_str("want fn $w $st\n")
+    }
     let take_ord: u32 = 0u32
     for w in g.taken.items_view() {
-        l.push_str("take $take_ord $w strong\n")
+        let st = if g.is_weak_ext_fn(w) { "weak" } else { "strong" }
+        l.push_str("take $take_ord $w $st\n")
         take_ord += 1u32
     }
-    // the types of outside functions, for those written by hand and those that are missing
+    // the types and signatures of outside functions
     let odd: Vec<str> = []
     for w in g.outer.items_view() { if g.func_named.lookup(w) is .Some(k) { if g.y.at(g.funcs[k.to_u64()].ty).shape != .Fun { odd.push(w.clone()) } } }
     for w in odd { g.trouble(0u32, "type of function $w") }
     for w in g.outer.items_view() {
         if g.func_named.lookup(w) is .Some(k) {
-            let (sig, bad) = structural_sig_checked(mut g.y, g.t, g.funcs[k.to_u64()].ty)
+            let ty = g.funcs[k.to_u64()].ty
+            let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
             if bad { bad_ext_types = true }
             l.push_str("type $w $sig\n")
+            if g.is_weak_ext_fn(w) && emitted_sigs.insert(w.clone()) {
+                l.push_str("sig $w ${signature(g.y, ty)}\n")
+            }
         }
     }
     for w in g.taken.items_view() {
@@ -2398,7 +3314,10 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             let ty = g.funcs[k.to_u64()].ty
             let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
             if bad { bad_ext_types = true }
-            l.push_str("type $w $sig\nsig $w ${signature(g.y, ty)}\n")
+            l.push_str("type $w $sig\n")
+            if emitted_sigs.insert(w.clone()) {
+                l.push_str("sig $w ${signature(g.y, ty)}\n")
+            }
         }
     }
     if bad_ext_types { g.trouble(0u32, "unknown external type") }
@@ -2406,7 +3325,13 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         let sec = if r.ro { "ro" } else { "rw" }
         let is_ext = r.kind == 3u8 || r.kind == 4u8
         let sym = if is_ext { r.name.clone() } else { "-" }
-        let rst = if is_ext { "strong" } else { "-" }
+        let rst = if r.kind == 3u8 {
+            if g.is_weak_ext_var(r.name) { "weak" } else { "strong" }
+        } else if r.kind == 4u8 {
+            if g.is_weak_ext_fn(r.name) { "weak" } else { "strong" }
+        } else {
+            "-"
+        }
         l.push_str("reloc $sec ${r.off} ${r.kind} 4 ${r.add} $sym $rst\n")
     }
     for w in std.mem.take(mut g.y.odd) { g.troubles.push("${g.path}: $w") }
@@ -2581,12 +3506,12 @@ fn G.leading(g: G, line: u32) -> Vec<str> {
     out
 }
 
-/// `i32,u32,*`: result, then parameters; `*` when variadic.
+/// `i32,u32,*`: result (`sret` for struct return), then parameters; `*` when variadic.
 pub fn signature(y: Types, ty: u32) -> str {
     let q = y.at(ty)
     if q.shape != .Fun { return "()" }
     let rs = y.at(q.of).shape == .Rec
-    let o = if rs { "u32,u32" } else { y.blood(q.of) }
+    let o = if rs { "sret,u32" } else { y.blood(q.of) }
     for i in q.first..q.first + q.count { o.push(","); o.push(y.blood(y.params[i.to_u64()])) }
     if q.variadic { o.push(",*") }
     o
@@ -2608,6 +3533,11 @@ pub fn thunk_marked_reg6(y: Types, ty: u32, start: str, comma: bool, key: str) -
 /// Builds a callback thunk from a `link-v2` signature (`sig`) and call prefix (`start`).
 pub fn outer_thunk(sig: str, start: str, fails: bool) -> str {
     thunk_of(sig, start, false, fails)
+}
+
+/// Builds a callback thunk calling a package-visible unit function `c2gen.<unit>.<fn>(mut c, ...)`.
+pub fn outer_thunk_unit(sig: str, start: str, fails: bool) -> str {
+    thunk_of(sig, start, true, fails)
 }
 
 priv fn thunk_of(sig: str, start: str, comma: bool, fails: bool) -> str {
@@ -2637,55 +3567,6 @@ priv fn thunk_with(sig: str, start: str, comma: bool, suffix: str, reg6: bool) -
         "f32" => "std.f64.to_bits($o.to_f64())"
         _ => "$o.to_u64()"
     }
-}
-
-priv fn is_blood_ident_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-priv fn has_fail_keyword(code: str) -> bool {
-    let bytes = std.bytes.of_str(code)
-    let pos: u64 = 0u64
-    while true {
-        let idx = code.find_from("fail ", pos) catch { NotFound => { return false } }
-        if idx == 0u64 || !is_blood_ident_byte(bytes[idx - 1u64]) { return true }
-        pos = idx + 1u64
-    }
-    false
-}
-
-/// Inspects an emitted function body for direct throw sources (`?`, `fail`, `c.enter`, `c.call`,
-/// `TRY`/`endtry`/`caught`/`landed`/`may_throw`, `unreachable`, `bad_call`, `except_rethrow`)
-/// and collects deduplicated `\x03KEY\x04` callee keys.
-pub fn fn_throw_info(body: str) -> (bool, Vec<str>) {
-    let direct_throw = false
-    let callees: Vec<str> = []
-    let seen = Set.new<str>()
-    for l in body.lines() {
-        let cut = l.find("//") catch { NotFound => l.len() }
-        let code = l[0u64..cut].clone()
-        if code.contains("?") || has_fail_keyword(code)
-            || code.contains("c.enter(") || code.contains("c.enter_va(")
-            || code.contains("c.call(") || code.contains("c.call6(") || code.contains("c.unreachable(")
-            || code.contains("c.bad_call(") || code.contains("c.endtry(")
-            || code.contains("c.caught(") || code.contains("c.landed(")
-            || code.contains("c.may_throw(") || code.contains("c.except_rethrow(")
-            || code.contains("c.cleanup_pop(") || code.contains("c.not_ported(") {
-            direct_throw = true
-        }
-        let pos: u64 = 0u64
-        while true {
-            let a = code.find_from("\x03", pos) catch { NotFound => { break } }
-            let b = code.find_from("\x04", a + 1u64) catch { NotFound => { direct_throw = true; break } }
-            let key = code[a + 1u64..b].clone()
-            if !key.is_empty() && !seen.contains(key) {
-                seen.insert(key.clone())
-                callees.push(move key)
-            }
-            pos = b + 1u64
-        }
-    }
-    (direct_throw, callees)
 }
 
 priv fn extract_spdx(comment: str) -> str {

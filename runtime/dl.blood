@@ -1,0 +1,155 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Zero-capability static `dl` registry (`dlopen` / `dlsym` / `dlclose` / `dlerror`)
+// ============================================================================
+//
+// Operates exclusively over compile-time `dl_symbols` (default handle, table 0)
+// and `dl_plugins` (named handles, tables 1..=64) emitted into `c2gen.dl`.
+// Host dynamic libraries are NEVER loaded. Requires `core` only (zero OS caps).
+//
+// RT_DL 0xec00..0xefff (1,024 bytes):
+//   0xec00..0xec03  DL_ERR_PENDING   (u32: 1 if unread error in DL_ERR_BUF, else 0)
+//   0xec04..0xec07  DL_DEFAULT_REFS  (u32: open refcount for dlopen(NULL, flags))
+//   0xec10..0xed0f  DL_PLUGIN_REFS   (64 x u32: open refcounts for plugins 1..=64)
+//   0xed10..0xefff  DL_ERR_BUF       (752-byte NUL-terminated error message buffer)
+
+priv const DL_ERR_PENDING: u32 = 0xec00u32
+priv const DL_DEFAULT_REFS: u32 = 0xec04u32
+priv const DL_PLUGIN_REFS: u32 = 0xec10u32
+priv const DL_ERR_BUF: u32 = 0xed10u32
+
+priv const DL_ERR_CAP: u32 = 752u32
+priv const DL_MAX_PLUGINS: u32 = 64u32
+priv const DL_STR_MAX: u64 = 1024u64
+
+// Opaque handle tag (outside RT_LO and distinct from 0, RTLD_NEXT, RTLD_DEFAULT).
+priv const DL_HANDLE_MAGIC: u32 = 0xd1000000u32
+priv const DL_RTLD_NEXT: u32 = 0xffffffffu32
+priv const DL_RTLD_DEFAULT: u32 = 0xfffffffeu32
+
+@overflow(wrap) priv fn dl_set_error(mut c: Cx, msg: str) {
+    let raw = std.bytes.of_str(msg)
+    let limit = (DL_ERR_CAP - 1u32).to_u64()
+    let n = std.num.min(raw.len(), limit)
+    if n > 0u64 {
+        let _ = put_bytes(mut c, DL_ERR_BUF, raw.view_of()[0u64..n])
+    }
+    c.set_u8(DL_ERR_BUF + n.to_u32(), 0u8)
+    c.set_u32(DL_ERR_PENDING, 1u32)
+}
+
+@overflow(wrap) priv fn dl_read_cstr(c: Cx, p: u32) -> Option<str> {
+    if p < RT_LO { return .None }
+    let start = p.to_u64()
+    let bound = std.num.min(c.brk, c.mem_len())
+    if start >= bound { return .None }
+    let limit = std.num.min(bound - start, DL_STR_MAX)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if start + n >= bound || c.m[start + n] != 0u8 { return .None }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+@overflow(wrap) pub fn Cx.dlopen(mut c: Cx, filename: u32, flags: i32) -> u32 {
+    let _ = flags
+    if filename == 0u32 {
+        let refs = c.u32(DL_DEFAULT_REFS)
+        if refs < 0xffffffffu32 { c.set_u32(DL_DEFAULT_REFS, refs + 1u32) }
+        return DL_HANDLE_MAGIC
+    }
+    let .Some(name) = dl_read_cstr(c, filename) else {
+        dl_set_error(mut c, "dlopen: invalid filename pointer")
+        return 0u32
+    }
+    let pid = c2gen.dl.plugin_id(name)
+    if pid <= 0i32 || pid.to_u32() > DL_MAX_PLUGINS {
+        dl_set_error(mut c, "dlopen: unregistered library '$name' (host dynamic loading is disabled)")
+        return 0u32
+    }
+    let slot = pid.to_u32()
+    let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+    let refs = c.u32(ref_addr)
+    if refs < 0xffffffffu32 { c.set_u32(ref_addr, refs + 1u32) }
+    DL_HANDLE_MAGIC | slot
+}
+
+@overflow(wrap) pub fn Cx.dlsym(mut c: Cx, handle: u32, symbol: u32) -> u32 {
+    let .Some(sym) = dl_read_cstr(c, symbol) else {
+        dl_set_error(mut c, "dlsym: invalid symbol pointer")
+        return 0u32
+    }
+    let table_id = -1i32
+    if handle == DL_RTLD_DEFAULT {
+        table_id = 0i32
+    } else if handle == DL_RTLD_NEXT {
+        dl_set_error(mut c, "dlsym: RTLD_NEXT is unsupported in static dl registry")
+        return 0u32
+    } else if (handle & 0xffffff00u32) == DL_HANDLE_MAGIC {
+        let slot = handle & 0xffu32
+        if slot == 0u32 {
+            if c.u32(DL_DEFAULT_REFS) == 0u32 {
+                dl_set_error(mut c, "dlsym: handle is closed")
+                return 0u32
+            }
+            table_id = 0i32
+        } else if slot >= 1u32 && slot <= DL_MAX_PLUGINS && slot <= c2gen.dl.plugin_count() {
+            let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+            if c.u32(ref_addr) == 0u32 {
+                dl_set_error(mut c, "dlsym: handle is closed")
+                return 0u32
+            }
+            table_id = slot.to_i32()
+        } else {
+            dl_set_error(mut c, "dlsym: invalid handle")
+            return 0u32
+        }
+    } else {
+        dl_set_error(mut c, "dlsym: invalid handle")
+        return 0u32
+    }
+    let addr = c2gen.dl.lookup(table_id, sym)
+    if addr == 0u32 {
+        dl_set_error(mut c, "dlsym: symbol '$sym' not found")
+        return 0u32
+    }
+    addr
+}
+
+@overflow(wrap) pub fn Cx.dlclose(mut c: Cx, handle: u32) -> i32 {
+    if (handle & 0xffffff00u32) == DL_HANDLE_MAGIC {
+        let slot = handle & 0xffu32
+        if slot == 0u32 {
+            let refs = c.u32(DL_DEFAULT_REFS)
+            if refs == 0u32 {
+                dl_set_error(mut c, "dlclose: handle is not open")
+                return -1i32
+            }
+            c.set_u32(DL_DEFAULT_REFS, refs - 1u32)
+            return 0i32
+        }
+        if slot >= 1u32 && slot <= DL_MAX_PLUGINS && slot <= c2gen.dl.plugin_count() {
+            let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+            let refs = c.u32(ref_addr)
+            if refs == 0u32 {
+                dl_set_error(mut c, "dlclose: handle is not open")
+                return -1i32
+            }
+            c.set_u32(ref_addr, refs - 1u32)
+            return 0i32
+        }
+    }
+    dl_set_error(mut c, "dlclose: invalid handle")
+    -1i32
+}
+
+pub fn Cx.dlerror(mut c: Cx) -> u32 {
+    if c.u32(DL_ERR_PENDING) == 0u32 { return 0u32 }
+    c.set_u32(DL_ERR_PENDING, 0u32)
+    DL_ERR_BUF
+}

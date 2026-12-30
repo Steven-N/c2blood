@@ -345,6 +345,10 @@ test "optional runtime modules register stdio, time, wchar, and os bridge module
     assert ofs.len() == 2u64 && ofs[0] == "os_fd" && ofs[1] == "os_fs"
     let .Some(ost) = runtime_module_files("os_stdio") else { assert false; return }
     assert ost.len() == 3u64 && ost[0] == "os_fd" && ost[1] == "os_fs" && ost[2] == "os_stdio"
+    let .Some(dlm) = runtime_module_files("dl") else { assert false; return }
+    assert dlm.len() == 1u64 && dlm[0] == "dl"
+    let .Some(op) = runtime_module_files("os_process") else { assert false; return }
+    assert op.len() == 1u64 && op[0] == "os_process"
     assert runtime_module_files("unknown_mod").is_none()
 }
 
@@ -419,6 +423,25 @@ test "RuntimeRegistry, service_registry, and RuntimePlan enforce Blood 0.0.26 ca
 
     let p_env = resolve_runtime_plan(["core", "os_env"])?
     assert p_env.downgrade_calls
+
+    // Wave 3A: zero-cap `dl`, trimmed `.Process`-only `os_process`, and scoped `popen_stub.blood`.
+    let p_dl = resolve_runtime_plan(["core", "dl"])?
+    assert p_dl.files.contains("dl") && p_dl.services.is_empty() && p_dl.caps.is_empty() && !p_dl.downgrade_calls
+    assert !p_dl.stubs.contains("popen_stub.blood")
+
+    let p_proc = resolve_runtime_plan(["core", "os_process"])?
+    assert p_proc.files.contains("os_process") && !p_proc.files.contains("os_fd")
+    assert p_proc.services == ["std.sys.Process"] && p_proc.caps == [".Process"] && !p_proc.downgrade_calls
+    assert p_proc.stubs == ["popen_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+
+    let p_stdio = resolve_runtime_plan(["core", "text", "stdio"])?
+    assert p_stdio.stubs == ["popen_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+    let p_ostdio = resolve_runtime_plan(["core", "text", "os_stdio"])?
+    assert p_ostdio.stubs == ["os_net_stub.blood", "popen_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+    let p_ostdio_proc = resolve_runtime_plan(["core", "text", "os_stdio", "os_process"])?
+    assert p_ostdio_proc.stubs == ["os_net_stub.blood", "popen_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+    let p_cap = resolve_runtime_plan(["core", "text", "capture"])?
+    assert !p_cap.stubs.contains("popen_stub.blood")
 
     // Dependencies: capture, scan, stdio, os_stdio require text.
     for req_mod in ["capture", "scan", "stdio", "os_stdio"] {
@@ -1862,5 +1885,1950 @@ test "end-to-end capture (c2blood-cc + c2blood-ar) -> import -> deterministic bu
         let jrerr = parse_json_strict(out_rerr.trim(), "cap-rerr")?
         let .Some(ererr) = json_get(jrerr, "error") else { assert false; return }
         assert json_get(ererr, "code") == .Some(std.json.Value.Str { value: "E_RESPONSE_FILE" })
+    }
+}
+
+// ============================================================================
+// Milestone v0.4 Wave 1 End-to-End Integration Suites
+// ============================================================================
+
+test "Wave 1 end-to-end: weak/strong, weak-zero, static init override, pruned strong beats weak, aliases, static ctors/dtors priorities, atexit LIFO, ef_catch, and weakref E_UNSUPPORTED" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave1-linkv2-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // --- Sub-suite A: Multi-TU weak/strong, weak-zero, static init override, aliases,
+        //     independently named static ctors/dtors with priorities, atexit LIFO, and ef_catch! ---
+        let r_a = path_join(work, "port_a")
+        let pkg_a = path_join(work, "pkg_a")
+        std.sys.Fs.make_dir_all(path_join(r_a, "src"))?
+
+        let u1_c = "#include <stdlib.h>\n#include <setjmp.h>\n"
+        u1_c.push("extern int opt_fn(int) __attribute__((weak));\n")
+        u1_c.push("extern int opt_var __attribute__((weak));\n")
+        u1_c.push("int *p_opt_var = &opt_var;\n")
+        u1_c.push("int (*fp_opt_fn)(int) = opt_fn;\n")
+        u1_c.push("int __attribute__((weak)) shared_g = 11;\n")
+        u1_c.push("int *p_shared_g = &shared_g;\n")
+        u1_c.push("int log_buf[32];\nint log_len = 0;\n")
+        u1_c.push("void push_log(int v) { if (log_len < 32) log_buf[log_len++] = v; }\n")
+        u1_c.push("int get_log_len(void) { return log_len; }\n")
+        u1_c.push("int get_log(int i) { return log_buf[i]; }\n")
+        u1_c.push("#define PRIO_EARLY (100 + 20)\n")
+        u1_c.push("static void init(void) __attribute__((constructor(250)));\n")
+        u1_c.push("static void init(void) { push_log(1250); }\n")
+        u1_c.push("static void init_def(void) __attribute__((constructor)) { push_log(165535); }\n")
+        u1_c.push("static void fini(void) __attribute__((destructor(250))) { push_log(2250); }\n")
+        u1_c.push("static void fini_def(void) __attribute__((destructor)) { push_log(265535); }\n")
+        u1_c.push("void __attribute__((weak, constructor(101))) weak_ctor(void) { push_log(9999); }\n")
+        u1_c.push("int target_fn(int x) { return x * 3 + 1; }\n")
+        u1_c.push("int alias_fn(int x) __attribute__((alias(\"target_fn\")));\n")
+        u1_c.push("static int st_fn(int x) { return x * 5 + 2; }\n")
+        u1_c.push("int pub_st_fn(int x) __attribute__((alias(\"st_fn\")));\n")
+        u1_c.push("int target_var = 70;\n")
+        u1_c.push("extern int alias_var __attribute__((alias(\"target_var\")));\n")
+        u1_c.push("static int st_var = 80;\n")
+        u1_c.push("extern int pub_st_var __attribute__((alias(\"st_var\")));\n")
+        u1_c.push("int weak_alias_fn(int x) __attribute__((weak, alias(\"target_fn\")));\n")
+        u1_c.push("static void ae1(void) { push_log(3001); }\n")
+        u1_c.push("static void ae2(void) { push_log(3002); }\n")
+        u1_c.push("static int pure_leaf(int x) { return x + 17; }\n")
+        u1_c.push("int try_pure_leaf(int x) {\n")
+        u1_c.push("    jmp_buf env;\n")
+        u1_c.push("    int r = 0;\n")
+        u1_c.push("    if (setjmp(env) == 0) { r = pure_leaf(x); } else { r = -1; }\n")
+        u1_c.push("    return r;\n")
+        u1_c.push("}\n")
+        u1_c.push("static void do_jump(jmp_buf *env) { longjmp(*env, 1); }\n")
+        u1_c.push("int try_real_longjmp(void) {\n")
+        u1_c.push("    jmp_buf env;\n")
+        u1_c.push("    if (setjmp(env) == 0) { do_jump(&env); return 0; }\n")
+        u1_c.push("    return 77;\n")
+        u1_c.push("}\n")
+        u1_c.push("int check_weak_and_aliases(void) {\n")
+        u1_c.push("    if (opt_fn) return -1;\n")
+        u1_c.push("    if (&opt_var != 0) return -2;\n")
+        u1_c.push("    if (p_opt_var != 0) return -3;\n")
+        u1_c.push("    if (fp_opt_fn != 0) return -4;\n")
+        u1_c.push("    if (*p_shared_g != 42 || shared_g != 42 || p_shared_g != &shared_g) return -5;\n")
+        u1_c.push("    if ((void *)alias_fn != (void *)target_fn) return -6;\n")
+        u1_c.push("    if (alias_fn(4) != 13 || target_fn(4) != 13) return -7;\n")
+        u1_c.push("    if ((void *)pub_st_fn != (void *)st_fn) return -8;\n")
+        u1_c.push("    if (pub_st_fn(4) != 22 || st_fn(4) != 22) return -9;\n")
+        u1_c.push("    if (&alias_var != &target_var || alias_var != 70) return -10;\n")
+        u1_c.push("    alias_var = 75;\n")
+        u1_c.push("    if (target_var != 75) return -11;\n")
+        u1_c.push("    if (&pub_st_var != &st_var || pub_st_var != 80) return -12;\n")
+        u1_c.push("    pub_st_var = 85;\n")
+        u1_c.push("    if (st_var != 85) return -13;\n")
+        u1_c.push("    if (weak_alias_fn(4) != 404) return -14;\n")
+        u1_c.push("    int (*afp)(int) = alias_fn;\n")
+        u1_c.push("    int (*sfp)(int) = pub_st_fn;\n")
+        u1_c.push("    if (afp(5) != 16 || sfp(5) != 27) return -15;\n")
+        u1_c.push("    atexit(ae1);\n")
+        u1_c.push("    atexit(ae2);\n")
+        u1_c.push("    return 0;\n")
+        u1_c.push("}\n")
+        u1_c.push("int call_weak_direct(void) { return opt_fn(7); }\n")
+        u1_c.push("int call_weak_indirect(void) { return fp_opt_fn(7); }\n")
+
+        let u2_c = "extern void push_log(int v);\n"
+        u2_c.push("int shared_g = 42;\n")
+        u2_c.push("void weak_ctor(void) { push_log(8888); }\n")
+        u2_c.push("int weak_alias_fn(int x) { return x * 100 + 4; }\n")
+        u2_c.push("#define PRIO_EARLY (100 + 20)\n")
+        u2_c.push("static void init(void) __attribute__((constructor(PRIO_EARLY))) { push_log(1120); }\n")
+        u2_c.push("static void init2(void) __attribute__((constructor(250))) { push_log(1251); }\n")
+        u2_c.push("static void fini(void) __attribute__((destructor(PRIO_EARLY))) { push_log(2120); }\n")
+        u2_c.push("static void fini2(void) __attribute__((destructor(250))) { push_log(2251); }\n")
+
+        std.sys.write_text(path_join(r_a, "src/u1.c"), u1_c)?
+        std.sys.write_text(path_join(r_a, "src/u2.c"), u2_c)?
+        let rec_a_json = "{\"schema\":2,\"package\":\"w1link\",\"namespace\":\"w1link\","
+        rec_a_json.push("\"files\":[\"u1.c\",\"u2.c\"],\"units\":[{\"path\":\"u1.c\"},{\"path\":\"u2.c\"}],")
+        rec_a_json.push("\"exports\":[\"check_weak_and_aliases\",\"call_weak_direct\",\"call_weak_indirect\",\"get_log_len\",\"get_log\",\"try_pure_leaf\",\"try_real_longjmp\",\"alias_fn\",\"pub_st_fn\",\"alias_var\",\"pub_st_var\"],")
+        rec_a_json.push("\"runtime\":[\"core\",\"control\"]}\n")
+        std.sys.write_text(path_join(r_a, "recipe.json"), rec_a_json)?
+
+        let (rc_a, _, err_a) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_a, "--dest", pkg_a.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_a == 0u8 && err_a.is_empty()
+
+        // Confirm `ef_catch` injected `c.may_throw()?` for `try_pure_leaf` while `code_bind.blood` exists.
+        let gen_u1 = std.sys.Fs.read_text(path_join(pkg_a, "generated/code_unit_u1.blood"))?
+        assert gen_u1.contains("c.may_throw()?")
+        assert is_file_nofollow(path_join(pkg_a, "generated/code_bind.blood"))
+
+        let api_a = "namespace w1link\n\n"
+        api_a.push("test \"weak/strong, weak-zero, static init override, aliases, static ctors/dtors priorities, atexit LIFO, ef_catch\" {\n")
+        api_a.push("    provide { w1link.code.call.All } {\n")
+        api_a.push("        let vm = machine()?\n")
+        api_a.push("        // Constructors ran in ascending (priority, unit, ordinal): 120(u2), 250(u1), 250(u2), 65535(u1); losing weak_ctor skipped!\n")
+        api_a.push("        assert vm.get_log_len() == 4i32\n")
+        api_a.push("        assert vm.get_log(0i32) == 1120i32\n")
+        api_a.push("        assert vm.get_log(1i32) == 1250i32\n")
+        api_a.push("        assert vm.get_log(2i32) == 1251i32\n")
+        api_a.push("        assert vm.get_log(3i32) == 165535i32\n")
+        api_a.push("        assert vm.check_weak_and_aliases()? == 0i32\n")
+        api_a.push("        assert vm.alias_fn(10i32) == 31i32\n")
+        api_a.push("        assert vm.pub_st_fn(10i32) == 52i32\n")
+        api_a.push("        assert vm.try_pure_leaf(25i32)? == 42i32\n")
+        api_a.push("        assert vm.try_real_longjmp()? == 77i32\n")
+        api_a.push("        // Finalize runs LIFO atexit (3002, 3001) then destructors descending: 65535(u1), 250(u2), 250(u1), 120(u2)!\n")
+        api_a.push("        vm.finalize()?\n")
+        api_a.push("        assert vm.get_log_len() == 10i32\n")
+        api_a.push("        assert vm.get_log(4i32) == 3002i32\n")
+        api_a.push("        assert vm.get_log(5i32) == 3001i32\n")
+        api_a.push("        assert vm.get_log(6i32) == 265535i32\n")
+        api_a.push("        assert vm.get_log(7i32) == 2251i32\n")
+        api_a.push("        assert vm.get_log(8i32) == 2250i32\n")
+        api_a.push("        assert vm.get_log(9i32) == 2120i32\n")
+        api_a.push("        // Unresolved weak direct call trips FAULT_CALL at 0u32.\n")
+        api_a.push("        let d = machine()?\n")
+        api_a.push("        let r1 = try d.call_weak_direct()\n")
+        api_a.push("        assert r1 is .Err(_) && d.fault && d.fault_code == w1link.mem.FAULT_CALL && d.fault_addr == 0u32\n")
+        api_a.push("        // Unresolved weak indirect call trips FAULT_CALL at 0u32.\n")
+        api_a.push("        let ind = machine()?\n")
+        api_a.push("        let r2 = try ind.call_weak_indirect()\n")
+        api_a.push("        assert r2 is .Err(_) && ind.fault && ind.fault_code == w1link.mem.FAULT_CALL && ind.fault_addr == 0u32\n")
+        api_a.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg_a, "api.blood"), api_a)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg_a, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg_a, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // --- Sub-suite B: Pruned strong definition beats weak definition under `prune_unexported: true`! ---
+        let r_b = path_join(work, "port_b")
+        let pkg_b = path_join(work, "pkg_b")
+        std.sys.Fs.make_dir_all(path_join(r_b, "src"))?
+        std.sys.write_text(
+            path_join(r_b, "src/p1.c"),
+            "int __attribute__((weak)) hook(void) { return 10; }\nint entry(void) { return hook(); }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_b, "src/p2.c"),
+            "int hook(void) { return 99; }\nint unused_extra(void) { return 1234; }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_b, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w1prune\",\"namespace\":\"w1prune\",\"files\":[\"p1.c\",\"p2.c\"],\"units\":[{\"path\":\"p1.c\"},{\"path\":\"p2.c\"}],\"exports\":[\"entry\"],\"runtime\":[\"core\"],\"prune_unexported\":true}\n"
+        )?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_b, "--dest", pkg_b.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+        let api_b = "namespace w1prune\ntest \"pruned strong definition beats weak definition\" {\n"
+        api_b.push("    provide { w1prune.code.call.All } {\n")
+        api_b.push("        let vm = machine()\n")
+        api_b.push("        assert vm.entry() == 99i32\n")
+        api_b.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg_b, "api.blood"), api_b)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg_b, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg_b, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // --- Sub-suite C: Fail-closed negative builds (`mixed weak+strong unresolved` & `weakref`) ---
+        let r_mix = path_join(work, "port_mix")
+        std.sys.Fs.make_dir_all(path_join(r_mix, "src"))?
+        std.sys.write_text(path_join(r_mix, "src/m1.c"), "extern int absent(void) __attribute__((weak)); int f1(void){ return absent ? absent() : 0; }\n")?
+        std.sys.write_text(path_join(r_mix, "src/m2.c"), "extern int absent(void); int f2(void){ return absent(); }\n")?
+        std.sys.write_text(path_join(r_mix, "recipe.json"), "{\"schema\":2,\"package\":\"w1mix\",\"files\":[\"m1.c\",\"m2.c\"],\"units\":[{\"path\":\"m1.c\"},{\"path\":\"m2.c\"}],\"exports\":[\"f1\",\"f2\"],\"runtime\":[\"core\"]}\n")?
+        let (rc_mix, _, err_mix) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_mix, "--dest", path_join(work, "pkg_mix"), "--no-cache"
+        ], root, extra_env)?
+        assert rc_mix == 1u8 && err_mix.contains("E_LINK_UNRESOLVED")
+
+        let r_wr = path_join(work, "port_wr")
+        std.sys.Fs.make_dir_all(path_join(r_wr, "src"))?
+        std.sys.write_text(path_join(r_wr, "src/wr.c"), "static int wr(void) __attribute__((weakref(\"real\"))); int f(void){ return wr ? wr() : 0; }\n")?
+        std.sys.write_text(path_join(r_wr, "recipe.json"), "{\"schema\":2,\"package\":\"w1wr\",\"files\":[\"wr.c\"],\"units\":[{\"path\":\"wr.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"]}\n")?
+        let (rc_wr, _, err_wr) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "build", r_wr, "--dest", path_join(work, "pkg_wr"), "--no-cache"
+        ], root, extra_env)?
+        assert rc_wr == 1u8 && err_wr.contains("E_UNSUPPORTED")
+    }
+}
+
+test "Wave 1 end-to-end: always-on WebAssembly calling-shape checks on indirect calls, sret, variadic, >6 slots, qsort, bsearch, atexit, and pthread_once" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave1-wasm-shape-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port")
+        let pkg = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        let csrc = "#include <stdlib.h>\n#include <stdarg.h>\n#include <pthread.h>\n"
+        csrc.push("struct Foo { int x; int y; };\n")
+        csrc.push("struct Big { int a; int b; int c; int d; };\n")
+        csrc.push("static void touch_foo(struct Foo *f) { f->x += 10; f->y += 20; }\n")
+        csrc.push("static unsigned int inc_u(unsigned int v) { return v + 7u; }\n")
+        csrc.push("double add_d(int a, double b) { return (double)a + b; }\n")
+        csrc.push("struct Big make_big(void) { struct Big b = {1, 2, 3, 4}; return b; }\n")
+        csrc.push("int sum_va(int n, ...) {\n")
+        csrc.push("    va_list ap; va_start(ap, n);\n")
+        csrc.push("    int s = 0; for (int i = 0; i < n; i++) s += va_arg(ap, int);\n")
+        csrc.push("    va_end(ap); return s;\n")
+        csrc.push("}\n")
+        csrc.push("int sum7(int a0, int a1, int a2, int a3, int a4, int a5, int a6) {\n")
+        csrc.push("    return a0 + a1 + a2 + a3 + a4 + a5 + a6;\n")
+        csrc.push("}\n")
+        csrc.push("static int cmp_i32(const void *a, const void *b) {\n")
+        csrc.push("    int x = *(const int *)a, y = *(const int *)b;\n")
+        csrc.push("    return (x > y) - (x < y);\n")
+        csrc.push("}\n")
+        csrc.push("static int once_ran = 0;\n")
+        csrc.push("static pthread_once_t once_ctl = PTHREAD_ONCE_INIT;\n")
+        csrc.push("static void run_once_cb(void) { once_ran += 1; }\n")
+        csrc.push("static int atexit_ran = 0;\n")
+        csrc.push("static void on_exit_cb(void) { atexit_ran += 1; }\n")
+        csrc.push("int get_atexit_ran(void) { return atexit_ran; }\n")
+        csrc.push("unsigned int addr_add_d(void) { return (unsigned int)(void *)add_d; }\n")
+        csrc.push("unsigned int addr_make_big(void) { return (unsigned int)(void *)make_big; }\n")
+        csrc.push("unsigned int addr_sum_va(void) { return (unsigned int)(void *)sum_va; }\n")
+        csrc.push("unsigned int addr_sum7(void) { return (unsigned int)(void *)sum7; }\n")
+        csrc.push("int test_valid_shapes(void) {\n")
+        csrc.push("    // 1. void (*)(struct Foo *) cast to void (*)(void *) -> SUCCEEDS\n")
+        csrc.push("    struct Foo foo = {1, 2};\n")
+        csrc.push("    void (*vp)(void *) = (void (*)(void *))touch_foo;\n")
+        csrc.push("    vp(&foo);\n")
+        csrc.push("    if (foo.x != 11 || foo.y != 22) return -1;\n")
+        csrc.push("    // 2. unsigned int (*)(unsigned int) cast to int (*)(int) -> SUCCEEDS\n")
+        csrc.push("    int (*ip)(int) = (int (*)(int))inc_u;\n")
+        csrc.push("    if (ip(35) != 42) return -2;\n")
+        csrc.push("    // 3. Matching sret, variadic, and >6-slot indirect calls -> SUCCEED\n")
+        csrc.push("    struct Big (*bp)(void) = make_big;\n")
+        csrc.push("    struct Big b = bp();\n")
+        csrc.push("    if (b.a + b.b + b.c + b.d != 10) return -3;\n")
+        csrc.push("    int (*vap)(int, ...) = sum_va;\n")
+        csrc.push("    if (vap(3, 10, 20, 30) != 60) return -4;\n")
+        csrc.push("    int (*s7p)(int,int,int,int,int,int,int) = sum7;\n")
+        csrc.push("    if (s7p(1, 2, 3, 4, 5, 6, 7) != 28) return -5;\n")
+        csrc.push("    // 4. qsort, bsearch, pthread_once, and atexit callbacks -> SUCCEED\n")
+        csrc.push("    int arr[5] = {50, 10, 40, 20, 30};\n")
+        csrc.push("    qsort(arr, 5, sizeof(int), cmp_i32);\n")
+        csrc.push("    if (arr[0] != 10 || arr[4] != 50) return -6;\n")
+        csrc.push("    int key = 30;\n")
+        csrc.push("    int *found = (int *)bsearch(&key, arr, 5, sizeof(int), cmp_i32);\n")
+        csrc.push("    if (!found || *found != 30) return -7;\n")
+        csrc.push("    pthread_once(&once_ctl, run_once_cb);\n")
+        csrc.push("    pthread_once(&once_ctl, run_once_cb);\n")
+        csrc.push("    if (once_ran != 1) return -8;\n")
+        csrc.push("    atexit(on_exit_cb);\n")
+        csrc.push("    return 0;\n")
+        csrc.push("}\n")
+        csrc.push("int bad_add_d_as_int1(void) { int (*fp)(int) = (int (*)(int))add_d; return fp(1); }\n")
+        csrc.push("void bad_sret_as_void0(void) { void (*fp)(void) = (void (*)(void))make_big; fp(); }\n")
+        csrc.push("void bad_sret_as_void1(void) { void (*fp)(void *) = (void (*)(void *))make_big; fp(0); }\n")
+        csrc.push("void *bad_sret_as_ptr1(void) { void *(*fp)(void *) = (void *(*)(void *))make_big; return fp(0); }\n")
+        csrc.push("int bad_va_as_fixed(void) { int (*fp)(int) = (int (*)(int))sum_va; return fp(1); }\n")
+        csrc.push("int bad_sum7_wrong_slot(void) { int (*fp)(int,int,int,int,int,int,double) = (int (*)(int,int,int,int,int,int,double))sum7; return fp(1,2,3,4,5,6,7.0); }\n")
+
+        std.sys.write_text(path_join(rdir, "src/shapes.c"), csrc)?
+        let rj = "{\"schema\":2,\"package\":\"w1shape\",\"namespace\":\"w1shape\",\"files\":[\"shapes.c\"],\"units\":[{\"path\":\"shapes.c\"}],"
+        rj.push("\"exports\":[\"test_valid_shapes\",\"get_atexit_ran\",\"addr_add_d\",\"addr_make_big\",\"addr_sum_va\",\"addr_sum7\",\"bad_add_d_as_int1\",\"bad_sret_as_void0\",\"bad_sret_as_void1\",\"bad_sret_as_ptr1\",\"bad_va_as_fixed\",\"bad_sum7_wrong_slot\"],")
+        rj.push("\"runtime\":[\"core\",\"sort\",\"control\",\"st_pthread\"]}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rj)?
+
+        let (rc_sh, _, err_sh) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_sh == 0u8 && err_sh.is_empty()
+
+        let api = "namespace w1shape\n\n"
+        api.push("test \"always-on WebAssembly calling-shape checks accept valid casts and trap mismatches with exact callee f\" {\n")
+        api.push("    provide { w1shape.code.call.All } {\n")
+        api.push("        let ok = machine()\n")
+        api.push("        assert ok.test_valid_shapes()? == 0i32\n")
+        api.push("        ok.finalize()?\n")
+        api.push("        assert ok.get_atexit_ran() == 1i32\n")
+        api.push("        // double(int,double) via int(*)(int) -> FAULT_CALL with exact callee addr_add_d\n")
+        api.push("        let m1 = machine()\n")
+        api.push("        let want1 = m1.addr_add_d()\n")
+        api.push("        assert (try m1.bad_add_d_as_int1()) is .Err(_)\n")
+        api.push("        assert m1.fault && m1.fault_code == w1shape.mem.FAULT_CALL && m1.fault_addr == want1\n")
+        api.push("        // struct Big(void) via void(*)(void) / void(*)(void*) / void*(*)(void*) -> FAULT_CALL with exact addr_make_big\n")
+        api.push("        let m2 = machine()\n")
+        api.push("        let want2 = m2.addr_make_big()\n")
+        api.push("        assert (try m2.bad_sret_as_void0()) is .Err(_)\n")
+        api.push("        assert m2.fault && m2.fault_code == w1shape.mem.FAULT_CALL && m2.fault_addr == want2\n")
+        api.push("        let m3 = machine()\n")
+        api.push("        let want3 = m3.addr_make_big()\n")
+        api.push("        assert (try m3.bad_sret_as_void1()) is .Err(_)\n")
+        api.push("        assert m3.fault && m3.fault_code == w1shape.mem.FAULT_CALL && m3.fault_addr == want3\n")
+        api.push("        let m4 = machine()\n")
+        api.push("        let want4 = m4.addr_make_big()\n")
+        api.push("        assert (try m4.bad_sret_as_ptr1()) is .Err(_)\n")
+        api.push("        assert m4.fault && m4.fault_code == w1shape.mem.FAULT_CALL && m4.fault_addr == want4\n")
+        api.push("        // int(int,...) via int(*)(int) -> FAULT_CALL with exact addr_sum_va\n")
+        api.push("        let m5 = machine()\n")
+        api.push("        let want5 = m5.addr_sum_va()\n")
+        api.push("        assert (try m5.bad_va_as_fixed()) is .Err(_)\n")
+        api.push("        assert m5.fault && m5.fault_code == w1shape.mem.FAULT_CALL && m5.fault_addr == want5\n")
+        api.push("        // >6-slot int(7 x int) via int(6 x int, double) -> FAULT_CALL with exact addr_sum7\n")
+        api.push("        let m6 = machine()\n")
+        api.push("        let want6 = m6.addr_sum7()\n")
+        api.push("        assert (try m6.bad_sum7_wrong_slot()) is .Err(_)\n")
+        api.push("        assert m6.fault && m6.fault_code == w1shape.mem.FAULT_CALL && m6.fault_addr == want6\n")
+        api.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "api.blood"), api)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+    }
+}
+
+test "Wave 2 end-to-end: three-tier prologues, __attribute__((cleanup)) LIFO/mutations/control-flow/skips, and fail-closed rejections" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave2-cleanup-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port")
+        let pkg = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        let csrc = "#include <stdlib.h>\n#include <setjmp.h>\n"
+        csrc.push("static int log_buf[128];\nstatic int log_n = 0;\n")
+        csrc.push("void reset_log(void) { log_n = 0; }\n")
+        csrc.push("int get_log_n(void) { return log_n; }\n")
+        csrc.push("int get_log(int i) { return log_buf[i]; }\n")
+        csrc.push("static void push_log(int v) { if (log_n < 128) log_buf[log_n++] = v; }\n")
+        // Non-throwing static cleanup target that also uses its own stack frame (verifying caller frame stays live!)
+        csrc.push("static void clean_val(int *p) {\n")
+        csrc.push("    int scratch[8];\n")
+        csrc.push("    for (int i = 0; i < 8; i++) scratch[i] = *p + i;\n")
+        csrc.push("    push_log(scratch[0]);\n")
+        csrc.push("    *p = -999;\n")
+        csrc.push("}\n")
+        // Throwing cleanup target (calls longjmp conditionally so link-v2 marks it throwing)
+        csrc.push("static jmp_buf g_unused_env;\n")
+        csrc.push("static void clean_throwing(int *p) {\n")
+        csrc.push("    push_log(*p + 1000);\n")
+        csrc.push("    if (*p == -777) longjmp(g_unused_env, 1);\n")
+        csrc.push("}\n")
+        // Tier 1 plain static frame function (zero Vec/defer ops)
+        csrc.push("int tier1_plain(int k) {\n")
+        csrc.push("    int a[4] = {k, k + 1, k + 2, k + 3};\n")
+        csrc.push("    return a[0] + a[3];\n")
+        csrc.push("}\n")
+        // Tier 2 cleanup-only function: LIFO on fallthrough + return evaluates before cleanup mutates *p
+        csrc.push("int tier2_lifo_return(void) {\n")
+        csrc.push("    int a __attribute__((cleanup(clean_val))) = 10;\n")
+        csrc.push("    int b __attribute__((cleanup(clean_throwing))) = 20;\n")
+        csrc.push("    { int c __attribute__((cleanup(clean_val))) = 30; c = 35; }\n")
+        csrc.push("    a = 15;\n")
+        csrc.push("    b = 25;\n")
+        csrc.push("    return a + b;\n")
+        csrc.push("}\n")
+        // Loop break & continue (for-loop step runs AFTER continue's cleanup!)
+        csrc.push("static int step_tick(int *i) { push_log(500 + *i); *i += 1; return *i; }\n")
+        csrc.push("void test_loop_cleanups(void) {\n")
+        csrc.push("    for (int i = 0; i < 4; step_tick(&i)) {\n")
+        csrc.push("        int x __attribute__((cleanup(clean_val))) = 100 + i;\n")
+        csrc.push("        if (i == 1) continue;\n")
+        csrc.push("        if (i == 2) break;\n")
+        csrc.push("        push_log(i);\n")
+        csrc.push("    }\n")
+        csrc.push("}\n")
+        // Switch break exits scoped cleanup block cleanly
+        csrc.push("void test_switch_cleanup(int k) {\n")
+        csrc.push("    switch (k) {\n")
+        csrc.push("    case 1: {\n")
+        csrc.push("        int s __attribute__((cleanup(clean_val))) = 77;\n")
+        csrc.push("        if (k == 1) break;\n")
+        csrc.push("        push_log(999);\n")
+        csrc.push("    }\n")
+        csrc.push("    break;\n")
+        csrc.push("    default: break;\n")
+        csrc.push("    }\n")
+        csrc.push("}\n")
+        // Nonlocal / fatal exits MUST skip user cleanups while unwinding frames
+        csrc.push("static void inner_longjmp(jmp_buf env) {\n")
+        csrc.push("    int skipped __attribute__((cleanup(clean_val))) = 888;\n")
+        csrc.push("    (void)skipped;\n")
+        csrc.push("    longjmp(env, 3);\n")
+        csrc.push("}\n")
+        csrc.push("int test_longjmp_skips_cleanup(void) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    int kept __attribute__((cleanup(clean_val))) = 42;\n")
+        csrc.push("    int r = setjmp(env);\n")
+        csrc.push("    if (r == 0) { inner_longjmp(env); }\n")
+        csrc.push("    return r + kept;\n")
+        csrc.push("}\n")
+        csrc.push("void test_exit_skips_cleanup(void) {\n")
+        csrc.push("    int skipped __attribute__((cleanup(clean_val))) = 666;\n")
+        csrc.push("    (void)skipped;\n")
+        csrc.push("    exit(5);\n")
+        csrc.push("}\n")
+        csrc.push("void test__Exit_skips_cleanup(void) {\n")
+        csrc.push("    int skipped __attribute__((cleanup(clean_val))) = 667;\n")
+        csrc.push("    (void)skipped;\n")
+        csrc.push("    _Exit(6);\n")
+        csrc.push("}\n")
+        csrc.push("void test_fault_call_skips_cleanup(void) {\n")
+        csrc.push("    int skipped __attribute__((cleanup(clean_val))) = 668;\n")
+        csrc.push("    void (*bad)(void) = (void (*)(void))0;\n")
+        csrc.push("    (void)skipped;\n")
+        csrc.push("    bad();\n")
+        csrc.push("}\n")
+
+        std.sys.write_text(path_join(rdir, "src/clean.c"), csrc)?
+        let rj = "{\"schema\":2,\"package\":\"w2clean\",\"namespace\":\"w2clean\",\"files\":[\"clean.c\"],\"units\":[{\"path\":\"clean.c\"}],"
+        rj.push("\"exports\":[\"reset_log\",\"get_log_n\",\"get_log\",\"tier1_plain\",\"tier2_lifo_return\",\"test_loop_cleanups\",\"test_switch_cleanup\",\"test_longjmp_skips_cleanup\",\"test_exit_skips_cleanup\",\"test__Exit_skips_cleanup\",\"test_fault_call_skips_cleanup\"],")
+        rj.push("\"runtime\":[\"core\",\"control\"]}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rj)?
+
+        let (rc, _, err) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc == 0u8 && err.is_empty()
+
+        // Verify Three-Tier prologue codegen in emitted unit file!
+        let gen = std.sys.Fs.read_text(path_join(pkg, "generated/code_unit_clean.blood"))?
+        let p1 = gen.find("pub fn tier1_plain(") catch { NotFound => { assert false; return } }
+        let p2 = gen.find("pub fn tier2_lifo_return(") catch { NotFound => { assert false; return } }
+        let p3 = gen.find("pub fn test_longjmp_skips_cleanup(") catch { NotFound => { assert false; return } }
+        let s1 = gen[p1..p2]
+        assert s1.contains("let fp = c.sp") && !s1.contains("enter_frame") && !s1.contains("defer ")
+        let s2 = gen[p2..gen.find("pub fn test_loop_cleanups(") catch { NotFound => gen.len() }]
+        assert s2.contains("defer c.leave(fp)") && !s2.contains("enter_frame") && !s2.contains("c.sp = fp\n")
+        let s3 = gen[p3..gen.len()]
+        assert s3.contains("c.enter_frame(") && s3.contains("defer c.leave_frame(fp,") && s3.contains("defer c.release_marks(")
+
+        let api = "namespace w2clean\n\n"
+        api.push("test \"Wave 2 cleanup LIFO, mutations, break/continue, and skip on nonlocal/fatal exits\" {\n")
+        api.push("    provide { w2clean.code.call.All } {\n")
+        api.push("        let vm = machine()\n")
+        api.push("        assert vm.tier1_plain(5i32)? == 13i32\n")
+        api.push("        // LIFO: inner c (mutated to 35), then return evaluates a+b=40 BEFORE b (1025) then a (15)!\n")
+        api.push("        vm.reset_log()\n")
+        api.push("        assert vm.tier2_lifo_return()? == 40i32\n")
+        api.push("        assert vm.get_log_n() == 3i32\n")
+        api.push("        assert vm.get_log(0i32) == 35i32 && vm.get_log(1i32) == 1025i32 && vm.get_log(2i32) == 15i32\n")
+        api.push("        assert vm.sp == w2clean.mem.STACK_LO\n")
+        api.push("        // For loop: i=0 push(0), cleanup(100), step(500); i=1 continue -> cleanup(101) BEFORE step(501); i=2 break -> cleanup(102) (no step)!\n")
+        api.push("        vm.reset_log()\n")
+        api.push("        vm.test_loop_cleanups()?\n")
+        api.push("        assert vm.get_log_n() == 6i32\n")
+        api.push("        assert vm.get_log(0i32) == 0i32 && vm.get_log(1i32) == 100i32 && vm.get_log(2i32) == 500i32\n")
+        api.push("        assert vm.get_log(3i32) == 101i32 && vm.get_log(4i32) == 501i32 && vm.get_log(5i32) == 102i32\n")
+        api.push("        assert vm.sp == w2clean.mem.STACK_LO\n")
+        api.push("        // Switch arm break runs cleanup of inner block!\n")
+        api.push("        vm.reset_log()\n")
+        api.push("        vm.test_switch_cleanup(1i32)?\n")
+        api.push("        assert vm.get_log_n() == 1i32 && vm.get_log(0i32) == 77i32 && vm.sp == w2clean.mem.STACK_LO\n")
+        api.push("        // longjmp skips inner_longjmp's cleanup (888), then outer returns 3+42=45 running outer cleanup (42)!\n")
+        api.push("        vm.reset_log()\n")
+        api.push("        assert vm.test_longjmp_skips_cleanup()? == 45i32\n")
+        api.push("        assert vm.get_log_n() == 1i32 && vm.get_log(0i32) == 42i32 && vm.sp == w2clean.mem.STACK_LO\n")
+        api.push("        // exit skips cleanup (666)\n")
+        api.push("        let m_ex = machine()\n")
+        api.push("        assert (try m_ex.test_exit_skips_cleanup()) is .Err(_)\n")
+        api.push("        assert m_ex.get_log_n() == 0i32 && m_ex.exited && m_ex.exit_status == 5i32\n")
+        api.push("        // _Exit skips cleanup (667)\n")
+        api.push("        let m_uex = machine()\n")
+        api.push("        assert (try m_uex.test__Exit_skips_cleanup()) is .Err(_)\n")
+        api.push("        assert m_uex.get_log_n() == 0i32 && m_uex.exited && m_uex.exit_status == 6i32\n")
+        api.push("        // Fatal FAULT_CALL skips cleanup (668)\n")
+        api.push("        let m_fc = machine()\n")
+        api.push("        assert (try m_fc.test_fault_call_skips_cleanup()) is .Err(_)\n")
+        api.push("        assert m_fc.get_log_n() == 0i32 && m_fc.fault && m_fc.fault_code == w2clean.mem.FAULT_CALL\n")
+        api.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "api.blood"), api)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // Fail-closed negative builds for unsupported cleanup placements/jumps:
+        let bad_cases: Vec<(str, str)> = [
+            ("cl_static", "static void cf(int *p){(void)p;} int f(void){ static int x __attribute__((cleanup(cf))) = 1; return x; }\n"),
+            ("cl_global", "static void cf(int *p){(void)p;} int gx __attribute__((cleanup(cf))) = 1; int f(void){ return gx; }\n"),
+            ("cl_vla", "static void cf(void *p){(void)p;} int f(int n){ int a[n] __attribute__((cleanup(cf))); a[0]=1; return a[0]; }\n"),
+            ("cl_goto_in", "static void cf(int *p){(void)p;} int f(int c){ if (c) goto L; { int x __attribute__((cleanup(cf))) = 1; L: return x; } }\n"),
+            ("cl_goto_out", "static void cf(int *p){(void)p;} int f(int c){ { int x __attribute__((cleanup(cf))) = 1; if (c) goto out; (void)x; } out: return 0; }\n"),
+            ("cl_goto_over", "static void cf(int *p){(void)p;} int f(int c){ if (c) goto done; int x __attribute__((cleanup(cf))) = 1; (void)x; done: return 0; }\n"),
+            ("cl_switch", "static void cf(int *p){(void)p;} int f(int k){ switch (k) { case 0: { break; } case 1: int x __attribute__((cleanup(cf))) = 1; (void)x; break; } return 0; }\n"),
+        ]
+        for (tag, src) in bad_cases {
+            let rd = path_join(work, "bad_$tag")
+            std.sys.Fs.make_dir_all(path_join(rd, "src"))?
+            std.sys.write_text(path_join(rd, "src/u.c"), src)?
+            std.sys.write_text(path_join(rd, "recipe.json"), "{\"schema\":2,\"package\":\"b_$tag\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"]}\n")?
+            let (brc, _, _) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rd, "--dest", path_join(work, "pkg_$tag"), "--no-cache"], root, extra_env)?
+            assert brc != 0u8
+        }
+    }
+}
+
+test "Wave 2 end-to-end: activation-scoped setjmp/longjmp, 64-bit seq, 256-mark cap, stale/forged/teardown FAULT_BAD_JMP, and dyn rewind" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave2-setjmp-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port")
+        let pkg = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        let csrc = "#include <setjmp.h>\n#include <stdlib.h>\n#include <alloca.h>\n"
+        // 1. longjmp AFTER switch (setjmp(env)) completes while activation is still live!
+        csrc.push("int test_switch_after(void) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int stage = 0;\n")
+        csrc.push("    switch (setjmp(env)) {\n")
+        csrc.push("    case 0: stage = 1; break;\n")
+        csrc.push("    case 1: stage = 10; break;\n")
+        csrc.push("    case 2: return 200 + stage;\n")
+        csrc.push("    default: return -1;\n")
+        csrc.push("    }\n")
+        csrc.push("    if (stage == 1) longjmp(env, 0);\n")
+        csrc.push("    if (stage == 10) longjmp(env, 2);\n")
+        csrc.push("    return -2;\n")
+        csrc.push("}\n")
+        // 2. Nested if (flag) { if (setjmp(env)) ... } followed by outer continuation longjmp!
+        csrc.push("int test_nested_if_after(int flag) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int stage = 0;\n")
+        csrc.push("    if (flag) {\n")
+        csrc.push("        if (setjmp(env) == 0) { stage = 1; } else { return 40 + stage; }\n")
+        csrc.push("        stage += 5;\n")
+        csrc.push("    }\n")
+        csrc.push("    if (stage == 6) longjmp(env, 9);\n")
+        csrc.push("    return stage;\n")
+        csrc.push("}\n")
+        // 3. Repeated re-entries (300x on same mark never hits 256 cap!) + dynamic alloca/VLA rewind on longjmp!
+        csrc.push("int test_reenter_and_dyn_rewind(int n) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int count = 0;\n")
+        csrc.push("    int r = setjmp(env);\n")
+        csrc.push("    if (r == 0) count = 0;\n")
+        csrc.push("    if (count < 300) {\n")
+        csrc.push("        void *p = alloca(4096);\n")
+        csrc.push("        int v[n];\n")
+        csrc.push("        v[0] = count; ((char *)p)[0] = (char)count;\n")
+        csrc.push("        count = count + 1;\n")
+        csrc.push("        longjmp(env, count);\n")
+        csrc.push("    }\n")
+        csrc.push("    return r;\n")
+        csrc.push("}\n")
+        // 4. > 256 active marks in one activation trips FAULT_STACK!
+        csrc.push("int test_mark_overflow(void) {\n")
+        csrc.push("    jmp_buf envs[260];\n")
+        csrc.push("    for (int i = 0; i < 257; i++) {\n")
+        csrc.push("        if (setjmp(envs[i]) != 0) return i;\n")
+        csrc.push("    }\n")
+        csrc.push("    return 0;\n")
+        csrc.push("}\n")
+        // 5. Stale jmp_buf (activation exited) trips FAULT_BAD_JMP!
+        csrc.push("static jmp_buf g_stale;\n")
+        csrc.push("static void arm_and_return(void) {\n")
+        csrc.push("    if (setjmp(g_stale) == 0) return;\n")
+        csrc.push("}\n")
+        csrc.push("unsigned int addr_stale(void) { return (unsigned int)(void *)&g_stale; }\n")
+        csrc.push("void test_stale_jmp(void) { arm_and_return(); longjmp(g_stale, 1); }\n")
+        // 6. Forged jmp_buf (bad magic / bad seq) trips FAULT_BAD_JMP!
+        csrc.push("static jmp_buf g_forged;\n")
+        csrc.push("unsigned int addr_forged(void) { return (unsigned int)(void *)&g_forged; }\n")
+        csrc.push("void test_forged_jmp(void) { longjmp(g_forged, 1); }\n")
+        // 7. High-64-bit seq corruption check: corrupt high 32 bits of live jmp_buf before longjmp!
+        csrc.push("int test_corrupt_hi_seq(void) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    if (setjmp(env) == 0) {\n")
+        csrc.push("        unsigned int *hdr = (unsigned int *)(void *)&env;\n")
+        csrc.push("        hdr[2] ^= 1u;\n")
+        csrc.push("        longjmp(env, 1);\n")
+        csrc.push("    }\n")
+        csrc.push("    return 1;\n")
+        csrc.push("}\n")
+        // 8. Teardown-escaping longjmp from atexit handler trips FAULT_BAD_JMP!
+        csrc.push("static jmp_buf g_teardown_env;\n")
+        csrc.push("unsigned int addr_teardown(void) { return (unsigned int)(void *)&g_teardown_env; }\n")
+        csrc.push("static void escape_on_exit(void) { longjmp(g_teardown_env, 1); }\n")
+        csrc.push("int test_teardown_escape(void) {\n")
+        csrc.push("    if (setjmp(g_teardown_env) == 0) {\n")
+        csrc.push("        atexit(escape_on_exit);\n")
+        csrc.push("        exit(0);\n")
+        csrc.push("    }\n")
+        csrc.push("    return 99;\n")
+        csrc.push("}\n")
+
+        std.sys.write_text(path_join(rdir, "src/sj.c"), csrc)?
+        let rj = "{\"schema\":2,\"package\":\"w2sj\",\"namespace\":\"w2sj\",\"files\":[\"sj.c\"],\"units\":[{\"path\":\"sj.c\"}],"
+        rj.push("\"exports\":[\"test_switch_after\",\"test_nested_if_after\",\"test_reenter_and_dyn_rewind\",\"test_mark_overflow\",\"addr_stale\",\"test_stale_jmp\",\"addr_forged\",\"test_forged_jmp\",\"test_corrupt_hi_seq\",\"addr_teardown\",\"test_teardown_escape\"],")
+        rj.push("\"runtime\":[\"core\",\"control\"]}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rj)?
+
+        let (rc, _, err) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc == 0u8 && err.is_empty()
+
+        let api = "namespace w2sj\n\n"
+        api.push("test \"Wave 2 activation-scoped setjmp/longjmp, 64-bit seq, 256-mark cap, bad/stale/teardown FAULT_BAD_JMP\" {\n")
+        api.push("    provide { w2sj.code.call.All } {\n")
+        api.push("        let vm = machine()\n")
+        api.push("        // 1. longjmp(env, 0) -> 1 -> case 1 -> longjmp(env, 2) -> case 2 -> 210!\n")
+        api.push("        assert vm.test_switch_after()? == 210i32\n")
+        api.push("        assert vm.sp == w2sj.mem.STACK_LO && vm.frames.is_empty() && vm.marks.is_empty() && vm.dyn.is_empty()\n")
+        api.push("        // 2. Nested if continuation coverage + 64-bit jump_seq > 2^32!\n")
+        api.push("        vm.jump_seq = 0x1_0000_0000u64\n")
+        api.push("        assert vm.test_nested_if_after(1i32)? == 46i32\n")
+        api.push("        assert vm.jump_seq == 0x1_0000_0001u64\n")
+        api.push("        assert vm.test_nested_if_after(0i32)? == 0i32\n")
+        api.push("        // 3. 300 repeated re-entries with 4 KiB alloca + VLA each iteration: dyn & sp fully rewound!\n")
+        api.push("        assert vm.test_reenter_and_dyn_rewind(128i32)? == 300i32\n")
+        api.push("        assert vm.sp == w2sj.mem.STACK_LO && vm.dyn.is_empty() && vm.marks.is_empty() && vm.frames.is_empty()\n")
+        api.push("        // 4. > 256 active marks in one activation trips FAULT_STACK with FAULT_GROUP!\n")
+        api.push("        let m_cap = machine()\n")
+        api.push("        assert (try m_cap.test_mark_overflow()) is .Err(_)\n")
+        api.push("        assert m_cap.fault && m_cap.fault_code == w2sj.mem.FAULT_STACK && m_cap.exc_group == w2sj.mem.FAULT_GROUP\n")
+        api.push("        // 5. Stale jmp_buf trips FAULT_BAD_JMP at addr_stale!\n")
+        api.push("        let m_st = machine()\n")
+        api.push("        let stale_p = m_st.addr_stale()\n")
+        api.push("        assert (try m_st.test_stale_jmp()) is .Err(_)\n")
+        api.push("        assert m_st.fault && m_st.fault_code == w2sj.mem.FAULT_BAD_JMP && m_st.fault_addr == stale_p && m_st.exc_group == w2sj.mem.FAULT_GROUP\n")
+        api.push("        // 6. Forged jmp_buf trips FAULT_BAD_JMP at addr_forged!\n")
+        api.push("        let m_fg = machine()\n")
+        api.push("        let fg_p = m_fg.addr_forged()\n")
+        api.push("        assert (try m_fg.test_forged_jmp()) is .Err(_)\n")
+        api.push("        assert m_fg.fault && m_fg.fault_code == w2sj.mem.FAULT_BAD_JMP && m_fg.fault_addr == fg_p\n")
+        api.push("        // 7. Corrupting upper 32 bits of 64-bit seq trips FAULT_BAD_JMP (proving full 64-bit check)!\n")
+        api.push("        let m_hi = machine()\n")
+        api.push("        assert (try m_hi.test_corrupt_hi_seq()) is .Err(_)\n")
+        api.push("        assert m_hi.fault && m_hi.fault_code == w2sj.mem.FAULT_BAD_JMP && m_hi.exc_group == w2sj.mem.FAULT_GROUP\n")
+        api.push("        // 8. Teardown-escaping longjmp from atexit trips FAULT_BAD_JMP!\n")
+        api.push("        let m_td = machine()\n")
+        api.push("        let td_p = m_td.addr_teardown()\n")
+        api.push("        assert (try m_td.test_teardown_escape()) is .Err(_)\n")
+        api.push("        assert m_td.fault && m_td.fault_code == w2sj.mem.FAULT_BAD_JMP && m_td.fault_addr == td_p && m_td.exc_group == w2sj.mem.FAULT_GROUP\n")
+        api.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "api.blood"), api)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // Fail-closed unsupported setjmp/sigsetjmp contexts:
+        let bad_sj: Vec<(str, str)> = [
+            ("sj_and", "#include <setjmp.h>\nint f(int x){ jmp_buf b; if (setjmp(b) && x) return 1; return 0; }\n"),
+            ("sj_or", "#include <setjmp.h>\nint f(int x){ jmp_buf b; if (setjmp(b) || x) return 1; return 0; }\n"),
+            ("sj_cmp", "#include <setjmp.h>\nint f(void){ jmp_buf b; if (setjmp(b) == 2) return 1; return 0; }\n"),
+            ("sj_arg", "#include <setjmp.h>\nint g(int x){ return x; } int f(void){ jmp_buf b; return g(setjmp(b)); }\n"),
+            ("sj_flat", "#include <setjmp.h>\nint f(int x){ jmp_buf b; if (x) goto mid; for (int i = 0; i < 2; i++) { mid: if (setjmp(b)) return 1; } return 0; }\n"),
+            ("sj_sigset", "#include <setjmp.h>\nint f(void){ sigjmp_buf b; if (sigsetjmp(b, 1)) return 1; return 0; }\n"),
+            ("sj_siglong", "#include <setjmp.h>\nvoid f(void){ sigjmp_buf b; siglongjmp(b, 1); }\n"),
+        ]
+        for (tag, src) in bad_sj {
+            let rd = path_join(work, "bad_$tag")
+            std.sys.Fs.make_dir_all(path_join(rd, "src"))?
+            std.sys.write_text(path_join(rd, "src/u.c"), src)?
+            std.sys.write_text(path_join(rd, "recipe.json"), "{\"schema\":2,\"package\":\"b_$tag\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\",\"control\"]}\n")?
+            let (brc, _, _) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rd, "--dest", path_join(work, "pkg_$tag"), "--no-cache"], root, extra_env)?
+            assert brc != 0u8
+        }
+    }
+}
+
+test "Wave 2 end-to-end: generation-checked VLA/alloca, 10000x4KiB loop, stale handle safety, OOB FAULT_OOB, overflow FAULT_STACK, and fail-closed rejections" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave2-vla-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port")
+        let pkg = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        let csrc = "#include <alloca.h>\n#include <stdint.h>\n"
+        // 1. 10,000 iterations of a 4 KiB scoped VLA (~40 MiB total on an 8 MiB stack!)
+        csrc.push("int test_vla_loop_10k(void) {\n")
+        csrc.push("    int n = 1024;\n")
+        csrc.push("    int acc = 0;\n")
+        csrc.push("    for (int it = 0; it < 10000; it++) {\n")
+        csrc.push("        int a[n];\n")
+        csrc.push("        a[0] = it & 7;\n")
+        csrc.push("        a[n - 1] = 1;\n")
+        csrc.push("        acc += a[0] + a[n - 1];\n")
+        csrc.push("    }\n")
+        csrc.push("    return acc;\n")
+        csrc.push("}\n")
+        // 2. Scoped VLA + alloca out-of-order release + alloca(0) 16-aligned non-null pointer!
+        csrc.push("int test_vla_and_alloca(int n) {\n")
+        csrc.push("    void *z = alloca(0);\n")
+        csrc.push("    if (z == 0 || (((unsigned int)z) & 15u) != 0u) return -1;\n")
+        csrc.push("    int *kept = 0;\n")
+        csrc.push("    {\n")
+        csrc.push("        int a[n];\n")
+        csrc.push("        kept = (int *)alloca(16);\n")
+        csrc.push("        a[0] = 11;\n")
+        csrc.push("        kept[0] = 33;\n")
+        csrc.push("        kept[1] = a[0];\n")
+        csrc.push("    }\n")
+        csrc.push("    return kept[0] + kept[1];\n")
+        csrc.push("}\n")
+        // 3. VLA bound evaluated once (later mutation to n does NOT alter bound); direct OOB read/write trips non-unwinding FAULT_OOB!
+        csrc.push("int test_vla_oob_read(int n, int idx) {\n")
+        csrc.push("    int a[n];\n")
+        csrc.push("    n = 9999;\n")
+        csrc.push("    a[0] = 55;\n")
+        csrc.push("    return a[idx];\n")
+        csrc.push("}\n")
+        csrc.push("int test_vla_oob_write(int n, int idx) {\n")
+        csrc.push("    int sentinel_before = 0x12345678;\n")
+        csrc.push("    int a[n];\n")
+        csrc.push("    for (int i = 0; i < n; i++) a[i] = 10 + i;\n")
+        csrc.push("    a[idx] = 0x7fffffff;\n")
+        csrc.push("    int sum = 0;\n")
+        csrc.push("    for (int i = 0; i < n; i++) sum += a[i];\n")
+        csrc.push("    return sentinel_before == 0x12345678 ? sum : -1;\n")
+        csrc.push("}\n")
+        // 4. <= 0 and checked 64-bit product overflow trip FAULT_STACK!
+        csrc.push("int test_vla_bad_bound(int64_t n) {\n")
+        csrc.push("    int a[n];\n")
+        csrc.push("    a[0] = 1;\n")
+        csrc.push("    return a[0];\n")
+        csrc.push("}\n")
+        csrc.push("void *test_alloca_overflow(unsigned int n) { return alloca(n); }\n")
+
+        std.sys.write_text(path_join(rdir, "src/vla.c"), csrc)?
+        let rj = "{\"schema\":2,\"package\":\"w2vla\",\"namespace\":\"w2vla\",\"files\":[\"vla.c\"],\"units\":[{\"path\":\"vla.c\"}],"
+        rj.push("\"exports\":[\"test_vla_loop_10k\",\"test_vla_and_alloca\",\"test_vla_oob_read\",\"test_vla_oob_write\",\"test_vla_bad_bound\",\"test_alloca_overflow\"],")
+        rj.push("\"runtime\":[\"core\"]}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rj)?
+
+        let (rc, _, err) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc == 0u8 && err.is_empty()
+
+        let api = "namespace w2vla\n\n"
+        api.push("test \"Wave 2 VLA/alloca 10k loop, generation safety, OOB non-unwinding FAULT_OOB, overflow FAULT_STACK\" {\n")
+        api.push("    provide { w2vla.code.call.All } {\n")
+        api.push("        let vm = machine()\n")
+        api.push("        // 10,000 * 4 KiB = 40 MiB across 8 MiB stack without overflow!\n")
+        api.push("        // Sum of (it & 7) + 1 over 0..10000: each block of 8 sums to 28+8=36; 1250*36 = 45000.\n")
+        api.push("        assert vm.test_vla_loop_10k()? == 45000i32\n")
+        api.push("        assert vm.sp == w2vla.mem.STACK_LO && vm.dyn.is_empty() && vm.frames.is_empty() && !vm.fault\n")
+        api.push("        // VLA + alloca out-of-order release + alloca(0) 16-aligned non-null pointer\n")
+        api.push("        assert vm.test_vla_and_alloca(4i32)? == 44i32\n")
+        api.push("        assert vm.sp == w2vla.mem.STACK_LO && vm.dyn.is_empty() && !vm.fault\n")
+        api.push("        // Direct runtime test: stale DynHandle double-release cannot free reused slot!\n")
+        api.push("        let (p1, h1) = vm.enter_dyn_handle(64u64)?\n")
+        api.push("        vm.release_dyn(h1)\n")
+        api.push("        assert vm.sp == w2vla.mem.STACK_LO && vm.dyn.is_empty()\n")
+        api.push("        let (p2, h2) = vm.enter_dyn_handle(64u64)?\n")
+        api.push("        assert p2 == p1 && h2.idx == h1.idx && h2.gen != h1.gen\n")
+        api.push("        vm.release_dyn(h1)\n")
+        api.push("        assert vm.dyn.len() == 1u64 && vm.dyn[0].live && vm.sp == p2 + 64u32\n")
+        api.push("        vm.release_dyn(h2)\n")
+        api.push("        assert vm.sp == w2vla.mem.STACK_LO && vm.dyn.is_empty()\n")
+        api.push("        // Direct VLA OOB read (-1 and n after n mutated to 9999): non-unwinding FAULT_OOB returning 0!\n")
+        api.push("        let m_or1 = machine()\n")
+        api.push("        assert m_or1.test_vla_oob_read(4i32, -1i32)? == 0i32\n")
+        api.push("        assert m_or1.fault && m_or1.fault_code == w2vla.mem.FAULT_OOB && m_or1.sp == w2vla.mem.STACK_LO\n")
+        api.push("        let m_or2 = machine()\n")
+        api.push("        assert m_or2.test_vla_oob_read(4i32, 4i32)? == 0i32\n")
+        api.push("        assert m_or2.fault && m_or2.fault_code == w2vla.mem.FAULT_OOB && m_or2.sp == w2vla.mem.STACK_LO\n")
+        api.push("        // Direct VLA OOB write: non-unwinding FAULT_OOB modifying ZERO bytes (sum stays 10+11+12+13=46)!\n")
+        api.push("        let m_ow = machine()\n")
+        api.push("        assert m_ow.test_vla_oob_write(4i32, 4i32)? == 46i32\n")
+        api.push("        assert m_ow.fault && m_ow.fault_code == w2vla.mem.FAULT_OOB && m_ow.sp == w2vla.mem.STACK_LO\n")
+        api.push("        // VLA <= 0 and 64-bit product overflow trip FAULT_STACK with FAULT_GROUP, leaving sp/dyn unchanged!\n")
+        api.push("        for bad_n in [0i64, -5i64, 0x40000000i64, 0x4000000000000000i64] {\n")
+        api.push("            let mb = machine()\n")
+        api.push("            assert (try mb.test_vla_bad_bound(bad_n)) is .Err(_)\n")
+        api.push("            assert mb.fault && mb.fault_code == w2vla.mem.FAULT_STACK && mb.exc_group == w2vla.mem.FAULT_GROUP\n")
+        api.push("            assert mb.sp == w2vla.mem.STACK_LO && mb.dyn.is_empty()\n")
+        api.push("        }\n")
+        api.push("        // alloca overflow trips FAULT_STACK leaving sp/dyn unchanged!\n")
+        api.push("        let ma = machine()\n")
+        api.push("        assert (try ma.test_alloca_overflow(0x2000000u32)) is .Err(_)\n")
+        api.push("        assert ma.fault && ma.fault_code == w2vla.mem.FAULT_STACK && ma.sp == w2vla.mem.STACK_LO && ma.dyn.is_empty()\n")
+        api.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "api.blood"), api)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // Fail-closed negative builds for all unsupported VLA forms:
+        let bad_vlas: Vec<(str, str)> = [
+            ("vla_expr", "int f(int n){ int a[n + 1]; a[0] = 1; return a[0]; }\n"),
+            ("vla_param", "int f(int n, int a[n]){ return a[0]; }\n"),
+            ("vla_param_static", "int f(int n, int a[static n]){ return a[0]; }\n"),
+            ("vla_ptr", "int f(int n, int (*p)[n]){ return p[0][0]; }\n"),
+            ("vla_typedef", "int f(int n){ typedef int vt[n]; vt a; a[0] = 1; return a[0]; }\n"),
+            ("vla_2d", "int f(int n, int m){ int a[n][m]; a[0][0] = 1; return a[0][0]; }\n"),
+            ("vla_2d_const", "int f(int n){ int a[n][4]; a[0][0] = 1; return a[0][0]; }\n"),
+            ("vla_sizeof", "int f(int n){ int a[n]; return (int)sizeof(a); }\n"),
+            ("vla_sizeof_void", "int f(int n){ int a[n]; (void)sizeof(a); return n; }\n"),
+            ("vla_sizeof_type", "int f(int n){ return (int)sizeof(int[n]); }\n"),
+            ("vla_flat", "int f(int n){ if (n > 1) goto mid; for (int i = 0; i < 2; i++) { int a[n]; mid: a[0] = i; } return 0; }\n"),
+            ("vla_goto_out", "int f(int n){ { int a[n]; a[0] = 1; if (n > 0) goto out; } out: return 0; }\n"),
+        ]
+        for (tag, src) in bad_vlas {
+            let rd = path_join(work, "bad_$tag")
+            std.sys.Fs.make_dir_all(path_join(rd, "src"))?
+            std.sys.write_text(path_join(rd, "src/u.c"), src)?
+            std.sys.write_text(path_join(rd, "recipe.json"), "{\"schema\":2,\"package\":\"b_$tag\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"]}\n")?
+            let (brc, _, _) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rd, "--dest", path_join(work, "pkg_$tag"), "--no-cache"], root, extra_env)?
+            assert brc != 0u8
+        }
+    }
+}
+
+test "Wave 2 end-to-end: exact R1 compiler memory barrier accepted with hoist suppression and R2/other asm rejected" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave2-r1-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port")
+        let pkg = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        let csrc = "#define COMPILER_BARRIER() __asm__ __volatile__(\"\" ::: \"memory\")\n"
+        csrc.push("int test_r1(int *p) {\n")
+        csrc.push("    p[0] = 10;\n")
+        csrc.push("    p[1] = 20;\n")
+        csrc.push("    asm volatile(\"\" ::: \"memory\");\n")
+        csrc.push("    p[2] = p[0] + p[1];\n")
+        csrc.push("    asm(\"\" ::: \"memory\");\n")
+        csrc.push("    __asm__ __volatile__(\"\" ::: \"memory\");\n")
+        csrc.push("    COMPILER_BARRIER();\n")
+        csrc.push("    return p[2] + p[0];\n")
+        csrc.push("}\n")
+        std.sys.write_text(path_join(rdir, "src/r1.c"), csrc)?
+        std.sys.write_text(path_join(rdir, "recipe.json"), "{\"schema\":2,\"package\":\"w2r1\",\"namespace\":\"w2r1\",\"files\":[\"r1.c\"],\"units\":[{\"path\":\"r1.c\"}],\"exports\":[\"test_r1\"],\"runtime\":[\"core\"]}\n")?
+
+        let (rc, _, err) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc == 0u8 && err.is_empty()
+
+        let gen = std.sys.Fs.read_text(path_join(pkg, "generated/code_unit_r1.blood"))?
+        assert gen.contains("// c2blood: R1 compiler memory barrier")
+        assert !gen.contains("slice_mut")
+
+        let api = "namespace w2r1\ntest \"R1 barriers execute and preserve memory ops\" {\n"
+        api.push("    provide { w2r1.code.call.All } {\n")
+        api.push("        let vm = machine()\n")
+        api.push("        let p = vm.malloc(16u32)\n")
+        api.push("        assert vm.test_r1(p) == 40i32\n")
+        api.push("        assert vm.i32(p + 8u32) == 30i32\n")
+        api.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "api.blood"), api)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, ["blood", "test", "."], pkg, ["BLOOD_NO_VERDICT_CACHE=1"], 180u64, .None)?
+
+        // Reject R2, input operands, non-empty template, extra/wrong clobbers, bare asm, asm goto, and file-scope asm!
+        let bad_asms: Vec<(str, str)> = [
+            ("r2_plus_r", "int f(int x){ asm volatile(\"\" : \"+r\"(x) :: \"memory\"); return x; }\n"),
+            ("r2_plus_g", "int f(int x){ asm volatile(\"\" : \"+g\"(x) :: \"memory\"); return x; }\n"),
+            ("asm_in", "int f(int x){ asm volatile(\"\" : : \"r\"(x) : \"memory\"); return x; }\n"),
+            ("asm_nop", "int f(int x){ asm volatile(\"nop\" ::: \"memory\"); return x; }\n"),
+            ("asm_cc", "int f(int x){ asm volatile(\"\" ::: \"memory\", \"cc\"); return x; }\n"),
+            ("asm_only_cc", "int f(int x){ asm volatile(\"\" ::: \"cc\"); return x; }\n"),
+            ("asm_bare", "int f(int x){ __asm__(\"\"); return x; }\n"),
+            ("asm_goto", "int f(int x){ asm goto(\"\" : : : \"memory\" : done); done: return x; }\n"),
+            ("asm_filescope", "asm(\"\"); int f(int x){ return x; }\n"),
+        ]
+        for (tag, src) in bad_asms {
+            let rd = path_join(work, "bad_$tag")
+            std.sys.Fs.make_dir_all(path_join(rd, "src"))?
+            std.sys.write_text(path_join(rd, "src/u.c"), src)?
+            std.sys.write_text(path_join(rd, "recipe.json"), "{\"schema\":2,\"package\":\"b_$tag\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"f\"],\"runtime\":[\"core\"]}\n")?
+            let (brc, _, _) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rd, "--dest", path_join(work, "pkg_$tag"), "--no-cache"], root, extra_env)?
+            assert brc != 0u8
+        }
+    }
+}
+
+// ============================================================================
+// Milestone v0.4 Wave 3A: doctor/inputs parity, static dl, os_process,
+// F_OFD_SETLK + fail-closed classic locks, and executable capability matrix
+// ============================================================================
+
+test "Wave 3A: doctor --json recipe_schema matches tools/inputs.py byte-for-byte" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let ws = Workspace.init()?
+        let (healthy, doc, _) = run_doctor(ws)
+        assert healthy
+        let .Some(rs) = json_get(doc, "recipe_schema") else { assert false; return }
+        let doctor_schema_compact = json_encode_compact(rs)
+
+        let py_script = "import json, sys\n"
+        py_script.push("sys.path.insert(0, 'tools')\n")
+        py_script.push("import inputs\n")
+        py_script.push("mods = []\n")
+        py_script.push("for name, spec in inputs.RUNTIME_REGISTRY.items():\n")
+        py_script.push("    mods.append({\n")
+        py_script.push("        'name': name,\n")
+        py_script.push("        'mode': spec['mode'],\n")
+        py_script.push("        'files': list(spec['files']),\n")
+        py_script.push("        'requires': list(spec['requires']),\n")
+        py_script.push("        'conflicts': list(spec['conflicts']),\n")
+        py_script.push("        'services': list(spec['services']),\n")
+        py_script.push("        'caps': list(spec['caps']),\n")
+        py_script.push("        'downgrades_calls': inputs.services_require_calls_downgrade(spec['services']),\n")
+        py_script.push("    })\n")
+        py_script.push("svcs = [{'name': k, 'shareable': v['shareable'], 'cap': v['cap']} for k, v in inputs.SERVICE_REGISTRY.items()]\n")
+        py_script.push("out = {\n")
+        py_script.push("    'supported': list(inputs.SUPPORTED_SCHEMAS),\n")
+        py_script.push("    'v1_keys': sorted(inputs.RECIPE_V1_KEYS),\n")
+        py_script.push("    'v2_keys': sorted(inputs.RECIPE_V2_KEYS),\n")
+        py_script.push("    'package_caps': list(inputs.PACKAGE_CAPS),\n")
+        py_script.push("    'services': svcs,\n")
+        py_script.push("    'runtime_modules': mods,\n")
+        py_script.push("}\n")
+        py_script.push("print(json.dumps(out, sort_keys=True, separators=(', ', ': ')))\n")
+        let py_out = run_cmd(ws, ["python3", "-B", "-c", py_script], root, [], 30u64, .None)?.trim()
+        let py_val = parse_json_strict(py_out, "inputs.py")?
+        assert doctor_schema_compact == json_encode_compact(py_val)
+
+        // Verify resolve_runtime_plan stub parity across core, dl, os_process, stdio, os_stdio, os_fs, os_net.
+        let stub_script = "import json, sys\n"
+        stub_script.push("sys.path.insert(0, 'tools')\n")
+        stub_script.push("import inputs\n")
+        stub_script.push("cases = [['core'], ['core', 'dl'], ['core', 'os_process'], ['core', 'text', 'stdio'], ['core', 'text', 'os_stdio'], ['core', 'text', 'os_stdio', 'os_process'], ['core', 'os_fs'], ['core', 'os_net']]\n")
+        stub_script.push("print(json.dumps([inputs.resolve_runtime_plan(c)['stubs'] for c in cases]))\n")
+        let stub_out = run_cmd(ws, ["python3", "-B", "-c", stub_script], root, [], 30u64, .None)?.trim()
+        let blood_cases: Vec<Vec<str>> = [
+            ["core"], ["core", "dl"], ["core", "os_process"], ["core", "text", "stdio"],
+            ["core", "text", "os_stdio"], ["core", "text", "os_stdio", "os_process"],
+            ["core", "os_fs"], ["core", "os_net"]
+        ]
+        let blood_stubs: Vec<std.json.Value> = []
+        for bc in blood_cases {
+            let bp = resolve_runtime_plan(bc)?
+            blood_stubs.push(json_str_list(bp.stubs))
+        }
+        assert json_encode_compact(parse_json_strict(stub_out, "stubs")?) == json_encode_compact(json_arr(blood_stubs))
+    }
+}
+
+test "Wave 3A end-to-end: zero-cap static dl registry with pruning, plugins, refcounting, and dlerror" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave3a-dl-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let rdir = path_join(work, "port_dl")
+        let pkg = path_join(work, "pkg_dl")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src"))?
+
+        // Note: dl_add, dl_counter, plug_mul, plug_val are NOT in `exports` and NOT called directly.
+        // Only `dl_symbols` and `dl_plugins` keep them alive under `prune_unexported: true`!
+        let csrc = "#include <dlfcn.h>\n#include <stddef.h>\n"
+        csrc.push("int dl_add(int a, int b) { return a + b; }\n")
+        csrc.push("int dl_counter = 100;\n")
+        csrc.push("int plug_mul(int a, int b) { return a * b; }\n")
+        csrc.push("int plug_val = 77;\n")
+        csrc.push("int dead_unlisted(void) { return 999; }\n")
+        csrc.push("int run_dl_suite(void) {\n")
+        csrc.push("    if (dlerror() != NULL) return 1;\n")
+        csrc.push("    void *h0 = dlopen(NULL, RTLD_LAZY);\n")
+        csrc.push("    if (h0 == NULL) return 2;\n")
+        csrc.push("    int (*add_fn)(int, int) = (int (*)(int, int))dlsym(h0, \"dl_add\");\n")
+        csrc.push("    if (add_fn == NULL || add_fn(19, 23) != 42) return 3;\n")
+        csrc.push("    int *cnt = (int *)dlsym(h0, \"dl_counter\");\n")
+        csrc.push("    if (cnt == NULL || *cnt != 100) return 4;\n")
+        csrc.push("    *cnt = 123;\n")
+        csrc.push("    int *cnt2 = (int *)dlsym(RTLD_DEFAULT, \"dl_counter\");\n")
+        csrc.push("    if (cnt2 != cnt || *cnt2 != 123) return 5;\n")
+        csrc.push("    if (dlsym(h0, \"plug_mul\") != NULL) return 6;\n")
+        csrc.push("    if (dlerror() == NULL) return 7;\n")
+        csrc.push("    if (dlerror() != NULL) return 8;\n")
+        csrc.push("    if (dlopen(\"libmissing.so\", RTLD_NOW) != NULL) return 9;\n")
+        csrc.push("    if (dlerror() == NULL) return 10;\n")
+        csrc.push("    if (dlerror() != NULL) return 11;\n")
+        csrc.push("    void *hp1 = dlopen(\"math_plugin\", RTLD_NOW | RTLD_LOCAL);\n")
+        csrc.push("    void *hp2 = dlopen(\"math_plugin\", RTLD_NOW | RTLD_LOCAL);\n")
+        csrc.push("    if (hp1 == NULL || hp1 != hp2) return 12;\n")
+        csrc.push("    int (*mul_fn)(int, int) = (int (*)(int, int))dlsym(hp1, \"plug_mul\");\n")
+        csrc.push("    if (mul_fn == NULL || mul_fn(6, 7) != 42) return 13;\n")
+        csrc.push("    int *pv = (int *)dlsym(hp1, \"plug_val\");\n")
+        csrc.push("    if (pv == NULL || *pv != 77) return 14;\n")
+        csrc.push("    if (dlsym(hp1, \"dl_add\") != NULL) return 15;\n")
+        csrc.push("    if (dlerror() == NULL) return 16;\n")
+        csrc.push("    if (dlsym(RTLD_NEXT, \"dl_add\") != NULL) return 17;\n")
+        csrc.push("    if (dlerror() == NULL) return 18;\n")
+        csrc.push("    if (dlclose(hp1) != 0) return 19;\n")
+        csrc.push("    if (dlsym(hp2, \"plug_mul\") == NULL) return 20;\n")
+        csrc.push("    if (dlclose(hp2) != 0) return 21;\n")
+        csrc.push("    if (dlsym(hp1, \"plug_mul\") != NULL) return 22;\n")
+        csrc.push("    if (dlerror() == NULL) return 23;\n")
+        csrc.push("    if (dlclose(hp1) != -1) return 24;\n")
+        csrc.push("    if (dlerror() == NULL) return 25;\n")
+        csrc.push("    if (dlclose(h0) != 0) return 26;\n")
+        csrc.push("    if (dlclose((void *)0x1234) != -1) return 27;\n")
+        csrc.push("    if (dlerror() == NULL || dlerror() != NULL) return 28;\n")
+        csrc.push("    return 0;\n")
+        csrc.push("}\n")
+        std.sys.write_text(path_join(rdir, "src/dl_demo.c"), csrc)?
+        let rjson = "{\"schema\":2,\"package\":\"w3dl\",\"namespace\":\"w3dl\",\"files\":[\"dl_demo.c\"],"
+        rjson.push("\"units\":[{\"path\":\"dl_demo.c\"}],\"exports\":[\"run_dl_suite\"],")
+        rjson.push("\"runtime\":[\"core\",\"dl\"],\"prune_unexported\":true,")
+        rjson.push("\"dl_symbols\":[\"dl_add\",\"dl_counter\"],")
+        rjson.push("\"dl_plugins\":{\"math_plugin\":[\"plug_mul\",\"plug_val\"]}}\n")
+        std.sys.write_text(path_join(rdir, "recipe.json"), rjson)?
+
+        let (rc, _, err) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rdir, "--dest", pkg.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc == 0u8 && err.is_empty()
+
+        // Generated package.blood must request zero OS capabilities (`caps: []`).
+        let pkg_blood = std.sys.Fs.read_text(path_join(pkg, "package.blood"))?
+        assert pkg_blood.contains("caps: []")
+        // Verify `dead_unlisted` was pruned while `dl_add`/`plug_mul` survived.
+        let unit_gen = std.sys.Fs.read_text(path_join(pkg, "generated/code_unit_dl_demo.blood"))?
+        assert !unit_gen.contains("dead_unlisted")
+        assert unit_gen.contains("dl_add") && unit_gen.contains("plug_mul")
+
+        // Executable entrypoint with ZERO OS providers and `caps: []`.
+        let main_b = "namespace w3dl\npub fn main() -> u8 {\n"
+        main_b.push("    provide { w3dl.code.call.All } {\n")
+        main_b.push("        let vm = machine()\n")
+        main_b.push("        let r = vm.run_dl_suite() catch { _ => 99i32 }\n")
+        main_b.push("        if r == 0i32 && !vm.fault { 0u8 } else { r.to_u8() }\n")
+        main_b.push("    }\n}\n")
+        std.sys.write_text(path_join(pkg, "main.blood"), main_b)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
+        let dl_exe = path_join(work, "w3dl_bin")
+        let _ = run_cmd(ws, ["blood", "build", "w3dl.main", "-o", dl_exe.clone()], pkg, [], 180u64, .None)?
+        let _ = run_cmd(ws, [dl_exe], work, [], 30u64, .None)?
+
+        // Unresolved dl_symbols entry must fail closed at link time.
+        let rbad = path_join(work, "port_dl_bad")
+        std.sys.Fs.make_dir_all(path_join(rbad, "src"))?
+        std.sys.write_text(path_join(rbad, "src/u.c"), "int ok(void) { return 1; }\n")?
+        std.sys.write_text(
+            path_join(rbad, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3dlbad\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\",\"dl\"],\"dl_symbols\":[\"missing_sym\"]}\n"
+        )?
+        let (brc, _, _) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rbad, "--dest", path_join(work, "pkg_dl_bad"), "--no-cache"
+        ], root, extra_env)?
+        assert brc != 0u8
+    }
+}
+
+test "Wave 3A end-to-end: bare-core popen freedom, .Process-only os_process with real helpers, Process.Test PID=1, and negative cap gate" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave3a-proc-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // --- Part 1: Bare `["core"]` C program defining its own `popen` compiles & runs with ZERO collision! ---
+        let rcore = path_join(work, "port_core_popen")
+        let pcore = path_join(work, "pkg_core_popen")
+        std.sys.Fs.make_dir_all(path_join(rcore, "src"))?
+        std.sys.write_text(
+            path_join(rcore, "src/u.c"),
+            "int popen(int x) { return x * 2 + 1; }\nint call_popen(int x) { return popen(x); }\n"
+        )?
+        std.sys.write_text(
+            path_join(rcore, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3corep\",\"namespace\":\"w3corep\",\"files\":[\"u.c\"],\"units\":[{\"path\":\"u.c\"}],\"exports\":[\"popen\",\"call_popen\"],\"runtime\":[\"core\"]}\n"
+        )?
+        let (rc0, _, err0) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rcore, "--dest", pcore.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc0 == 0u8 && err0.is_empty()
+        assert !path_exists_nofollow(path_join(pcore, "generated/runtime_popen_stub.blood"))
+        let core_main = "namespace w3corep\npub fn main() -> u8 {\n"
+        core_main.push("    provide { w3corep.code.call.All } {\n")
+        core_main.push("        let vm = machine()\n")
+        core_main.push("        if vm.call_popen(20i32) == 41i32 && !vm.fault { 0u8 } else { 1u8 }\n")
+        core_main.push("    }\n}\n")
+        std.sys.write_text(path_join(pcore, "main.blood"), core_main)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pcore, [], 180u64, .None)?
+        let core_exe = path_join(work, "w3corep_bin")
+        let _ = run_cmd(ws, ["blood", "build", "w3corep.main", "-o", core_exe.clone()], pcore, [], 180u64, .None)?
+        let _ = run_cmd(ws, [core_exe], work, [], 30u64, .None)?
+
+        // --- Part 2: Compile real native helper binaries (`c2_helper_exit`, `c2_helper_echo`) ---
+        let h_exit_c = path_join(work, "c2_helper_exit.c")
+        let h_exit_bin = path_join(work, "c2_helper_exit")
+        std.sys.write_text(h_exit_c, "#include <stdlib.h>\nint main(int argc, char **argv) { return argc > 1 ? atoi(argv[1]) : 42; }\n")?
+        let _ = run_cmd(ws, [ws.clang_bin.clone(), "-O0", h_exit_c, "-o", h_exit_bin.clone()], work, [], 60u64, .None)?
+
+        let h_echo_c = path_join(work, "c2_helper_echo.c")
+        let h_echo_bin = path_join(work, "c2_helper_echo")
+        std.sys.write_text(h_echo_c, "#include <stdio.h>\nint main(int argc, char **argv) { for (int i = 1; i < argc; i++) puts(argv[i]); return 0; }\n")?
+        let _ = run_cmd(ws, [ws.clang_bin.clone(), "-O0", h_echo_c, "-o", h_echo_bin.clone()], work, [], 60u64, .None)?
+
+        // --- Part 3: Standalone `["core", "os_process"]` (`caps: [.Process]` ONLY!) ---
+        let rproc = path_join(work, "port_proc")
+        let pproc = path_join(work, "pkg_proc")
+        std.sys.Fs.make_dir_all(path_join(rproc, "src"))?
+
+        let psrc = "#include <stdlib.h>\n#include <stdio.h>\n#include <unistd.h>\n#include <spawn.h>\n#include <errno.h>\n"
+        psrc.push("int get_my_pid(void) { return (int)getpid(); }\n")
+        psrc.push("int probe_shell(void) { return system(NULL); }\n")
+        psrc.push("int run_cmd_str(const char *s) { return system(s); }\n")
+        psrc.push("int check_unsupported(void) {\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (popen(\"true\", \"r\") != NULL || errno != ENOSYS) return 1;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (pclose(NULL) != -1 || errno != ENOSYS) return 2;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (fork() != -1 || errno != ENOSYS) return 3;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (vfork() != -1 || errno != ENOSYS) return 4;\n")
+        psrc.push("    char *argv[] = { \"/bin/true\", NULL };\n")
+        psrc.push("    char *envp[] = { NULL };\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (execve(\"/bin/true\", argv, envp) != -1 || errno != ENOSYS) return 5;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (execv(\"/bin/true\", argv) != -1 || errno != ENOSYS) return 6;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (execvp(\"true\", argv) != -1 || errno != ENOSYS) return 7;\n")
+        psrc.push("    pid_t pid = 0;\n")
+        psrc.push("    errno = EINVAL;\n")
+        psrc.push("    if (posix_spawn(&pid, \"/bin/true\", NULL, NULL, argv, envp) != ENOSYS || errno != EINVAL) return 8;\n")
+        psrc.push("    errno = EACCES;\n")
+        psrc.push("    if (posix_spawnp(&pid, \"true\", NULL, NULL, argv, envp) != ENOSYS || errno != EACCES) return 9;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (system((const char *)0x10) != -1 || errno != EFAULT) return 10;\n")
+        psrc.push("    char big[4100];\n")
+        psrc.push("    for (int i = 0; i < 4099; i++) big[i] = 'a';\n")
+        psrc.push("    big[4099] = 0;\n")
+        psrc.push("    errno = 0;\n")
+        psrc.push("    if (system(big) != -1 || errno != E2BIG) return 11;\n")
+        psrc.push("    return 0;\n")
+        psrc.push("}\n")
+        std.sys.write_text(path_join(rproc, "src/proc.c"), psrc)?
+        std.sys.write_text(
+            path_join(rproc, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3proc\",\"namespace\":\"w3proc\",\"files\":[\"proc.c\"],\"units\":[{\"path\":\"proc.c\"}],\"exports\":[\"get_my_pid\",\"probe_shell\",\"run_cmd_str\",\"check_unsupported\"],\"runtime\":[\"core\",\"os_process\"]}\n"
+        )?
+        let (rc1, _, err1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rproc, "--dest", pproc.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc1 == 0u8 && err1.is_empty()
+
+        // Verify strictly `.Process` only (no os_fd / Fs / Net / Env / Stdio).
+        let proc_pkg = std.sys.Fs.read_text(path_join(pproc, "package.blood"))?
+        assert proc_pkg.contains("caps: [.Process]")
+        assert !path_exists_nofollow(path_join(pproc, "generated/runtime_os_fd.blood"))
+        assert path_exists_nofollow(path_join(pproc, "generated/runtime_popen_stub.blood"))
+        let proc_world = std.sys.Fs.read_text(path_join(pproc, "generated/runtime_world.blood"))?
+        assert proc_world.contains("pub bundle World = { Calls, std.sys.Process }")
+
+        let esc_exit = escape_blood_str_lit(h_exit_bin)
+        let esc_echo = escape_blood_str_lit(h_echo_bin)
+        let pmain = "namespace w3proc\n\n"
+        pmain.push("priv layer NoShellProcess: std.sys.Process {\n")
+        pmain.push("    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {\n")
+        pmain.push("        fail std.sys.io(.NotFound, cmd.program)\n")
+        pmain.push("    }\n")
+        pmain.push("    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, \"\") }\n")
+        pmain.push("    fn pid() -> u32 { 77u32 }\n")
+        pmain.push("    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = (pid, sig); fail std.os.Errno { code: std.os.ENOSYS } }\n")
+        pmain.push("    fn ignore_sigpipe() {}\n")
+        pmain.push("    fn exit(code: u8) { let _ = code }\n")
+        pmain.push("}\n\n")
+        pmain.push("priv fn cstr(mut vm: w3proc.mem.Cx, s: str) -> u32 {\n")
+        pmain.push("    let raw = std.bytes.of_str(s)\n")
+        pmain.push("    let p = vm.malloc(raw.len().to_u32() + 1u32)\n")
+        pmain.push("    for i in 0u64..raw.len() { vm.set_u8(p + i.to_u32(), raw[i]) }\n")
+        pmain.push("    vm.set_u8(p + raw.len().to_u32(), 0u8)\n")
+        pmain.push("    p\n}\n\n")
+        pmain.push("pub fn main() -> u8 {\n")
+        pmain.push("    // 1. Deterministic Process.Test returns PID == 1.\n")
+        pmain.push("    provide { std.sys.Process.Test } {\n")
+        pmain.push("        provide { w3proc.code.call.All } {\n")
+        pmain.push("            let vm_t = machine()\n")
+        pmain.push("            if vm_t.get_my_pid() != 1i32 { return 10u8 }\n")
+        pmain.push("        }\n    }\n")
+        pmain.push("    // 2. When /bin/sh is unavailable, system(NULL) returns 0 (never hardcoded 1).\n")
+        pmain.push("    provide { NoShellProcess } {\n")
+        pmain.push("        provide { w3proc.code.call.All } {\n")
+        pmain.push("            let vm_ns = machine()\n")
+        pmain.push("            if vm_ns.get_my_pid() != 77i32 { return 11u8 }\n")
+        pmain.push("            if vm_ns.probe_shell() != 0i32 { return 12u8 }\n")
+        pmain.push("        }\n    }\n")
+        pmain.push("    // 3. Live SystemProcess returns real OS PID, system(NULL) == 1, and runs compiled helpers.\n")
+        pmain.push("    provide { std.sys.SystemProcess } {\n")
+        pmain.push("        provide { w3proc.code.call.All } {\n")
+        pmain.push("            let vm = machine()\n")
+        pmain.push("            let host_pid = std.sys.Process.pid().to_i32()\n")
+        pmain.push("            if host_pid <= 0i32 || vm.get_my_pid() != host_pid { return 20u8 }\n")
+        pmain.push("            if vm.probe_shell() != 1i32 { return 21u8 }\n")
+        pmain.push("            let p1 = cstr(mut vm, \"'$esc_exit' 42\")\n")
+        pmain.push("            let st1 = vm.run_cmd_str(p1)\n")
+        pmain.push("            if st1 != (42i32 << 8i32) { return 22u8 }\n")
+        pmain.push("            let p2 = cstr(mut vm, \"'$esc_exit' 0\")\n")
+        pmain.push("            if vm.run_cmd_str(p2) != 0i32 { return 23u8 }\n")
+        pmain.push("            let p3 = cstr(mut vm, \"'$esc_echo' wave3a_marker\")\n")
+        pmain.push("            if vm.run_cmd_str(p3) != 0i32 { return 24u8 }\n")
+        pmain.push("            let u = vm.check_unsupported() catch { _ => 99i32 }\n")
+        pmain.push("            if u != 0i32 { return (30i32 + u).to_u8() }\n")
+        pmain.push("        }\n    }\n")
+        pmain.push("    0u8\n}\n")
+        std.sys.write_text(path_join(pproc, "main.blood"), pmain)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pproc, [], 180u64, .None)?
+        let proc_exe = path_join(work, "w3proc_bin")
+        let _ = run_cmd(ws, ["blood", "build", "w3proc.main", "-o", proc_exe.clone()], pproc, [], 180u64, .None)?
+        let echo_out = run_cmd(ws, [proc_exe], work, [], 30u64, .None)?
+        assert echo_out.contains("wave3a_marker")
+
+        // Negative capability check: removing `.Process` from `package.blood` MUST fail `blood check`!
+        std.sys.write_text(path_join(pproc, "package.blood"), "Package {\n    name: \"w3proc\"\n    version: \"0.1.0\"\n    caps: []\n}\n")?
+        let (neg_rc, _, _) = run_cli_raw(ws, ["blood", "check", "--all-errors"], pproc, [])?
+        assert neg_rc != 0u8
+    }
+}
+
+test "Wave 3A end-to-end: F_OFD_SETLK contention, classic POSIX lock ENOSYS, and full executable capability blood check matrix" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave3a-caps-locks-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // --- Fixture 1: `["core", "os_fs"]` (`caps: [.Fs]` ONLY!) + full F_OFD_SETLK / classic lock suite ---
+        let rfs = path_join(work, "port_fs")
+        let pfs = path_join(work, "pkg_fs")
+        let lock_file = path_join(work, "ofd_lock_target.bin")
+        std.sys.Fs.make_dir_all(path_join(rfs, "src"))?
+
+        let fsrc = "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/file.h>\n#include <errno.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+        fsrc.push("_Static_assert(sizeof(struct flock) == 24, \"flock must be 24 bytes\");\n")
+        fsrc.push("_Static_assert(offsetof(struct flock, l_start) == 0, \"l_start\");\n")
+        fsrc.push("_Static_assert(offsetof(struct flock, l_len) == 8, \"l_len\");\n")
+        fsrc.push("_Static_assert(offsetof(struct flock, l_pid) == 16, \"l_pid\");\n")
+        fsrc.push("_Static_assert(offsetof(struct flock, l_type) == 20, \"l_type\");\n")
+        fsrc.push("_Static_assert(offsetof(struct flock, l_whence) == 22, \"l_whence\");\n")
+        fsrc.push("int run_lock_tests(const char *path) {\n")
+        fsrc.push("    int fd1 = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);\n")
+        fsrc.push("    if (fd1 < 0) return 1;\n")
+        fsrc.push("    char buf[64];\n")
+        fsrc.push("    for (int i = 0; i < 64; i++) buf[i] = (char)i;\n")
+        fsrc.push("    if (write(fd1, buf, 64) != 64) return 2;\n")
+        fsrc.push("    int fd2 = open(path, O_RDWR, 0);\n")
+        fsrc.push("    if (fd2 < 0) return 3;\n")
+        fsrc.push("    struct flock fl;\n")
+        // 1. Exclusive lock on fd1 [0, 16) blocks fd2 [8, 16) for WRLCK and RDLCK, allows disjoint [32, 16).
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 16; fl.l_pid = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 4;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 8; fl.l_len = 16; fl.l_pid = 0;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != -1 || errno != EAGAIN) return 5;\n")
+        fsrc.push("    fl.l_type = F_RDLCK;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != -1 || errno != EAGAIN) return 6;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_start = 32; fl.l_len = 16;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 7;\n")
+        // Unlock on fd1 lets fd2 acquire [8, 16).
+        fsrc.push("    fl.l_type = F_UNLCK; fl.l_start = 0; fl.l_len = 16;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 8;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_start = 8; fl.l_len = 16;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 9;\n")
+        fsrc.push("    fl.l_type = F_UNLCK; fl.l_start = 8; fl.l_len = 16;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 10;\n")
+        fsrc.push("    fl.l_type = F_UNLCK; fl.l_start = 32; fl.l_len = 16;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 11;\n")
+        // 2. Shared locks coexist; exclusive upgrade contends until peer unlocks.
+        fsrc.push("    fl.l_type = F_RDLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 8; fl.l_pid = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 12;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 13;\n")
+        fsrc.push("    fl.l_type = F_WRLCK;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != -1 || errno != EAGAIN) return 14;\n")
+        fsrc.push("    fl.l_type = F_UNLCK;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 15;\n")
+        fsrc.push("    fl.l_type = F_WRLCK;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 16;\n")
+        fsrc.push("    fl.l_type = F_UNLCK;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != 0) return 17;\n")
+        // 3. SEEK_CUR, SEEK_END, and negative l_len normalization.
+        fsrc.push("    if (lseek(fd1, 16, SEEK_SET) != 16) return 18;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_CUR; fl.l_start = 0; fl.l_len = -8; fl.l_pid = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 19;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 10; fl.l_len = 4; fl.l_pid = 0;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != -1 || errno != EAGAIN) return 20;\n")
+        fsrc.push("    fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET; fl.l_start = 8; fl.l_len = 8;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 21;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_END; fl.l_start = -16; fl.l_len = 8; fl.l_pid = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 22;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 48; fl.l_len = 8; fl.l_pid = 0;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd2, F_OFD_SETLK, &fl) != -1 || errno != EAGAIN) return 23;\n")
+        fsrc.push("    fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET; fl.l_start = 48; fl.l_len = 8;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != 0) return 24;\n")
+        // 4. Fail-closed l_len == 0 -> ENOSYS; l_pid != 0 -> EINVAL; negative/overflow -> EINVAL.
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 0; fl.l_pid = 0;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != ENOSYS) return 25;\n")
+        fsrc.push("    fl.l_len = 8; fl.l_pid = 42;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 26;\n")
+        fsrc.push("    fl.l_pid = 0; fl.l_start = -1; fl.l_len = 8;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 27;\n")
+        fsrc.push("    fl.l_start = 4; fl.l_len = -8;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 28;\n")
+        fsrc.push("    fl.l_start = INT64_MAX; fl.l_len = 1;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 29;\n")
+        fsrc.push("    fl.l_start = 0; fl.l_len = INT64_MIN;\n")
+        fsrc.push("    errno = 0;\n")
+        fsrc.push("    if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 30;\n")
+        // 5. Unsupported OFD commands & classic POSIX locks fail closed with ENOSYS after validation.
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 8; fl.l_pid = 0;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_OFD_GETLK, &fl) != -1 || errno != ENOSYS) return 31;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_OFD_SETLKW, &fl) != -1 || errno != ENOSYS) return 32;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_GETLK, &fl) != -1 || errno != ENOSYS) return 33;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_SETLK, &fl) != -1 || errno != ENOSYS) return 34;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_SETLKW, &fl) != -1 || errno != ENOSYS) return 35;\n")
+        // 6. Pre-validation catches EBADF, EFAULT, EINVAL BEFORE ENOSYS on both classic and OFD!
+        fsrc.push("    errno = 0; if (fcntl(55, F_SETLK, &fl) != -1 || errno != EBADF) return 36;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_SETLK, (struct flock *)0) != -1 || errno != EFAULT) return 37;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_OFD_SETLK, (struct flock *)0) != -1 || errno != EFAULT) return 38;\n")
+        fsrc.push("    fl.l_type = 99;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_SETLK, &fl) != -1 || errno != EINVAL) return 39;\n")
+        fsrc.push("    fl.l_type = F_WRLCK; fl.l_whence = 99;\n")
+        fsrc.push("    errno = 0; if (fcntl(fd1, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 40;\n")
+        fsrc.push("    fl.l_whence = SEEK_SET;\n")
+        fsrc.push("    errno = 0; if (fcntl(STDOUT_FILENO, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 41;\n")
+        // 7. Whole-file flock(2) remains independent and working.
+        fsrc.push("    if (flock(fd1, LOCK_EX | LOCK_NB) != 0) return 42;\n")
+        fsrc.push("    errno = 0; if (flock(fd2, LOCK_EX | LOCK_NB) != -1 || errno != EAGAIN) return 43;\n")
+        fsrc.push("    if (flock(fd1, LOCK_UN) != 0) return 44;\n")
+        fsrc.push("    close(fd2); close(fd1);\n")
+        fsrc.push("    return 0;\n}\n")
+        std.sys.write_text(path_join(rfs, "src/locks.c"), fsrc)?
+        std.sys.write_text(
+            path_join(rfs, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3fs\",\"namespace\":\"w3fs\",\"files\":[\"locks.c\"],\"units\":[{\"path\":\"locks.c\"}],\"exports\":[\"run_lock_tests\"],\"runtime\":[\"core\",\"os_fs\"]}\n"
+        )?
+        let (rc_fs, _, err_fs) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rfs, "--dest", pfs.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_fs == 0u8 && err_fs.is_empty()
+        assert std.sys.Fs.read_text(path_join(pfs, "package.blood"))?.contains("caps: [.Fs]")
+
+        let esc_lock = escape_blood_str_lit(lock_file)
+        let fmain = "namespace w3fs\npub fn main() -> u8 {\n"
+        fmain.push("    provide { std.sys.SystemFs } {\n")
+        fmain.push("        provide { w3fs.code.call.All } {\n")
+        fmain.push("            let vm = machine()\n")
+        fmain.push("            let raw = std.bytes.of_str(\"$esc_lock\")\n")
+        fmain.push("            let p = vm.malloc(raw.len().to_u32() + 1u32)\n")
+        fmain.push("            for i in 0u64..raw.len() { vm.set_u8(p + i.to_u32(), raw[i]) }\n")
+        fmain.push("            vm.set_u8(p + raw.len().to_u32(), 0u8)\n")
+        fmain.push("            let r = vm.run_lock_tests(p) catch { _ => 99i32 }\n")
+        fmain.push("            if r == 0i32 && !vm.fault { 0u8 } else { r.to_u8() }\n")
+        fmain.push("        }\n    }\n}\n")
+        std.sys.write_text(path_join(pfs, "main.blood"), fmain)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pfs, [], 180u64, .None)?
+        let fs_exe = path_join(work, "w3fs_bin")
+        let _ = run_cmd(ws, ["blood", "build", "w3fs.main", "-o", fs_exe.clone()], pfs, [], 180u64, .None)?
+        let _ = run_cmd(ws, [fs_exe], work, [], 30u64, .None)?
+
+        // Negative capability check: remove `.Fs` -> `blood check` MUST FAIL!
+        std.sys.write_text(path_join(pfs, "package.blood"), "Package {\n    name: \"w3fs\"\n    version: \"0.1.0\"\n    caps: []\n}\n")?
+        let (neg_fs, _, _) = run_cli_raw(ws, ["blood", "check", "--all-errors"], pfs, [])?
+        assert neg_fs != 0u8
+
+        // --- Fixture 2: `["core", "os_net"]` (`caps: [.Net]` ONLY!) + non-shareable Calls downgrade ---
+        let rnet = path_join(work, "port_net")
+        let pnet = path_join(work, "pkg_net")
+        std.sys.Fs.make_dir_all(path_join(rnet, "src"))?
+        std.sys.write_text(
+            path_join(rnet, "src/net.c"),
+            "#include <sys/socket.h>\n#include <unistd.h>\nint open_close_sock(void) { int s = socket(AF_INET, SOCK_STREAM, 0); if (s >= 0) close(s); return s >= 0 ? 0 : 1; }\n"
+        )?
+        std.sys.write_text(
+            path_join(rnet, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3net\",\"namespace\":\"w3net\",\"files\":[\"net.c\"],\"units\":[{\"path\":\"net.c\"}],\"exports\":[\"open_close_sock\"],\"runtime\":[\"core\",\"os_net\"]}\n"
+        )?
+        let (rc_net, _, err_net) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rnet, "--dest", pnet.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_net == 0u8 && err_net.is_empty()
+        assert std.sys.Fs.read_text(path_join(pnet, "package.blood"))?.contains("caps: [.Net]")
+        let net_calls = std.sys.Fs.read_text(path_join(pnet, "generated/runtime_calls.blood"))?
+        assert net_calls.contains("pub service Calls") && !net_calls.contains("pub shareable service Calls")
+
+        let nmain = "namespace w3net\npub fn main() -> u8 {\n"
+        nmain.push("    provide { std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live } {\n")
+        nmain.push("        provide { w3net.code.call.All } {\n")
+        nmain.push("            let vm = machine()\n")
+        nmain.push("            vm.open_close_sock().to_u8()\n")
+        nmain.push("        }\n    }\n}\n")
+        std.sys.write_text(path_join(pnet, "main.blood"), nmain)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pnet, [], 180u64, .None)?
+
+        // Negative capability check: remove `.Net` -> `blood check` MUST FAIL!
+        std.sys.write_text(path_join(pnet, "package.blood"), "Package {\n    name: \"w3net\"\n    version: \"0.1.0\"\n    caps: []\n}\n")?
+        let (neg_net, _, _) = run_cli_raw(ws, ["blood", "check", "--all-errors"], pnet, [])?
+        assert neg_net != 0u8
+
+        // --- Fixture 3: `["core", "text", "os_stdio"]` (`caps: [.Fs, .Stdio]`) ---
+        let rost = path_join(work, "port_ostdio")
+        let post = path_join(work, "pkg_ostdio")
+        std.sys.Fs.make_dir_all(path_join(rost, "src"))?
+        std.sys.write_text(
+            path_join(rost, "src/io.c"),
+            "#include <stdio.h>\nint say_hi(void) { return printf(\"hi\\n\") > 0 ? 0 : 1; }\n"
+        )?
+        std.sys.write_text(
+            path_join(rost, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3ost\",\"namespace\":\"w3ost\",\"files\":[\"io.c\"],\"units\":[{\"path\":\"io.c\"}],\"exports\":[\"say_hi\"],\"runtime\":[\"core\",\"text\",\"os_stdio\"]}\n"
+        )?
+        let (rc_ost, _, err_ost) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", rost, "--dest", post.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_ost == 0u8 && err_ost.is_empty()
+        assert std.sys.Fs.read_text(path_join(post, "package.blood"))?.contains("caps: [.Fs, .Stdio]")
+        let omain = "namespace w3ost\npub fn main() -> u8 {\n"
+        omain.push("    provide { std.sys.SystemFs, std.sys.SystemStdio } {\n")
+        omain.push("        provide { w3ost.code.call.All } {\n")
+        omain.push("            let vm = machine()\n")
+        omain.push("            (vm.say_hi() catch { _ => 99i32 }).to_u8()\n")
+        omain.push("        }\n    }\n}\n")
+        std.sys.write_text(path_join(post, "main.blood"), omain)?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], post, [], 180u64, .None)?
+
+        // Negative checks: removing EITHER `.Fs` OR `.Stdio` MUST fail `blood check`!
+        std.sys.write_text(path_join(post, "package.blood"), "Package {\n    name: \"w3ost\"\n    version: \"0.1.0\"\n    caps: [.Stdio]\n}\n")?
+        let (neg_ost_fs, _, _) = run_cli_raw(ws, ["blood", "check", "--all-errors"], post, [])?
+        assert neg_ost_fs != 0u8
+        std.sys.write_text(path_join(post, "package.blood"), "Package {\n    name: \"w3ost\"\n    version: \"0.1.0\"\n    caps: [.Fs]\n}\n")?
+        let (neg_ost_io, _, _) = run_cli_raw(ws, ["blood", "check", "--all-errors"], post, [])?
+        assert neg_ost_io != 0u8
+
+        // --- Fixture 4: Separate pure `stdio` and `capture` fixtures (`caps: []`) + conflict check ---
+        let rstd = path_join(work, "port_stdio")
+        let pstd = path_join(work, "pkg_stdio")
+        std.sys.Fs.make_dir_all(path_join(rstd, "src"))?
+        std.sys.write_text(path_join(rstd, "src/s.c"), "#include <stdio.h>\nint emit(void) { return printf(\"ok\") == 2 ? 0 : 1; }\n")?
+        std.sys.write_text(
+            path_join(rstd, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3std\",\"namespace\":\"w3std\",\"files\":[\"s.c\"],\"units\":[{\"path\":\"s.c\"}],\"exports\":[\"emit\"],\"runtime\":[\"core\",\"text\",\"stdio\"]}\n"
+        )?
+        let (rc_s, _, err_s) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rstd, "--dest", pstd.clone(), "--no-cache"], root, extra_env)?
+        assert rc_s == 0u8 && err_s.is_empty()
+        std.sys.write_text(path_join(pstd, "main.blood"), "namespace w3std\npub fn main() -> u8 { provide { w3std.code.call.All } { let vm = machine(); (vm.emit() catch { _ => 99i32 }).to_u8() } }\n")?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pstd, [], 180u64, .None)?
+
+        let rcap = path_join(work, "port_cap")
+        let pcap = path_join(work, "pkg_cap")
+        std.sys.Fs.make_dir_all(path_join(rcap, "src"))?
+        std.sys.write_text(path_join(rcap, "src/c.c"), "#include <stdio.h>\nint emit(void) { return printf(\"ok\") == 2 ? 0 : 1; }\n")?
+        std.sys.write_text(
+            path_join(rcap, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3cap\",\"namespace\":\"w3cap\",\"files\":[\"c.c\"],\"units\":[{\"path\":\"c.c\"}],\"exports\":[\"emit\"],\"runtime\":[\"core\",\"text\",\"capture\"]}\n"
+        )?
+        let (rc_c, _, err_c) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rcap, "--dest", pcap.clone(), "--no-cache"], root, extra_env)?
+        assert rc_c == 0u8 && err_c.is_empty()
+        std.sys.write_text(path_join(pcap, "main.blood"), "namespace w3cap\npub fn main() -> u8 { provide { w3cap.code.call.All } { let vm = machine(); (vm.emit() catch { _ => 99i32 }).to_u8() } }\n")?
+        let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pcap, [], 180u64, .None)?
+
+        // Selecting both `stdio` and `capture` must be rejected by RuntimeRegistry.
+        let rconf = path_join(work, "port_conf")
+        std.sys.Fs.make_dir_all(path_join(rconf, "src"))?
+        std.sys.write_text(path_join(rconf, "src/c.c"), "int emit(void) { return 0; }\n")?
+        std.sys.write_text(
+            path_join(rconf, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3conf\",\"files\":[\"c.c\"],\"units\":[{\"path\":\"c.c\"}],\"exports\":[\"emit\"],\"runtime\":[\"core\",\"text\",\"stdio\",\"capture\"]}\n"
+        )?
+        let (rc_conf, _, _) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "build", rconf, "--dest", path_join(work, "pkg_conf"), "--no-cache"], root, extra_env)?
+        assert rc_conf != 0u8
+    }
+}
+
+// ============================================================================
+// Milestone v0.4 Wave 3B: Qualified musl 1.2.6 pilot (fnmatch + getopt),
+// per-unit __c2private__/<unit>/ VFS isolation, assets_musl.blood, notices
+// ============================================================================
+
+test "Wave 3B: RuntimeRegistry registers fnmatch/getopt, rejects getopt without sink (E_RECIPE), and syncs with tools/inputs.py" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let ws = Workspace.init()?
+
+        // Positive fnmatch plan: zero caps, 1 libc unit, musl.txt notice.
+        let p_fnm = resolve_runtime_plan(["core", "text", "wchar", "fnmatch"])?
+        assert p_fnm.caps.is_empty() && p_fnm.services.is_empty() && !p_fnm.downgrade_calls
+        assert p_fnm.libc_units.len() == 1u64
+        assert p_fnm.libc_units[0].name == "c2libc_fnmatch"
+        assert p_fnm.libc_units[0].source_asset == "1.2.6/src/regex/fnmatch.c"
+        assert p_fnm.libc_units[0].private_dir == "1.2.6/private/fnmatch"
+        assert p_fnm.notices == ["musl.txt"]
+
+        // Positive getopt plans across all three legitimate diagnostic sinks.
+        for sink in ["stdio", "capture", "os_stdio"] {
+            let pg = resolve_runtime_plan(["core", "text", "wchar", sink.clone(), "getopt"])?
+            assert pg.libc_units.len() == 2u64
+            assert pg.libc_units[0].name == "c2libc_getopt"
+            assert pg.libc_units[1].name == "c2libc_getopt_long"
+            assert pg.notices == ["musl.txt"]
+            if sink == "os_stdio" {
+                assert pg.caps == [".Fs", ".Stdio"]
+            } else {
+                assert pg.caps.is_empty()
+            }
+        }
+
+        // Combined fnmatch + getopt + sort deduplicates notices cleanly.
+        let p_combo = resolve_runtime_plan(["core", "text", "wchar", "sort", "stdio", "fnmatch", "getopt"])?
+        assert p_combo.libc_units.len() == 3u64
+        assert p_combo.notices == ["BSD-3-Clause-UCB.txt", "musl.txt"]
+
+        // Mandatory negative: getopt WITHOUT any diagnostic sink MUST fail closed with E_RECIPE!
+        let no_sink_err = try {
+            let _ = resolve_runtime_plan(["core", "text", "wchar", "getopt"])?
+            ""
+        } catch {
+            CliError { msg } => msg
+        }
+        assert no_sink_err.contains("E_RECIPE") && no_sink_err.contains("requires one of")
+
+        // Missing required base deps for fnmatch and getopt also fail closed with E_RECIPE.
+        let bad_cases: Vec<Vec<str>> = [
+            ["core", "text", "fnmatch"],
+            ["core", "wchar", "fnmatch"],
+            ["core", "text", "stdio", "getopt"],
+            ["core", "wchar", "stdio", "getopt"]
+        ]
+        for bad_mods in bad_cases {
+            let bad_err = try {
+                let _ = resolve_runtime_plan(bad_mods)?
+                ""
+            } catch {
+                CliError { msg } => msg
+            }
+            assert bad_err.contains("E_RECIPE")
+        }
+
+        // Python tools/inputs.py parity on fnmatch/getopt plans and no-sink rejection.
+        let py = "import json, sys\nsys.path.insert(0, 'tools')\nimport inputs\n"
+        py.push("p_fnm = inputs.resolve_runtime_plan(['core', 'text', 'wchar', 'fnmatch'])\n")
+        py.push("p_got = inputs.resolve_runtime_plan(['core', 'text', 'wchar', 'capture', 'getopt'])\n")
+        py.push("rejected = False\n")
+        py.push("try:\n    inputs.resolve_runtime_plan(['core', 'text', 'wchar', 'getopt'])\nexcept Exception as e:\n    rejected = 'E_RECIPE' in str(e)\n")
+        py.push("print(json.dumps({'fnm_units': [u['name'] for u in p_fnm['libc_units']], 'fnm_notices': p_fnm['notices'], 'got_units': [u['name'] for u in p_got['libc_units']], 'got_notices': p_got['notices'], 'rejected_no_sink': rejected}))\n")
+        let py_out = run_cmd(ws, ["python3", "-B", "-c", py], root, [], 30u64, .None)?.trim()
+        let py_v = parse_json_strict(py_out, "inputs.py musl")?
+        assert json_get(py_v, "rejected_no_sink") == .Some(std.json.Value.Bool { value: true })
+        assert json_encode_compact(json_get(py_v, "fnm_units") ?? std.json.Value.Null) == "[\"c2libc_fnmatch\"]"
+        assert json_encode_compact(json_get(py_v, "got_units") ?? std.json.Value.Null) == "[\"c2libc_getopt\", \"c2libc_getopt_long\"]"
+        assert json_encode_compact(json_get(py_v, "fnm_notices") ?? std.json.Value.Null) == "[\"musl.txt\"]"
+        assert json_encode_compact(json_get(py_v, "got_notices") ?? std.json.Value.Null) == "[\"musl.txt\"]"
+    }
+}
+
+test "Wave 3B: depfile private overlay isolation and unit-cache-v2 libc/shim invalidation" {
+    // Positive: user unit referencing only public headers and its own source.
+    validate_depfile_private_isolation(
+        ["src/a.c", "__c2include/fnmatch.h", "__c2include/string.h"],
+        "/work/src",
+        .None
+    )?
+    // Positive: libc unit referencing its own __c2private__/<owner>/ shim.
+    validate_depfile_private_isolation(
+        ["1.2.6/src/regex/fnmatch.c", "__c2include/fnmatch.h", "__c2private__/c2libc_fnmatch/locale_impl.h"],
+        "/work/libc_src/c2libc_fnmatch",
+        .Some("c2libc_fnmatch")
+    )?
+    // Negative: user unit referencing ANY __c2private__/ header fails closed with E_UNSAFE_PATH.
+    let user_leak = try {
+        validate_depfile_private_isolation(
+            ["a.c", "__c2private__/c2libc_fnmatch/locale_impl.h"],
+            "/work/src",
+            .None
+        )?
+        ""
+    } catch {
+        CliError { msg } => msg
+    }
+    assert user_leak.contains("E_UNSAFE_PATH")
+
+    // Negative: libc unit referencing ANOTHER unit's __c2private__/<other>/ fails closed with E_UNSAFE_PATH.
+    let cross_leak = try {
+        validate_depfile_private_isolation(
+            ["1.2.6/src/regex/fnmatch.c", "__c2private__/c2libc_getopt/stdio_impl.h"],
+            "/work/libc_src/c2libc_fnmatch",
+            .Some("c2libc_fnmatch")
+        )?
+        ""
+    } catch {
+        CliError { msg } => msg
+    }
+    assert cross_leak.contains("E_UNSAFE_PATH") && cross_leak.contains("c2libc_getopt")
+
+    // Negative: path traversal escaping __c2private__/<own>/ into sibling unit fails closed.
+    let trav_leak = try {
+        validate_depfile_private_isolation(
+            ["1.2.6/src/regex/fnmatch.c", "__c2private__/c2libc_fnmatch/../c2libc_getopt/stdio_impl.h"],
+            "/work/libc_src/c2libc_fnmatch",
+            .Some("c2libc_fnmatch")
+        )?
+        ""
+    } catch {
+        CliError { msg } => msg
+    }
+    assert trav_leak.contains("E_UNSAFE_PATH")
+
+    // unit-cache-v2 key and stage fingerprints invalidate deterministically when libc sources or private shims change.
+    let base_in = sample_v2_key_input()
+    let base_key = unit_cache_v2_key(base_in)
+    let k_libc = UnitCacheKeyInput { libc_unit_hashes: [("1.2.6/src/regex/fnmatch.c", "aaaa")], ..sample_v2_key_input() }
+    let k_shim1 = UnitCacheKeyInput { private_shim_hashes: [("c2libc_fnmatch:locale_impl.h", "bbbb")], ..sample_v2_key_input() }
+    let k_shim2 = UnitCacheKeyInput { private_shim_hashes: [("c2libc_fnmatch:locale_impl.h", "cccc")], ..sample_v2_key_input() }
+    assert unit_cache_v2_key(k_libc) != base_key
+    assert unit_cache_v2_key(k_shim1) != base_key
+    assert unit_cache_v2_key(k_shim1) != unit_cache_v2_key(k_shim2)
+
+    let sf0 = StageFingerprintInput {
+        link_order: ["unit_a", "c2libc_fnmatch"],
+        runtime_modules: ["core", "text", "wchar", "fnmatch"],
+        runtime_hashes: [],
+        generated_hashes: [],
+        stack_size: DEFAULT_STACK_SIZE,
+        compact_memory: false,
+        debug_safety: false,
+        alloc_canary: false,
+        alloc_quarantine: 0u32,
+        macro_recovery: "off",
+        target_profile_fp: target_profile_fp(FeatureSet.default()),
+        libc_unit_hashes: [("1.2.6/src/regex/fnmatch.c", "1111")],
+        private_shim_hashes: [("c2libc_fnmatch:locale_impl.h", "2222")]
+    }
+    let sf_libc = StageFingerprintInput { libc_unit_hashes: [("1.2.6/src/regex/fnmatch.c", "9999")], ..sf0.clone() }
+    let sf_shim = StageFingerprintInput { private_shim_hashes: [("c2libc_fnmatch:locale_impl.h", "8888")], ..sf0.clone() }
+    assert link_stage_fingerprint(sf0) != link_stage_fingerprint(sf_libc)
+    assert emit_stage_fingerprint(sf0) != emit_stage_fingerprint(sf_libc)
+    assert link_stage_fingerprint(sf0) != link_stage_fingerprint(sf_shim)
+    assert emit_stage_fingerprint(sf0) != emit_stage_fingerprint(sf_shim)
+}
+
+test "Wave 3B: musl 1.2.6 MANIFEST.json digests, notices/musl.txt, and assets_musl.blood parity" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let musl_dir = path_join(root, "runtime/musl/1.2.6")
+        let manifest_path = path_join(musl_dir, "MANIFEST.json")
+        let manifest = read_json_file(manifest_path)?
+        assert json_get(manifest, "version") == .Some(std.json.Value.Str { value: "1.2.6" })
+        let .Some(tb) = json_get(manifest, "tarball") else { assert false; return }
+        let .Some(.Str { value: tb_sha }) = json_get(tb, "sha256") else { assert false; return }
+
+        // Cross-check tarball SHA-256 against sources.lock.json.
+        let lock = read_json_file(path_join(root, "sources.lock.json"))?
+        let .Some(mlock) = json_get(lock, "musl-1.2.6") else { assert false; return }
+        assert json_get(mlock, "sha256") == .Some(std.json.Value.Str { value: tb_sha.clone() })
+
+        // MANIFEST.json must NOT list itself in its own digest table, and every other file must match SHA-256 & size.
+        let .Some(.Object { keys, values }) = json_get(manifest, "files") else { assert false; return }
+        let manifest_files: Vec<str> = []
+        let notice_txt = std.sys.Fs.read_text(path_join(root, "notices/musl.txt"))?
+        let copyright_txt = std.sys.Fs.read_text(path_join(musl_dir, "COPYRIGHT"))?
+        assert notice_txt.contains(tb_sha)
+        assert notice_txt.contains(copyright_txt.trim())
+        assert notice_txt.contains("NOT vendored")
+
+        for i in 0u64..keys.len() {
+            let rel = keys.get(i)
+            assert rel != "MANIFEST.json"
+            manifest_files.push(rel.clone())
+            let entry = values.get(i)
+            let .Some(.Str { value: want_sha }) = json_get(entry, "sha256") else { assert false; return }
+            let .Some(bytes_v) = json_get(entry, "bytes") else { assert false; return }
+            let full = path_join(musl_dir, rel)
+            let raw = std.sys.Fs.read(full)?
+            assert sha256_bytes(raw.view_of()) == want_sha
+            assert bytes_v.as_i64() == .Some(raw.len().to_i64())
+            assert notice_txt.contains(want_sha)
+            // Every vendored file must also be embedded in assets_musl.blood.
+            let .Some(emb) = embedded_libc_file("1.2.6/$rel") else { assert false; return }
+            assert emb == std.text.from_utf8_slice(raw.view_of())?
+        }
+        manifest_files.sort()
+
+        let disk_files: Vec<str> = []
+        for rel in list_files_sorted(musl_dir)? {
+            if rel != "MANIFEST.json" { disk_files.push(rel.clone()) }
+        }
+        assert disk_files == manifest_files
+        assert embedded_libc_names().len() == manifest_files.len() + 1u64
+        assert embedded_notice_file("musl.txt") == .Some(notice_txt)
+    }
+}
+
+test "Wave 3B end-to-end: per-unit __c2private__ VFS isolation, E_RECIPE getopt sink gate, musl.txt notice, and cache hits" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "wave3b-musl-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 1. Positive fnmatch recipe: compiles with <fnmatch.h>, attaches musl.txt, populates cache, hits cache on rebuild.
+        let r_ok = path_join(work, "port_fnm_ok")
+        let p_ok = path_join(work, "pkg_fnm_ok")
+        std.sys.Fs.make_dir_all(path_join(r_ok, "src"))?
+        std.sys.write_text(
+            path_join(r_ok, "src/m.c"),
+            "#include <fnmatch.h>\nint check_pat(const char *p, const char *s) { return fnmatch(p, s, FNM_PATHNAME); }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_ok, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3bfnm\",\"namespace\":\"w3bfnm\",\"files\":[\"m.c\"],\"units\":[{\"path\":\"m.c\"}],\"exports\":[\"check_pat\"],\"runtime\":[\"core\",\"text\",\"wchar\",\"fnmatch\"]}\n"
+        )?
+        let (rc1, out1, err1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_ok.clone(), "--dest", p_ok.clone(), "--phases"
+        ], root, extra_env)?
+        assert rc1 == 0u8 && err1.is_empty()
+        let j1 = parse_json_strict(out1.trim(), "fnm build 1")?
+        let .Some(c1) = json_get(j1, "cache") else { assert false; return }
+        assert json_get(c1, "hits") == .Some(std.json.Value.from_i64(0i64))
+        assert json_get(c1, "misses") == .Some(std.json.Value.from_i64(2i64))
+        assert is_file_nofollow(path_join(p_ok, "generated/musl.txt"))
+        assert std.sys.Fs.read_text(path_join(p_ok, "generated/musl.txt"))? == std.sys.Fs.read_text(path_join(root, "notices/musl.txt"))?
+        let prov = read_json_file(path_join(p_ok, "generated/provenance.json"))?
+        assert json_get(prov, "libc_units").is_some()
+        assert json_get(prov, "private_shims").is_some()
+
+        // Second build hits unit-cache-v2 for BOTH user unit and c2libc_fnmatch!
+        let (rc2, out2, err2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_ok.clone(), "--dest", p_ok.clone(), "--phases"
+        ], root, extra_env)?
+        assert rc2 == 0u8 && err2.is_empty()
+        let j2 = parse_json_strict(out2.trim(), "fnm build 2")?
+        let .Some(c2) = json_get(j2, "cache") else { assert false; return }
+        assert json_get(c2, "hits") == .Some(std.json.Value.from_i64(2i64))
+        assert json_get(c2, "misses") == .Some(std.json.Value.from_i64(0i64))
+
+        // 2. Mandatory negative VFS isolation test: user TU with `#include "locale_impl.h"` MUST fail!
+        let r_leak1 = path_join(work, "port_leak_bare")
+        std.sys.Fs.make_dir_all(path_join(r_leak1, "src"))?
+        std.sys.write_text(
+            path_join(r_leak1, "src/m.c"),
+            "#include <fnmatch.h>\n#include \"locale_impl.h\"\nint check_pat(const char *p, const char *s) { return fnmatch(p, s, 0); }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_leak1, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3bleak1\",\"files\":[\"m.c\"],\"units\":[{\"path\":\"m.c\"}],\"exports\":[\"check_pat\"],\"runtime\":[\"core\",\"text\",\"wchar\",\"fnmatch\"]}\n"
+        )?
+        let (rc_l1, _, err_l1) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_leak1, "--dest", path_join(work, "pkg_leak1"), "--no-cache"
+        ], root, extra_env)?
+        assert rc_l1 != 0u8 && err_l1.contains("locale_impl.h")
+
+        // Also reject explicit `__c2private__/c2libc_fnmatch/locale_impl.h` from user TU!
+        let r_leak2 = path_join(work, "port_leak_virt")
+        std.sys.Fs.make_dir_all(path_join(r_leak2, "src"))?
+        std.sys.write_text(
+            path_join(r_leak2, "src/m.c"),
+            "#include \"__c2private__/c2libc_fnmatch/locale_impl.h\"\nint check_pat(void) { return 0; }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_leak2, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3bleak2\",\"files\":[\"m.c\"],\"units\":[{\"path\":\"m.c\"}],\"exports\":[\"check_pat\"],\"runtime\":[\"core\",\"text\",\"wchar\",\"fnmatch\"]}\n"
+        )?
+        let (rc_l2, _, err_l2) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_leak2, "--dest", path_join(work, "pkg_leak2"), "--no-cache"
+        ], root, extra_env)?
+        assert rc_l2 != 0u8 && err_l2.contains("locale_impl.h")
+
+        // 3. Mandatory negative test: getopt without a diagnostic sink fails closed with E_RECIPE!
+        let r_nosink = path_join(work, "port_nosink")
+        std.sys.Fs.make_dir_all(path_join(r_nosink, "src"))?
+        std.sys.write_text(
+            path_join(r_nosink, "src/g.c"),
+            "#include <getopt.h>\nint parse_one(int argc, char **argv) { return getopt(argc, argv, \"a\"); }\n"
+        )?
+        std.sys.write_text(
+            path_join(r_nosink, "recipe.json"),
+            "{\"schema\":2,\"package\":\"w3bnosink\",\"files\":[\"g.c\"],\"units\":[{\"path\":\"g.c\"}],\"exports\":[\"parse_one\"],\"runtime\":[\"core\",\"text\",\"wchar\",\"getopt\"]}\n"
+        )?
+        let (rc_ns, out_ns, _) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "--json", "build", r_nosink, "--dest", path_join(work, "pkg_nosink"), "--no-cache"
+        ], root, extra_env)?
+        assert rc_ns != 0u8
+        let j_ns = parse_json_strict(out_ns, "nosink json")?
+        assert json_get(j_ns, "ok") == .Some(std.json.Value.Bool { value: false })
+        let .Some(e_ns) = json_get(j_ns, "error") else { assert false; return }
+        assert json_get(e_ns, "code") == .Some(std.json.Value.Str { value: "E_RECIPE" })
+
+        // 4. Pure non-musl recipe (answer) MUST NOT attach generated/musl.txt!
+        let p_pure = path_join(work, "pkg_pure_answer")
+        let (rc_p, _, err_p) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", "answer", "--dest", p_pure.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_p == 0u8 && err_p.is_empty()
+        assert is_file_nofollow(path_join(p_pure, "generated/MIT.txt"))
+        assert !path_exists_nofollow(path_join(p_pure, "generated/musl.txt"))
+
+        // 5. Standalone embedded assets_musl.blood path (ws.root == .None) reads libc assets & builds fnmatch cleanly!
+        let sa_build = path_join(state, "build")
+        std.sys.Fs.make_dir_all(sa_build)?
+        let standalone_ws = Workspace {
+            root: .None,
+            state: state.clone(),
+            cache: path_join(state, "cache"),
+            build: sa_build,
+            tmp: path_join(state, "tmp"),
+            inputs: path_join(state, "inputs"),
+            packages: .None,
+            self_bin: cli_prog.clone(),
+            ..ws
+        }
+        let rec_s = load_recipe(standalone_ws, r_ok, .None)?
+        let p_sa = path_join(work, "pkg_fnm_standalone")
+        let _ = translate_recipe(standalone_ws, rec_s, .None, .Some(p_sa.clone()), .Build, .Disabled, .Quiet)?
+        assert is_file_nofollow(path_join(p_sa, "generated/musl.txt"))
+        assert is_file_nofollow(path_join(p_sa, "generated/code_c2libc_fnmatch.blood"))
     }
 }

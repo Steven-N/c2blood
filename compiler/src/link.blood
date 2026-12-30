@@ -12,6 +12,70 @@ namespace port
 priv struct Unit { name: str, ro_len: u32, rw_len: u32, taken: u32, ro: u32, rw: u32, slot: u32 }
 priv struct Var { unit: u64, ro: bool, off: u32, name: str }
 priv struct FnDef { mangled: str, sig: str }
+priv struct LocalFnDef { unit: u64, mangled: str, sig: str }
+priv struct LocalAlias { unit: u64, target_key: str, kind: LinkSymKind }
+priv struct RawCtor { unit: u64, priority: u32, ordinal: u32, key: str }
+
+@derive(Copy, Eq)
+priv enum CandKind { Var, Fn, AliasFn, AliasVar }
+
+priv struct SymCand {
+    unit: u64
+    rec_idx: u64
+    kind: CandKind
+    strength: LinkStrength
+    vis: LinkVis
+    ro: bool
+    off: u32
+    mangled: str
+    sig: str
+    target_key: str
+}
+
+@derive(Copy, Eq)
+priv enum WinnerKind { CVar, CFn, AliasFn, AliasVar, NativeFn, NativeVar }
+
+priv struct Winner {
+    kind: WinnerKind
+    unit: u64
+    ro: bool
+    off: u32
+    mangled: str
+    sig: str
+    target_key: str
+    native_fails: bool
+    native_addr: u32
+}
+
+priv enum ResolvedSym {
+    CVar { key: str, unit: u64, ro: bool, off: u32, mangled: str }
+    NativeVar { key: str, addr: u32 }
+    CFn { key: str, c_name: str, unit: u64, mangled: str, sig: str }
+    LocalStaticFn { key: str, unit: u64, mangled: str, sig: str, local_slot: Option<u32> }
+    NativeFn { key: str, name: str, fails: bool }
+    Unresolved { key: str }
+    BadType { msg: str }
+    BadSyntax { msg: str }
+}
+
+@derive(Copy, Eq)
+priv enum FnPtrSlot {
+    Zero
+    OuterSlot { idx: u32 }
+    LocalSlot { unit: u64, slot: u32 }
+}
+
+priv struct OuterEntry {
+    canon_key: str
+    target: ResolvedSym
+}
+
+priv struct LiveHook {
+    priority: u32
+    unit: u64
+    ordinal: u32
+    call_expr: str
+}
 
 pub struct LinkError {
     pub code: str
@@ -73,24 +137,44 @@ pub struct Linker {
     vars: Map<str, Var>
     fns: Map<str, FnDef>
     owner: Map<str, str>
+    /// All external symbol candidates across units in deterministic `(unit_order, rec_idx)` order.
+    ext_cands: Map<str, Vec<SymCand>>
+    strong_seen: Set<str>
+    /// TU-local qualified definitions (`<unit>:<name>`).
+    local_vars: Map<str, Var>
+    local_fns: Map<str, LocalFnDef>
+    local_aliases: Map<str, LocalAlias>
+    local_cb_slot: Map<str, (u64, u32)>
+    local_slot_target: Map<str, str>
+    /// External references preserving exact `strong | weak` strength.
     want_var: Set<str>
+    weak_want_var: Set<str>
     want_fn: Set<str>
+    weak_want_fn: Set<str>
+    strong_take_fn: Set<str>
+    weak_take_fn: Set<str>
+    take_order: Vec<str>
+    take_order_seen: Set<str>
     take_fn: Vec<str>
     take_seen: Map<str, u32>
+    fn_ptrs: Map<str, FnPtrSlot>
+    resolved_vars: Map<str, ResolvedSym>
     sites: Map<str, str>
     types: Map<str, Vec<(str, str)>>
     signatures: Map<str, str>
     double: Vec<str>
     type_errors: Vec<str>
-    /// Functions that run before `main`: the unit and the constructor key.
-    starts: Vec<(u64, str)>
+    /// Raw constructors & destructors (filtered for losing weak defs BEFORE validation/sorting).
+    raw_ctors: Vec<RawCtor>
+    raw_dtors: Vec<RawCtor>
+    roots: Vec<(u64, LinkRoot)>
     image: Vec<u8>
     pub data_lo: u32
     ro_lo: u32
     ro_hi: u32
-    /// Candidate non-throwing function keys (`NAME` or `unit:NAME`) to their callees.
-    ef: Map<str, Vec<str>>
-    ef_dup: Set<str>
+    /// Raw structural `ef` and `ef_catch` records across units.
+    raw_efs: Vec<(u64, LinkEf)>
+    raw_ef_catches: Vec<(u64, LinkEfCatch)>
     /// Extern function names called from hand-written `C2BLOOD_RUNTIME` Blood code (kept `fails { rt.Thrown }`).
     pinned_failing: Set<str>
 }
@@ -98,11 +182,21 @@ pub struct Linker {
 pub fn Linker.new(data_lo: u32 = DEFAULT_LINK_DATA_LO) -> Linker {
     Linker {
         units: [], vars: Map.new<str, Var>(), fns: Map.new<str, FnDef>(), owner: Map.new<str, str>(),
-        want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
+        ext_cands: Map.new<str, Vec<SymCand>>(), strong_seen: Set.new<str>(),
+        local_vars: Map.new<str, Var>(), local_fns: Map.new<str, LocalFnDef>(),
+        local_aliases: Map.new<str, LocalAlias>(), local_cb_slot: Map.new<str, (u64, u32)>(),
+        local_slot_target: Map.new<str, str>(),
+        want_var: Set.new<str>(), weak_want_var: Set.new<str>(),
+        want_fn: Set.new<str>(), weak_want_fn: Set.new<str>(),
+        strong_take_fn: Set.new<str>(), weak_take_fn: Set.new<str>(),
+        take_order: [], take_order_seen: Set.new<str>(),
+        take_fn: [], take_seen: Map.new<str, u32>(),
+        fn_ptrs: Map.new<str, FnPtrSlot>(), resolved_vars: Map.new<str, ResolvedSym>(),
         sites: Map.new<str, str>(), types: Map.new<str, Vec<(str, str)>>(), signatures: Map.new<str, str>(),
-        double: [], type_errors: [], starts: [], image: [],
+        double: [], type_errors: [],
+        raw_ctors: [], raw_dtors: [], roots: [], image: [],
         data_lo, ro_lo: data_lo, ro_hi: data_lo,
-        ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>(),
+        raw_efs: [], raw_ef_catches: [], pinned_failing: Set.new<str>(),
     }
 }
 
@@ -138,11 +232,18 @@ pub fn parse_data_lo_value(raw: str) -> Option<u32> {
     .Some(v.to_u32())
 }
 
-/// Parses `c2blood link DIR UNITS [PACKAGE] [--data-lo <u32>]` arguments.
-pub fn parse_link_cli_args(args: Vec<str>) -> (Vec<str>, u32) fails { LinkError } {
+pub struct LinkCliOpts {
+    pub pos: Vec<str>
+    pub data_lo: u32
+    pub dl_spec: Option<str>
+}
+
+/// Parses `c2blood link DIR UNITS [PACKAGE] [--data-lo <u32>] [--dl-spec <path>]` arguments.
+pub fn parse_link_cli_opts(args: Vec<str>) -> LinkCliOpts fails { LinkError } {
     let pos: Vec<str> = []
     let data_lo = DEFAULT_LINK_DATA_LO
     let seen_data_lo = false
+    let dl_spec: Option<str> = .None
     let i = 1u64
     while i < args.len() {
         let a = args[i]
@@ -175,6 +276,29 @@ pub fn parse_link_cli_args(args: Vec<str>) -> (Vec<str>, u32) fails { LinkError 
             i += 1u64
             continue
         }
+        if a == "--dl-spec" {
+            if dl_spec.is_some() {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --dl-spec option" }
+            }
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                fail LinkError { code: "E_USAGE", msg: "--dl-spec requires a file path" }
+            }
+            dl_spec = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--dl-spec=") {
+            if dl_spec.is_some() {
+                fail LinkError { code: "E_USAGE", msg: "duplicate --dl-spec option" }
+            }
+            let raw = a[10u64..a.len()]
+            if raw.is_empty() {
+                fail LinkError { code: "E_USAGE", msg: "--dl-spec requires a file path" }
+            }
+            dl_spec = .Some(raw.clone())
+            i += 1u64
+            continue
+        }
         if a.starts_with("-") {
             fail LinkError { code: "E_USAGE", msg: "unknown link option '$a'" }
         }
@@ -182,9 +306,108 @@ pub fn parse_link_cli_args(args: Vec<str>) -> (Vec<str>, u32) fails { LinkError 
         i += 1u64
     }
     if pos.len() < 2u64 || pos.len() > 3u64 {
-        fail LinkError { code: "E_USAGE", msg: "usage: c2blood link DIR UNITS [PACKAGE] [--data-lo ADDR]" }
+        fail LinkError { code: "E_USAGE", msg: "usage: c2blood link DIR UNITS [PACKAGE] [--data-lo ADDR] [--dl-spec PATH]" }
     }
-    (pos, data_lo)
+    LinkCliOpts { pos, data_lo, dl_spec }
+}
+
+priv struct DlSpec {
+    symbols: Vec<str>
+    plugins: Vec<(str, Vec<str>)>
+}
+
+priv fn escape_blood_str_lit(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '"' || b == '$' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_dl_spec_file(path: str) -> DlSpec needs { std.sys.Fs } fails { LinkError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { fail LinkError { code: "E_IO", msg: "cannot read dl spec $path" } }
+        std.Malformed { .. } => { fail LinkError { code: "E_LINK_SYNTAX", msg: "invalid UTF-8 in dl spec $path" } }
+    }
+    let parsed = parse_json_strict(text, path) catch {
+        CliError { msg } => { fail LinkError { code: "E_LINK_SYNTAX", msg } }
+    }
+    let .Object { keys, .. } = parsed else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl spec must be a JSON object" }
+    }
+    for i in 0u64..keys.len() {
+        let k = keys.get(i)
+        if k != "dl_symbols" && k != "dl_plugins" {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: unknown dl spec key '$k'" }
+        }
+    }
+    let symbols: Vec<str> = []
+    let sym_seen = Set.new<str>()
+    if json_get(parsed, "dl_symbols") is .Some(sv) {
+        let .List { items } = sv else {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_symbols must be a list" }
+        }
+        for i in 0u64..items.len() {
+            let .Str { value: s } = items.get(i) else {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_symbols entries must be strings" }
+            }
+            if !is_valid_ident(s) {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: invalid dl_symbols identifier '$s'" }
+            }
+            if sym_seen.insert(s.clone()) { symbols.push(s.clone()) }
+        }
+    }
+    let plugins: Vec<(str, Vec<str>)> = []
+    if json_get(parsed, "dl_plugins") is .Some(pv) {
+        let .Object { keys: pkeys, values: pvals } = pv else {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_plugins must be an object" }
+        }
+        let pn = std.num.min<u64>(pkeys.len(), pvals.len())
+        if pn > 64u64 {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_plugins exceeds 64-plugin limit ($pn)" }
+        }
+        for i in 0u64..pn {
+            let pname = pkeys.get(i)
+            if pname.is_empty() || pname.len() > 255u64 {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: invalid dl_plugins name '$pname'" }
+            }
+            for bi in 0u64..pname.len() {
+                let b = pname.byte(bi)
+                if b < 0x20u8 || b >= 0x7fu8 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: invalid dl_plugins name '$pname'" }
+                }
+            }
+            let .List { items } = pvals.get(i) else {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_plugins['$pname'] must be a list" }
+            }
+            let psyms: Vec<str> = []
+            let pseen = Set.new<str>()
+            for j in 0u64..items.len() {
+                let .Str { value: s } = items.get(j) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: dl_plugins['$pname'] entries must be strings" }
+                }
+                if !is_valid_ident(s) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$path: invalid dl_plugins['$pname'] identifier '$s'" }
+                }
+                if pseen.insert(s.clone()) { psyms.push(s.clone()) }
+            }
+            plugins.push((pname.clone(), move psyms))
+        }
+        plugins.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+    }
+    DlSpec { symbols, plugins }
+}
+
+priv fn rt_dirs_have_dl(dirs: str) -> bool needs { std.sys.Fs } {
+    for dir in dirs.split(":") {
+        if dir.is_empty() { continue }
+        if is_file_nofollow("$dir/dl.blood") { return true }
+    }
+    false
 }
 
 /// Parses a comma-separated list of service paths (e.g. `C2BLOOD_NEEDS="std.sys.Fs, std.sys.Clock"`).
@@ -227,11 +450,23 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
 }
 
 pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    // port link DIR UNITS [PACKAGE] [--data-lo ADDR]: DIR has the parts of each unit, UNITS lists their names.
+    // port link DIR UNITS [PACKAGE] [--data-lo ADDR] [--dl-spec PATH]: DIR has the parts of each unit, UNITS lists their names.
     // Validate ALL inputs strictly BEFORE creating `linked/` or writing any output file.
-    let (pos, data_lo) = parse_link_cli_args(args) catch {
+    let cli_opts = parse_link_cli_opts(args) catch {
         LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
     }
+    let pos = cli_opts.pos
+    let data_lo = cli_opts.data_lo
+    let dl_spec_opt: Option<DlSpec> = match cli_opts.dl_spec {
+        .Some(sp) => {
+            let parsed_dl = parse_dl_spec_file(sp) catch {
+                LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
+            }
+            .Some(move parsed_dl)
+        }
+        .None => .None
+    }
+    let has_dl_rt = rt_dirs_have_dl(rt_dir)
     let dir = pos[0].clone()
     let units_arg = pos[1].clone()
     let deliver_pkg: Option<str> = if pos.len() > 2u64 { .Some(pos[2].clone()) } else { .None }
@@ -265,48 +500,432 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
         parsed_units.push(move parsed)
     }
     for text in rt_texts { k.read_own(text) }
-    let non_throwing = compute_non_throwing(k.ef, k.ef_dup, natives, k.pinned_failing)
+
+    // Seed all `dl_symbols` and `dl_plugins` entries as `root dl` in link-v2 (deduplicated).
+    let has_dl_spec = dl_spec_opt.is_some()
+    let dl_default_syms: Vec<str> = []
+    let dl_plugins_list: Vec<(str, Vec<str>)> = []
+    let dl_seeded = Set.new<str>()
+    for (_, rt_rec) in k.roots {
+        if rt_rec.kind == .Dl && !rt_rec.key.contains(":") {
+            dl_seeded.insert(rt_rec.key.clone())
+        }
+    }
+    match dl_spec_opt {
+        .Some(spec) => {
+            for sym in spec.symbols {
+                dl_default_syms.push(sym.clone())
+                if dl_seeded.insert(sym.clone()) {
+                    k.roots.push((0u64, LinkRoot { kind: .Dl, key: sym.clone() }))
+                }
+            }
+            for (pname, psyms) in spec.plugins {
+                for sym in psyms {
+                    if dl_seeded.insert(sym.clone()) {
+                        k.roots.push((0u64, LinkRoot { kind: .Dl, key: sym.clone() }))
+                    }
+                }
+                dl_plugins_list.push((pname.clone(), psyms.clone()))
+            }
+        }
+        .None => {
+            let seen_def = Set.new<str>()
+            for (_, rt_rec) in k.roots {
+                if rt_rec.kind == .Dl && !rt_rec.key.contains(":") && seen_def.insert(rt_rec.key.clone()) {
+                    dl_default_syms.push(rt_rec.key.clone())
+                }
+            }
+        }
+    }
+
+    // 1. Resolve global winners across all units and runtime natives BEFORE following references.
+    let winners = Map.new<str, Winner>()
+    let dropped_impls = Set.new<str>()
     let invalid = false
-    for w in k.want_var.items_view() {
-        if !k.vars.contains(w) && !native_vars.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved global $w"); invalid = true }
+
+    let cand_keys = k.ext_cands.keys()
+    cand_keys.sort()
+    for sym in cand_keys {
+        let has_nat_fn = natives.contains(sym)
+        let has_nat_var = native_vars.contains(sym)
+        let strong_count: u64 = (if has_nat_fn { 1u64 } else { 0u64 }) + (if has_nat_var { 1u64 } else { 0u64 })
+        let first_strong: Option<u64> = .None
+        let first_weak: Option<u64> = .None
+        if k.ext_cands.get_view(sym) is .Some(cands) {
+            for ci in 0u64..cands.len() {
+                if cands[ci].strength == .Strong {
+                    strong_count += 1u64
+                    if first_strong.is_none() { first_strong = .Some(ci) }
+                } else if first_weak.is_none() {
+                    first_weak = .Some(ci)
+                }
+            }
+            if strong_count >= 2u64 {
+                say("E_LINK_DUPLICATE: duplicate definition $sym")
+                invalid = true
+                continue
+            }
+            if has_nat_fn {
+                if natives.lookup(sym) is .Some(nat) {
+                    winners.insert(sym.clone(), Winner {
+                        kind: .NativeFn, unit: 0u64, ro: false, off: 0u32,
+                        mangled: "", sig: "", target_key: "", native_fails: nat.fails, native_addr: 0u32
+                    })
+                }
+                for ci in 0u64..cands.len() {
+                    if cands[ci].kind == .Fn {
+                        dropped_impls.insert("${k.units[cands[ci].unit].name}:$sym")
+                    }
+                }
+            } else if has_nat_var {
+                let addr = native_vars.lookup(sym) ?? 0u32
+                winners.insert(sym.clone(), Winner {
+                    kind: .NativeVar, unit: 0u64, ro: false, off: 0u32,
+                    mangled: "", sig: "", target_key: "", native_fails: false, native_addr: addr
+                })
+                for ci in 0u64..cands.len() {
+                    if cands[ci].kind == .Fn {
+                        dropped_impls.insert("${k.units[cands[ci].unit].name}:$sym")
+                    }
+                }
+            } else {
+                let win_opt: Option<u64> = if first_strong.is_some() { first_strong } else { first_weak }
+                if win_opt is .Some(wi) {
+                    let wc = cands[wi]
+                    let wkind = match wc.kind {
+                        .Var => WinnerKind.CVar
+                        .Fn => WinnerKind.CFn
+                        .AliasFn => WinnerKind.AliasFn
+                        .AliasVar => WinnerKind.AliasVar
+                    }
+                    winners.insert(sym.clone(), Winner {
+                        kind: wkind, unit: wc.unit, ro: wc.ro, off: wc.off,
+                        mangled: wc.mangled.clone(), sig: wc.sig.clone(), target_key: wc.target_key.clone(),
+                        native_fails: false, native_addr: 0u32
+                    })
+                    for ci in 0u64..cands.len() {
+                        if ci != wi && cands[ci].kind == .Fn {
+                            dropped_impls.insert("${k.units[cands[ci].unit].name}:$sym")
+                        }
+                    }
+                }
+            }
+        }
     }
-    for w in k.want_fn.items_view() {
-        if !k.fns.contains(w) && !natives.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved function $w"); invalid = true }
+    for nkey in natives.keys() {
+        if !winners.contains(nkey) {
+            if natives.lookup(nkey) is .Some(nat) {
+                winners.insert(nkey.clone(), Winner {
+                    kind: .NativeFn, unit: 0u64, ro: false, off: 0u32,
+                    mangled: "", sig: "", target_key: "", native_fails: nat.fails, native_addr: 0u32
+                })
+            }
+        }
     }
-    for w in k.take_fn {
-        if !k.fns.contains(w) && !natives.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved callback $w"); invalid = true }
+    for vkey in native_vars.keys() {
+        if !winners.contains(vkey) {
+            let addr = native_vars.lookup(vkey) ?? 0u32
+            winners.insert(vkey.clone(), Winner {
+                kind: .NativeVar, unit: 0u64, ro: false, off: 0u32,
+                mangled: "", sig: "", target_key: "", native_fails: false, native_addr: addr
+            })
+        }
     }
-    for w in k.fns.keys() {
-        if k.vars.contains(w) || natives.contains(w) { say("E_LINK_DUPLICATE: conflicting definition $w"); invalid = true }
-    }
-    for w in k.double {
-        say("E_LINK_DUPLICATE: duplicate definition $w")
-        invalid = true
-    }
+
     for w in k.type_errors {
         say("E_LINK_TYPE: $w")
         invalid = true
     }
-    // Validate constructor targets before creating any outputs.
-    for (u_idx, ckey) in k.starts {
-        if !validate_ctor_target(k, u_idx, ckey, natives) {
+
+    // 2. Validate every winning alias resolves cleanly (no cycles, no dangling targets, matching kind).
+    let win_keys = winners.keys()
+    win_keys.sort()
+    for sym in win_keys {
+        if winners.get_view(sym) is .Some(w) {
+            if w.kind == .AliasFn || w.kind == .AliasVar {
+                let want_k: Option<LinkSymKind> = if w.kind == .AliasFn { .Some(.Fn) } else { .Some(.Var) }
+                match resolve_sym(k, winners, sym, want_k) {
+                    .Unresolved { key } => { say("E_LINK_UNRESOLVED: ${k.sites.lookup(sym) ?? "link"}: alias $sym targets unresolved symbol $key"); invalid = true }
+                    .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+                    .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. Process mandatory `root` records (`export` and `dl`).
+    for (_, rt_rec) in k.roots {
+        if rt_rec.key.contains(":") { continue }
+        match rt_rec.kind {
+            .Export => {
+                match resolve_sym(k, winners, rt_rec.key, .None) {
+                    .Unresolved { key } => { say("E_LINK_UNRESOLVED: unresolved export root $key"); invalid = true }
+                    .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+                    .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+                    _ => {}
+                }
+            }
+            .Dl => {
+                match resolve_sym(k, winners, rt_rec.key, .None) {
+                    .CFn { .. } | .LocalStaticFn { .. } | .NativeFn { .. } => {
+                        k.take_strong(rt_rec.key)
+                    }
+                    .CVar { .. } | .NativeVar { .. } => {
+                        k.want_var.insert(rt_rec.key.clone())
+                    }
+                    .Unresolved { key } => { say("E_LINK_UNRESOLVED: unresolved dl root $key"); invalid = true }
+                    .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+                    .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+                }
+            }
+            .Ctor | .Dtor => {}
+        }
+    }
+
+    // 4. Filter losing weak constructors/destructors BEFORE validation, then validate and sort!
+    let live_ctors: Vec<LiveHook> = []
+    let live_dtors: Vec<LiveHook> = []
+    for rc in k.raw_ctors {
+        if is_losing_weak_hook(k, winners, rc.unit, rc.key) { continue }
+        if validate_and_register_hook(mut k, winners, rc, "constructor", mut live_ctors) {
+            // ok
+        } else {
             invalid = true
         }
     }
-    // Pre-build outer callback bodies before writing anything so missing signatures fail closed.
+    for rd in k.raw_dtors {
+        if is_losing_weak_hook(k, winners, rd.unit, rd.key) { continue }
+        if validate_and_register_hook(mut k, winners, rd, "destructor", mut live_dtors) {
+            // ok
+        } else {
+            invalid = true
+        }
+    }
+    // Constructors sort ascending by (priority, unit_order, source_ordinal).
+    live_ctors.sort_by { a, b =>
+        if a.priority != b.priority { if a.priority < b.priority { .Less } else { .Greater } }
+        else if a.unit != b.unit { if a.unit < b.unit { .Less } else { .Greater } }
+        else if a.ordinal != b.ordinal { if a.ordinal < b.ordinal { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    // Destructors sort in exact reverse: descending (priority, unit_order, source_ordinal).
+    live_dtors.sort_by { a, b =>
+        if a.priority != b.priority { if a.priority > b.priority { .Less } else { .Greater } }
+        else if a.unit != b.unit { if a.unit > b.unit { .Less } else { .Greater } }
+        else if a.ordinal != b.ordinal { if a.ordinal > b.ordinal { .Less } else { .Greater } }
+        else { .Equal }
+    }
+
+    // 5. Validate all external strong & weak references (`want var`, `want fn`, `take`).
+    let all_want_var_set = Set.new<str>()
+    for w in k.want_var.items_view() { all_want_var_set.insert(w.clone()) }
+    for w in k.weak_want_var.items_view() { all_want_var_set.insert(w.clone()) }
+    for sym in win_keys {
+        if winners.get_view(sym) is .Some(w) {
+            if w.kind == .CVar || w.kind == .AliasVar { all_want_var_set.insert(sym.clone()) }
+        }
+    }
+    let all_want_var: Vec<str> = []
+    for w in all_want_var_set.items_view() { all_want_var.push(w.clone()) }
+    all_want_var.sort()
+
+    for w in all_want_var {
+        let is_strong = k.want_var.contains(w)
+        let res = resolve_sym(k, winners, w, .Some(.Var))
+        match res {
+            .CVar { .. } | .NativeVar { .. } => { k.resolved_vars.insert(w.clone(), res) }
+            .Unresolved { .. } => {
+                if is_strong {
+                    say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved global $w")
+                    invalid = true
+                } else {
+                    k.resolved_vars.insert(w.clone(), ResolvedSym.Unresolved { key: w.clone() })
+                }
+            }
+            .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+            .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+            _ => { say("E_LINK_TYPE: global $w resolved to non-variable"); invalid = true }
+        }
+    }
+
+    let unresolved_weak_fns = Set.new<str>()
+    let all_want_fn_set = Set.new<str>()
+    for w in k.want_fn.items_view() { all_want_fn_set.insert(w.clone()) }
+    for w in k.weak_want_fn.items_view() { all_want_fn_set.insert(w.clone()) }
+    let all_want_fn: Vec<str> = []
+    for w in all_want_fn_set.items_view() { all_want_fn.push(w.clone()) }
+    all_want_fn.sort()
+
+    for w in all_want_fn {
+        let is_strong = k.want_fn.contains(w)
+        match resolve_sym(k, winners, w, .Some(.Fn)) {
+            .CFn { .. } | .LocalStaticFn { .. } | .NativeFn { .. } => {}
+            .Unresolved { .. } => {
+                if is_strong {
+                    say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved function $w")
+                    invalid = true
+                } else {
+                    unresolved_weak_fns.insert(w.clone())
+                    if !k.signatures.contains(w) {
+                        say("E_LINK_TYPE: missing signature for unresolved weak function $w")
+                        invalid = true
+                    }
+                }
+            }
+            .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+            .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+            _ => { say("E_LINK_TYPE: function $w resolved to non-function"); invalid = true }
+        }
+    }
+
+    // 6. Assign callback slots (`&alias == &target`; unresolved weak -> 0u32, excluded from table).
+    let outer_entries: Vec<OuterEntry> = []
+    let canon_to_outer = Map.new<str, u32>()
+    k.take_fn = []
+    k.take_seen = Map.new<str, u32>()
+    for w in k.take_order {
+        let is_strong = k.strong_take_fn.contains(w)
+        let res = resolve_sym(k, winners, w, .Some(.Fn))
+        match res {
+            .Unresolved { .. } => {
+                if is_strong {
+                    say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved callback $w")
+                    invalid = true
+                } else {
+                    k.fn_ptrs.insert(w.clone(), FnPtrSlot.Zero)
+                }
+            }
+            .LocalStaticFn { unit, local_slot: .Some(slot), .. } => {
+                k.fn_ptrs.insert(w.clone(), FnPtrSlot.LocalSlot { unit, slot })
+            }
+            .CFn { key, .. } | .LocalStaticFn { key, local_slot: .None, .. } | .NativeFn { key, .. } => {
+                let idx = if canon_to_outer.lookup(key) is .Some(existing) {
+                    existing
+                } else {
+                    let ni = outer_entries.len().to_u32()
+                    canon_to_outer.insert(key.clone(), ni)
+                    k.take_fn.push(key.clone())
+                    outer_entries.push(OuterEntry { canon_key: key.clone(), target: res })
+                    ni
+                }
+                k.take_seen.insert(w.clone(), idx)
+                k.fn_ptrs.insert(w.clone(), FnPtrSlot.OuterSlot { idx })
+            }
+            .BadType { msg } => { say("E_LINK_TYPE: $msg"); invalid = true }
+            .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); invalid = true }
+            _ => { say("E_LINK_TYPE: callback $w resolved to non-function"); invalid = true }
+        }
+    }
+
+    // 7. Solve structural throwability (`ef` + `ef_catch`) by least fixpoint.
+    let ef_map = Map.new<str, Vec<str>>()
+    let ef_direct = Set.new<str>()
+    for (_, ef) in k.raw_efs {
+        if dropped_impls.contains(ef.key) { continue }
+        if ef.direct_throw {
+            ef_direct.insert(ef.key.clone())
+        } else if ef_map.contains(ef.key) {
+            ef_direct.insert(ef.key.clone())
+        } else {
+            ef_map.insert(ef.key.clone(), ef.callees.clone())
+        }
+    }
+    // Bridge external winning symbols to their winning implementation keys in the throw graph.
+    for sym in win_keys {
+        if ef_map.contains(sym) || ef_direct.contains(sym) { continue }
+        match resolve_sym(k, winners, sym, .Some(.Fn)) {
+            .CFn { c_name, unit, .. } => {
+                let impl_key = "${k.units[unit].name}:$c_name"
+                if ef_map.contains(impl_key) || ef_direct.contains(impl_key) {
+                    ef_map.insert(sym.clone(), [impl_key])
+                }
+            }
+            .LocalStaticFn { key, .. } => {
+                if ef_map.contains(key) || ef_direct.contains(key) {
+                    ef_map.insert(sym.clone(), [key])
+                }
+            }
+            .NativeFn { name, .. } => {
+                if name != sym {
+                    ef_map.insert(sym.clone(), [name])
+                }
+            }
+            _ => {}
+        }
+    }
+    let non_throwing = compute_non_throwing(ef_map, ef_direct, natives, k.pinned_failing)
+    let need_may_throw = Set.new<str>()
+    for (_, ec) in k.raw_ef_catches {
+        if dropped_impls.contains(ec.key) { continue }
+        let any_throwing = for ce in ec.callees {
+            let ce_throws = if ce.contains(":") {
+                !non_throwing.contains(ce)
+            } else if natives.lookup(ce) is .Some(n) {
+                n.fails
+            } else {
+                !non_throwing.contains(ce)
+            }
+            if ce_throws { break true }
+        } else { false }
+        if !any_throwing {
+            need_may_throw.insert("${ec.key}#${ec.region_id}")
+        }
+    }
+
+    // 8. Check zero collisions across all >6-slot WebAssembly calling shapes & build outer thunks.
+    let long_shapes = Map.new<u32, str>()
+    for sym in win_keys {
+        if winners.get_view(sym) is .Some(w) {
+            if w.kind == .CFn && !check_long_shape_sig(w.sig, mut long_shapes) { invalid = true }
+        }
+    }
+    for lkey in k.local_fns.keys() {
+        if k.local_fns.get_view(lkey) is .Some(lf) {
+            if !check_long_shape_sig(lf.sig, mut long_shapes) { invalid = true }
+        }
+    }
+    for skey in k.signatures.keys() {
+        if k.signatures.lookup(skey) is .Some(sig) {
+            if !check_long_shape_sig(sig, mut long_shapes) { invalid = true }
+        }
+    }
+
     let outer_bodies: Vec<str> = []
+    let outer_shapes: Vec<u32> = []
     let outer_reg6 = true
     if !invalid {
-        for i in 0u64..k.take_fn.len() {
-            let w = k.take_fn[i].clone()
-            let body = if natives.lookup(w) is .Some(native) {
-                if k.signatures.lookup(w) is .Some(sig) { outer_thunk(sig, "c.${w}(", native.fails) }
-                else { say("E_LINK_TYPE: missing callback signature for $w"); invalid = true; "" }
-            } else if k.fns.get_view(w) is .Some(fdef) {
-                outer_thunk(fdef.sig, "c.${fdef.mangled}(", !non_throwing.contains(w))
-            } else { say("E_LINK_UNRESOLVED: unresolved callback $w"); invalid = true; "" }
+        for i in 0u64..outer_entries.len() {
+            let ent = outer_entries[i]
+            let (body, shape_u32) = match ent.target {
+                .NativeFn { name, fails, .. } => {
+                    if k.signatures.lookup(name) is .Some(sig) {
+                        let (sh, _) = wasm_call_shape_from_sig(sig)
+                        (outer_thunk(sig, "c.${method(name)}(", fails), sh)
+                    } else {
+                        say("E_LINK_TYPE: missing callback signature for $name")
+                        invalid = true
+                        ("", 0u32)
+                    }
+                }
+                .CFn { c_name, unit, mangled, sig, .. } => {
+                    let impl_key = "${k.units[unit].name}:$c_name"
+                    let (sh, _) = wasm_call_shape_from_sig(sig)
+                    (outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", !non_throwing.contains(impl_key)), sh)
+                }
+                .LocalStaticFn { key, unit, mangled, sig, .. } => {
+                    let (sh, _) = wasm_call_shape_from_sig(sig)
+                    (outer_thunk_unit(sig, "c2gen.${k.units[unit].name}.$mangled(mut c", !non_throwing.contains(key)), sh)
+                }
+                _ => {
+                    say("E_LINK_UNRESOLVED: unresolved callback ${ent.canon_key}")
+                    invalid = true
+                    ("", 0u32)
+                }
+            }
             if !thunk_fits_reg6(body) { outer_reg6 = false }
             outer_bodies.push(move body)
+            outer_shapes.push(shape_u32)
         }
     }
     if invalid { return 1u8 }
@@ -339,82 +958,201 @@ pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) ->
 
     let g = std.bytes.Bytes.new()
     g.push_str("$NOTICE\n/// Variables that several C files share.\nnamespace c2gen.g\n\n")
-    for w in k.want_var.items_view() {
-        let v = k.vars.get_view(w)
-        if v is .Some(x) { let u = k.units[x.unit].name.clone(); g.push_str("pub const ${safe(w)}: u32 = c2gen.at.${u}_${if x.ro { "ro" } else { "rw" }} + ${x.off}\n"); continue }
-        if native_vars.contains(w) { g.push_str("pub const ${safe(w)}: u32 = rt.var_$w\n"); continue }
+    for w in all_want_var {
+        if k.resolved_vars.get_view(w) is .Some(rv) {
+            match rv {
+                .CVar { unit, ro, off, .. } => {
+                    let u = k.units[unit].name.clone()
+                    g.push_str("pub const ${safe(w)}: u32 = c2gen.at.${u}_${if ro { "ro" } else { "rw" }} + $off\n")
+                }
+                .NativeVar { key, .. } => {
+                    g.push_str("pub const ${safe(w)}: u32 = rt.var_$key\n")
+                }
+                .Unresolved { .. } => {
+                    g.push_str("pub const ${safe(w)}: u32 = 0u32\n")
+                }
+                _ => {}
+            }
+        }
     }
     write_scratch("$linked_dir/g.blood", g.view_of())?
 
-    // functions of other units (and `rt`) that pointers point to, 1000 to a file
+    // Functions pointed to across C files (aliases share target callback ID; unresolved weak -> 0u32).
     let f = std.bytes.Bytes.new()
     f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
-    for i in 0u64..k.take_fn.len() { f.push_str("pub const ${safe(k.take_fn[i])}: u32 = ${FN_BASE + i.to_u32()}\n") }
+    for w in k.take_order {
+        if k.fn_ptrs.get_view(w) is .Some(slot_kind) {
+            match slot_kind {
+                .Zero => { f.push_str("pub const ${safe(w)}: u32 = 0u32\n") }
+                .OuterSlot { idx } => { f.push_str("pub const ${safe(w)}: u32 = ${FN_BASE + idx}\n") }
+                .LocalSlot { unit, slot } => { f.push_str("pub const ${safe(w)}: u32 = c2gen.at.${k.units[unit].name}_fn + $slot\n") }
+            }
+        }
+    }
     write_scratch("$linked_dir/f.blood", f.view_of())?
+
+    // Emit canonical cross-unit wrappers, alias forwarders, and unresolved weak stubs (`linked/bind.blood`).
+    let bind = std.bytes.Bytes.new()
+    bind.push_str("$NOTICE\n/// Cross-unit C function bindings, aliases, and unresolved weak stubs.\nnamespace c2gen.bind\n\n")
+    let shared_fn_count: u64 = 0u64
+    for sym in win_keys {
+        if winners.get_view(sym) is .Some(w) {
+            if w.kind != .CFn && w.kind != .AliasFn { continue }
+            shared_fn_count += 1u64
+            let sym_throws = !non_throwing.contains(sym)
+            match resolve_sym(k, winners, sym, .Some(.Fn)) {
+                .CFn { c_name, unit, mangled, sig, .. } => {
+                    let impl_key = "${k.units[unit].name}:$c_name"
+                    let target_throws = !non_throwing.contains(impl_key)
+                    let alias_sig = if w.kind == .AliasFn { k.signatures.lookup(sym) ?? sig.clone() } else { sig.clone() }
+                    emit_bind_unit_wrapper(mut bind, BindUnitSpec {
+                        sym: sym.clone(), expose_sig: alias_sig, unit_name: k.units[unit].name.clone(),
+                        mangled, target_sig: sig, sym_throws, target_throws
+                    })
+                }
+                .LocalStaticFn { key, unit, mangled, sig, .. } => {
+                    let target_throws = !non_throwing.contains(key)
+                    let alias_sig = if w.kind == .AliasFn { k.signatures.lookup(sym) ?? sig.clone() } else { sig.clone() }
+                    emit_bind_unit_wrapper(mut bind, BindUnitSpec {
+                        sym: sym.clone(), expose_sig: alias_sig, unit_name: k.units[unit].name.clone(),
+                        mangled, target_sig: sig, sym_throws, target_throws
+                    })
+                }
+                .NativeFn { name, fails, .. } => {
+                    let alias_sig = k.signatures.lookup(sym) ?? (k.signatures.lookup(name) ?? "()")
+                    emit_bind_native_wrapper(mut bind, sym, alias_sig, name, sym_throws, fails)
+                }
+                _ => {}
+            }
+        }
+    }
+    let weak_undef_sorted: Vec<str> = []
+    for w in unresolved_weak_fns.items_view() { weak_undef_sorted.push(w.clone()) }
+    weak_undef_sorted.sort()
+    for w in weak_undef_sorted {
+        if k.signatures.lookup(w) is .Some(sig) {
+            emit_weak_undef_stub(mut bind, w, sig)
+        }
+    }
+    write_scratch("$linked_dir/bind.blood", bind.view_of())?
 
     let layer_needs = layer_needs_clause(extra_needs)
     let world_needs = world_needs_clause(extra_needs)
     let call = std.bytes.Bytes.new()
-    call.push_str("$NOTICE\n/// Calls through pointers.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls${layer_needs} {\n")
-    call.push_str("    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, f, a)? } }\n")
-    call.push_str("    fn call6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { provide { All } { table6(mut c, f, a0, a1, a2, a3, a4, a5)? } }\n")
+    call.push_str("$NOTICE\n/// Calls through pointers with always-on WebAssembly calling-shape checks.\nnamespace c2gen.call\n\n/// All functions that C can point to.\npub layer All: rt.Calls${layer_needs} {\n")
+    call.push_str("    fn call(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 fails { rt.Thrown } { provide { All } { table(mut c, fs, a)? } }\n")
+    call.push_str("    fn call6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { provide { All } { table6(mut c, fs, a0, a1, a2, a3, a4, a5)? } }\n")
     call.push_str("}\n")
-    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
-    let parts = (k.take_fn.len() + 999u64) / 1000u64
-    let slots = (k.take_fn.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
+    let parts = (outer_entries.len() + 999u64) / 1000u64
+    let slots = (outer_entries.len().to_u32() + PER_SLOT - 1u32) / PER_SLOT
+    call.push_str("\n@overflow(wrap)\nfn table6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig_hi = fs & 0xffffffff00000000u64\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    let _ = (k, sig_hi)\n    match d >> 14 {\n")
     for s in 0u32..slots {
-        if outer_reg6 { call.push_str("        $s => outer6(mut c, d, a0, a1, a2, a3, a4, a5)?\n") }
-        else { call.push_str("        $s => outer(mut c, d, [a0, a1, a2, a3, a4, a5])?\n") }
+        if outer_reg6 { call.push_str("        $s => outer6(mut c, sig_hi | d.to_u64(), a0, a1, a2, a3, a4, a5)?\n") }
+        else { call.push_str("        $s => outer(mut c, sig_hi | d.to_u64(), [a0, a1, a2, a3, a4, a5])?\n") }
     }
-    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a0, a1, a2, a3, a4, a5)?\n") } } }
+    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, sig_hi | (k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}).to_u64(), a0, a1, a2, a3, a4, a5)?\n") } } }
     call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
-    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
+    call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let f = (fs & 0xffffffffu64).to_u32()\n    let sig_hi = fs & 0xffffffff00000000u64\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    let _ = (k, sig_hi)\n    match d >> 14 {\n")
     for s in 0u32..slots {
-        if outer_reg6 { call.push_str("        $s => outer6(mut c, d, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
-        else { call.push_str("        $s => outer(mut c, d, a)?\n") }
+        if outer_reg6 { call.push_str("        $s => outer6(mut c, sig_hi | d.to_u64(), rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
+        else { call.push_str("        $s => outer(mut c, sig_hi | d.to_u64(), a)?\n") }
     }
-    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
+    for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, sig_hi | (k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}).to_u64(), a)?\n") } } }
     call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
-    if outer_reg6 {
-        call.push_str("\npriv fn outer6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
-        for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
-        call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
-    } else {
-        call.push_str("\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
-        for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
-        call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
-    }
-    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 1u8\n    defer { c.ctor_state = 2u8 }\n")
-    for (u_idx, ckey) in k.starts {
-        if parse_local_ctor_slot(ckey, k.units[u_idx].name) is .Some(slot) {
-            call.push_str("    let _ = c.call6(c2gen.at.${k.units[u_idx].name}_fn + $slot, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+    if parts > 0u64 {
+        if outer_reg6 {
+            call.push_str("\npriv fn outer6(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    match k / 1000 {\n")
+            for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, ks, a0, a1, a2, a3, a4, a5)?\n") }
+            call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
         } else {
-            call.push_str("    let _ = c.call6(c2gen.f.${safe(ckey)}, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+            call.push_str("\npriv fn outer(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    match k / 1000 {\n")
+            for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, ks, a)?\n") }
+            call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
         }
     }
+    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 1u8\n    defer { c.ctor_state = 2u8 }\n")
+    for hk in live_ctors {
+        call.push_str("    let _ = c.call6(${hk.call_expr}, rt.SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+    }
     call.push_str("}\n")
+    call.push_str("\n/// What C runs during guest teardown (`Cx.finalize()`).\n")
+    if live_dtors.is_empty() {
+        call.push_str("@inline pub fn run_destructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } { let _ = c }\n")
+    } else {
+        call.push_str("pub fn run_destructors(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {\n")
+        for hk in live_dtors {
+            call.push_str("    let _ = c.call6(${hk.call_expr}, rt.SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+        }
+        call.push_str("}\n")
+    }
     write_scratch("$linked_dir/call.blood", call.view_of())?
 
     for p in 0u64..parts {
         let b = std.bytes.Bytes.new()
         if outer_reg6 {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k {\n")
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, ks: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n    match k {\n")
         } else {
-            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, k: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k {\n")
+            b.push_str("$NOTICE\nnamespace c2gen.call\n\n@overflow(wrap)\nfn outer$p(mut c: rt.Cx, ks: u64, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let k = (ks & 0xffffffffu64).to_u32()\n    let sig = (ks >> 32u64).to_u32()\n    match k {\n")
         }
-        for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, k.take_fn.len()) {
+        for i in p * 1000u64..std.num.min((p + 1u64) * 1000u64, outer_entries.len()) {
             let body = if outer_reg6 { thunk_to_reg6(outer_bodies[i]) } else { outer_bodies[i].clone() }
-            b.push_str("        $i => $body\n")
+            b.push_str("        $i => if sig == ${outer_shapes[i]}u32 { $body } else { c.bad_call(k + 4026531840u32)? }\n")
         }
         b.push_str("        _ => c.bad_call(k + 4026531840u32)?\n    }\n}\n")
         let cname = "call$p.blood"
         write_scratch("$linked_dir/$cname", b.view_of())?
     }
-    std.sys.Stdio.eprintln("${k.units.len()} units, ${k.fns.len()} shared functions, ${k.take_fn.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
+
+    // Emit compile-time static `dl` lookup table (`linked/dl.blood`) whenever `dl` runtime
+    // is staged or `--dl-spec` was supplied.
+    if has_dl_rt || has_dl_spec {
+        let dl_out = std.bytes.Bytes.new()
+        dl_out.push_str("$NOTICE\n/// Compile-time static dl registry tables (`dl_symbols` and `dl_plugins`).\nnamespace c2gen.dl\n\n")
+        dl_out.push_str("pub fn plugin_count() -> u32 { ${dl_plugins_list.len()}u32 }\n\n")
+        if dl_plugins_list.is_empty() {
+            dl_out.push_str("pub fn plugin_id(name: str) -> i32 { let _ = name; 0i32 }\n\n")
+        } else {
+            dl_out.push_str("pub fn plugin_id(name: str) -> i32 {\n    match name {\n")
+            for pi in 0u64..dl_plugins_list.len() {
+                let esc = escape_blood_str_lit(dl_plugins_list[pi].0)
+                dl_out.push_str("        \"$esc\" => ${pi + 1u64}i32\n")
+            }
+            dl_out.push_str("        _ => 0i32\n    }\n}\n\n")
+        }
+        let table_arms: Vec<(i32, Vec<str>)> = []
+        if !dl_default_syms.is_empty() {
+            table_arms.push((0i32, dl_default_syms.clone()))
+        }
+        for pi in 0u64..dl_plugins_list.len() {
+            if !dl_plugins_list[pi].1.is_empty() {
+                table_arms.push(((pi + 1u64).to_i32(), dl_plugins_list[pi].1.clone()))
+            }
+        }
+        if table_arms.is_empty() {
+            dl_out.push_str("pub fn lookup(handle_id: i32, sym: str) -> u32 { let _ = (handle_id, sym); 0u32 }\n")
+        } else {
+            dl_out.push_str("pub fn lookup(handle_id: i32, sym: str) -> u32 {\n    match handle_id {\n")
+            for (tid, syms) in table_arms {
+                dl_out.push_str("        ${tid}i32 => match sym {\n")
+                for sym in syms {
+                    let expr = match resolve_sym(k, winners, sym, .None) {
+                        .CFn { .. } | .LocalStaticFn { .. } | .NativeFn { .. } => "c2gen.f.${safe(sym)}"
+                        .CVar { .. } | .NativeVar { .. } => "c2gen.g.${safe(sym)}"
+                        _ => "0u32"
+                    }
+                    dl_out.push_str("            \"$sym\" => $expr\n")
+                }
+                dl_out.push_str("            _ => 0u32\n        }\n")
+            }
+            dl_out.push_str("        _ => 0u32\n    }\n}\n")
+        }
+        write_scratch("$linked_dir/dl.blood", dl_out.view_of())?
+    }
+    std.sys.Stdio.eprintln("${k.units.len()} units, $shared_fn_count shared functions, ${outer_entries.len()} pointed to, ${non_throwing.len()} non-throwing, ${k.image.len()} bytes of data")
     if deliver_pkg is .Some(pkg_dir) {
         let names: Vec<str> = []
         for u in k.units { names.push(u.name.clone()) }
-        deliver(dir, pkg_dir, names, natives, non_throwing)?
+        deliver(dir, pkg_dir, names, natives, non_throwing, dropped_impls, need_may_throw)?
     }
     0u8
 }
@@ -425,28 +1163,334 @@ priv fn parse_local_ctor_slot(ckey: str, unit_name: str) -> Option<u32> {
     parse_strict_u32(ckey[prefix.len()..ckey.len()])
 }
 
-priv fn validate_ctor_target(k: Linker, u_idx: u64, ckey: str, natives: Map<str, Native>) -> bool needs { std.sys.Stdio } {
-    let unit_name = k.units[u_idx].name
-    if ckey.contains(":") {
-        let .Some(slot) = parse_local_ctor_slot(ckey, unit_name) else {
-            say("E_LINK_UNRESOLVED: unresolved local constructor $ckey")
-            return false
+priv fn resolve_sym(
+    k: Linker,
+    winners: Map<str, Winner>,
+    sym_or_key: str,
+    want_kind: Option<LinkSymKind>
+) -> ResolvedSym {
+    let cur = sym_or_key.clone()
+    let expected = want_kind
+    let seen = Set.new<str>()
+    for _ in 0u32..32u32 {
+        if !seen.insert(cur.clone()) {
+            return ResolvedSym.BadSyntax { msg: "cyclic alias involving $sym_or_key" }
         }
-        if slot >= k.units[u_idx].taken {
-            say("E_LINK_RELOC: constructor callback slot $slot out of range for $unit_name (count ${k.units[u_idx].taken})")
+        if cur.contains(":") {
+            if k.local_aliases.get_view(cur) is .Some(la) {
+                if expected is .Some(ek) && ek != la.kind {
+                    return ResolvedSym.BadType { msg: "alias $sym_or_key kind mismatch at $cur" }
+                }
+                expected = .Some(la.kind)
+                cur = la.target_key.clone()
+                continue
+            }
+            if k.local_vars.get_view(cur) is .Some(lv) {
+                if expected == .Some(.Fn) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected function, resolved to local variable $cur" }
+                }
+                return ResolvedSym.CVar { key: cur, unit: lv.unit, ro: lv.ro, off: lv.off, mangled: lv.name.clone() }
+            }
+            if k.local_fns.get_view(cur) is .Some(lf) {
+                if expected == .Some(.Var) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected variable, resolved to local function $cur" }
+                }
+                let slot_opt: Option<u32> = match k.local_cb_slot.lookup(cur) {
+                    .Some((_, s)) => .Some(s)
+                    .None => .None
+                }
+                return ResolvedSym.LocalStaticFn { key: cur, unit: lf.unit, mangled: lf.mangled.clone(), sig: lf.sig.clone(), local_slot: slot_opt }
+            }
+            return ResolvedSym.Unresolved { key: cur }
+        }
+        let .Some(w) = winners.get_view(cur) else {
+            return ResolvedSym.Unresolved { key: cur }
+        }
+        match w.kind {
+            .AliasFn => {
+                if expected == .Some(.Var) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected variable, resolved to function alias $cur" }
+                }
+                expected = .Some(.Fn)
+                cur = w.target_key.clone()
+            }
+            .AliasVar => {
+                if expected == .Some(.Fn) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected function, resolved to variable alias $cur" }
+                }
+                expected = .Some(.Var)
+                cur = w.target_key.clone()
+            }
+            .CVar => {
+                if expected == .Some(.Fn) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected function, resolved to variable $cur" }
+                }
+                return ResolvedSym.CVar { key: cur, unit: w.unit, ro: w.ro, off: w.off, mangled: w.mangled.clone() }
+            }
+            .NativeVar => {
+                if expected == .Some(.Fn) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected function, resolved to runtime variable $cur" }
+                }
+                return ResolvedSym.NativeVar { key: cur, addr: w.native_addr }
+            }
+            .CFn => {
+                if expected == .Some(.Var) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected variable, resolved to function $cur" }
+                }
+                return ResolvedSym.CFn { key: cur.clone(), c_name: cur, unit: w.unit, mangled: w.mangled.clone(), sig: w.sig.clone() }
+            }
+            .NativeFn => {
+                if expected == .Some(.Var) {
+                    return ResolvedSym.BadType { msg: "$sym_or_key expected variable, resolved to runtime function $cur" }
+                }
+                return ResolvedSym.NativeFn { key: cur.clone(), name: cur, fails: w.native_fails }
+            }
+        }
+    }
+    ResolvedSym.BadSyntax { msg: "alias chain too deep for $sym_or_key" }
+}
+
+priv fn is_losing_weak_hook(k: Linker, winners: Map<str, Winner>, u_idx: u64, ckey: str) -> bool {
+    if ckey.contains(":") { return false }
+    let unit_defined = false
+    if k.ext_cands.get_view(ckey) is .Some(cands) {
+        for c in cands {
+            if c.unit == u_idx { unit_defined = true; break }
+        }
+    }
+    if !unit_defined { return false }
+    let .Some(w) = winners.get_view(ckey) else { return false }
+    w.kind == .NativeFn || w.kind == .NativeVar || w.unit != u_idx
+}
+
+priv fn validate_and_register_hook(
+    mut k: Linker,
+    winners: Map<str, Winner>,
+    rc: RawCtor,
+    label: str,
+    mut out: Vec<LiveHook>
+) -> bool needs { std.sys.Stdio } {
+    if rc.priority > 65535u32 {
+        say("E_LINK_SYNTAX: $label ${rc.key} priority ${rc.priority} exceeds 65535")
+        return false
+    }
+    let unit_name = k.units[rc.unit].name.clone()
+    if rc.key.contains(":") {
+        if parse_local_ctor_slot(rc.key, unit_name) is .Some(slot) {
+            if slot >= k.units[rc.unit].taken {
+                say("E_LINK_RELOC: $label callback slot $slot out of range for $unit_name (count ${k.units[rc.unit].taken})")
+                return false
+            }
+            if k.local_slot_target.lookup(rc.key) is .Some(fn_key) {
+                if k.local_fns.get_view(fn_key) is .Some(lf) {
+                    let (sh, _) = wasm_call_shape_from_sig(lf.sig)
+                    if sh != SHAPE_VOID_0 {
+                        say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got ${lf.sig})")
+                        return false
+                    }
+                }
+            }
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${unit_name}_fn + $slot" })
+            return true
+        }
+        match resolve_sym(k, winners, rc.key, .Some(.Fn)) {
+            .LocalStaticFn { unit, sig, local_slot: .Some(slot), .. } => {
+                if slot >= k.units[unit].taken {
+                    say("E_LINK_RELOC: $label callback slot $slot out of range for ${k.units[unit].name}")
+                    return false
+                }
+                let (sh, _) = wasm_call_shape_from_sig(sig)
+                if sh != SHAPE_VOID_0 {
+                    say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
+                    return false
+                }
+                out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_fn + $slot" })
+                return true
+            }
+            .BadType { msg } => { say("E_LINK_TYPE: $msg"); return false }
+            .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); return false }
+            _ => {
+                say("E_LINK_UNRESOLVED: unresolved local $label ${rc.key}")
+                return false
+            }
+        }
+    }
+    match resolve_sym(k, winners, rc.key, .Some(.Fn)) {
+        .CFn { sig, .. } => {
+            let (sh, _) = wasm_call_shape_from_sig(sig)
+            if sh != SHAPE_VOID_0 {
+                say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
+                return false
+            }
+            k.take_strong(rc.key)
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.f.${safe(rc.key)}" })
+            true
+        }
+        .LocalStaticFn { unit, sig, local_slot: .Some(slot), .. } => {
+            let (sh, _) = wasm_call_shape_from_sig(sig)
+            if sh != SHAPE_VOID_0 {
+                say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
+                return false
+            }
+            k.take_strong(rc.key)
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.at.${k.units[unit].name}_fn + $slot" })
+            true
+        }
+        .LocalStaticFn { sig, local_slot: .None, .. } => {
+            let (sh, _) = wasm_call_shape_from_sig(sig)
+            if sh != SHAPE_VOID_0 {
+                say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
+                return false
+            }
+            k.take_strong(rc.key)
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.f.${safe(rc.key)}" })
+            true
+        }
+        .NativeFn { name, .. } => {
+            if k.signatures.lookup(name) is .Some(sig) {
+                let (sh, _) = wasm_call_shape_from_sig(sig)
+                if sh != SHAPE_VOID_0 {
+                    say("E_LINK_TYPE: $label ${rc.key} must have void(void) calling shape (got $sig)")
+                    return false
+                }
+            }
+            k.take_strong(rc.key)
+            out.push(LiveHook { priority: rc.priority, unit: rc.unit, ordinal: rc.ordinal, call_expr: "c2gen.f.${safe(rc.key)}" })
+            true
+        }
+        .BadType { msg } => { say("E_LINK_TYPE: $msg"); false }
+        .BadSyntax { msg } => { say("E_LINK_SYNTAX: $msg"); false }
+        _ => {
+            say("E_LINK_UNRESOLVED: ${k.sites.lookup(rc.key) ?? "link"}: unresolved $label ${rc.key}")
+            false
+        }
+    }
+}
+
+priv fn check_long_shape_sig(sig: str, mut long_shapes: Map<u32, str>) -> bool needs { std.sys.Stdio } {
+    let (sh, canon) = wasm_call_shape_from_sig(sig)
+    if (sh & 0x80000000u32) == 0u32 { return true }
+    if long_shapes.lookup(sh) is .Some(prev) {
+        if prev != canon {
+            say("E_LINK_TYPE: WebAssembly >6-slot calling-shape hash collision ($sh): $prev vs $canon")
             return false
         }
         return true
     }
-    if !k.fns.contains(ckey) && !natives.contains(ckey) {
-        say("E_LINK_UNRESOLVED: ${k.sites.lookup(ckey) ?? "link"}: unresolved constructor $ckey")
-        return false
-    }
-    if !k.take_seen.contains(ckey) {
-        say("E_LINK_UNRESOLVED: ${k.sites.lookup(ckey) ?? "link"}: unresolved constructor callback $ckey")
-        return false
-    }
+    long_shapes.insert(sh, canon)
     true
+}
+
+priv fn blood_ret_of_atom(atom: str) -> str {
+    match atom {
+        "()" => ""
+        "sret" => "u32"
+        _ => atom.clone()
+    }
+}
+
+priv fn blood_param_of_atom(atom: str) -> str {
+    if atom == "*" { "u32" } else { atom.clone() }
+}
+
+priv fn zero_literal_for_atom(atom: str) -> str {
+    match atom {
+        "()" => ""
+        "sret" | "u32" => "0u32"
+        "bool" => "false"
+        "i8" => "0i8"
+        "u8" => "0u8"
+        "i16" => "0i16"
+        "u16" => "0u16"
+        "i32" => "0i32"
+        "i64" => "0i64"
+        "u64" => "0u64"
+        "f32" => "0.0f32"
+        "f64" => "0.0f64"
+        _ => "0u32"
+    }
+}
+
+priv fn cast_same_class(expr: str, from_ty: str, to_ty: str) -> str {
+    if from_ty == to_ty { return expr.clone() }
+    if from_ty == "bool" { return "rt.int($expr).to_$to_ty()" }
+    if to_ty == "bool" { return "$expr != 0" }
+    "$expr.to_$to_ty()"
+}
+
+priv struct BindUnitSpec {
+    sym: str
+    expose_sig: str
+    unit_name: str
+    mangled: str
+    target_sig: str
+    sym_throws: bool
+    target_throws: bool
+}
+
+priv fn emit_bind_unit_wrapper(mut out: std.bytes.Bytes, spec: BindUnitSpec) {
+    let ep = spec.expose_sig.split(",")
+    let tp = spec.target_sig.split(",")
+    let use_sig = if ep.len() == tp.len() { ep } else { tp }
+    let ret_ty = blood_ret_of_atom(use_sig[0])
+    let tgt_ret_ty = blood_ret_of_atom(tp[0])
+    let arrow = if ret_ty.is_empty() { "" } else { " -> $ret_ty" }
+    let fails_cl = if spec.sym_throws { " fails { rt.Thrown }" } else { "" }
+    let qm = if spec.target_throws { "?" } else { "" }
+    let params = "mut c: rt.Cx"
+    let args = "mut c"
+    for i in 1u64..use_sig.len() {
+        let pty = blood_param_of_atom(use_sig[i])
+        let tpty = if i < tp.len() { blood_param_of_atom(tp[i]) } else { pty.clone() }
+        let idx = i - 1u64
+        params.push(", a$idx: $pty")
+        args.push(", ${cast_same_class("a$idx", pty, tpty)}")
+    }
+    let call_s = "c2gen.${spec.unit_name}.${spec.mangled}($args)$qm"
+    let body = if ret_ty.is_empty() { call_s } else { cast_same_class(call_s, tgt_ret_ty, ret_ty) }
+    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(spec.sym)}($params)$arrow needs { rt.World }$fails_cl { $body }\n")
+}
+
+priv fn emit_bind_native_wrapper(
+    mut out: std.bytes.Bytes,
+    sym: str,
+    expose_sig: str,
+    native_name: str,
+    sym_throws: bool,
+    native_fails: bool
+) {
+    let ep = expose_sig.split(",")
+    let ret_ty = blood_ret_of_atom(ep[0])
+    let arrow = if ret_ty.is_empty() { "" } else { " -> $ret_ty" }
+    let fails_cl = if sym_throws || native_fails { " fails { rt.Thrown }" } else { "" }
+    let qm = if native_fails { "?" } else { "" }
+    let params = "mut c: rt.Cx"
+    let args = ""
+    for i in 1u64..ep.len() {
+        let pty = blood_param_of_atom(ep[i])
+        let idx = i - 1u64
+        params.push(", a$idx: $pty")
+        if idx > 0u64 { args.push(", ") }
+        args.push("a$idx")
+    }
+    out.push_str("@inline(always) @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow needs { rt.World }$fails_cl { c.${method(native_name)}($args)$qm }\n")
+}
+
+priv fn emit_weak_undef_stub(mut out: std.bytes.Bytes, sym: str, sig: str) {
+    let parts = sig.split(",")
+    let ret_ty = blood_ret_of_atom(parts[0])
+    let arrow = if ret_ty.is_empty() { "" } else { " -> $ret_ty" }
+    let params = "mut c: rt.Cx"
+    let ignores = ""
+    for i in 1u64..parts.len() {
+        let pty = blood_param_of_atom(parts[i])
+        let idx = i - 1u64
+        params.push(", a$idx: $pty")
+        ignores.push("let _ = a$idx; ")
+    }
+    let zero = zero_literal_for_atom(parts[0])
+    let tail = if zero.is_empty() { "" } else { "; $zero" }
+    out.push_str("@cold @overflow(wrap)\npub fn rt.Cx.${method(sym)}($params)$arrow needs { rt.World } fails { rt.Thrown } { ${ignores}let _ = c.bad_call(0u32)?$tail }\n")
 }
 
 const NOTICE: str = "// Support generated by c2blood. Do not edit.\n// SPDX-License-Identifier: MIT"
@@ -608,7 +1652,7 @@ priv fn is_valid_link_key(s: str) -> bool {
 
 priv fn is_valid_sig_atom(s: str, is_ret: bool, is_last: bool) -> bool {
     match s {
-        "()" => is_ret
+        "()" | "sret" => is_ret
         "*" => !is_ret && is_last
         "bool" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => true
         _ => false
@@ -619,6 +1663,7 @@ priv fn is_valid_enc_sig(s: str) -> bool {
     if s.is_empty() || s.contains(" ") { return false }
     let parts = s.split(",")
     if parts.is_empty() { return false }
+    if parts[0] == "sret" && (parts.len() < 2u64 || parts[1] != "u32") { return false }
     for i in 0u64..parts.len() {
         if !is_valid_sig_atom(parts[i], i == 0u64, i + 1u64 == parts.len()) { return false }
     }
@@ -794,7 +1839,7 @@ pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkErro
                 if w.len() != 7u64 {
                     fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed var record '$l'" }
                 }
-                if !is_valid_ident(w[1]) || (w[2] != "ro" && w[2] != "rw") || !is_valid_ident(w[4]) {
+                if !is_valid_link_key(w[1]) || (w[2] != "ro" && w[2] != "rw") || !is_valid_ident(w[4]) {
                     fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid var fields in '$l'" }
                 }
                 let .Some(off) = parse_strict_u32(w[3]) else {
@@ -1051,8 +2096,35 @@ pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkErro
     }
 }
 
-pub fn parse_link_v2(text: str, label: str) -> ParsedLink fails { LinkError } {
-    parse_link_v2_bytes(std.bytes.of_str(text), label)?
+priv fn Linker.push_ext_cand(mut k: Linker, sym: str, move cand: SymCand) {
+    if cand.strength == .Strong {
+        if !k.strong_seen.insert(sym.clone()) {
+            k.double.push("duplicate strong definition $sym")
+        }
+    }
+    let list = k.ext_cands.remove(sym) ?? Vec.new<SymCand>()
+    list.push(move cand)
+    k.ext_cands.insert(sym.clone(), move list)
+}
+
+priv fn Linker.note_take_order(mut k: Linker, name: str) {
+    if k.take_order_seen.insert(name.clone()) {
+        k.take_order.push(name.clone())
+    }
+}
+
+priv fn Linker.take_strong(mut k: Linker, name: str) {
+    k.note_take_order(name)
+    let _ = k.strong_take_fn.insert(name.clone())
+    if !k.take_seen.contains(name) {
+        k.take_seen.insert(name.clone(), k.take_fn.len().to_u32())
+        k.take_fn.push(name.clone())
+    }
+}
+
+priv fn Linker.take_weak(mut k: Linker, name: str) {
+    k.note_take_order(name)
+    let _ = k.weak_take_fn.insert(name.clone())
 }
 
 pub fn Linker.read_parsed(mut k: Linker, parsed: ParsedLink) {
@@ -1067,32 +2139,73 @@ pub fn Linker.read_parsed(mut k: Linker, parsed: ParsedLink) {
         rw: 0u32,
         slot: 0u32
     })
+    let rec_idx: u64 = 0u64
     for v in parsed.vars {
-        if k.vars.contains(v.name) {
-            k.double.push("var ${v.name} $unit")
+        if v.name.contains(":") {
+            k.local_vars.insert(v.name.clone(), Var { unit: me, ro: v.ro, off: v.off, name: v.mangled.clone() })
         } else {
-            k.vars.insert(v.name.clone(), Var { unit: me, ro: v.ro, off: v.off, name: v.mangled.clone() })
+            if !k.vars.contains(v.name) || v.strength == .Strong {
+                k.vars.insert(v.name.clone(), Var { unit: me, ro: v.ro, off: v.off, name: v.mangled.clone() })
+            }
+            k.push_ext_cand(v.name, SymCand {
+                unit: me, rec_idx, kind: .Var, strength: v.strength, vis: v.vis,
+                ro: v.ro, off: v.off, mangled: v.mangled.clone(), sig: "", target_key: ""
+            })
+            rec_idx += 1u64
         }
     }
     for f in parsed.fns {
-        if k.fns.contains(f.key) {
-            k.double.push("fn ${f.key} $unit ${k.owner.lookup(f.key) ?? ""}")
-            continue
+        if f.key.contains(":") {
+            k.local_fns.insert(f.key.clone(), LocalFnDef { unit: me, mangled: f.mangled.clone(), sig: f.sig.clone() })
+        } else {
+            if !k.fns.contains(f.key) || f.strength == .Strong {
+                k.owner.insert(f.key.clone(), unit.clone())
+                k.fns.insert(f.key.clone(), FnDef { mangled: f.mangled.clone(), sig: f.sig.clone() })
+            }
+            k.push_ext_cand(f.key, SymCand {
+                unit: me, rec_idx, kind: .Fn, strength: f.strength, vis: f.vis,
+                ro: false, off: 0u32, mangled: f.mangled.clone(), sig: f.sig.clone(), target_key: ""
+            })
+            rec_idx += 1u64
         }
-        k.owner.insert(f.key.clone(), unit.clone())
-        k.fns.insert(f.key.clone(), FnDef { mangled: f.mangled.clone(), sig: f.sig.clone() })
+    }
+    for al in parsed.aliases {
+        if al.alias_key.contains(":") {
+            if al.kind == .Fn {
+                if parse_local_ctor_slot(al.alias_key, unit) is .Some(slot) {
+                    k.local_cb_slot.insert(al.target_key.clone(), (me, slot))
+                    k.local_slot_target.insert(al.alias_key.clone(), al.target_key.clone())
+                }
+            }
+            k.local_aliases.insert(al.alias_key.clone(), LocalAlias { unit: me, target_key: al.target_key.clone(), kind: al.kind })
+        } else {
+            let ckind = if al.kind == .Fn { CandKind.AliasFn } else { CandKind.AliasVar }
+            k.push_ext_cand(al.alias_key, SymCand {
+                unit: me, rec_idx, kind: ckind, strength: al.strength, vis: .Default,
+                ro: false, off: 0u32, mangled: "", sig: "", target_key: al.target_key.clone()
+            })
+            rec_idx += 1u64
+        }
     }
     for w in parsed.wants {
-        match w.kind {
-            .Var => { k.want_var.insert(w.name.clone()) }
-            .Fn => { k.want_fn.insert(w.name.clone()) }
+        match (w.kind, w.strength) {
+            (.Var, .Strong) => { k.want_var.insert(w.name.clone()) }
+            (.Var, .Weak) => { k.weak_want_var.insert(w.name.clone()) }
+            (.Fn, .Strong) => { k.want_fn.insert(w.name.clone()) }
+            (.Fn, .Weak) => { k.weak_want_fn.insert(w.name.clone()) }
         }
     }
     for tk in parsed.takes {
-        k.take(tk.name)
+        if tk.strength == .Strong { k.take_strong(tk.name) } else { k.take_weak(tk.name) }
     }
     for ct in parsed.ctors {
-        k.starts.push((me, ct.key.clone()))
+        k.raw_ctors.push(RawCtor { unit: me, priority: ct.priority, ordinal: ct.ordinal, key: ct.key.clone() })
+    }
+    for dt in parsed.dtors {
+        k.raw_dtors.push(RawCtor { unit: me, priority: dt.priority, ordinal: dt.ordinal, key: dt.key.clone() })
+    }
+    for rt_rec in parsed.roots {
+        k.roots.push((me, rt_rec.clone()))
     }
     for (sym, loc) in parsed.sites {
         if !k.sites.contains(sym) { k.sites.insert(sym.clone(), loc.clone()) }
@@ -1118,17 +2231,17 @@ pub fn Linker.read_parsed(mut k: Linker, parsed: ParsedLink) {
         k.signatures.insert(sym.clone(), sig.clone())
     }
     for rel in parsed.relocs {
-        if rel.kind == 4u8 { k.take(rel.sym) }
-        else if rel.kind == 3u8 { k.want_var.insert(rel.sym.clone()) }
+        if rel.kind == 4u8 {
+            if rel.ref_strength == .Some(.Weak) { k.take_weak(rel.sym) } else { k.take_strong(rel.sym) }
+        } else if rel.kind == 3u8 {
+            if rel.ref_strength == .Some(.Weak) { k.weak_want_var.insert(rel.sym.clone()) } else { k.want_var.insert(rel.sym.clone()) }
+        }
     }
     for ef in parsed.efs {
-        if ef.direct_throw {
-            k.ef_dup.insert(ef.key.clone())
-        } else if k.ef.contains(ef.key) {
-            k.ef_dup.insert(ef.key.clone())
-        } else {
-            k.ef.insert(ef.key.clone(), ef.callees.clone())
-        }
+        k.raw_efs.push((me, ef.clone()))
+    }
+    for ec in parsed.ef_catches {
+        k.raw_ef_catches.push((me, ec.clone()))
     }
 }
 
@@ -1510,22 +2623,27 @@ fn Linker.read_own(mut k: Linker, text: str) {
         // What a comment says is no use of a function.
         if trimmed.starts_with("//") { continue }
         if trimmed.contains("pub fn ") {
-            let at = trimmed.find("fn Cx.cb_") catch {
-                NotFound => { trimmed.find("fn rt.Cx.cb_") catch { NotFound => trimmed.len() } }
+            let at_any = trimmed.find("fn Cx.") catch {
+                NotFound => { trimmed.find("fn rt.Cx.") catch { NotFound => trimmed.len() } }
             }
-            if at < trimmed.len() {
-                let dot = trimmed.find_from("Cx.", at) catch { NotFound => trimmed.len() }
+            if at_any < trimmed.len() {
+                let dot = trimmed.find_from("Cx.", at_any) catch { NotFound => trimmed.len() }
                 let open = trimmed.find_from("(", dot) catch { NotFound => trimmed.len() }
                 if dot < open && open < trimmed.len() {
                     let name = trimmed[dot + 3u64..open].trim()
-                    if name.starts_with("cb_") && !name.contains(" ") {
-                        k.signatures.insert(name.clone(), signature_in(trimmed))
-                        k.take(name)
+                    if is_valid_ident(name) && !machine_own(name) {
+                        let sig = signature_in(trimmed)
+                        if name.starts_with("cb_") {
+                            k.signatures.insert(name.clone(), sig)
+                            k.take_strong(name)
+                        } else if !k.signatures.contains(name) && is_valid_enc_sig(sig) {
+                            k.signatures.insert(name.clone(), sig)
+                        }
                     }
                 }
             }
         }
-        for w in words_after(l, "c2gen.f.") { k.take(w) }
+        for w in words_after(l, "c2gen.f.") { k.take_strong(w) }
         for w in words_after(l, "c2gen.g.") { k.want_var.insert(w.clone()) }
         for w in failing_method_calls_in(l) {
             k.pinned_failing.insert(w.clone())
@@ -1622,12 +2740,6 @@ fn words_after(l: str, mark: str) -> Vec<str> {
     out
 }
 
-fn Linker.take(mut k: Linker, name: str) {
-    if k.take_seen.contains(name) { return }
-    k.take_seen.insert(name.clone(), k.take_fn.len().to_u32())
-    k.take_fn.push(name.clone())
-}
-
 // Bound the complete image before allocating it or narrowing guest addresses.
 // Include alignment gaps in the limit, and reserve exactly 2^28 callback numbers.
 const MAX_STATIC: u64 = 67108864u64
@@ -1684,16 +2796,35 @@ fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native
             2u8 => rw.wrapping_add(add)
             3u8 => {
                 let name = rel.sym.clone()
-                if k.vars.get_view(name) is .Some(y) {
-                    let addr = (if y.ro { k.units[y.unit].ro } else { k.units[y.unit].rw }) + y.off
-                    addr.wrapping_add(add)
+                if k.resolved_vars.get_view(name) is .Some(rv) {
+                    match rv {
+                        .CVar { unit, ro: v_ro, off, .. } => {
+                            let addr = (if v_ro { k.units[unit].ro } else { k.units[unit].rw }) + off
+                            addr.wrapping_add(add)
+                        }
+                        .NativeVar { addr, .. } => addr.wrapping_add(add)
+                        .Unresolved { .. } => {
+                            if rel.ref_strength == .Some(.Weak) { 0u32.wrapping_add(add) }
+                            else { say("E_LINK_UNRESOLVED: unresolved global $name in relocation"); return false }
+                        }
+                        _ => { say("E_LINK_TYPE: invalid global $name in relocation"); return false }
+                    }
                 } else if native_vars.lookup(name) is .Some(addr) { addr.wrapping_add(add) }
+                else if rel.ref_strength == .Some(.Weak) { 0u32.wrapping_add(add) }
                 else { say("E_LINK_UNRESOLVED: unresolved global $name in relocation"); return false }
             }
             4u8 => {
                 if add != 0u32 { say("E_LINK_RELOC: nonzero addend on function relocation ${rel.sym}"); return false }
-                if k.take_seen.lookup(rel.sym) is .Some(index) { FN_BASE + index }
-                else { say("E_LINK_UNRESOLVED: unresolved callback ${rel.sym} in relocation"); return false }
+                if k.fn_ptrs.get_view(rel.sym) is .Some(slot_kind) {
+                    match slot_kind {
+                        .Zero => 0u32
+                        .OuterSlot { idx } => FN_BASE + idx
+                        .LocalSlot { unit, slot } => FN_BASE + k.units[unit].slot * PER_SLOT + slot
+                    }
+                } else {
+                    say("E_LINK_UNRESOLVED: unresolved callback ${rel.sym} in relocation")
+                    return false
+                }
             }
             5u8 => {
                 if add >= k.units[me].taken { say("E_LINK_RELOC: invalid local callback index $add"); return false }

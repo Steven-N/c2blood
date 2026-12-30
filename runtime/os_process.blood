@@ -1,0 +1,163 @@
+// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Trimmed `.Process`-only OS process runtime backed by `std.sys.Process`
+// ============================================================================
+//
+// Standalone `["core", "os_process"]` requires `.Process` ONLY — zero `os_fd`,
+// `FsCaps`, `SockCaps`, `std.sys.Fs`, `std.sys.Env`, or `std.sys.Stdio`.
+// RT_OS_PROCESS (0xe400..0xe7ff) is reserved in `memmap.blood`.
+
+priv const OS_PROCESS_CMD_MAX: u64 = 4096u64
+
+@overflow(wrap) priv fn os_process_read_cmd(mut c: Cx, p: u32) -> Option<str> {
+    if p < RT_LO {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    let start = p.to_u64()
+    let bound = std.num.min(c.brk, c.mem_len())
+    if start >= bound {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    let limit = std.num.min(bound - start, OS_PROCESS_CMD_MAX)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if start + n >= bound {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    if c.m[start + n] != 0u8 {
+        c.set_errno(E2BIG)
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch {
+        std.Malformed { .. } => {
+            c.set_errno(EINVAL)
+            .None
+        }
+    }
+}
+
+priv fn os_process_shell_command(script: str, inherit_stdio: bool) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.Command.win_shell("cmd.exe", script)
+        cmd.stdout = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+        cmd.stderr = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+        return cmd
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.stdout = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+    cmd.stderr = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+    cmd
+}
+
+/// Returns the current process ID directly from Blood `0.0.26`'s `std.sys.Process.pid()`.
+/// Under `SystemProcess` this returns the live host OS PID; under `std.sys.Process.Test`
+/// (and `SimHost`) it deterministically returns `1`.
+pub fn Cx.getpid(mut c: Cx) -> i32 needs { std.sys.Process } {
+    let _ = c
+    std.sys.Process.pid().to_i32()
+}
+
+/// Executes a command via `/bin/sh -c <cmd>` (or `cmd.exe /C <cmd>` on Windows) using
+/// `std.sys.Process.run_status` (never `shell_command`, which requires `.Env`).
+/// For `cmd == NULL`, actively probes real shell availability instead of hardcoding `1`.
+pub fn Cx.system(mut c: Cx, cmd: u32) -> i32 needs { std.sys.Process } {
+    if cmd == 0u32 {
+        let probe = if std.os.target() is .Windows {
+            os_process_shell_command("exit 0", false)
+        } else {
+            os_process_shell_command("true", false)
+        }
+        let r = try { std.sys.Process.run_status(probe)? }
+        return match r {
+            .Ok(out) => match out.status {
+                .Code { code: 0u8 } => 1i32
+                _ => 0i32
+            }
+            .Err(_) => 0i32
+        }
+    }
+    let .Some(script) = os_process_read_cmd(mut c, cmd) else { return -1i32 }
+    let proc_cmd = os_process_shell_command(script, true)
+    let r = try { std.sys.Process.run_status(proc_cmd)? }
+    match r {
+        .Ok(out) => match out.status {
+            .Code { code } => (code.to_i32() & 0xffi32) << 8i32
+            .Signal { number } => number.to_i32() & 0x7fi32
+            .Unknown => {
+                c.set_errno(EIO)
+                -1i32
+            }
+        }
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.fork(mut c: Cx) -> i32 {
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.vfork(mut c: Cx) -> i32 {
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execve(mut c: Cx, path: u32, argv: u32, envp: u32) -> i32 {
+    let _ = (path, argv, envp)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execv(mut c: Cx, path: u32, argv: u32) -> i32 {
+    let _ = (path, argv)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execvp(mut c: Cx, file: u32, argv: u32) -> i32 {
+    let _ = (file, argv)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+/// Per POSIX, `posix_spawn` returns the error number directly without modifying `errno`.
+pub fn Cx.posix_spawn(
+    mut c: Cx,
+    pid: u32,
+    path: u32,
+    file_actions: u32,
+    attrp: u32,
+    argv: u32,
+    envp: u32
+) -> i32 {
+    let _ = c
+    let _ = (pid, path, file_actions, attrp, argv, envp)
+    ENOSYS
+}
+
+/// Per POSIX, `posix_spawnp` returns the error number directly without modifying `errno`.
+pub fn Cx.posix_spawnp(
+    mut c: Cx,
+    pid: u32,
+    file: u32,
+    file_actions: u32,
+    attrp: u32,
+    argv: u32,
+    envp: u32
+) -> i32 {
+    let _ = c
+    let _ = (pid, file, file_actions, attrp, argv, envp)
+    ENOSYS
+}

@@ -16,6 +16,28 @@ pub enum Place {
     /// `off` bytes after the address `base`.
     Mem { base: str, rank: u8, off: u32, ty: u32 }
     Bits { base: str, rank: u8, off: u32, ty: u32, bit: u32, width: u32 }
+    /// Direct subscript into a local VLA: checks `0 <= idx < bound` and trips non-unwinding `FAULT_OOB`.
+    VlaElem { vla_base: str, bound: str, idx: str, elem_size: u32, off: u32, bit: u32, width: u32, is_bits: bool, ty: u32 }
+}
+
+priv fn vla_elem_addr(vla_base: str, idx_expr: str, elem_size: u32, off: u32) -> E {
+    let scaled = if elem_size == 1u32 {
+        "($idx_expr).to_u32()"
+    } else {
+        "($idx_expr).to_u32() * ${elem_size}u32"
+    }
+    let base = "$vla_base + $scaled"
+    address(base, 3u8, off)
+}
+
+priv fn typed_zero(y: Types, ty: u32) -> str {
+    let q = y.at(ty)
+    match q.shape {
+        .Bool => "false"
+        .Float => "0.0${y.blood(ty)}"
+        .Void => "()"
+        _ => "0${y.blood(ty)}"
+    }
 }
 
 pub fn address(base: str, rank: u8, off: u32) -> E {
@@ -30,6 +52,7 @@ fn G.place_addr(mut g: G, p: Place) -> E {
         .Var { name, .. } | .Word { name, .. } => { g.troubles.push("${g.path}: ${g.fname}: address of a register variable $name"); atom("0u32", T_U32) }
         .Mem { base, rank, off, .. } => address(base, rank, off)
         .Bits { base, rank, off, .. } => address(base, rank, off)
+        .VlaElem { vla_base, idx, elem_size, off, .. } => vla_elem_addr(vla_base, idx, elem_size, off)
     }
 }
 
@@ -110,6 +133,29 @@ fn G.load(mut g: G, p: Place) -> E {
             if q.signed { return g.convert(atom("c.bits_signed(${a.s}, $size, $bit, $width)", T_I64), ty) }
             g.convert(atom("c.bits(${a.s}, $size, $bit, $width)", T_U64), ty)
         }
+        .VlaElem { vla_base, bound, idx, elem_size, off, bit, width, is_bits, ty } => {
+            let vi = g.fresh()
+            let a = vla_elem_addr(vla_base, vi, elem_size, off)
+            let q = g.y.at(ty)
+            if is_bits {
+                let inner = if q.shape == .Bool {
+                    "c.bits(${a.s}, ${q.size}, $bit, $width) != 0"
+                } else if q.signed {
+                    g.convert(atom("c.bits_signed(${a.s}, ${q.size}, $bit, $width)", T_I64), ty).s
+                } else {
+                    g.convert(atom("c.bits(${a.s}, ${q.size}, $bit, $width)", T_U64), ty).s
+                }
+                let z = typed_zero(g.y, ty)
+                return atom("{ let $vi: i64 = $idx; if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base); $z } else { $inner } }", ty)
+            }
+            if q.shape == .Rec || q.shape == .Arr {
+                return atom("{ let $vi: i64 = $idx; if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base); 0u32 } else { ${a.s} } }", ty)
+            }
+            if q.shape == .Fun || q.shape == .Void { return E { ty, ..vla_elem_addr(vla_base, idx, elem_size, off) } }
+            let z = typed_zero(g.y, ty)
+            let ld = g.emit_load(g.y.blood(ty), a.s)
+            atom("{ let $vi: i64 = $idx; if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base); $z } else { $ld } }", ty)
+        }
     }
 }
 
@@ -154,6 +200,36 @@ fn G.store(mut g: G, p: Place, v: E) -> str {
                 "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
             }
         }
+        .VlaElem { vla_base, bound, idx, elem_size, off, bit, width, is_bits, ty } => {
+            let vi = g.fresh()
+            let a = vla_elem_addr(vla_base, vi, elem_size, off)
+            let q = g.y.at(ty)
+            if is_bits {
+                let u = g.convert(v, T_U64)
+                let pre = if !is_plain(u.s) {
+                    let vv = g.fresh()
+                    let st = "c.set_bits(${a.s}, ${q.size}, $bit, $width, $vv)"
+                    return "let $vv: u64 = ${u.s}\x07let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { $st }"
+                } else { "" }
+                let _ = pre
+                return "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s}) }"
+            }
+            if q.shape == .Rec || q.shape == .Arr {
+                let sz = g.y.size(g.t, ty)
+                let pre = if !is_plain(v.s) {
+                    let vv = g.fresh()
+                    return "let $vv: u32 = ${v.s}\x07let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { ${g.emit_copy_to(a.s, vv, sz)} }"
+                } else { "" }
+                let _ = pre
+                return "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { ${g.emit_copy_to(a.s, v.s, sz)} }"
+            }
+            let bt = g.y.blood(ty)
+            if !is_plain(v.s) {
+                let vv = g.fresh()
+                return "let $vv: $bt = ${v.s}\x07let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { ${g.emit_store(bt, a.s, vv)} }"
+            }
+            "let $vi: i64 = $idx\x07if $vi < 0i64 || $vi >= $bound { c.trip(rt.FAULT_OOB, $vla_base) } else { ${g.emit_store(bt, a.s, v.s)} }"
+        }
     }
 }
 
@@ -181,12 +257,16 @@ fn G.once(mut g: G, p: Place) -> (str, Place) {
     match p {
         .Mem { base, off, ty, .. } => if acts(base) { let v = g.fresh(); return ("let $v = $base\x07", .Mem { base: v, rank: 0u8, off, ty }) }
         .Bits { base, off, ty, bit, width, .. } => if acts(base) { let v = g.fresh(); return ("let $v = $base\x07", .Bits { base: v, rank: 0u8, off, ty, bit, width }) }
+        .VlaElem { vla_base, bound, idx, elem_size, off, bit, width, is_bits, ty } => {
+            let v = g.fresh()
+            return ("let $v: i64 = $idx\x07", .VlaElem { vla_base: vla_base.clone(), bound: bound.clone(), idx: v, elem_size, off, bit, width, is_bits, ty })
+        }
         _ => {}
     }
     ("", p.as_type(p.type_of()))
 }
 
-fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty } }
+fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } | .Word { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty, .VlaElem { ty, .. } => ty } }
 
 /// Whether the way to a place leads through memory, so that a call can change it.
 fn Place.moves(p: Place) -> bool {
@@ -194,6 +274,7 @@ fn Place.moves(p: Place) -> bool {
         .Var { .. } | .Word { .. } => false
         .Mem { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
         .Bits { base, .. } => base.contains("c.") || base.contains("rt.m_") || base.contains("?") || base.contains("\x03")
+        .VlaElem { .. } => true
     }
 }
 
@@ -223,6 +304,10 @@ pub fn G.place(mut g: G, n: u32) -> Place {
             match base {
                 .Word { name, off, .. } => .Word { name: name.clone(), off: off + f.off, ty: f.ty }
                 .Mem { base, rank, off, .. } => if f.is_bits { .Bits { base: base.clone(), rank, off: off + f.off, ty: f.ty, bit: f.bit, width: f.width } } else { .Mem { base: base.clone(), rank, off: off + f.off, ty: f.ty } }
+                .VlaElem { vla_base, bound, idx, elem_size, off, .. } => .VlaElem {
+                    vla_base: vla_base.clone(), bound: bound.clone(), idx: idx.clone(), elem_size,
+                    off: off + f.off, bit: f.bit, width: f.width, is_bits: f.is_bits, ty: f.ty
+                }
                 _ => { g.trouble(n, "member of a register variable"); .Mem { base: "0u32", rank: 0u8, off: 0u32, ty: f.ty } }
             }
         }
@@ -234,6 +319,21 @@ pub fn G.place(mut g: G, n: u32) -> Place {
             let k = g.y.at(at)
             if k.shape == .Int || k.shape == .Bool { let s = a; a = i; i = s }
             let ty = g.type_of(n)
+            // Direct subscript into a local VLA: enforce non-unwinding `FAULT_OOB` bounds check.
+            let ab = g.bare(a)
+            if g.t.at(ab).kind == .Implicit && g.t.raw(g.t.at(ab).val) == b"ArrayToPointerDecay" {
+                let target = g.bare(g.t.at(ab).child)
+                let tx = g.t.at(target)
+                if tx.kind == .Ref {
+                    if g.vla_bounds.get_cloned(tx.to) is .Some((vla_base, bound_var, elem_size)) {
+                        let ie = g.convert(g.value(i), T_I64)
+                        return .VlaElem {
+                            vla_base, bound: bound_var,
+                            idx: ie.s, elem_size, off: 0u32, bit: 0u32, width: 0u32, is_bits: false, ty
+                        }
+                    }
+                }
+            }
             let size = g.y.size(g.t, ty)
             let base = g.pointer_place(a)
             g.moved(move base, i, size, ty, false)
@@ -279,6 +379,9 @@ fn Place.as_type(p: Place, ty: u32) -> Place {
         .Word { name, off, .. } => .Word { name: name.clone(), off, ty }
         .Mem { base, rank, off, .. } => .Mem { base: base.clone(), rank, off, ty }
         .Bits { base, rank, off, bit, width, .. } => .Bits { base: base.clone(), rank, off, ty, bit, width }
+        .VlaElem { vla_base, bound, idx, elem_size, off, bit, width, is_bits, .. } => .VlaElem {
+            vla_base: vla_base.clone(), bound: bound.clone(), idx: idx.clone(), elem_size, off, bit, width, is_bits, ty
+        }
     }
 }
 
@@ -625,14 +728,8 @@ pub fn G.value(mut g: G, n: u32) -> E {
         }
         .Call => g.call(n, ty)
         .SizeOf => {
-            if x.ty2.len == 0u32 && x.child != 0u32 {
-                let operand = g.t.at(g.bare(x.child))
-                if operand.kind == .Ref {
-                    if g.array_sizes.get_view(operand.to) is .Some(bytes) { return atom(bytes.to_owned(), ty) }
-                }
-            }
             let what = if x.ty2.len > 0u32 { g.t.text(x.ty2) } else { g.t.text(g.t.at(x.child).ty) }
-            if !what.ends_with("[0]") { g.trouble(n, "size of a variable array") }
+            if !what.ends_with("[0]") { g.trouble(n, "E_UNSUPPORTED: sizeof on a variable-length array is unsupported") }
             g.lit(0i64, ty)
         }
         .StmtExpr => g.statement_value(n, ty)
@@ -1853,7 +1950,14 @@ pub fn G.effect(mut g: G, n: u32) -> str {
             if is_fatal_call(g.callee(n)) { return "$s; ${g.terminal_return()}" }
             s
         }
-        .Ref | .Int | .Char | .Str | .Float | .SizeOf | .NullPtr | .ImplicitInit => ""
+        .SizeOf => {
+            let what = if x.ty2.len > 0u32 { g.t.text(x.ty2) } else { g.t.text(g.t.at(x.child).ty) }
+            if g.constant(n) is .None && !what.ends_with("[0]") {
+                g.trouble(n, "E_UNSUPPORTED: sizeof on a variable-length array is unsupported")
+            }
+            ""
+        }
+        .Ref | .Int | .Char | .Str | .Float | .NullPtr | .ImplicitInit => ""
         .Atomic => {
             let ty = g.type_of(n)
             let e = g.atomic_op(n, ty)
@@ -2097,7 +2201,8 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
         }
     }
     if g.try_fast_memop(name, args, ty) is .Some(e) { return move e }
-    if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { g.trouble(n, "$name that is not alone in an if") }
+    if name == "sigsetjmp" || name == "siglongjmp" { g.trouble(n, "E_UNSUPPORTED: $name is unsupported") }
+    if name == "setjmp" || name == "_setjmp" { g.trouble(n, "$name that is not alone in an if") }
     let ret_rec = g.y.at(ty).shape == .Rec
     let list = ""
     if ret_rec { list = g.temp_mem(ty) }
@@ -2116,6 +2221,15 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             g.trouble(n, "variadic call requires at least $fixed fixed parameters but received ${args.len()} arguments")
         }
         let f = g.value(x.child)
+        let shape_u32 = if fq.shape == .Fun && (fq.variadic || fq.count > 0u32 || args.is_empty()) {
+            let (sh, _) = wasm_call_shape_from_type(g.y, ft)
+            sh
+        } else {
+            let arg_tys: Vec<u32> = []
+            for i in 0u64..args.len() { arg_tys.push(g.type_of(args[i])) }
+            let (sh, _) = wasm_call_shape_from_call(g.y, ty, arg_tys, false)
+            sh
+        }
         let slot_vec: Vec<str> = []
         if ret_rec { slot_vec.push("$list.to_u64()") }
         for i in 0u64..args.len() {
@@ -2123,6 +2237,7 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             slot_vec.push(g.slot(args[i]))
         }
         if fq.variadic { let more = g.va_list(args, fixed); slot_vec.push("$more.to_u64()") }
+        g.note_direct_throw()
         let s = if slot_vec.len() <= 6u64 {
             let n_slots = slot_vec.len()
             let a0 = if n_slots > 0u64 { slot_vec[0].clone() } else { "0u64" }
@@ -2131,10 +2246,10 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
             let a3 = if n_slots > 3u64 { slot_vec[3].clone() } else { "0u64" }
             let a4 = if n_slots > 4u64 { slot_vec[4].clone() } else { "0u64" }
             let a5 = if n_slots > 5u64 { slot_vec[5].clone() } else { "0u64" }
-            "c.call6(${f.typed_addr()}, $a0, $a1, $a2, $a3, $a4, $a5)?"
+            "c.call6(${f.typed_addr()}, ${shape_u32}u32, $a0, $a1, $a2, $a3, $a4, $a5)?"
         } else {
             let slots = std.text.join(slot_vec, ", ")
-            "c.call(${f.typed_addr()}, [$slots])?"
+            "c.call(${f.typed_addr()}, ${shape_u32}u32, [$slots])?"
         }
         return g.from_slot(move s, ty)
     }
@@ -2205,21 +2320,44 @@ priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
     atom("{ ${pre}let $rv = ${res.s}$post; $rv }", ty)
 }
 
+/// Resolves TU-local `static` function alias chains (`static void a() __attribute__((alias("b")))`),
+/// never bypassing non-static aliases (which may be weak or resolved by the linker).
+pub fn G.resolve_local_fn_alias(mut g: G, name: str) -> str {
+    let cur = name.clone()
+    let seen = Set.new<str>()
+    for _ in 0u32..16u32 {
+        let .Some(k) = g.func_named.lookup(cur) else { return cur }
+        let f = g.funcs[k.to_u64()]
+        if !f.is_static || f.alias_target.is_empty() { return cur }
+        if !seen.insert(cur.clone()) {
+            g.trouble(0u32, "cyclic static alias involving $cur")
+            return cur
+        }
+        cur = f.alias_target.clone()
+    }
+    g.trouble(0u32, "static alias chain too deep for $name")
+    cur
+}
+
 /// `c.name(list)?`, as the function is a method or a plain one, and can fail or not.
 pub fn G.call_named(mut g: G, name: str, list: str, ty: u32) -> E {
-    let f = g.func_named.lookup(name)
+    let target = g.resolve_local_fn_alias(name)
+    let f = g.func_named.lookup(target)
     if f is .Some(k) {
         let me = g.funcs[k.to_u64()].node
         if g.is_ours(k) {
             g.use_function(k)
             let _ = me
             let sep: str = if list.is_empty() { "" } else { ", " }
-            return atom("${g.funcs[k.to_u64()].text_name()}(mut c$sep$list)\x03${g.unit}:${name}\x04", ty)
+            let key = "${g.unit}:${target}"
+            g.note_callee(key)
+            return atom("${g.funcs[k.to_u64()].text_name()}(mut c$sep$list)\x03${key}\x04", ty)
         }
     }
-    g.outer.insert(name.clone())
+    g.outer.insert(target.clone())
+    g.note_callee(target)
     // whether it can fail is known when linking: the mark becomes `?` or nothing
-    atom("c.${method(name)}($list)\x03${name}\x04", ty)
+    atom("c.${method(target)}($list)\x03${target}\x04", ty)
 }
 
 /// The C function `name` as a method of the machine.
@@ -2234,14 +2372,14 @@ pub fn machine_own(name: str) -> bool {
         | "set_u8" | "set_u16" | "set_u32" | "set_u64" | "set_i8" | "set_i16" | "set_i32" | "set_i64" | "set_f32" | "set_f64" | "set_bool"
         | "landed" | "may_throw" | "bits_signed" | "enter_va" | "set_errno" | "add_overflow" | "sub_overflow" | "mul_overflow"
         | "unreachable" | "endtry" | "stack_full" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
-        | "finalize" | "is_terminal" | "write_ok" | "enter_dyn" | "release_dyn" | "enter_frame" | "leave_frame" | "mark_floor" | "release_marks" | "fault_name"
+        | "finalize" | "is_terminal" | "write_ok" | "enter_dyn" | "enter_dyn_handle" | "release_dyn" | "vla_bytes" | "enter_frame" | "enter_va_frame" | "leave_frame" | "mark_floor" | "release_marks" | "fault_name"
         | "c2_copy1" | "c2_copy2" | "c2_copy4" | "c2_copy8" | "c2_copy16" | "c2_copy32" | "c2_copy_const"
         | "c2_fill1" | "c2_fill2" | "c2_fill4" | "c2_fill8" | "c2_fill16" | "c2_fill32" | "c2_fill_const" => true
         _ => false
     }
 }
 
-fn Func.text_name(f: Func) -> str { safe(f.name) }
+fn Func.text_name(f: Func) -> str { fn_mangled(f.name) }
 
 /// Functions that belong to this unit's own namespace: static ones, and all of a program's.
 pub fn G.is_ours(g: G, k: u32) -> bool {
@@ -2257,6 +2395,7 @@ pub fn G.use_function(mut g: G, k: u32) {
 
 /// The variadic arguments, laid out in slots above the stack.
 fn G.va_list(mut g: G, args: Vec<u32>, fixed: u64) -> str {
+    g.note_direct_throw()
     if args.len() <= fixed { return "c.va(rt.NO_ARGS)?" }
     let slots = ""
     for i in fixed..args.len() {
@@ -2287,7 +2426,8 @@ priv fn G.function_type(mut g: G, n: u32) -> u32 {
 /// Registers a function whose address is taken. Returns `.Some(slot)` for an internal static
 /// function in this unit (inlined as `F + slot`), or `.None` for an external function (`c2gen.f.*`).
 pub fn G.take_function(mut g: G, name: str) -> Option<u32> {
-    let f = g.func_named.lookup(name)
+    let target = g.resolve_local_fn_alias(name)
+    let f = g.func_named.lookup(target)
     if f is .Some(k) {
         let i = k.to_u64()
         if g.funcs[i].node != 0u32 && g.funcs[i].is_static {
@@ -2295,21 +2435,22 @@ pub fn G.take_function(mut g: G, name: str) -> Option<u32> {
             if !g.funcs[i].taken {
                 g.funcs[i].taken = true
                 g.funcs[i].slot = g.taken_static.len().to_u32()
-                g.taken_static.push(name.clone())
+                g.taken_static.push(target.clone())
             }
             return .Some(g.funcs[i].slot)
         }
     }
-    g.taken.insert(name.clone())
+    g.taken.insert(target.clone())
     .None
 }
 
 /// The place of a function pointer: static functions inline as `F + slot`; external ones use `c2gen.f.*`.
 pub fn G.function_place(mut g: G, name: str, ty: u32) -> Place {
-    if g.take_function(name) is .Some(slot) {
+    let target = g.resolve_local_fn_alias(name)
+    if g.take_function(target) is .Some(slot) {
         return .Mem { base: "F", rank: 0u8, off: slot, ty }
     }
-    .Mem { base: "c2gen.f.${safe(name)}", rank: 0u8, off: 0u32, ty }
+    .Mem { base: "c2gen.f.${safe(target)}", rank: 0u8, off: 0u32, ty }
 }
 
 // ---------------------------------------------------------------------------
@@ -2360,9 +2501,17 @@ priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Optio
             let v = g.fresh()
             return .Some(atom("{ let $v = ${e.typed(g.y)}; $more; $v }", ty))
         }
-        "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => return .Some(atom("c.unreachable()?", ty))
+        "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => { g.note_direct_throw(); return .Some(atom("c.unreachable()?", ty)) }
         "__builtin_assume" => return .Some(atom("()", ty))
-        "__builtin_alloca" | "alloca" => { g.has_frame = true; let e = g.value(args[0]); let u = g.convert(e, T_U32); return g.given("c.enter(${u.s})?", T_U32, ty) }
+        "__builtin_alloca" | "alloca" => {
+            g.has_alloca = true
+            g.has_frame = true
+            g.note_direct_throw()
+            let e = g.value(args[0])
+            let u32_e = g.convert(e, T_U32)
+            let u64_s = if u32_e.lit { "${u32_e.s}u64" } else { "${u32_e.within(0u8)}.to_u64()" }
+            return g.given("c.enter_dyn($u64_s)?", T_U32, ty)
+        }
         "__builtin_clz" | "__builtin_clzl" => { let a = g.arg(args[0]); return .Some(atom("rt.clz32($a)", ty)) }
         "__builtin_clzll" => { let a = g.arg(args[0]); return .Some(atom("rt.clz64($a)", ty)) }
         "__builtin_ctz" | "__builtin_ctzl" => { let a = g.arg(args[0]); return .Some(atom("rt.ctz32($a)", ty)) }

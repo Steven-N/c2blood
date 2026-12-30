@@ -618,6 +618,19 @@ def test_inputs_schema2_and_native_staging():
         assert rec.public_headers == ["pub.h"]
         assert len(rec.generated) == 3
 
+        # Wave 3A: schema: 2 dl_symbols / dl_plugins + dl / os_process RuntimeRegistry & popen_stub rules
+        dl_v2 = json.loads(json.dumps(base_v2))
+        dl_v2["runtime"] = ["core", "dl", "os_process"]
+        dl_v2["dl_symbols"] = ["answer", "answer"]
+        dl_v2["dl_plugins"] = {"math_plugin": ["answer"]}
+        dl_rec = Recipe("demo", path=_write_recipe(root, dl_v2))
+        assert dl_rec.dl_symbols == ["answer"]
+        assert dl_rec.dl_plugins == {"math_plugin": ["answer"]}
+        assert dl_rec.runtime_plan["caps"] == [".Process"]
+        assert "popen_stub.blood" in dl_rec.runtime_plan["stubs"]
+        assert not dl_rec.runtime_plan["downgrade_calls"]
+        assert "popen_stub.blood" not in rec.runtime_plan["stubs"]
+
         # Verify unit options preserve exact order and repeated forced_includes without dedup
         unit_name, unit_path, unit_opts, _ = rec.units[0]
         assert unit_name == "unit_a" and unit_path == "a.c"
@@ -680,6 +693,9 @@ def test_inputs_schema2_and_native_staging():
         check_bad(lambda d: d["macro_ops"][1].__setitem__("value", "1"), "E_RECIPE", "undefine with value")
         check_bad(lambda d: d.__setitem__("macro_recovery", "auto"), "E_RECIPE", "bad macro_recovery")
         check_bad(lambda d: d.__setitem__("auto_layouts", 1), "E_RECIPE", "bad auto_layouts")
+        check_bad(lambda d: d.__setitem__("dl_symbols", ["1bad"]), "E_RECIPE", "bad dl_symbols ident")
+        check_bad(lambda d: d.__setitem__("dl_plugins", {"": ["answer"]}), "E_RECIPE", "empty dl_plugins key")
+        check_bad(lambda d: d.__setitem__("dl_plugins", {"p": ["1bad"]}), "E_RECIPE", "bad dl_plugins ident")
         check_bad(lambda d: d.__setitem__("schema", 3), "E_SCHEMA", "unsupported schema 3")
         check_bad(
             lambda d: d.update({"schema": 1, "macro_ops": []}),

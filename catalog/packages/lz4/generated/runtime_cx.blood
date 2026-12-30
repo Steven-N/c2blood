@@ -83,6 +83,43 @@ pub fn fault_name(code: u8) -> str {
     }
 }
 
+/// One generation-tagged dynamic stack allocation (`VLA` or `alloca`) tracked on `Cx`.
+@derive(Copy)
+pub struct DynAlloc {
+    pub base: u32
+    pub end: u32
+    pub gen: u32
+    pub live: bool
+    pub frame: u32
+}
+
+/// Generation-checked handle identifying one `DynAlloc` slot on `Cx.dyn`.
+@derive(Copy, Eq)
+pub struct DynHandle {
+    pub idx: u32
+    pub gen: u32
+}
+
+/// Active activation-scoped `setjmp` mark tracked on `Cx.marks`.
+@derive(Copy)
+pub struct MarkSlot {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+}
+
+/// Value returned by `Cx.mark` and matched by `Cx.landed`.
+@derive(Copy)
+pub struct Mark {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+}
+
 pub struct Cx {
     pub host: Host = Host.new()
     /// The memory: always `MEMORY` bytes on POSIX by default; dynamically grown up to `MEMORY`
@@ -96,8 +133,16 @@ pub struct Cx {
     pub fuel: u64
     /// The top of the shadow stack.
     pub sp: u32
-    /// Monotonic counter identifying each dynamic setjmp invocation.
-    pub jump_seq: u32
+    /// Monotonic 64-bit counter identifying each dynamic `setjmp` invocation.
+    pub jump_seq: u64
+    /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
+    pub frames: Vec<u32> = []
+    /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
+    pub dyn: Vec<DynAlloc> = []
+    /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
+    pub dyn_gen: u32 = 0u32
+    /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
+    pub marks: Vec<MarkSlot> = []
     /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
     /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
@@ -414,8 +459,113 @@ pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
 }
 @inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
 
+/// Reserves a Tier-3 activation frame (at least 16 bytes, 16-byte aligned so every nested
+/// activation owns a unique `fp`), pushing `fp` onto `c.frames`.
+@inline @overflow(wrap) pub fn Cx.enter_frame(mut c: Cx, bytes: u32) -> u32 fails { Thrown } {
+    let fp = c.sp
+    if fp < STACK_LO || fp > STACK_HI || bytes > STACK_HI - STACK_LO { return c.stack_full()? }
+    let rounded = (bytes + 15u32) & 0xfffffff0u32
+    let alloc = if rounded < 16u32 { 16u32 } else { rounded }
+    if alloc > STACK_HI - fp { return c.stack_full()? }
+    c.sp = fp + alloc
+    c.frames.push(fp)
+    fp
+}
+
+/// Leaves a Tier-3 activation frame: truncates `c.dyn` back to `dyn0`, pops `fp` from `c.frames`,
+/// and restores `c.sp = fp`.
+@inline pub fn Cx.leave_frame(mut c: Cx, fp: u32, dyn0: u64) {
+    if c.dyn.len() > dyn0 { c.dyn.truncate(dyn0) }
+    while !c.frames.is_empty() {
+        let popped = c.frames.pop() catch { NotFound => { break } }
+        if popped == fp { break }
+    }
+    c.sp = fp
+}
+
+/// Returns the active top Tier-3 activation frame pointer, if any.
+@inline pub fn frame_top(c: Cx) -> Option<u32> {
+    if c.frames.is_empty() { .None } else { .Some(c.frames[c.frames.len() - 1u64]) }
+}
+
+/// Captures the current mark stack depth for activation-scoped `setjmp` release.
+@inline(always) pub fn Cx.mark_floor(c: Cx) -> u64 { c.marks.len() }
+
+/// Releases all `setjmp` marks registered at or above `floor` when an activation exits.
+@inline pub fn Cx.release_marks(mut c: Cx, floor: u64) {
+    if c.marks.len() > floor { c.marks.truncate(floor) }
+}
+
+/// Validates a signed VLA element count and constant element width in 64-bit arithmetic.
+/// Rejects `count <= 0`, zero element size, or checked byte-product overflow via `FAULT_STACK`
+/// while leaving `c.sp` and `c.dyn` unchanged.
+@inline pub fn Cx.vla_bytes(mut c: Cx, count: i64, elem_size: u64) -> u64 fails { Thrown } {
+    if count <= 0i64 || elem_size == 0u64 {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    let cnt = count.to_u64()
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if cnt > max_span / elem_size {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    cnt * elem_size
+}
+
+/// Reserves `n` dynamic stack bytes (16-byte aligned) and returns `(base, handle)`.
+/// `n == 0` returns 16-aligned `c.sp` cleanly without moving `c.sp`.
+/// Overflow trips `(FAULT_STACK, c.sp)` with `FAULT_GROUP`, leaving `c.sp` and `c.dyn` unchanged.
+@inline @overflow(wrap) pub fn Cx.enter_dyn_handle(mut c: Cx, n: u64) -> (u32, DynHandle) fails { Thrown } {
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if c.sp < STACK_LO || c.sp > STACK_HI || n > max_span {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let aligned64 = if n == 0u64 { 0u64 } else { (n + 15u64) & ~15u64 }
+    let base = (c.sp + 15u32) & 0xfffffff0u32
+    if base < STACK_LO || base > STACK_HI || aligned64 > (STACK_HI - base).to_u64() {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let end = base + aligned64.to_u32()
+    c.sp = end
+    c.dyn_gen = c.dyn_gen + 1u32
+    if c.dyn_gen == 0u32 { c.dyn_gen = 1u32 }
+    let gen = c.dyn_gen
+    let frame = match frame_top(c) {
+        .Some(f) => f
+        .None => base
+    }
+    let idx = c.dyn.len().to_u32()
+    c.dyn.push(DynAlloc { base, end, gen, live: true, frame })
+    (base, DynHandle { idx, gen })
+}
+
+/// Reserves `n` dynamic stack bytes for `alloca(n)` (reclaimed by `leave_frame`).
+@inline pub fn Cx.enter_dyn(mut c: Cx, n: u64) -> u32 fails { Thrown } {
+    let (base, _) = c.enter_dyn_handle(n)?
+    base
+}
+
+/// Generation-checked release of one dynamic stack slot (VLA scope exit).
+/// Ignores stale or already-reclaimed handles and pops dead top slots restoring `c.sp`.
+@inline pub fn Cx.release_dyn(mut c: Cx, h: DynHandle) {
+    let idx = h.idx.to_u64()
+    if idx >= c.dyn.len() { return }
+    if c.dyn[idx].gen != h.gen { return }
+    let owner_frame = c.dyn[idx].frame
+    c.dyn[idx].live = false
+    while !c.dyn.is_empty() {
+        let top_idx = c.dyn.len() - 1u64
+        if c.dyn[top_idx].live || c.dyn[top_idx].frame != owner_frame { break }
+        let popped = c.dyn.pop() catch { NotFound => { break } }
+        c.sp = popped.base
+    }
+}
+
 /// Report shadow stack exhaustion to the embedding caller.
-@cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+@cold pub fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
     c.trip(FAULT_STACK, c.sp)
     c.exc_group = FAULT_GROUP
     c.exc_code = FAULT_STACK.to_u32()

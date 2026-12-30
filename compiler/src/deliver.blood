@@ -9,18 +9,26 @@ namespace port
 // Puts linked units into the package that is built
 // ============================================================================
 //
-// A unit is translated without knowing which functions are written by hand or proved non-throwing.
-// Four marks in its text are settled here: \x03KEY\x04 after a call becomes `?` when that function
-// can fail; \x0eKEY\x04 on a function header becomes ` fails { rt.Thrown }` unless KEY is proved
-// non-throwing; the lines from \x05NAME to \x06 define NAME and go when it is written by hand.
+// A unit is translated without knowing which functions are written by hand, overridden by a
+// strong winner, or proved non-throwing. Five marks in its text are settled here:
+//   \x03KEY\x04       after a call becomes `?` when that function can fail;
+//   \x0eKEY\x04       on a function header becomes ` fails { rt.Thrown }` unless KEY is proved non-throwing;
+//   \x0fKEY#REG\x04   inside a protected `try` region becomes `c.may_throw()?` when all protected callees become non-throwing;
+//   \x05NAME...\x06   wraps a non-static function body and is stripped when NAME is native or a losing weak definition.
 
-pub fn settled(text: [u8], natives: Map<str, Native>, non_throwing: Set<str>) -> Vec<u8> {
+pub fn settled(
+    text: [u8],
+    natives: Map<str, Native>,
+    non_throwing: Set<str>,
+    drop_fns: Set<str> = Set.new<str>(),
+    need_may_throw: Set<str> = Set.new<str>()
+) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(text.len())
     let i: u64 = 0u64
     let from: u64 = 0u64
     while i < text.len() {
         let ch = text[i]
-        if ch != 3u8 && ch != 5u8 && ch != 6u8 && ch != 14u8 { i += 1u64; continue }
+        if ch != 3u8 && ch != 5u8 && ch != 6u8 && ch != 14u8 && ch != 15u8 { i += 1u64; continue }
         out.push_bytes(text[from..i])
         i += 1u64
         if ch == 6u8 { i += 1u64; from = i; continue }
@@ -41,7 +49,11 @@ pub fn settled(text: [u8], natives: Map<str, Native>, non_throwing: Set<str>) ->
             if !non_throwing.contains(name) {
                 out.push_bytes(b" fails { rt.Thrown }")
             }
-        } else if natives.contains(name) {
+        } else if ch == 15u8 {
+            if need_may_throw.contains(name) {
+                out.push_bytes(b"c.may_throw()?")
+            }
+        } else if natives.contains(name) || drop_fns.contains(name) {
             while i < text.len() && text[i] != 6u8 { i += 1u64 }
             if i + 2u64 <= text.len() { i += 2u64 } else { i = text.len() }
         }
@@ -52,11 +64,26 @@ pub fn settled(text: [u8], natives: Map<str, Native>, non_throwing: Set<str>) ->
 }
 
 /// Write only to a new staging directory. The driver validates the package before replacement.
-fn deliver(dir: str, to: str, units: Vec<str>, natives: Map<str, Native>, non_throwing: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn deliver(
+    dir: str,
+    to: str,
+    units: Vec<str>,
+    natives: Map<str, Native>,
+    non_throwing: Set<str>,
+    dropped_impls: Set<str>,
+    need_may_throw: Set<str>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
     for u in units {
+        let prefix = "$u:"
+        let drop_fns = Set.new<str>()
+        for key in dropped_impls.items_view() {
+            if key.starts_with(prefix) {
+                drop_fns.insert(key[prefix.len()..key.len()].clone())
+            }
+        }
         let text = std.sys.Fs.read("$dir/$u.blood")?
-        write_scratch("$to/$u.blood", settled(text, natives, non_throwing).view_of())?
+        write_scratch("$to/$u.blood", settled(text, natives, non_throwing, drop_fns, need_may_throw).view_of())?
     }
     for e in std.sys.Fs.list("$dir/linked")? {
         if e.name.ends_with(".blood") {

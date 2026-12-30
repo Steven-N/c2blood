@@ -14,6 +14,7 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "control_fini_stub.blood",
         "ctype.blood",
         "cx.blood",
+        "dl.blood",
         "errno.blood",
         "format.blood",
         "host.blood",
@@ -31,8 +32,10 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "os_fs_stub.blood",
         "os_net.blood",
         "os_net_stub.blood",
+        "os_process.blood",
         "os_random.blood",
         "os_stdio.blood",
+        "popen_stub.blood",
         "real_text.blood",
         "scan.blood",
         "sort.blood",
@@ -922,7 +925,8 @@ pub fn Cx.new_machine(data: [u8]) -> Cx {
 priv fn empty_machine_sized(win_min: u64) -> Cx {
     let size = if DYN_MEM || std.os.target() is .Windows { win_round_mem(win_min) } else { MEMORY }
     Cx {
-        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u32,
+        m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u64,
+        frames: [], dyn: [], dyn_gen: 0u32, marks: [],
         fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
         exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
         finalized: false, finalizing: 0u8, exited: false, exit_status: 0i32,
@@ -1419,9 +1423,19 @@ pub fn Cx.memset_s(mut c: Cx, p: u32, max: u32, v: i32, n: u32) -> i32 {
 // SPDX-License-Identifier: MIT
 namespace rt
 
+/// WebAssembly-style calling-shape constants for runtime-invoked C callbacks.
+pub const SHAPE_VOID_0: u32 = 0x40000000u32
+pub const SHAPE_CMP2: u32 = 0x40000041u32
+pub const SHAPE_CMP3: u32 = 0x40000061u32
+
+/// Packs `(expected_shape: u32) << 32 | f.to_u64()` for 8-register indirect dispatch.
+@inline(always) pub fn pack_call(f: u32, sig: u32) -> u64 {
+    (sig.to_u64() << 32u64) | f.to_u64()
+}
+
 pub shareable service Calls {
-    fn call(mut c: Cx, f: u32, a: [u64]) -> u64 fails { Thrown }
-    fn call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { Thrown }
+    fn call(mut c: Cx, fs: u64, a: [u64]) -> u64 fails { Thrown }
+    fn call6(mut c: Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { Thrown }
 }
 @cold pub fn Cx.bad_call(mut c: Cx, f: u32) -> u64 fails { Thrown } {
     c.trip(FAULT_CALL, f)
@@ -1440,50 +1454,126 @@ pub shareable service Calls {
     fail Thrown {}
 }
 "#)
-        "capture.blood" => .Some(r#"namespace rt
+        "capture.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
 
-// Optional test support. Guest stdout never leaves the address space.
+namespace rt
+
+// Optional pure in-memory output capture sink (zero OS permissions).
+// Guest stdout and stderr both write into the captured byte buffer so callers
+// can inspect diagnostics (e.g., getopt messages) without host I/O capabilities.
 priv const RESULT_BASE: u32 = 0x1050u32
 priv const RESULT_N: u32 = 0x1054u32
 priv const RESULT_CAP: u32 = 1048576u32
 
+// Opaque distinct sentinel FILE* addresses strictly inside RT_CAPTURE [0x1050, 0x1058).
+// C code never dereferences struct __sFILE directly; it passes &(__c2_stdout/__c2_stderr).
+pub const var___c2_stdin: u32 = 0x1050u32
+pub const var___c2_stdout: u32 = 0x1051u32
+pub const var___c2_stderr: u32 = 0x1052u32
+
+priv fn capture_writable_fp(fp: u32) -> bool {
+    fp == var___c2_stdout || fp == var___c2_stderr
+}
+
 priv fn reserve_output(mut c: Cx) -> u32 {
-    if c.u32(RESULT_BASE) == 0 {
-        let p = c.malloc(RESULT_CAP + 1)
-        if p == 0 { c.trip(FAULT_HEAP, 0u32); return 0 }
+    if c.u32(RESULT_BASE) == 0u32 {
+        let p = c.malloc(RESULT_CAP + 1u32)
+        if p == 0u32 { c.trip(FAULT_HEAP, 0u32); return 0u32 }
         c.set_u32(RESULT_BASE, p)
     }
     c.u32(RESULT_BASE) + c.u32(RESULT_N)
 }
 
 pub fn Cx.captured(c: Cx) -> Vec<u8> {
-    let p = c.u32(RESULT_BASE).to_u64()
-    c.m[p..p+c.u32(RESULT_N).to_u64()].to_vec()
+    let base = c.u32(RESULT_BASE)
+    let len = c.u32(RESULT_N)
+    if base == 0u32 || len == 0u32 { return [] }
+    let p = base.to_u64()
+    c.m[p..p + len.to_u64()].to_vec()
 }
 
 pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
     let at = reserve_output(mut c)
     let used = c.u32(RESULT_N)
-    if at == 0 { return -1 }
-    let n = c.vsnprintf(at, RESULT_CAP - used + 1, fmt, va)
-    if n < 0 || n.to_u32() > RESULT_CAP - used { c.trip(FAULT_OOB, at); return -1 }
+    if at == 0u32 { return -1i32 }
+    let n = c.vsnprintf(at, RESULT_CAP - used + 1u32, fmt, va)
+    if n < 0i32 || n.to_u32() > RESULT_CAP - used { c.trip(FAULT_OOB, at); return -1i32 }
     c.set_u32(RESULT_N, used + n.to_u32())
     n
 }
 pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
+
+pub fn Cx.vfprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    c.vprintf(fmt, va)
+}
+pub fn Cx.fprintf(mut c: Cx, fp: u32, fmt: u32, va: u32) -> i32 { c.vfprintf(fp, fmt, va) }
+
 pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
     let at = reserve_output(mut c)
     let used = c.u32(RESULT_N)
-    if at == 0 || used == RESULT_CAP { c.trip(FAULT_OOB, at); return -1 }
+    if at == 0u32 || used == RESULT_CAP { c.trip(FAULT_OOB, at); return -1i32 }
     c.set_u8(at, ch.to_u8())
-    c.set_u32(RESULT_N, used + 1)
+    c.set_u32(RESULT_N, used + 1u32)
     ch.to_u8().to_i32()
 }
-pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
-    let n = c.strlen(p)
-    for i in 0u32..n { let ch = c.u8(p+i); let _ = c.putchar(ch.to_i32()) }
-    c.putchar(10)
+pub fn Cx.putchar_unlocked(mut c: Cx, ch: i32) -> i32 { c.putchar(ch) }
+
+pub fn Cx.fputc(mut c: Cx, ch: i32, fp: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    c.putchar(ch)
 }
+pub fn Cx.putc(mut c: Cx, ch: i32, fp: u32) -> i32 { c.fputc(ch, fp) }
+pub fn Cx.putc_unlocked(mut c: Cx, ch: i32, fp: u32) -> i32 { c.fputc(ch, fp) }
+
+@overflow(wrap) priv fn capture_write_bytes(mut c: Cx, ptr: u32, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let at = reserve_output(mut c)
+    let used = c.u32(RESULT_N)
+    if at == 0u32 { return 0u32 }
+    let room = RESULT_CAP - used
+    let take = std.num.min(n, room)
+    if take > 0u32 {
+        copy(mut c, at, ptr, take)
+        c.set_u32(RESULT_N, used + take)
+    }
+    if take < n { c.trip(FAULT_OOB, at + take) }
+    take
+}
+
+pub fn Cx.fputs(mut c: Cx, p: u32, fp: u32) -> i32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return -1i32 }
+    if p == 0u32 { return 0i32 }
+    let n = c.strlen(p)
+    let wrote = capture_write_bytes(mut c, p, n)
+    if wrote == n { 0i32 } else { -1i32 }
+}
+
+pub fn Cx.puts(mut c: Cx, p: u32) -> i32 {
+    if c.fputs(p, var___c2_stdout) < 0i32 { return -1i32 }
+    if c.putchar(10i32) < 0i32 { return -1i32 }
+    0i32
+}
+
+@overflow(wrap) pub fn Cx.fwrite(mut c: Cx, ptr: u32, size: u32, nmemb: u32, fp: u32) -> u32 {
+    if !capture_writable_fp(fp) { c.set_errno(EBADF); return 0u32 }
+    if size == 0u32 || nmemb == 0u32 { return 0u32 }
+    let total = size.to_u64() * nmemb.to_u64()
+    let want = std.num.min(total, 0xffffffffu64).to_u32()
+    let wrote = capture_write_bytes(mut c, ptr, want)
+    (wrote.to_u64() / size.to_u64()).to_u32()
+}
+
+pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 {
+    if fp == 0u32 || capture_writable_fp(fp) { return 0i32 }
+    c.set_errno(EBADF)
+    -1i32
+}
+
+pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
+pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = c; let _ = fp; 0i32 }
+pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
 "#)
         "control.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -1508,26 +1598,82 @@ priv const LIFE_FINALIZING: u32 = 0x9110u32
 priv const LIFE_FINALIZED: u32 = 0x9114u32
 priv const LIFE_CTOR_STATE: u32 = 0x9118u32
 
-@derive(Copy)
-pub struct Mark { sp: u32, seq: u32 }
+/// Magic tag stored at offset 0 of a 16-byte guest `jmp_buf` header (`"JMP2"`).
+pub const JMP_MAGIC: u32 = 0x4a4d5032u32
+/// Hard cap on active `setjmp` marks within a single activation (§1.2, §7.2).
+priv const MAX_MARKS_PER_FRAME: u64 = 256u64
 
-/// Arms a `setjmp` site, recording its dynamic invocation ID in `env[0]`.
-@inline @overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark {
-    c.jump_seq = c.jump_seq + 1u32
-    if c.jump_seq == 0u32 { c.jump_seq = 1u32 }
+/// Arms an activation-scoped `setjmp` site, storing a 16-byte header
+/// (`JMP_MAGIC`, 64-bit `seq` low/high, reserved `0`) in `env[0..16]`.
+/// Enforces `<= 256` active marks per activation (`FAULT_STACK` on overflow).
+@overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark fails { Thrown } {
+    if env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) || !c.write_ok(env, 16u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => {
+            fail_bad_jmp(mut c, env)?
+            0u32
+        }
+    }
+    let active = 0u64
+    let i = c.marks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.marks[i].frame != top { break }
+        active += 1u64
+    }
+    if active >= MAX_MARKS_PER_FRAME {
+        let _ = c.stack_full()?
+    }
+    c.jump_seq = c.jump_seq + 1u64
+    if c.jump_seq == 0u64 { c.jump_seq = 1u64 }
     let seq = c.jump_seq
-    if env >= RT_LO { c.set_u32(env, seq) }
-    Mark { sp: c.sp, seq }
+    c.set_u32(env, JMP_MAGIC)
+    c.set_u32(env + 4u32, (seq & 0xffffffffu64).to_u32())
+    c.set_u32(env + 8u32, (seq >> 32u64).to_u32())
+    c.set_u32(env + 12u32, 0u32)
+    let dyn_len = c.dyn.len()
+    let sp = c.sp
+    c.marks.push(MarkSlot { env, seq, frame: top, sp, dyn_len })
+    Mark { env, seq, frame: top, sp, dyn_len }
 }
 
-pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
-    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.exc_msg != k.seq { fail Thrown {} }
+/// Matches a `Thrown` exception against an active `setjmp` mark `k`, restoring stack and dynamic
+/// allocations while retaining `k` and truncating inner marks. Returns `longjmp`'s value (`0 -> 1`).
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => { fail Thrown {} }
+    }
+    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.jump_target_seq != k.seq
+        || k.env != env || k.frame != top {
+        fail Thrown {}
+    }
+    let found_idx = c.marks.len()
+    let i = c.marks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let slot = c.marks[i]
+        if slot.seq == k.seq && slot.env == env && slot.frame == top {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx == c.marks.len() {
+        fail Thrown {}
+    }
+    let val = c.exc_code.to_i32()
     c.sp = k.sp
+    if c.dyn.len() > k.dyn_len { c.dyn.truncate(k.dyn_len) }
+    c.marks.truncate(found_idx + 1u64)
     c.exc_group = 0u32
-    c.exc_data = 0u32
-    c.exc_msg = 0u32
     c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
     c.jump_target_seq = 0u64
+    if val == 0i32 { 1i32 } else { val }
 }
 
 /// Type-level throw witness for `try` regions whose body may not syntactically throw.
@@ -1546,20 +1692,52 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 }
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
-    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 4u64 > c.brk || !fits(c, env, 4u32) {
+    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) {
         fail_bad_jmp(mut c, env)?
     }
-    let seq = c.u32(env)
-    if seq == 0u32 { fail_bad_jmp(mut c, env)? }
+    let magic = c.u32(env)
+    let lo = c.u32(env + 4u32).to_u64()
+    let hi = c.u32(env + 8u32).to_u64()
+    let resv = c.u32(env + 12u32)
+    let seq = lo | (hi << 32u64)
+    if magic != JMP_MAGIC || seq == 0u64 || resv != 0u32 {
+        fail_bad_jmp(mut c, env)?
+    }
+    let target_frame = 0u32
+    let found_mark = false
+    let mi = c.marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let slot = c.marks[mi]
+        if slot.seq == seq && slot.env == env {
+            target_frame = slot.frame
+            found_mark = true
+            break
+        }
+    }
+    if !found_mark {
+        fail_bad_jmp(mut c, env)?
+    }
+    let frame_live = false
+    let fi = c.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if c.frames[fi] == target_frame {
+            frame_live = true
+            break
+        }
+    }
+    if !frame_live {
+        fail_bad_jmp(mut c, env)?
+    }
     c.exc_group = JUMP_GROUP
     c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
-    c.exc_msg = seq
-    c.jump_target_seq = seq.to_u64()
+    c.exc_msg = (seq & 0xffffffffu64).to_u32()
+    c.jump_target_seq = seq
     fail Thrown {}
 }
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
-@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 @overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
     if c.finalizing == 2u8 || c.finalized || c.exited {
@@ -1597,12 +1775,13 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
         let f = c.u32(ATEXIT_TABLE + n * 4u32)
         ran = ran + 1u32
         if f != 0u32 {
-            let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+            let _ = c.call6(f, SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
         }
     }
     c.finalizing = 2u8
     c.set_u32(ATEXIT_RUNNING, 0u32)
     c.set_u32(LIFE_FINALIZING, 2u32)
+    c2gen.call.run_destructors(mut c)?
 }
 
 @cold pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
@@ -1653,7 +1832,8 @@ namespace rt
 
 /// Default guest teardown hook staged when optional `control` is absent.
 pub fn control_run_atexit_and_dtors(mut c: Cx) needs { World } fails { Thrown } {
-    let _ = c
+    c.finalizing = 2u8
+    c2gen.call.run_destructors(mut c)?
 }
 "#)
         "ctype.blood" => .Some(r#"// c2blood
@@ -1885,6 +2065,43 @@ pub fn fault_name(code: u8) -> str {
     }
 }
 
+/// One generation-tagged dynamic stack allocation (`VLA` or `alloca`) tracked on `Cx`.
+@derive(Copy)
+pub struct DynAlloc {
+    pub base: u32
+    pub end: u32
+    pub gen: u32
+    pub live: bool
+    pub frame: u32
+}
+
+/// Generation-checked handle identifying one `DynAlloc` slot on `Cx.dyn`.
+@derive(Copy, Eq)
+pub struct DynHandle {
+    pub idx: u32
+    pub gen: u32
+}
+
+/// Active activation-scoped `setjmp` mark tracked on `Cx.marks`.
+@derive(Copy)
+pub struct MarkSlot {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+}
+
+/// Value returned by `Cx.mark` and matched by `Cx.landed`.
+@derive(Copy)
+pub struct Mark {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+}
+
 pub struct Cx {
     pub host: Host = Host.new()
     /// The memory: always `MEMORY` bytes on POSIX by default; dynamically grown up to `MEMORY`
@@ -1898,8 +2115,16 @@ pub struct Cx {
     pub fuel: u64
     /// The top of the shadow stack.
     pub sp: u32
-    /// Monotonic counter identifying each dynamic setjmp invocation.
-    pub jump_seq: u32
+    /// Monotonic 64-bit counter identifying each dynamic `setjmp` invocation.
+    pub jump_seq: u64
+    /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
+    pub frames: Vec<u32> = []
+    /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
+    pub dyn: Vec<DynAlloc> = []
+    /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
+    pub dyn_gen: u32 = 0u32
+    /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
+    pub marks: Vec<MarkSlot> = []
     /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
     /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
@@ -2216,14 +2441,275 @@ pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
 }
 @inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
 
+/// Reserves a Tier-3 activation frame (at least 16 bytes, 16-byte aligned so every nested
+/// activation owns a unique `fp`), pushing `fp` onto `c.frames`.
+@inline @overflow(wrap) pub fn Cx.enter_frame(mut c: Cx, bytes: u32) -> u32 fails { Thrown } {
+    let fp = c.sp
+    if fp < STACK_LO || fp > STACK_HI || bytes > STACK_HI - STACK_LO { return c.stack_full()? }
+    let rounded = (bytes + 15u32) & 0xfffffff0u32
+    let alloc = if rounded < 16u32 { 16u32 } else { rounded }
+    if alloc > STACK_HI - fp { return c.stack_full()? }
+    c.sp = fp + alloc
+    c.frames.push(fp)
+    fp
+}
+
+/// Leaves a Tier-3 activation frame: truncates `c.dyn` back to `dyn0`, pops `fp` from `c.frames`,
+/// and restores `c.sp = fp`.
+@inline pub fn Cx.leave_frame(mut c: Cx, fp: u32, dyn0: u64) {
+    if c.dyn.len() > dyn0 { c.dyn.truncate(dyn0) }
+    while !c.frames.is_empty() {
+        let popped = c.frames.pop() catch { NotFound => { break } }
+        if popped == fp { break }
+    }
+    c.sp = fp
+}
+
+/// Returns the active top Tier-3 activation frame pointer, if any.
+@inline pub fn frame_top(c: Cx) -> Option<u32> {
+    if c.frames.is_empty() { .None } else { .Some(c.frames[c.frames.len() - 1u64]) }
+}
+
+/// Captures the current mark stack depth for activation-scoped `setjmp` release.
+@inline(always) pub fn Cx.mark_floor(c: Cx) -> u64 { c.marks.len() }
+
+/// Releases all `setjmp` marks registered at or above `floor` when an activation exits.
+@inline pub fn Cx.release_marks(mut c: Cx, floor: u64) {
+    if c.marks.len() > floor { c.marks.truncate(floor) }
+}
+
+/// Validates a signed VLA element count and constant element width in 64-bit arithmetic.
+/// Rejects `count <= 0`, zero element size, or checked byte-product overflow via `FAULT_STACK`
+/// while leaving `c.sp` and `c.dyn` unchanged.
+@inline pub fn Cx.vla_bytes(mut c: Cx, count: i64, elem_size: u64) -> u64 fails { Thrown } {
+    if count <= 0i64 || elem_size == 0u64 {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    let cnt = count.to_u64()
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if cnt > max_span / elem_size {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    cnt * elem_size
+}
+
+/// Reserves `n` dynamic stack bytes (16-byte aligned) and returns `(base, handle)`.
+/// `n == 0` returns 16-aligned `c.sp` cleanly without moving `c.sp`.
+/// Overflow trips `(FAULT_STACK, c.sp)` with `FAULT_GROUP`, leaving `c.sp` and `c.dyn` unchanged.
+@inline @overflow(wrap) pub fn Cx.enter_dyn_handle(mut c: Cx, n: u64) -> (u32, DynHandle) fails { Thrown } {
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if c.sp < STACK_LO || c.sp > STACK_HI || n > max_span {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let aligned64 = if n == 0u64 { 0u64 } else { (n + 15u64) & ~15u64 }
+    let base = (c.sp + 15u32) & 0xfffffff0u32
+    if base < STACK_LO || base > STACK_HI || aligned64 > (STACK_HI - base).to_u64() {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let end = base + aligned64.to_u32()
+    c.sp = end
+    c.dyn_gen = c.dyn_gen + 1u32
+    if c.dyn_gen == 0u32 { c.dyn_gen = 1u32 }
+    let gen = c.dyn_gen
+    let frame = match frame_top(c) {
+        .Some(f) => f
+        .None => base
+    }
+    let idx = c.dyn.len().to_u32()
+    c.dyn.push(DynAlloc { base, end, gen, live: true, frame })
+    (base, DynHandle { idx, gen })
+}
+
+/// Reserves `n` dynamic stack bytes for `alloca(n)` (reclaimed by `leave_frame`).
+@inline pub fn Cx.enter_dyn(mut c: Cx, n: u64) -> u32 fails { Thrown } {
+    let (base, _) = c.enter_dyn_handle(n)?
+    base
+}
+
+/// Generation-checked release of one dynamic stack slot (VLA scope exit).
+/// Ignores stale or already-reclaimed handles and pops dead top slots restoring `c.sp`.
+@inline pub fn Cx.release_dyn(mut c: Cx, h: DynHandle) {
+    let idx = h.idx.to_u64()
+    if idx >= c.dyn.len() { return }
+    if c.dyn[idx].gen != h.gen { return }
+    let owner_frame = c.dyn[idx].frame
+    c.dyn[idx].live = false
+    while !c.dyn.is_empty() {
+        let top_idx = c.dyn.len() - 1u64
+        if c.dyn[top_idx].live || c.dyn[top_idx].frame != owner_frame { break }
+        let popped = c.dyn.pop() catch { NotFound => { break } }
+        c.sp = popped.base
+    }
+}
+
 /// Report shadow stack exhaustion to the embedding caller.
-@cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+@cold pub fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
     c.trip(FAULT_STACK, c.sp)
     c.exc_group = FAULT_GROUP
     c.exc_code = FAULT_STACK.to_u32()
     c.exc_msg = 0u32
     c.exc_data = c.sp
     fail Thrown {}
+}
+"#)
+        "dl.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Zero-capability static `dl` registry (`dlopen` / `dlsym` / `dlclose` / `dlerror`)
+// ============================================================================
+//
+// Operates exclusively over compile-time `dl_symbols` (default handle, table 0)
+// and `dl_plugins` (named handles, tables 1..=64) emitted into `c2gen.dl`.
+// Host dynamic libraries are NEVER loaded. Requires `core` only (zero OS caps).
+//
+// RT_DL 0xec00..0xefff (1,024 bytes):
+//   0xec00..0xec03  DL_ERR_PENDING   (u32: 1 if unread error in DL_ERR_BUF, else 0)
+//   0xec04..0xec07  DL_DEFAULT_REFS  (u32: open refcount for dlopen(NULL, flags))
+//   0xec10..0xed0f  DL_PLUGIN_REFS   (64 x u32: open refcounts for plugins 1..=64)
+//   0xed10..0xefff  DL_ERR_BUF       (752-byte NUL-terminated error message buffer)
+
+priv const DL_ERR_PENDING: u32 = 0xec00u32
+priv const DL_DEFAULT_REFS: u32 = 0xec04u32
+priv const DL_PLUGIN_REFS: u32 = 0xec10u32
+priv const DL_ERR_BUF: u32 = 0xed10u32
+
+priv const DL_ERR_CAP: u32 = 752u32
+priv const DL_MAX_PLUGINS: u32 = 64u32
+priv const DL_STR_MAX: u64 = 1024u64
+
+// Opaque handle tag (outside RT_LO and distinct from 0, RTLD_NEXT, RTLD_DEFAULT).
+priv const DL_HANDLE_MAGIC: u32 = 0xd1000000u32
+priv const DL_RTLD_NEXT: u32 = 0xffffffffu32
+priv const DL_RTLD_DEFAULT: u32 = 0xfffffffeu32
+
+@overflow(wrap) priv fn dl_set_error(mut c: Cx, msg: str) {
+    let raw = std.bytes.of_str(msg)
+    let limit = (DL_ERR_CAP - 1u32).to_u64()
+    let n = std.num.min(raw.len(), limit)
+    if n > 0u64 {
+        let _ = put_bytes(mut c, DL_ERR_BUF, raw.view_of()[0u64..n])
+    }
+    c.set_u8(DL_ERR_BUF + n.to_u32(), 0u8)
+    c.set_u32(DL_ERR_PENDING, 1u32)
+}
+
+@overflow(wrap) priv fn dl_read_cstr(c: Cx, p: u32) -> Option<str> {
+    if p < RT_LO { return .None }
+    let start = p.to_u64()
+    let bound = std.num.min(c.brk, c.mem_len())
+    if start >= bound { return .None }
+    let limit = std.num.min(bound - start, DL_STR_MAX)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if start + n >= bound || c.m[start + n] != 0u8 { return .None }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+@overflow(wrap) pub fn Cx.dlopen(mut c: Cx, filename: u32, flags: i32) -> u32 {
+    let _ = flags
+    if filename == 0u32 {
+        let refs = c.u32(DL_DEFAULT_REFS)
+        if refs < 0xffffffffu32 { c.set_u32(DL_DEFAULT_REFS, refs + 1u32) }
+        return DL_HANDLE_MAGIC
+    }
+    let .Some(name) = dl_read_cstr(c, filename) else {
+        dl_set_error(mut c, "dlopen: invalid filename pointer")
+        return 0u32
+    }
+    let pid = c2gen.dl.plugin_id(name)
+    if pid <= 0i32 || pid.to_u32() > DL_MAX_PLUGINS {
+        dl_set_error(mut c, "dlopen: unregistered library '$name' (host dynamic loading is disabled)")
+        return 0u32
+    }
+    let slot = pid.to_u32()
+    let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+    let refs = c.u32(ref_addr)
+    if refs < 0xffffffffu32 { c.set_u32(ref_addr, refs + 1u32) }
+    DL_HANDLE_MAGIC | slot
+}
+
+@overflow(wrap) pub fn Cx.dlsym(mut c: Cx, handle: u32, symbol: u32) -> u32 {
+    let .Some(sym) = dl_read_cstr(c, symbol) else {
+        dl_set_error(mut c, "dlsym: invalid symbol pointer")
+        return 0u32
+    }
+    let table_id = -1i32
+    if handle == DL_RTLD_DEFAULT {
+        table_id = 0i32
+    } else if handle == DL_RTLD_NEXT {
+        dl_set_error(mut c, "dlsym: RTLD_NEXT is unsupported in static dl registry")
+        return 0u32
+    } else if (handle & 0xffffff00u32) == DL_HANDLE_MAGIC {
+        let slot = handle & 0xffu32
+        if slot == 0u32 {
+            if c.u32(DL_DEFAULT_REFS) == 0u32 {
+                dl_set_error(mut c, "dlsym: handle is closed")
+                return 0u32
+            }
+            table_id = 0i32
+        } else if slot >= 1u32 && slot <= DL_MAX_PLUGINS && slot <= c2gen.dl.plugin_count() {
+            let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+            if c.u32(ref_addr) == 0u32 {
+                dl_set_error(mut c, "dlsym: handle is closed")
+                return 0u32
+            }
+            table_id = slot.to_i32()
+        } else {
+            dl_set_error(mut c, "dlsym: invalid handle")
+            return 0u32
+        }
+    } else {
+        dl_set_error(mut c, "dlsym: invalid handle")
+        return 0u32
+    }
+    let addr = c2gen.dl.lookup(table_id, sym)
+    if addr == 0u32 {
+        dl_set_error(mut c, "dlsym: symbol '$sym' not found")
+        return 0u32
+    }
+    addr
+}
+
+@overflow(wrap) pub fn Cx.dlclose(mut c: Cx, handle: u32) -> i32 {
+    if (handle & 0xffffff00u32) == DL_HANDLE_MAGIC {
+        let slot = handle & 0xffu32
+        if slot == 0u32 {
+            let refs = c.u32(DL_DEFAULT_REFS)
+            if refs == 0u32 {
+                dl_set_error(mut c, "dlclose: handle is not open")
+                return -1i32
+            }
+            c.set_u32(DL_DEFAULT_REFS, refs - 1u32)
+            return 0i32
+        }
+        if slot >= 1u32 && slot <= DL_MAX_PLUGINS && slot <= c2gen.dl.plugin_count() {
+            let ref_addr = DL_PLUGIN_REFS + (slot - 1u32) * 4u32
+            let refs = c.u32(ref_addr)
+            if refs == 0u32 {
+                dl_set_error(mut c, "dlclose: handle is not open")
+                return -1i32
+            }
+            c.set_u32(ref_addr, refs - 1u32)
+            return 0i32
+        }
+    }
+    dl_set_error(mut c, "dlclose: invalid handle")
+    -1i32
+}
+
+pub fn Cx.dlerror(mut c: Cx) -> u32 {
+    if c.u32(DL_ERR_PENDING) == 0u32 { return 0u32 }
+    c.set_u32(DL_ERR_PENDING, 0u32)
+    DL_ERR_BUF
 }
 "#)
         "errno.blood" => .Some(r#"// c2blood
@@ -2244,6 +2730,7 @@ pub const ESRCH: i32 = 3i32
 pub const EINTR: i32 = 4i32
 pub const EIO: i32 = 5i32
 pub const ENXIO: i32 = 6i32
+pub const E2BIG: i32 = 7i32
 pub const EBADF: i32 = 9i32
 pub const ECHILD: i32 = 10i32
 pub const EDEADLK: i32 = 11i32
@@ -4543,6 +5030,22 @@ pub fn Cx.enter_va(mut c: Cx, va: u32, n: u32) -> u32 fails { Thrown } {
     c.enter(n)?
 }
 
+/// Tier-3 activation frame for a variadic function: reserves at least 16 bytes past the variadic
+/// argument area and pushes `va - 16` onto `c.frames`. Ends with `c.leave_frame(va - 16, dyn0)`.
+@overflow(wrap) pub fn Cx.enter_va_frame(mut c: Cx, va: u32, bytes: u32) -> u32 fails { Thrown } {
+    if va < STACK_LO + 16u32 || va > STACK_HI || va != c.sp + 16u32 { return c.stack_full()? }
+    let count = c.u64(va - 8u32)
+    if count > (STACK_HI - va).to_u64() / 8u64 { return c.stack_full()? }
+    let base = (va + count.to_u32() * 8u32 + 15u32) & 0xfffffff0u32
+    if bytes > STACK_HI - STACK_LO { return c.stack_full()? }
+    let rounded = (bytes + 15u32) & 0xfffffff0u32
+    let alloc = if rounded < 16u32 { 16u32 } else { rounded }
+    if base > STACK_HI || alloc > STACK_HI - base { return c.stack_full()? }
+    c.sp = base + alloc
+    c.frames.push(va - 16u32)
+    base
+}
+
 // ---------------------------------------------------------------------------
 // Arithmetic that tells of overflow
 // ---------------------------------------------------------------------------
@@ -4600,9 +5103,9 @@ priv struct Wide { neg: bool, hi: u64, lo: u64 }
 // Calls through pointers
 // ---------------------------------------------------------------------------
 
-/// Dispatch through the layer supplied by this package.
-@inline(always) pub fn Cx.call(mut c: Cx, f: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, f, a)? }
-@inline(always) pub fn Cx.call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Calls } fails { Thrown } { Calls.call6(mut c, f, a0, a1, a2, a3, a4, a5)? }
+/// Dispatch through the layer supplied by this package with always-on calling-shape checking.
+@inline(always) pub fn Cx.call(mut c: Cx, f: u32, sig: u32, a: [u64]) -> u64 needs { Calls } fails { Thrown } { Calls.call(mut c, pack_call(f, sig), a)? }
+@inline(always) pub fn Cx.call6(mut c: Cx, f: u32, sig: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Calls } fails { Thrown } { Calls.call6(mut c, pack_call(f, sig), a0, a1, a2, a3, a4, a5)? }
 
 // ---------------------------------------------------------------------------
 // Rotation
@@ -5386,7 +5889,24 @@ priv const OS_F_GETFD: i32 = 1i32
 priv const OS_F_SETFD: i32 = 2i32
 priv const OS_F_GETFL: i32 = 3i32
 priv const OS_F_SETFL: i32 = 4i32
+priv const OS_F_GETLK: i32 = 7i32
+priv const OS_F_SETLK: i32 = 8i32
+priv const OS_F_SETLKW: i32 = 9i32
+priv const OS_F_OFD_SETLK: i32 = 90i32
+priv const OS_F_OFD_SETLKW: i32 = 91i32
+priv const OS_F_OFD_GETLK: i32 = 92i32
 priv const OS_FD_CLOEXEC: i32 = 1i32
+
+// struct flock constants and ILP32 byte offsets (24 bytes total, matching include/fcntl.h).
+priv const OS_F_RDLCK: i16 = 1i16
+priv const OS_F_UNLCK: i16 = 2i16
+priv const OS_F_WRLCK: i16 = 3i16
+priv const FLOCK_SIZE: u32 = 24u32
+priv const FLOCK_OFF_START: u32 = 0u32
+priv const FLOCK_OFF_LEN: u32 = 8u32
+priv const FLOCK_OFF_PID: u32 = 16u32
+priv const FLOCK_OFF_TYPE: u32 = 20u32
+priv const FLOCK_OFF_WHENCE: u32 = 22u32
 
 /// Internal flag set when the underlying host fd was opened with `OpenHow.Append`.
 pub const OS_FD_HOST_APPEND: u32 = 0x40000000u32
@@ -5594,6 +6114,41 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
         os_fd_set_flags(mut c, fd, keep | set_bits)
         return 0i32
     }
+    if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
+        cmd == OS_F_OFD_SETLK || cmd == OS_F_OFD_SETLKW || cmd == OS_F_OFD_GETLK {
+        let bound = std.num.min(c.brk, c.mem_len())
+        if va < RT_LO || va.to_u64() + 4u64 > bound {
+            c.set_errno(EFAULT)
+            return -1i32
+        }
+        let fp = c.u32(va)
+        if fp < RT_LO || fp.to_u64() + FLOCK_SIZE.to_u64() > bound {
+            c.set_errno(EFAULT)
+            return -1i32
+        }
+        let l_start = c.i64(fp + FLOCK_OFF_START)
+        let l_len = c.i64(fp + FLOCK_OFF_LEN)
+        let l_pid = c.i32(fp + FLOCK_OFF_PID)
+        let l_type = c.i16(fp + FLOCK_OFF_TYPE)
+        let l_whence = c.i16(fp + FLOCK_OFF_WHENCE)
+        let valid_type = l_type == OS_F_RDLCK || l_type == OS_F_UNLCK || l_type == OS_F_WRLCK
+        let valid_whence = l_whence == 0i16 || l_whence == 1i16 || l_whence == 2i16
+        if !valid_type || !valid_whence {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        if cmd == OS_F_GETLK || cmd == OS_F_SETLK || cmd == OS_F_SETLKW ||
+            cmd == OS_F_OFD_SETLKW || cmd == OS_F_OFD_GETLK {
+            c.set_errno(ENOSYS)
+            return -1i32
+        }
+        // POSIX.1-2024 F_OFD_SETLK: requires regular file descriptor and l_pid == 0.
+        if kind != OS_FD_FILE || l_pid != 0i32 {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        return os_fs_fcntl_ofd_setlk(mut c, fd, l_type, l_whence, l_start, l_len)
+    }
     c.set_errno(EINVAL)
     -1i32
 }
@@ -5617,6 +6172,12 @@ pub fn Cx.dup(mut c: Cx, fd: i32) -> i32 {
     -1i32
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_1(name: str) -> Option<str> {
+    match name {
         "os_fs.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -6190,6 +6751,104 @@ pub fn Cx.flock(mut c: Cx, fd: i32, operation: i32) -> i32 needs { std.sys.Fs } 
     }
 }
 
+/// POSIX.1-2024 non-blocking Open File Description byte-range lock (`F_OFD_SETLK`)
+/// mapped 1:1 onto Blood `0.0.26` `std.os.FlockMode.Range*` with checked `i64` arithmetic.
+pub fn os_fs_fcntl_ofd_setlk(
+    mut c: Cx,
+    fd: i32,
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64
+) -> i32 needs { FsCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(EINVAL); return -1i32 }
+
+    let anchor = if l_whence == 0i16 {
+        0i64
+    } else if l_whence == 1i16 {
+        let off = os_fd_offset(mut c, fd)
+        if off > std.i64.MAX.to_u64() { c.set_errno(EINVAL); return -1i32 }
+        off.to_i64()
+    } else if l_whence == 2i16 {
+        let raw = os_fd_raw(mut c, fd)
+        let h = os_fd_borrow(raw)
+        let sz_r = try { std.sys.Fs.size(h)? }
+        os_fd_release(move h)
+        match sz_r {
+            .Ok(sz) => {
+                if sz > std.i64.MAX.to_u64() { c.set_errno(EINVAL); return -1i32 }
+                sz.to_i64()
+            }
+            .Err(e) => { c.set_errno(errno_from_io(e)); return -1i32 }
+        }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    // Checked `base = anchor + l_start` (anchor >= 0).
+    if l_start > 0i64 && anchor > std.i64.MAX - l_start {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    let base = anchor + l_start
+    if base < 0i64 {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    // To-EOF locks (`l_len == 0`) are unsupported by Blood 0.0.26 `Range*`: fail closed.
+    if l_len == 0i64 {
+        c.set_errno(ENOSYS)
+        return -1i32
+    }
+
+    let real_start = 0u64
+    let real_len = 0u64
+    if l_len < 0i64 {
+        if l_len == std.i64.MIN {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        let neg_len = 0i64 - l_len
+        if base < neg_len {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        real_start = (base - neg_len).to_u64()
+        real_len = neg_len.to_u64()
+    } else {
+        if base > std.i64.MAX - l_len {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        real_start = base.to_u64()
+        real_len = l_len.to_u64()
+    }
+
+    let mode = if l_type == 1i16 {
+        std.os.FlockMode.RangeShared { start: real_start, len: real_len }
+    } else if l_type == 3i16 {
+        std.os.FlockMode.RangeExclusive { start: real_start, len: real_len }
+    } else if l_type == 2i16 {
+        std.os.FlockMode.RangeUnlock { start: real_start, len: real_len }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.lock(h, mode)? }
+    os_fd_release(move h)
+    match r {
+        .Ok(_) => 0i32
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stat / path metadata / namespace mutations
 // ---------------------------------------------------------------------------
@@ -6518,13 +7177,20 @@ pub fn os_fs_write_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { F
     c.set_errno(EBADF)
     -1i32
 }
-"#)
-        _ => .None
-    }
-}
 
-priv fn embedded_runtime_part_1(name: str) -> Option<str> {
-    match name {
+pub fn os_fs_fcntl_ofd_setlk(
+    mut c: Cx,
+    fd: i32,
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64
+) -> i32 needs { FsCaps } {
+    let _ = (fd, l_type, l_whence, l_start, l_len)
+    c.set_errno(EINVAL)
+    -1i32
+}
+"#)
         "os_net.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -8984,6 +9650,170 @@ pub fn os_sock_set_cloexec(mut c: Cx, fd: i32, on: bool) {
     let _ = on
 }
 "#)
+        "os_process.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Trimmed `.Process`-only OS process runtime backed by `std.sys.Process`
+// ============================================================================
+//
+// Standalone `["core", "os_process"]` requires `.Process` ONLY — zero `os_fd`,
+// `FsCaps`, `SockCaps`, `std.sys.Fs`, `std.sys.Env`, or `std.sys.Stdio`.
+// RT_OS_PROCESS (0xe400..0xe7ff) is reserved in `memmap.blood`.
+
+priv const OS_PROCESS_CMD_MAX: u64 = 4096u64
+
+@overflow(wrap) priv fn os_process_read_cmd(mut c: Cx, p: u32) -> Option<str> {
+    if p < RT_LO {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    let start = p.to_u64()
+    let bound = std.num.min(c.brk, c.mem_len())
+    if start >= bound {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    let limit = std.num.min(bound - start, OS_PROCESS_CMD_MAX)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if start + n >= bound {
+        c.set_errno(EFAULT)
+        return .None
+    }
+    if c.m[start + n] != 0u8 {
+        c.set_errno(E2BIG)
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(c.m[start..start + n])?) } catch {
+        std.Malformed { .. } => {
+            c.set_errno(EINVAL)
+            .None
+        }
+    }
+}
+
+priv fn os_process_shell_command(script: str, inherit_stdio: bool) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.Command.win_shell("cmd.exe", script)
+        cmd.stdout = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+        cmd.stderr = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+        return cmd
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.stdout = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+    cmd.stderr = if inherit_stdio { std.sys.Stream.Inherit } else { std.sys.Stream.Null }
+    cmd
+}
+
+/// Returns the current process ID directly from Blood `0.0.26`'s `std.sys.Process.pid()`.
+/// Under `SystemProcess` this returns the live host OS PID; under `std.sys.Process.Test`
+/// (and `SimHost`) it deterministically returns `1`.
+pub fn Cx.getpid(mut c: Cx) -> i32 needs { std.sys.Process } {
+    let _ = c
+    std.sys.Process.pid().to_i32()
+}
+
+/// Executes a command via `/bin/sh -c <cmd>` (or `cmd.exe /C <cmd>` on Windows) using
+/// `std.sys.Process.run_status` (never `shell_command`, which requires `.Env`).
+/// For `cmd == NULL`, actively probes real shell availability instead of hardcoding `1`.
+pub fn Cx.system(mut c: Cx, cmd: u32) -> i32 needs { std.sys.Process } {
+    if cmd == 0u32 {
+        let probe = if std.os.target() is .Windows {
+            os_process_shell_command("exit 0", false)
+        } else {
+            os_process_shell_command("true", false)
+        }
+        let r = try { std.sys.Process.run_status(probe)? }
+        return match r {
+            .Ok(out) => match out.status {
+                .Code { code: 0u8 } => 1i32
+                _ => 0i32
+            }
+            .Err(_) => 0i32
+        }
+    }
+    let .Some(script) = os_process_read_cmd(mut c, cmd) else { return -1i32 }
+    let proc_cmd = os_process_shell_command(script, true)
+    let r = try { std.sys.Process.run_status(proc_cmd)? }
+    match r {
+        .Ok(out) => match out.status {
+            .Code { code } => (code.to_i32() & 0xffi32) << 8i32
+            .Signal { number } => number.to_i32() & 0x7fi32
+            .Unknown => {
+                c.set_errno(EIO)
+                -1i32
+            }
+        }
+        .Err(e) => {
+            c.set_errno(errno_from_io(e))
+            -1i32
+        }
+    }
+}
+
+pub fn Cx.fork(mut c: Cx) -> i32 {
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.vfork(mut c: Cx) -> i32 {
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execve(mut c: Cx, path: u32, argv: u32, envp: u32) -> i32 {
+    let _ = (path, argv, envp)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execv(mut c: Cx, path: u32, argv: u32) -> i32 {
+    let _ = (path, argv)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+pub fn Cx.execvp(mut c: Cx, file: u32, argv: u32) -> i32 {
+    let _ = (file, argv)
+    c.set_errno(ENOSYS)
+    -1i32
+}
+
+/// Per POSIX, `posix_spawn` returns the error number directly without modifying `errno`.
+pub fn Cx.posix_spawn(
+    mut c: Cx,
+    pid: u32,
+    path: u32,
+    file_actions: u32,
+    attrp: u32,
+    argv: u32,
+    envp: u32
+) -> i32 {
+    let _ = c
+    let _ = (pid, path, file_actions, attrp, argv, envp)
+    ENOSYS
+}
+
+/// Per POSIX, `posix_spawnp` returns the error number directly without modifying `errno`.
+pub fn Cx.posix_spawnp(
+    mut c: Cx,
+    pid: u32,
+    file: u32,
+    file_actions: u32,
+    attrp: u32,
+    argv: u32,
+    envp: u32
+) -> i32 {
+    let _ = c
+    let _ = (pid, file, file_actions, attrp, argv, envp)
+    ENOSYS
+}
+"#)
         "os_random.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -9821,17 +10651,6 @@ pub fn Cx.isatty(mut c: Cx, fd: i32) -> i32 needs { std.sys.Stdio } {
 }
 
 pub fn Cx.tmpfile(mut c: Cx) -> u32 { c.set_errno(ENOSYS); 0u32 }
-pub fn Cx.popen(mut c: Cx, cmd: u32, mode: u32) -> u32 {
-    let _ = cmd
-    let _ = mode
-    c.set_errno(ENOSYS)
-    0u32
-}
-pub fn Cx.pclose(mut c: Cx, fp: u32) -> i32 {
-    let _ = fp
-    c.set_errno(ENOSYS)
-    -1i32
-}
 
 // ---------------------------------------------------------------------------
 // Output
@@ -10269,6 +11088,31 @@ pub fn Cx.setlinebuf(mut c: Cx, fp: u32) { let _ = c.setvbuf(fp, 0u32, 1i32, 0u3
 pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
 pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = c; let _ = fp; 0i32 }
 pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
+"#)
+        "popen_stub.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Deferred `popen`/`pclose` stubs (fail closed with ENOSYS)
+// ============================================================================
+//
+// Staged ONLY when `stdio`, `os_stdio`, or `os_process` is selected — never
+// into bare `["core"]` packages so user C programs defining their own `popen`
+// never collide with runtime symbols (§3.3, §7.4).
+
+pub fn Cx.popen(mut c: Cx, cmd: u32, mode: u32) -> u32 {
+    let _ = (cmd, mode)
+    c.set_errno(ENOSYS)
+    0u32
+}
+
+pub fn Cx.pclose(mut c: Cx, fp: u32) -> i32 {
+    let _ = fp
+    c.set_errno(ENOSYS)
+    -1i32
+}
 "#)
         "real_text.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -10989,7 +11833,11 @@ namespace rt
 @derive(Copy) priv struct Compare { f: u32, thunk: u32, has_thunk: bool }
 
 @inline priv fn Compare.of(by: Compare, mut c: Cx, a: u32, b: u32) -> i32 needs { World } fails { Thrown } {
-    let r = if by.has_thunk { c.call(by.f, [by.thunk.to_u64(), a.to_u64(), b.to_u64()])? } else { c.call(by.f, [a.to_u64(), b.to_u64()])? }
+    let r = if by.has_thunk {
+        c.call6(by.f, SHAPE_CMP3, by.thunk.to_u64(), a.to_u64(), b.to_u64(), 0u64, 0u64, 0u64)?
+    } else {
+        c.call6(by.f, SHAPE_CMP2, a.to_u64(), b.to_u64(), 0u64, 0u64, 0u64, 0u64)?
+    }
     r.to_i32()
 }
 
@@ -11235,7 +12083,7 @@ pub fn Cx.bsearch(mut c: Cx, key: u32, from: u32, count: u32, size: u32, by: u32
     let n = count
     while n != 0u32 {
         let p = base + (n >> 1u32) * size
-        let r = c.call(by, [key.to_u64(), p.to_u64()])?.to_i32()
+        let r = c.call6(by, SHAPE_CMP2, key.to_u64(), p.to_u64(), 0u64, 0u64, 0u64, 0u64)?.to_i32()
         if r == 0i32 { return p }
         if r > 0i32 {
             base = p + size
@@ -11561,7 +12409,7 @@ pub fn Cx.pthread_once(mut c: Cx, once_ptr: u32, init_fn: u32) -> i32 needs { Wo
     if c.i32(once_ptr) == 0i32 {
         c.set_i32(once_ptr, 1i32)
         if init_fn != 0u32 {
-            let _ = c.call6(init_fn, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+            let _ = c.call6(init_fn, SHAPE_VOID_0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
         }
     }
     0i32
@@ -12076,17 +12924,6 @@ pub fn Cx.fdopen(mut c: Cx, fd: i32, mode: u32) -> u32 {
     0u32
 }
 pub fn Cx.tmpfile(mut c: Cx) -> u32 { c.set_errno(ENOSYS); 0u32 }
-pub fn Cx.popen(mut c: Cx, cmd: u32, mode: u32) -> u32 {
-    let _ = cmd
-    let _ = mode
-    c.set_errno(ENOSYS)
-    0u32
-}
-pub fn Cx.pclose(mut c: Cx, fp: u32) -> i32 {
-    let _ = fp
-    c.set_errno(ENOSYS)
-    -1i32
-}
 pub fn Cx.remove(mut c: Cx, path: u32) -> i32 {
     let _ = path
     c.set_errno(ENOENT)
@@ -12460,6 +13297,12 @@ pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = resolve_file(mut c, fp); 0i32 }
 pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_2(name: str) -> Option<str> {
+    match name {
         "strings.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -13346,12 +14189,6 @@ pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 {
     0i32
 }
 "#)
-        _ => .None
-    }
-}
-
-priv fn embedded_runtime_part_2(name: str) -> Option<str> {
-    match name {
         "wchar.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -13946,7 +14783,8 @@ pub fn Cx.mbtowc(mut c: Cx, pwc: u32, s: u32, n: u32) -> i32 {
     if s == 0u32 { return 0i32 }
     clear_mbstate(mut c, WCHAR_ST_SCRATCH)
     let r = c.mbrtowc(pwc, s, n, WCHAR_ST_SCRATCH)
-    if r == MB_ERR || r == MB_INCOMPLETE { return -1i32 }
+    if r == MB_ERR { return -1i32 }
+    if r == MB_INCOMPLETE { c.set_errno(EILSEQ); return -1i32 }
     r.to_i32()
 }
 

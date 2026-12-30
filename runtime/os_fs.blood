@@ -571,6 +571,104 @@ pub fn Cx.flock(mut c: Cx, fd: i32, operation: i32) -> i32 needs { std.sys.Fs } 
     }
 }
 
+/// POSIX.1-2024 non-blocking Open File Description byte-range lock (`F_OFD_SETLK`)
+/// mapped 1:1 onto Blood `0.0.26` `std.os.FlockMode.Range*` with checked `i64` arithmetic.
+pub fn os_fs_fcntl_ofd_setlk(
+    mut c: Cx,
+    fd: i32,
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64
+) -> i32 needs { FsCaps } {
+    let kind = os_fd_kind(mut c, fd)
+    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
+    if kind != OS_FD_FILE { c.set_errno(EINVAL); return -1i32 }
+
+    let anchor = if l_whence == 0i16 {
+        0i64
+    } else if l_whence == 1i16 {
+        let off = os_fd_offset(mut c, fd)
+        if off > std.i64.MAX.to_u64() { c.set_errno(EINVAL); return -1i32 }
+        off.to_i64()
+    } else if l_whence == 2i16 {
+        let raw = os_fd_raw(mut c, fd)
+        let h = os_fd_borrow(raw)
+        let sz_r = try { std.sys.Fs.size(h)? }
+        os_fd_release(move h)
+        match sz_r {
+            .Ok(sz) => {
+                if sz > std.i64.MAX.to_u64() { c.set_errno(EINVAL); return -1i32 }
+                sz.to_i64()
+            }
+            .Err(e) => { c.set_errno(errno_from_io(e)); return -1i32 }
+        }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    // Checked `base = anchor + l_start` (anchor >= 0).
+    if l_start > 0i64 && anchor > std.i64.MAX - l_start {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+    let base = anchor + l_start
+    if base < 0i64 {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    // To-EOF locks (`l_len == 0`) are unsupported by Blood 0.0.26 `Range*`: fail closed.
+    if l_len == 0i64 {
+        c.set_errno(ENOSYS)
+        return -1i32
+    }
+
+    let real_start = 0u64
+    let real_len = 0u64
+    if l_len < 0i64 {
+        if l_len == std.i64.MIN {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        let neg_len = 0i64 - l_len
+        if base < neg_len {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        real_start = (base - neg_len).to_u64()
+        real_len = neg_len.to_u64()
+    } else {
+        if base > std.i64.MAX - l_len {
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        real_start = base.to_u64()
+        real_len = l_len.to_u64()
+    }
+
+    let mode = if l_type == 1i16 {
+        std.os.FlockMode.RangeShared { start: real_start, len: real_len }
+    } else if l_type == 3i16 {
+        std.os.FlockMode.RangeExclusive { start: real_start, len: real_len }
+    } else if l_type == 2i16 {
+        std.os.FlockMode.RangeUnlock { start: real_start, len: real_len }
+    } else {
+        c.set_errno(EINVAL)
+        return -1i32
+    }
+
+    let raw = os_fd_raw(mut c, fd)
+    let h = os_fd_borrow(raw)
+    let r = try { std.sys.Fs.lock(h, mode)? }
+    os_fd_release(move h)
+    match r {
+        .Ok(_) => 0i32
+        .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stat / path metadata / namespace mutations
 // ---------------------------------------------------------------------------

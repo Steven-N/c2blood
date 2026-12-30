@@ -165,6 +165,7 @@ fn G.close_loop(mut g: G, move before: std.bytes.Bytes, cond: str) {
     if f.used { g.line("let ${f.var}: u32 = 0") }
     g.line("while ${head(cond)} {")
     if g.step_budget {
+        g.note_direct_throw()
         g.depth += 1u64
         g.line("c.step()?")
         g.depth -= 1u64
@@ -236,14 +237,15 @@ pub fn G.declaration_prefix(mut g: G, items: Vec<u32>, from: u64) -> u64 {
     i
 }
 
-// Keep braces around a block that declares a dynamic array so its defer
-// runs before any subsequent statement, including a second large array.
+// Keep braces around a block that declares a dynamic array or cleanup variable
+// so its defer runs before any subsequent statement.
 fn G.dynamic_scope(g: G, items: Vec<u32>) -> bool {
     for stmt in items {
         if g.t.at(stmt).kind != .DeclStmt { continue }
         for d in g.children(stmt) {
             let node = g.t.at(d)
             if node.kind != .Var || node.has(F_STATIC) || node.has(F_EXTERN) { continue }
+            if node.has(F_CLEANUP) { return true }
             let ty = g.t.text(node.ty)
             let i = ty.find("[") catch { NotFound => { continue } }
             if i + 1u64 < ty.len() {
@@ -251,6 +253,19 @@ fn G.dynamic_scope(g: G, items: Vec<u32>) -> bool {
                 if b < '0' || b > '9' { return true }
             }
         }
+    }
+    false
+}
+
+/// Whether subtree `n` contains any `__attribute__((cleanup))` variable declaration.
+priv fn G.has_cleanup_in(g: G, n: u32) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    if x.kind == .Var && x.has(F_CLEANUP) { return true }
+    let c = x.child
+    while c != 0u32 {
+        if g.has_cleanup_in(c) { return true }
+        c = g.t.at(c).next
     }
     false
 }
@@ -269,7 +284,7 @@ fn G.label_live(g: G, n: u32) -> bool {
 fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
     let i = from
     while i < to {
-        if !g.debug_safety && !g.hoist_mem {
+        if !g.debug_safety && !g.hoist_mem && !g.has_r1_barrier && !g.has_cleanup && !g.has_vla {
             let first = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
             if g.can_hoist_run_item(items[i], mut first) && (first.loads + first.stores > 0u32) {
                 let s = first
@@ -306,32 +321,28 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
         let n = items[i]
         let x = g.t.at(n)
         g.flush_notes(x)
-        let leap = if x.kind == .If { g.leap_buffer(x.child) } else { 0u32 }
-        if leap != 0u32 {
-            if to < items.len() { g.trouble(n, "setjmp before a label") }
-            let branch = g.t.at(x.child).next
-            let else_branch = if x.has(F_ELSE) { g.t.at(branch).next } else { 0u32 }
-            let condition = g.t.at(g.bare(x.child))
-            if condition.kind == .Unary || (condition.kind == .Binary && g.t.raw(condition.val) == b"==") {
-                g.protect(leap, branch, else_branch, items, i + 1u64, to)
-                return
-            }
-            if else_branch != 0u32 {
-                g.protect(leap, else_branch, branch, items, i + 1u64, to)
-                return
-            }
-            if !g.ends(branch) && i + 1u64 < to {
-                g.protect(leap, 0u32, branch, items, i + 1u64, to)
-                return
-            }
-            g.leap(leap, branch, items, i + 1u64, to)
+        let sj = g.match_setjmp_stmt(n)
+        if !(sj is .None) {
+            g.emit_setjmp_stmt(n, sj, items, i + 1u64, to)
             return
         }
         if x.kind == .Compound {
             let kids = g.children(n)
             let scoped = g.dynamic_scope(kids)
+            if i + 1u64 < to && g.contains_setjmp(n) {
+                if !scoped {
+                    let whole: Vec<u32> = []
+                    for k in kids { whole.push(k) }
+                    let j = i + 1u64
+                    while j < to { whole.push(items[j]); j += 1u64 }
+                    g.list(whole, 0u64)
+                    return
+                } else if !g.ends(n) {
+                    g.trouble(n, "E_UNSUPPORTED: setjmp inside a scoped cleanup/VLA block followed by outer statements")
+                }
+            }
             let whole: Vec<u32> = []
-            if g.brk is .Tail && g.breaks(n, false) {
+            if !scoped && g.brk is .Tail && g.breaks(n, false) {
                 for k in kids { whole.push(k) }
                 let j = i + 1u64
                 while j < to { whole.push(items[j]); j += 1u64 }
@@ -346,6 +357,24 @@ fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
             if g.ends(n) { return }
             i += 1u64
             continue
+        }
+        if x.kind == .If && i + 1u64 < to && g.contains_setjmp(n) && !g.contains_setjmp(x.child) {
+            let yes = g.t.at(x.child).next
+            let no = if x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            let rest: Vec<u32> = []
+            let j = i + 1u64
+            while j < to { rest.push(items[j]); j += 1u64 }
+            let a: Vec<u32> = [yes]
+            let b: Vec<u32> = []
+            if no != 0u32 { b.push(no) }
+            if !g.ends(yes) { for r in rest { a.push(r) } }
+            if no == 0u32 || !g.ends(no) { for r in rest { b.push(r) } }
+            let q = g.cond(x.child)
+            g.either(q, a, b)
+            return
+        }
+        if x.kind == .Switch && i + 1u64 < to && g.contains_setjmp(n) && !g.ends(n) {
+            g.trouble(n, "E_UNSUPPORTED: setjmp inside a switch arm followed by outer statements")
         }
         if x.kind == .If && g.brk is .Tail && g.breaks(n, false) && g.constant(x.child) is .None {
             // `if (a) { ..; break; } rest` is `if a { .. } else { rest }`
@@ -403,7 +432,9 @@ fn G.tail_ok(mut g: G, items: Vec<u32>, from: u64) -> bool {
         if x.kind == .Break { return true }
         if g.breaks(n, false) {
             if x.kind == .Compound {
-                let all = g.children(n)
+                let kids = g.children(n)
+                if g.dynamic_scope(kids) { return false }
+                let all = kids
                 let j = i + 1u64
                 while j < items.len() { all.push(items[j]); j += 1u64 }
                 return g.tail_ok(all, 0u64)
@@ -507,12 +538,22 @@ fn G.hoist(mut g: G, n: u32) {
             let v = g.t.at(d)
             if v.kind == .Record || v.kind == .Enum || v.kind == .Typedef { g.collect(d); continue }
             if v.kind != .Var || v.has(F_STATIC) || v.has(F_EXTERN) { continue }
+            if v.has(F_CLEANUP) {
+                g.trouble(d, "E_UNSUPPORTED: cleanup variable cannot be hoisted across jump or switch")
+                continue
+            }
             g.declare(d)
             if g.hoisted.contains(v.id) { continue }
             g.hoisted.insert(v.id)
             if g.locals.get_view(v.id) is .Some(l) {
                 if !l.mem { let what = "let ${l.name}: ${g.y.blood(l.ty)} = ${zero_of(g.y, l.ty)}"; g.line(what) } else {
                     let size = g.y.size(g.t, l.ty)
+                    if size == 0u32 && g.y.at(l.ty).shape == .Arr {
+                        g.vla_ids.insert(v.id)
+                        g.has_vla = true
+                        g.trouble(d, "E_UNSUPPORTED: variable-length array cannot be hoisted across jump or switch")
+                        continue
+                    }
                     if size > 0u32 && !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }
                 }
             }
@@ -610,9 +651,9 @@ priv fn G.if_both_store(mut g: G, n: u32) -> bool {
 
 /// Checks whether a statement item can join a call-free hoisted statement run in `G.run`.
 priv fn G.can_hoist_run_item(mut g: G, n: u32, mut s: HoistScan) -> bool {
-    if g.debug_safety { return false }
+    if g.debug_safety || g.has_r1_barrier || g.has_cleanup || g.has_vla { return false }
+    if !(g.match_setjmp_stmt(n) is .None) { return false }
     let x = g.t.at(n)
-    if x.kind == .If && g.leap_buffer(x.child) != 0u32 { return false }
     if x.kind == .Compound {
         if g.dynamic_scope(g.children(n)) { return false }
         if g.brk is .Tail && g.breaks(n, false) { return false }
@@ -691,6 +732,8 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
         }
         .Var => {
             if !x.has(F_STATIC) && !x.has(F_EXTERN) {
+                if x.has(F_CLEANUP) { return false }
+                if is_vla_type_spelling(g.t.text(x.ty)) || is_vla_type_spelling(g.t.text(x.dty)) { return false }
                 let ty = g.type_of(n)
                 let q = g.y.at(ty)
                 if q.shape == .Arr && g.y.size(g.t, ty) == 0u32 { return false }
@@ -719,6 +762,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
         .Member => { if x.has(F_ARROW) { note_load(mut s) } }
         .Ref => {
             if x.to_kind == .Var || x.to_kind == .Parm {
+                if g.vla_bounds.contains(x.to) || g.vla_ids.contains(x.to) { return false }
                 if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { note_load(mut s) }
             }
         }
@@ -770,7 +814,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
 
 /// Whole-function hoisting mode for call-free functions: 0 = none, 1 = read-only slice, 2 = mutable slice.
 pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
-    if g.debug_safety || g.has_leap { return 0u8 }
+    if g.debug_safety || g.has_leap || g.has_cleanup || g.has_vla || g.has_r1_barrier { return 0u8 }
     let s = HoistScan { loads: 0u32, stores: param_stores, after_store: if param_stores > 1u32 { param_stores - 1u32 } else { 0u32 }, has_loop: false }
     if !g.hoist_scan(body, true, mut s) { return 0u8 }
     if s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop) { return 2u8 }
@@ -779,7 +823,7 @@ pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
 }
 
 priv fn G.can_hoist_mem(mut g: G, n: u32) -> bool {
-    if g.debug_safety || g.hoist_mem { return false }
+    if g.debug_safety || g.hoist_mem || g.has_r1_barrier || g.has_cleanup || g.has_vla { return false }
     let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
     g.hoist_scan(n, false, mut s) && (s.loads + s.stores > 0u32)
 }
@@ -814,7 +858,15 @@ pub fn G.stmt(mut g: G, n: u32) {
     match x.kind {
         .Null | .NullStmt => {}
         .Other => g.trouble(n, "statement of an unknown kind")
-        .Compound => { let kids = g.children(n); let mark = g.y.hidden.len(); g.list(kids, 0u64); g.y.forget(mark) }
+        .Compound => {
+            let kids = g.children(n)
+            let scoped = g.dynamic_scope(kids)
+            let mark = g.y.hidden.len()
+            if scoped { g.line("{"); g.depth += 1u64 }
+            g.list(kids, 0u64)
+            if scoped { g.depth -= 1u64; g.line("}") }
+            g.y.forget(mark)
+        }
         .Attributed => { let k = g.last_child(n); if k != 0u32 { g.stmt(k) } }
         .LabelStmt => { if g.label_live(n) { g.machine([n], 0u64) } else { g.stmt(g.last_child(n)) } }
         .DeclStmt => { for d in g.children(n) { g.declaration(d) } }
@@ -871,20 +923,40 @@ pub fn G.stmt(mut g: G, n: u32) {
             // init, variable of the condition, condition, step, body: some may be missing
             let kids = g.children(n)
             if kids.len() < 5u64 { g.trouble(n, "for"); return }
+            let init_scoped = g.t.at(kids[0]).kind == .DeclStmt && g.dynamic_scope([kids[0]])
+            if init_scoped { g.line("{"); g.depth += 1u64 }
             if g.t.at(kids[0]).kind == .DeclStmt { g.stmt(kids[0]) } else if g.t.at(kids[0]).kind != .Null { let s = g.effect(kids[0]); g.line(s) }
             let q = if g.t.at(kids[2]).kind == .Null { atom("true", T_BOOL) } else { g.cond(kids[2]) }
             let step = if g.t.at(kids[3]).kind == .Null { "" } else { g.effect(kids[3]) }
             let old = (g.brk, g.cont)
             let k = g.frames.len()
-            let before = g.open_loop(step)
-            g.brk = .Loop { k }
-            g.cont = .Loop { k }
-            g.list([kids[4]], 0u64)
-            let (b, c) = old
-            g.brk = b
-            g.cont = c
-            if !g.ends(kids[4]) { g.line(step) }
-            g.close_loop(move before, q.s)
+            if !step.is_empty() && g.has_cleanup_in(kids[4]) && g.breaks(kids[4], true) {
+                // Keep `step` after body cleanup defers on `continue` by running it at top of next iteration.
+                let first_v = g.fresh()
+                g.line("let $first_v = true")
+                let before = g.open_loop("")
+                g.line("if !$first_v { $step }")
+                g.line("$first_v = false")
+                if q.s != "true" { g.line("if !${q.within(0u8)} { break }") }
+                g.brk = .Loop { k }
+                g.cont = .Loop { k }
+                g.list([kids[4]], 0u64)
+                let (b, c) = old
+                g.brk = b
+                g.cont = c
+                g.close_loop(move before, "true")
+            } else {
+                let before = g.open_loop(step)
+                g.brk = .Loop { k }
+                g.cont = .Loop { k }
+                g.list([kids[4]], 0u64)
+                let (b, c) = old
+                g.brk = b
+                g.cont = c
+                if !g.ends(kids[4]) { g.line(step) }
+                g.close_loop(move before, q.s)
+            }
+            if init_scoped { g.depth -= 1u64; g.line("}") }
         }
         .Switch => g.switch(n)
         .Break => match g.brk {
@@ -917,7 +989,7 @@ pub fn G.stmt(mut g: G, n: u32) {
             let l = g.labels.lookup(x.to)
             if l is .Some(where) {
                 let (k, seg) = where
-                if seg == 0u32 || k >= g.frames.len() { g.trouble(n, "goto into a block"); g.line("c.unreachable()?"); g.give(0u32); return }
+                if seg == 0u32 || k >= g.frames.len() { g.trouble(n, "goto into a block"); g.note_direct_throw(); g.line("c.unreachable()?"); g.give(0u32); return }
                 let at = g.label_at.lookup(k) ?? "_none"
                 g.line("$at = $seg")
                 g.jump(k, true)
@@ -925,8 +997,13 @@ pub fn G.stmt(mut g: G, n: u32) {
         }
         .Return => g.give(x.child)
         .Case | .Default => g.trouble(n, "case inside another statement")
-        // what is left on this target are empty ones that keep a compiler from reordering
-        .Asm => g.trouble(n, "inline assembly is unsupported")
+        .Asm => {
+            if g.is_exact_r1_memory_barrier(n) {
+                g.line("// c2blood: R1 compiler memory barrier")
+            } else {
+                g.trouble(n, "E_UNSUPPORTED: inline assembly is unsupported")
+            }
+        }
         _ => { let s = g.effect(n); g.line(s) }
     }
 }
@@ -993,10 +1070,14 @@ pub fn G.collect_arms(mut g: G, body: u32) -> Vec<Arm> {
 fn G.switch(mut g: G, n: u32) {
     let x = g.t.at(n)
     let probe = x.child
-    let body = g.last_child(n)
-    let arms = g.collect_arms(body)
     let v = g.value(probe)
     let ty = g.type_of(probe)
+    g.switch_on(n, v, ty)
+}
+
+fn G.switch_on(mut g: G, n: u32, v: E, ty: u32) {
+    let body = g.last_child(n)
+    let arms = g.collect_arms(body)
     if arms.is_empty() { g.line("let _ = ${v.typed(g.y)}"); return }
     // an arm that runs into the next one takes a copy of it, when that is small
     let count = arms.len()
@@ -1194,7 +1275,7 @@ pub fn G.declare(mut g: G, n: u32) {
     let q = g.y.at(ty)
     let name = g.local_name(g.t.text(v.name))
     let is_vol = is_volatile_type(g.t.text(v.ty)) || is_volatile_type(g.t.text(v.dty)) || (g.y.object_quals(ty) & Q_VOLATILE) != 0u8
-    let mem = q.shape == .Arr || q.shape == .Rec || g.mem_ids.contains(v.id) || is_vol
+    let mem = q.shape == .Arr || q.shape == .Rec || g.mem_ids.contains(v.id) || is_vol || v.has(F_CLEANUP)
     let off: u32 = 0u32
     let _ = off
     g.locals.insert(v.id, Local { original: v.name, name, ty, mem, off: 0u32 })
@@ -1345,35 +1426,88 @@ fn G.declaration(mut g: G, n: u32) {
         }
     }
     if q.shape == .Arr && size == 0u32 {
-        if g.has_alloca || g.hoisted.contains(v.id) {
-            g.trouble(n, "variable array in flattened control flow or mixed with alloca")
+        g.vla_ids.insert(v.id)
+        g.has_vla = true
+        if v.has(F_CLEANUP) {
+            g.trouble(n, "E_UNSUPPORTED: cleanup attribute is unsupported on variable-length arrays")
             return
         }
-        let count = g.variable_size(n)
+        if g.hoisted.contains(v.id) {
+            g.trouble(n, "E_UNSUPPORTED: variable-length array in flattened control flow")
+            return
+        }
+        let ty_text = g.t.text(v.ty)
+        if !ty_text.contains("[") {
+            g.trouble(n, "E_UNSUPPORTED: variable-length array via typedef is unsupported")
+            return
+        }
+        let first_br = ty_text.find("[") catch { NotFound => ty_text.len() }
+        if first_br + 1u64 < ty_text.len() && ty_text[first_br + 1u64..ty_text.len()].contains("[") {
+            g.trouble(n, "E_UNSUPPORTED: multidimensional variable-length array is unsupported")
+            return
+        }
         let each = g.y.size(g.t, q.of)
-        if each == 0u32 { g.trouble(n, "unsupported nested variable array"); return }
-        let bytes = g.fresh()
-        g.array_sizes.insert(v.id, bytes.clone())
+        if each == 0u32 || g.y.at(q.of).shape == .Arr {
+            g.trouble(n, "E_UNSUPPORTED: unsupported nested variable array")
+            return
+        }
+        let count_i64 = g.variable_size_i64(n)
+        let cnt_var = g.fresh()
+        let bytes_var = g.fresh()
+        let handle_var = g.fresh()
+        g.has_vla = true
         g.has_frame = true
-        g.line("let $bytes = c.array_bytes(${count.s}, $each)?")
-        g.line("let $name = c.enter($bytes)?")
-        g.line("defer c.release_array($name)")
+        g.note_direct_throw()
+        g.line("let $cnt_var: i64 = ${count_i64.s}")
+        g.line("let $bytes_var = c.vla_bytes($cnt_var, ${each}u64)?")
+        g.line("let ($name, $handle_var) = c.enter_dyn_handle($bytes_var)?")
+        g.line("defer c.release_dyn($handle_var)")
+        g.vla_bounds.insert(v.id, (name.clone(), cnt_var, each))
         return
     }
     if !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }
     if init != 0u32 { let s = g.init_text(name, 0u32, ty, init); g.line(s) }
+    if v.has(F_CLEANUP) {
+        if g.hoisted.contains(v.id) {
+            g.trouble(n, "E_UNSUPPORTED: cleanup variable in flattened control flow")
+            return
+        }
+        g.emit_cleanup_defer(n, name)
+    }
 }
 
-/// One unambiguous integer parameter or local. Do not recover an expression
-/// with side effects from a type spelling or silently use a shadowed variable.
-fn G.variable_size(mut g: G, n: u32) -> E {
+/// Registers the co-located cleanup guard defer for a `__attribute__((cleanup(fn)))` local variable.
+priv fn G.emit_cleanup_defer(mut g: G, var_node: u32, var_name: str) {
+    let ch = g.t.at(var_node).child
+    while ch != 0u32 {
+        let cx = g.t.at(ch)
+        if cx.kind == .Cleanup {
+            let target_name = g.t.text(cx.name)
+            if target_name.is_empty() {
+                g.trouble(ch, "E_UNSUPPORTED: missing cleanup function target")
+                return
+            }
+            let (guard_name, guard_key) = g.ensure_cleanup_guard(ch, target_name)
+            g.note_callee(guard_key)
+            g.emitted_cleanup = true
+            g.has_cleanup = true
+            g.has_frame = true
+            g.line("defer $guard_name(mut c, $var_name)\x03$guard_key\x04")
+        }
+        ch = cx.next
+    }
+}
+
+/// One unambiguous integer parameter or local converted to `i64` (evaluated once at VLA declaration).
+/// Rejects side-effect expressions, complex bounds, or shadowed variables.
+fn G.variable_size_i64(mut g: G, n: u32) -> E {
     let text = g.t.text(g.t.at(n).ty)
-    let open = text.find("[") catch { NotFound => { g.trouble(n, "variable array $text"); return atom("", T_BAD) } }
+    let open = text.find("[") catch { NotFound => { g.trouble(n, "variable array $text"); return atom("0i64", T_I64) } }
     let word = text[open + 1u64..text.len() - 1u64].clone()
     let found: Option<(str, u32, bool)> = .None
     for id in g.local_ids {
         if g.locals.get_view(id) is .Some(l) && g.t.text(l.original) == word {
-            if found is .Some(_) { g.trouble(n, "ambiguous variable array bound $word"); return atom("", T_BAD) }
+            if found is .Some(_) { g.trouble(n, "ambiguous variable array bound $word"); return atom("0i64", T_I64) }
             found = .Some((l.name.clone(), l.ty, l.mem))
         }
     }
@@ -1381,11 +1515,11 @@ fn G.variable_size(mut g: G, n: u32) -> E {
         let (name, vt, mem) = f
         if g.y.at(vt).shape == .Int {
             let e = if mem { g.load(.Mem { base: name.clone(), rank: 0u8, off: 0u32, ty: vt }) } else { atom(name.clone(), vt) }
-            return g.convert(e, T_U64)
+            return g.convert(e, T_I64)
         }
     }
     g.trouble(n, "unsupported variable array bound $text")
-    atom("", T_BAD)
+    atom("0i64", T_I64)
 }
 
 /// The initializer of a variable, or 0.
@@ -1396,7 +1530,11 @@ pub fn G.initializer(mut g: G, n: u32) -> u32 {
     let out: u32 = 0u32
     while k != 0u32 {
         let x = g.t.at(k)
-        if x.kind != .TypeNode && x.kind != .Other && x.kind != .Aligned && x.kind != .Packed && x.kind != .MaxAlign && x.kind != .Null { out = k }
+        let is_attr = x.kind == .TypeNode || x.kind == .Other || x.kind == .Aligned || x.kind == .Packed ||
+            x.kind == .MaxAlign || x.kind == .Null || x.kind == .GnuInline || x.kind == .Constructor ||
+            x.kind == .Destructor || x.kind == .Weak || x.kind == .Alias || x.kind == .Visibility ||
+            x.kind == .WeakRef || x.kind == .AlwaysInline || x.kind == .NoInline || x.kind == .Cleanup
+        if !is_attr { out = k }
         k = x.next
     }
     if out == 0u32 { g.trouble(n, "${g.t.text(v.name)}: unsupported initializer") }
@@ -1560,126 +1698,306 @@ pub fn G.statement_value(mut g: G, n: u32, ty: u32) -> E {
 }
 
 // ---------------------------------------------------------------------------
-/// What `f` writes, with a handler around it. False when nothing in it can throw: then there is none.
+/// What `f` writes, with a handler around it. Tracks protected-region direct throws and callees
+/// structurally (`ef_catch`) with zero `?` text scanning. False when nothing in it can throw.
 priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
+    let reg_id = g.next_catch_id
+    g.next_catch_id += 1u32
+    g.catch_stack.push(CatchRegion { id: reg_id, direct_throw: false, callees: [], callee_set: Set.new<str>() })
     let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
     g.depth += 1u64
     f(mut g)
     g.depth -= 1u64
     let body = std.mem.replace(mut g.out, move before)
-    let text = body.to_str() ?? ""
-    let throws = false
-    let may = text.contains("\x03")
-    for l in text.lines() { let cut = l.find("  // ") catch { NotFound => l.len() }; if l[0u64..cut].contains("?") { throws = true; break } }
-    // Blood refuses to catch what cannot be thrown
-    if !throws && !may { g.out.push_str(dedent(text)); return false }
+    let reg = g.catch_stack.pop() catch {
+        NotFound => CatchRegion { id: reg_id, direct_throw: true, callees: [], callee_set: Set.new<str>() }
+    }
+    // Blood refuses to catch what cannot be thrown.
+    if !reg.direct_throw && reg.callees.is_empty() {
+        let text = body.to_str() ?? ""
+        g.out.push_str(dedent(text))
+        return false
+    }
     g.line("try {")
-    if !throws { g.line("    c.may_throw()?") }
+    if !reg.direct_throw {
+        let tag = "${g.fn_key}#$reg_id"
+        g.line("    \x0f$tag\x04")
+        g.fn_catch_regions.push(move reg)
+    }
     g.out.push_bytes(body.view_of())
     g.line("} catch { rt.Thrown { .. } => { $handler } }")
+    // The catch handler (`c.landed(...)?`) runs outside this `try` region and may rethrow.
+    g.note_direct_throw()
     true
 }
 
-// setjmp and longjmp
+// setjmp and longjmp (activation-scoped with complete continuation coverage)
 // ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum SetjmpStmt {
+    None
+    If { buf: u32, assign_lhs: u32, body: u32, landing: u32 }
+    Switch { buf: u32, assign_lhs: u32, sw_node: u32 }
+    Decl { buf: u32, var_node: u32 }
+    Assign { buf: u32, lhs: u32 }
+    Bare { buf: u32 }
+}
+
+priv fn G.strip_setjmp_casts(g: G, n: u32) -> u32 {
+    let k = g.bare(n)
+    while true {
+        let x = g.t.at(k)
+        if x.kind == .Implicit {
+            let ck = g.t.raw(x.val)
+            if ck == b"NoOp" || ck == b"IntegralCast" || ck == b"IntegralToBoolean" {
+                k = g.bare(x.child)
+                continue
+            }
+        }
+        break
+    }
+    k
+}
+
+/// Matches direct `setjmp(env)` / `_setjmp(env)` or `(lhs = setjmp(env))` returning `(buf, assign_lhs)`.
+priv fn G.extract_setjmp_or_assign(g: G, n: u32) -> (u32, u32) {
+    let k = g.strip_setjmp_casts(n)
+    let x = g.t.at(k)
+    if x.kind == .Call {
+        let name = g.callee(k)
+        if name == "setjmp" || name == "_setjmp" {
+            let buf = g.t.at(x.child).next
+            if buf != 0u32 && g.t.at(buf).next == 0u32 { return (buf, 0u32) }
+        }
+        return (0u32, 0u32)
+    }
+    if x.kind == .Binary && g.t.raw(x.val) == b"=" {
+        let lhs = x.child
+        let rhs = g.t.at(lhs).next
+        if !g.contains_setjmp(lhs) {
+            let rk = g.strip_setjmp_casts(rhs)
+            let rx = g.t.at(rk)
+            if rx.kind == .Call {
+                let name = g.callee(rk)
+                if name == "setjmp" || name == "_setjmp" {
+                    let buf = g.t.at(rx.child).next
+                    if buf != 0u32 && g.t.at(buf).next == 0u32 { return (buf, lhs) }
+                }
+            }
+        }
+    }
+    (0u32, 0u32)
+}
+
+priv fn G.is_zero_literal(g: G, n: u32) -> bool {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    x.kind == .Int && g.t.raw(x.val) == b"0"
+}
 
 /// Recognize only a direct condition, logical negation, or comparison to literal zero.
 /// Other tests need the value passed to longjmp and must never silently act as != 0.
 pub fn G.leap_buffer(g: G, cond: u32) -> u32 {
-    let k = g.bare(cond)
-    let x = g.t.at(k)
-    if x.kind == .Binary && (g.t.raw(x.val) == b"!=" || g.t.raw(x.val) == b"==") {
-        let rhs = g.t.at(g.bare(g.t.at(x.child).next))
-        if rhs.kind != .Int || g.t.raw(rhs.val) != b"0" { return 0u32 }
-        k = g.bare(x.child)
-    } else if x.kind == .Unary && g.t.raw(x.val) == b"!" { k = g.bare(x.child) }
-    if g.t.at(k).kind != .Call { return 0u32 }
-    let name = g.callee(k)
-    if name == "setjmp" || name == "_setjmp" { g.t.at(g.t.at(k).child).next } else { 0u32 }
+    let (buf, _, _) = g.match_setjmp_if_cond(cond)
+    buf
 }
 
-/// For `if (setjmp(env) == 0) body [else landing]; rest`, both `body` and `rest` remain
-/// protected until this block exits, and a `longjmp` lands in `landing` (if any) then `rest`.
-priv fn G.protect(mut g: G, buf: u32, body: u32, landing: u32, items: Vec<u32>, from: u64, to: u64) {
+/// Parses an `if` condition into `(buf, assign_lhs, invert)` where `invert == true` means
+/// the `then` branch runs on initial entry (`0`) and the `else` branch runs on `longjmp` (`!= 0`).
+priv fn G.match_setjmp_if_cond(g: G, cond: u32) -> (u32, u32, bool) {
+    let k = g.strip_setjmp_casts(cond)
+    let x = g.t.at(k)
+    if x.kind == .Unary && g.t.raw(x.val) == b"!" {
+        let (buf, lhs) = g.extract_setjmp_or_assign(x.child)
+        return (buf, lhs, true)
+    }
+    if x.kind == .Binary && (g.t.raw(x.val) == b"==" || g.t.raw(x.val) == b"!=") {
+        let invert = g.t.raw(x.val) == b"=="
+        let l = x.child
+        let r = g.t.at(l).next
+        if g.is_zero_literal(r) {
+            let (buf, lhs) = g.extract_setjmp_or_assign(l)
+            if buf != 0u32 { return (buf, lhs, invert) }
+        }
+        if g.is_zero_literal(l) {
+            let (buf, lhs) = g.extract_setjmp_or_assign(r)
+            if buf != 0u32 { return (buf, lhs, invert) }
+        }
+        return (0u32, 0u32, false)
+    }
+    let (buf, lhs) = g.extract_setjmp_or_assign(k)
+    (buf, lhs, false)
+}
+
+priv fn G.match_setjmp_stmt(mut g: G, n: u32) -> SetjmpStmt {
+    let x = g.t.at(n)
+    match x.kind {
+        .If => {
+            let (buf, assign_lhs, invert) = g.match_setjmp_if_cond(x.child)
+            if buf == 0u32 { return .None }
+            let then_b = g.t.at(x.child).next
+            let else_b = if x.has(F_ELSE) { g.t.at(then_b).next } else { 0u32 }
+            if invert {
+                return .If { buf, assign_lhs, body: then_b, landing: else_b }
+            }
+            return .If { buf, assign_lhs, body: else_b, landing: then_b }
+        }
+        .Switch => {
+            let (buf, assign_lhs) = g.extract_setjmp_or_assign(x.child)
+            if buf == 0u32 { return .None }
+            return .Switch { buf, assign_lhs, sw_node: n }
+        }
+        .DeclStmt => {
+            let kids = g.children(n)
+            if kids.len() != 1u64 { return .None }
+            let vd = kids[0]
+            let vx = g.t.at(vd)
+            if vx.kind != .Var || vx.has(F_STATIC) || vx.has(F_EXTERN) || vx.has(F_CLEANUP) || !vx.has(F_INIT) { return .None }
+            let init = g.initializer(vd)
+            if init == 0u32 { return .None }
+            let (buf, lhs) = g.extract_setjmp_or_assign(init)
+            if buf != 0u32 && lhs == 0u32 { return .Decl { buf, var_node: vd } }
+            .None
+        }
+        .Binary => {
+            if g.t.raw(x.val) != b"=" { return .None }
+            let (buf, lhs) = g.extract_setjmp_or_assign(n)
+            if buf != 0u32 && lhs != 0u32 { return .Assign { buf, lhs } }
+            .None
+        }
+        .Call => {
+            let (buf, lhs) = g.extract_setjmp_or_assign(n)
+            if buf != 0u32 && lhs == 0u32 { return .Bare { buf } }
+            .None
+        }
+        .Cast | .Implicit => {
+            if g.t.raw(x.val) == b"ToVoid" {
+                let (buf, lhs) = g.extract_setjmp_or_assign(x.child)
+                if buf != 0u32 && lhs == 0u32 { return .Bare { buf } }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Emits an activation-covering `setjmp` lowering wrapping both the `setjmp` statement and the
+/// entire remaining continuation `items[from..to]`, preserving repeated `longjmp` re-entries.
+priv fn G.emit_setjmp_stmt(mut g: G, n: u32, sj: SetjmpStmt, items: Vec<u32>, from: u64, to: u64) {
+    if to < items.len() { g.trouble(n, "E_UNSUPPORTED: setjmp before a label") }
+    let buf: u32 = match sj {
+        .If { buf, .. } => buf
+        .Switch { buf, .. } => buf
+        .Decl { buf, .. } => buf
+        .Assign { buf, .. } => buf
+        .Bare { buf } => buf
+        .None => return
+    }
+    if sj is .Decl { var_node, .. } {
+        let vx = g.t.at(var_node)
+        g.declare(var_node)
+        let vty = g.type_of(var_node)
+        if g.locals.get_view(vx.id) is .Some(l) {
+            if !l.mem {
+                if !g.hoisted.contains(vx.id) {
+                    g.line("let ${l.name}: ${g.y.blood(vty)} = ${zero_of(g.y, vty)}")
+                }
+            } else if !g.settled.contains(vx.id) {
+                g.settled.insert(vx.id)
+                let size = g.y.size(g.t, vty)
+                g.settle(vx.id, size)
+            }
+        }
+    }
     let e = g.value(buf)
     let env = g.fresh()
     let mark = g.fresh()
+    g.note_direct_throw()
     g.line("let $env = ${e.s}")
-    g.line("let $mark = c.mark($env)")
-    if landing == 0u32 && from >= to {
-        if body != 0u32 {
-            let _ = g.caught_by("c.landed($mark, $env)?") { g => { g.stmt(body) } }
+    g.line("let $mark = c.mark($env)?")
+    if sj is .If { assign_lhs: 0u32, body, landing: 0u32, .. } {
+        if from >= to {
+            if body != 0u32 {
+                let _ = g.caught_by("let _ = c.landed($mark, $env)?") { g => { g.stmt(body) } }
+            }
+            return
         }
-        return
     }
-    let landed = g.fresh()
-    g.line("let $landed = false")
+    let val = g.fresh()
+    g.line("let $val: i32 = 0i32")
     let before = g.open_loop("")
     let reenter = g.fresh()
     g.line("let $reenter = false")
-    let _ = g.caught_by("c.landed($mark, $env)?; $landed = true; $reenter = true") { g => {
-        if body != 0u32 && landing != 0u32 {
-            g.line("if !$landed {")
-            g.depth += 1u64
-            g.stmt(body)
-            g.depth -= 1u64
-            g.line("} else {")
-            g.depth += 1u64
-            g.stmt(landing)
-            g.depth -= 1u64
-            g.line("}")
-        } else if body != 0u32 {
-            g.line("if !$landed {")
-            g.depth += 1u64
-            g.stmt(body)
-            g.depth -= 1u64
-            g.line("}")
-        } else if landing != 0u32 {
-            g.line("if $landed {")
-            g.depth += 1u64
-            g.stmt(landing)
-            g.depth -= 1u64
-            g.line("}")
+    let _ = g.caught_by("$val = c.landed($mark, $env)?; $reenter = true") { g => {
+        match sj {
+            .If { assign_lhs, body, landing, .. } => {
+                if assign_lhs != 0u32 {
+                    let lt = g.type_of(assign_lhs)
+                    let p = g.place(assign_lhs)
+                    let cv = g.convert(atom(val.clone(), T_I32), lt)
+                    let st = g.store(p, cv)
+                    g.line(st)
+                }
+                if body != 0u32 && landing != 0u32 {
+                    g.line("if $val == 0i32 {")
+                    g.depth += 1u64
+                    g.stmt(body)
+                    g.depth -= 1u64
+                    g.line("} else {")
+                    g.depth += 1u64
+                    g.stmt(landing)
+                    g.depth -= 1u64
+                    g.line("}")
+                } else if body != 0u32 {
+                    g.line("if $val == 0i32 {")
+                    g.depth += 1u64
+                    g.stmt(body)
+                    g.depth -= 1u64
+                    g.line("}")
+                } else if landing != 0u32 {
+                    g.line("if $val != 0i32 {")
+                    g.depth += 1u64
+                    g.stmt(landing)
+                    g.depth -= 1u64
+                    g.line("}")
+                }
+            }
+            .Switch { assign_lhs, sw_node, .. } => {
+                if assign_lhs != 0u32 {
+                    let lt = g.type_of(assign_lhs)
+                    let p = g.place(assign_lhs)
+                    let cv = g.convert(atom(val.clone(), T_I32), lt)
+                    let st = g.store(p, cv)
+                    g.line(st)
+                }
+                let probe_ty = g.type_of(g.t.at(sw_node).child)
+                let probe_e = g.convert(atom(val.clone(), T_I32), probe_ty)
+                g.switch_on(sw_node, probe_e, probe_ty)
+            }
+            .Decl { var_node, .. } => {
+                let vx = g.t.at(var_node)
+                let vty = g.type_of(var_node)
+                let cv = g.convert(atom(val.clone(), T_I32), vty)
+                if g.locals.get_view(vx.id) is .Some(l) {
+                    let p: Place = if l.mem { .Mem { base: l.name.clone(), rank: 0u8, off: 0u32, ty: vty } } else { .Var { name: l.name.clone(), ty: vty } }
+                    let st = g.store(p, cv)
+                    g.line(st)
+                }
+            }
+            .Assign { lhs, .. } => {
+                let lt = g.type_of(lhs)
+                let p = g.place(lhs)
+                let cv = g.convert(atom(val.clone(), T_I32), lt)
+                let st = g.store(p, cv)
+                g.line(st)
+            }
+            .Bare { .. } | .None => {}
         }
         if from < to { g.run(items, from, to) }
     } }
     g.line("if !$reenter { break }")
     g.close_loop(move before, "true")
-}
-
-/// What follows such an `if` in its block runs protected; a `longjmp` to BUF ends it and leads to A.
-priv fn G.leap(mut g: G, buf: u32, landing: u32, items: Vec<u32>, from: u64, to: u64) {
-    let e = g.value(buf)
-    let mark = g.fresh()
-    let env = e.s.clone()
-    // the address is needed again at the end, when a variable in it may have changed
-    if !g.stays(buf) { env = g.fresh(); g.line("let $env = ${e.s}") }
-    g.line("let $mark = c.mark($env)")
-    let ends = to > from && g.ends(items[to - 1u64])
-    let leapt = if ends { "" } else { g.fresh() }
-    if !ends { g.line("let $leapt = false") }
-    let handler = if ends { "c.landed($mark, $env)?" } else { "c.landed($mark, $env)?; $leapt = true" }
-    let caught = g.caught_by(handler) { g => { g.run(items, from, to) } }
-    if ends { if caught { g.list([landing], 0u64) }; return }
-    g.line("if $leapt {")
-    g.depth += 1u64
-    g.list([landing], 0u64)
-    g.depth -= 1u64
-    g.line("}")
-}
-
-/// Whether the address of `env` or `state->env` is the same all through the function.
-priv fn G.stays(g: G, n: u32) -> bool {
-    let k = g.past_decay(n)
-    while g.t.at(k).kind == .Member {
-        let x = g.t.at(k)
-        k = x.child
-        if x.has(F_ARROW) {
-            let v = g.base_ref(k)
-            return v != 0u64 && !g.params_set.contains(v) && !g.mem_ids.contains(v) && g.t.at(g.past_decay(k)).kind == .Ref
-        }
-    }
-    g.t.at(k).kind == .Ref
 }
 
 /// Undoes the last `place_ro`, unless strings were pooled behind it: those are known by address.

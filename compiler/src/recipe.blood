@@ -171,14 +171,24 @@ pub fn services_require_calls_downgrade(services: Vec<str>) -> bool {
     false
 }
 
+pub struct LibcUnitSpec {
+    pub name: str
+    pub source_asset: str
+    pub private_dir: str
+    pub flags: Vec<str>
+}
+
 pub struct RuntimeModuleSpec {
     pub name: str
     pub mode: str
     pub files: Vec<str>
     pub deps: Vec<str>
+    pub require_any_of: Vec<Vec<str>> = []
     pub conflicts: Vec<str>
     pub services: Vec<str>
     pub caps: Vec<str>
+    pub libc_units: Vec<LibcUnitSpec> = []
+    pub notices: Vec<str> = []
 }
 
 pub struct RuntimePlan {
@@ -188,6 +198,8 @@ pub struct RuntimePlan {
     pub services: Vec<str>
     pub caps: Vec<str>
     pub downgrade_calls: bool
+    pub libc_units: Vec<LibcUnitSpec>
+    pub notices: Vec<str>
 }
 
 /// Single authoritative runtime module registry for v0.2, mirrored in `tools/inputs.py`.
@@ -206,7 +218,8 @@ pub fn runtime_registry() -> Vec<RuntimeModuleSpec> {
         RuntimeModuleSpec {
             name: "scan", mode: "pure",
             files: ["scan"],
-            deps: ["core", "text"], conflicts: [], services: [], caps: []
+            deps: ["core", "text"], conflicts: [], services: [], caps: [],
+            notices: ["BSD-3-Clause-UCB.txt"]
         },
         RuntimeModuleSpec {
             name: "math", mode: "pure",
@@ -216,7 +229,8 @@ pub fn runtime_registry() -> Vec<RuntimeModuleSpec> {
         RuntimeModuleSpec {
             name: "sort", mode: "pure",
             files: ["sort"],
-            deps: ["core"], conflicts: [], services: [], caps: []
+            deps: ["core"], conflicts: [], services: [], caps: [],
+            notices: ["BSD-3-Clause-UCB.txt"]
         },
         RuntimeModuleSpec {
             name: "control", mode: "pure",
@@ -246,6 +260,11 @@ pub fn runtime_registry() -> Vec<RuntimeModuleSpec> {
         RuntimeModuleSpec {
             name: "st_pthread", mode: "pure",
             files: ["st_pthread"],
+            deps: ["core"], conflicts: [], services: [], caps: []
+        },
+        RuntimeModuleSpec {
+            name: "dl", mode: "pure",
+            files: ["dl"],
             deps: ["core"], conflicts: [], services: [], caps: []
         },
         RuntimeModuleSpec {
@@ -283,6 +302,50 @@ pub fn runtime_registry() -> Vec<RuntimeModuleSpec> {
             files: ["os_fd", "os_fs", "os_stdio"],
             deps: ["core", "text"], conflicts: ["capture", "stdio"],
             services: ["std.sys.Fs", "std.sys.Stdio"], caps: [".Fs", ".Stdio"]
+        },
+        RuntimeModuleSpec {
+            name: "os_process", mode: "os",
+            files: ["os_process"],
+            deps: ["core"], conflicts: [],
+            services: ["std.sys.Process"], caps: [".Process"]
+        },
+        RuntimeModuleSpec {
+            name: "fnmatch", mode: "pure",
+            files: [],
+            deps: ["core", "text", "wchar"], conflicts: [],
+            services: [], caps: [],
+            libc_units: [
+                LibcUnitSpec {
+                    name: "c2libc_fnmatch",
+                    source_asset: "1.2.6/src/regex/fnmatch.c",
+                    private_dir: "1.2.6/private/fnmatch",
+                    flags: []
+                }
+            ],
+            notices: ["musl.txt"]
+        },
+        RuntimeModuleSpec {
+            name: "getopt", mode: "pure",
+            files: [],
+            deps: ["core", "text", "wchar"],
+            require_any_of: [["stdio", "os_stdio", "capture"]],
+            conflicts: [],
+            services: [], caps: [],
+            libc_units: [
+                LibcUnitSpec {
+                    name: "c2libc_getopt",
+                    source_asset: "1.2.6/src/misc/getopt.c",
+                    private_dir: "1.2.6/private/getopt",
+                    flags: []
+                },
+                LibcUnitSpec {
+                    name: "c2libc_getopt_long",
+                    source_asset: "1.2.6/src/misc/getopt_long.c",
+                    private_dir: "1.2.6/private/getopt",
+                    flags: []
+                }
+            ],
+            notices: ["musl.txt"]
         }
     ]
 }
@@ -322,6 +385,12 @@ pub fn resolve_runtime_plan(modules: Vec<str>) -> RuntimePlan fails { CliError }
         for req in spec.deps {
             require(present.contains(req), "E_RECIPE: runtime module ${spec.name} requires $req")?
         }
+        for group in spec.require_any_of {
+            let satisfied = for alt in group {
+                if present.contains(alt) { break true }
+            } else { false }
+            require(satisfied, "E_RECIPE: runtime module ${spec.name} requires one of: ${std.text.join(group, ", ")}")?
+        }
         for conf in spec.conflicts {
             require(!present.contains(conf), "E_RECIPE: runtime cannot include both ${spec.name} and $conf")?
         }
@@ -329,16 +398,28 @@ pub fn resolve_runtime_plan(modules: Vec<str>) -> RuntimePlan fails { CliError }
 
     let files: Vec<str> = []
     let seen_files = Set.new<str>()
+    let libc_units: Vec<LibcUnitSpec> = []
+    let seen_libc = Set.new<str>()
+    let notice_set = Set.new<str>()
     let valid_caps = package_capability_tokens()
 
-    for mod_name in dedup_mods {
-        let .Some(stems) = runtime_module_files(mod_name) else {
-            fail CliError { msg: "E_RECIPE: unknown runtime '$mod_name'" }
+    for spec in specs {
+        let .Some(stems) = runtime_module_files(spec.name) else {
+            fail CliError { msg: "E_RECIPE: unknown runtime '${spec.name}'" }
         }
         for stem in stems {
             if seen_files.insert(stem.clone()) { files.push(stem.clone()) }
         }
+        for lu in spec.libc_units {
+            if seen_libc.insert(lu.name.clone()) { libc_units.push(lu.clone()) }
+        }
+        for n in spec.notices {
+            notice_set.insert(n.clone())
+        }
     }
+    let notices: Vec<str> = []
+    for n in notice_set.items_view() { notices.push(n.clone()) }
+    notices.sort()
 
     let services = recipe_world_services(dedup_mods)
     let caps = recipe_package_caps(dedup_mods)
@@ -352,6 +433,9 @@ pub fn resolve_runtime_plan(modules: Vec<str>) -> RuntimePlan fails { CliError }
     let has_net = seen_files.contains("os_net")
     if has_fs && !has_net { stubs.push("os_net_stub.blood") }
     if has_net && !has_fs { stubs.push("os_fs_stub.blood") }
+    if seen_files.contains("stdio") || seen_files.contains("os_stdio") || seen_files.contains("os_process") {
+        stubs.push("popen_stub.blood")
+    }
     stubs.push("host_close_stub.blood")
     if !seen_files.contains("control") { stubs.push("control_fini_stub.blood") }
 
@@ -362,7 +446,9 @@ pub fn resolve_runtime_plan(modules: Vec<str>) -> RuntimePlan fails { CliError }
         stubs,
         services,
         caps,
-        downgrade_calls
+        downgrade_calls,
+        libc_units,
+        notices
     }
 }
 
@@ -423,6 +509,8 @@ pub fn recipe_v2_keys() -> Vec<str> {
     out.push("generated")
     out.push("macro_recovery")
     out.push("auto_layouts")
+    out.push("dl_symbols")
+    out.push("dl_plugins")
     out
 }
 
@@ -843,6 +931,8 @@ pub struct Recipe {
     pub generated: Vec<GeneratedFileSpec> = []
     pub macro_recovery: str = "off"
     pub auto_layouts: bool = false
+    pub dl_symbols: Vec<str> = []
+    pub dl_plugins: Vec<(str, Vec<str>)> = []
 }
 
 pub fn Recipe.data_lo(r: Recipe) -> u32 {
@@ -873,6 +963,59 @@ priv fn validate_generated_rel_path(raw: str) -> str fails { CliError } {
     require(norm == rel && norm.starts_with("__generated/") && norm.len() > "__generated/".len(),
             "E_UNSAFE_PATH: generated file path '$raw' must lie strictly under __generated/")?
     rel
+}
+
+priv fn is_valid_dl_plugin_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 255u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn parse_dl_symbols(m: std.json.Value) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in get_array(m, "dl_symbols", false)? {
+        let .Str { value: s } = item else {
+            fail CliError { msg: "E_RECIPE: dl_symbols entries must be C identifier strings" }
+        }
+        require(is_valid_ident(s), "E_RECIPE: invalid dl_symbols identifier '$s'")?
+        if seen.insert(s.clone()) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn parse_dl_plugins(m: std.json.Value) -> Vec<(str, Vec<str>)> fails { CliError } {
+    let .Some(pv) = json_get(m, "dl_plugins") else { return [] }
+    let .Object { keys, values } = pv else {
+        fail CliError { msg: "E_RECIPE: dl_plugins must be an object mapping plugin names to identifier lists" }
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    require(n <= 64u64, "E_RECIPE: dl_plugins supports at most 64 plugins (got $n)")?
+    let out: Vec<(str, Vec<str>)> = []
+    for i in 0u64..n {
+        let pname = keys.get(i)
+        require(is_valid_dl_plugin_name(pname), "E_RECIPE: invalid dl_plugins name '$pname'")?
+        let .List { items } = values.get(i) else {
+            fail CliError { msg: "E_RECIPE: dl_plugins['$pname'] must be a list of C identifier strings" }
+        }
+        let syms: Vec<str> = []
+        let seen = Set.new<str>()
+        for j in 0u64..items.len() {
+            let .Str { value: s } = items.get(j) else {
+                fail CliError { msg: "E_RECIPE: dl_plugins['$pname'] entries must be C identifier strings" }
+            }
+            require(is_valid_ident(s), "E_RECIPE: invalid dl_plugins['$pname'] identifier '$s'")?
+            if seen.insert(s.clone()) { syms.push(s.clone()) }
+        }
+        out.push((pname.clone(), move syms))
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    out
 }
 
 priv fn parse_generated_files(m: std.json.Value) -> Vec<GeneratedFileSpec> fails { CliError } {
@@ -1078,6 +1221,8 @@ pub fn load_recipe_at(
     } else {
         false
     }
+    let dl_symbols: Vec<str> = if schema >= 2u32 { parse_dl_symbols(m)? } else { [] }
+    let dl_plugins: Vec<(str, Vec<str>)> = if schema >= 2u32 { parse_dl_plugins(m)? } else { [] }
 
     let common_options = parse_options_structured(m, schema)?
     let allowed_unit_keys = if schema >= 2u32 { recipe_unit_v2_keys() } else { recipe_unit_v1_keys() }
@@ -1134,7 +1279,8 @@ pub fn load_recipe_at(
         notices, extra, support, patches, layouts, oracle, single_threaded_atomics,
         compact_memory, prune_unexported, step_budget, debug_safety,
         alloc_canary, alloc_quarantine, stack_size, common_options,
-        public_headers, generated, macro_recovery, auto_layouts
+        public_headers, generated, macro_recovery, auto_layouts,
+        dl_symbols, dl_plugins
     }
 }
 

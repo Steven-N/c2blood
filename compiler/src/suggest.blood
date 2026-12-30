@@ -223,18 +223,32 @@ pub fn inspect_link_files(
         let parsed = parse_link_v2_bytes(raw.view_of(), link_path) catch {
             LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
         }
-        for v in parsed.vars { defined_var_set.insert(v.name.clone()) }
+        for v in parsed.vars {
+            if !v.name.contains(":") { defined_var_set.insert(v.name.clone()) }
+        }
         for f in parsed.fns {
             if !f.key.contains(":") { defined_fn_set.insert(f.key.clone()) }
         }
+        for a in parsed.aliases {
+            if !a.alias_key.contains(":") {
+                match a.kind {
+                    .Fn => { defined_fn_set.insert(a.alias_key.clone()) }
+                    .Var => { defined_var_set.insert(a.alias_key.clone()) }
+                }
+            }
+        }
         for w in parsed.wants {
+            if w.strength == .Weak { continue }
             match w.kind {
                 .Var => { want_var.insert(w.name.clone()) }
                 .Fn => { want_fn.insert(w.name.clone()) }
             }
         }
-        for tk in parsed.takes { take_fn.insert(tk.name.clone()) }
+        for tk in parsed.takes {
+            if tk.strength == .Strong { take_fn.insert(tk.name.clone()) }
+        }
         for rel in parsed.relocs {
+            if rel.ref_strength == .Some(.Weak) { continue }
             if rel.kind == 4u8 { take_fn.insert(rel.sym.clone()) }
             else if rel.kind == 3u8 { want_var.insert(rel.sym.clone()) }
         }

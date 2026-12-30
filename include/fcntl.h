@@ -30,6 +30,9 @@
 #define F_SETLK   8
 #define F_SETLKW  9
 #define F_DUPFD_CLOEXEC 67
+#define F_OFD_SETLK  90
+#define F_OFD_SETLKW 91
+#define F_OFD_GETLK  92
 
 #define FD_CLOEXEC 1
 

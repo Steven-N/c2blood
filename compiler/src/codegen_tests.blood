@@ -5,32 +5,34 @@
 /// `__builtin_constant_p` (B3), and 4 KiB static image chunking (B5).
 namespace port
 
-test "parse_link_deps extracts avail, defined, want, take, reloc, and extern ctor symbols" {
-    let text = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 16 8 1 16 16\n"
-    text.push("avail fn helper strong\navail var g_tbl strong\n")
-    text.push("fn entry entry strong default ()\nvar g_pub ro 0 g_pub strong default\n")
-    text.push("want fn ext_fn strong\nwant var ext_var strong\ntake 0 cb_fn strong\n")
-    text.push("reloc ro 0 3 4 0 reloc_var strong\nreloc rw 4 4 4 0 reloc_cb strong\nreloc ro 8 1 4 0 - -\n")
-    text.push("ctor 65535 0 u1:_0\nctor 65535 1 ext_ctor\n")
-    let d = parse_link_deps(text)?
-    assert d.avails.contains("helper") && d.avails.contains("g_tbl") && d.avails.len() == 2u64
-    assert d.def_fns.contains("entry") && d.def_fns.len() == 1u64
-    assert d.def_vars.contains("g_pub") && d.def_vars.len() == 1u64
-    assert d.need_fns.contains("ext_fn")
-    assert d.need_fns.contains("cb_fn")
-    assert d.need_fns.contains("reloc_cb")
-    assert d.need_fns.contains("ext_ctor")
-    assert !d.need_fns.contains("u1:_0")
-    assert d.need_vars.contains("ext_var") && d.need_vars.contains("reloc_var")
+priv fn parse_link_v2_str(text: str, label: str) -> ParsedLink fails { LinkError } {
+    parse_link_v2_bytes(std.bytes.of_str(text), label)?
+}
 
-    // Legacy v1 text is rejected fail-closed with E_LINK_VERSION.
-    let v1_rejected = try {
-        let _ = parse_link_deps("unit u1\nsize 0 0 0\n")?
+test "plan_prune_pass resolves inventory-before-prune winners so pruned strong beats weak" {
+    // u0 emits `entry` + weak `hook` (wanting `hook`), while u1 pruned strong `hook` (only in `avail`).
+    let l0 = "version 2\nunit u0 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n"
+    l0.push("avail fn entry strong\navail fn hook weak\n")
+    l0.push("fn entry entry strong default i32\nfn hook hook weak default i32\nwant fn hook weak\n")
+    let l1 = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n"
+    l1.push("avail fn hook strong\n")
+    let p0 = parse_link_v2_str(l0, "u0.link")?
+    let p1 = parse_link_v2_str(l1, "u1.link")?
+    let roots = parse_roots("entry")
+    let plan = plan_prune_pass([p0, p1], roots, Map.new<str, Native>(), Map.new<str, u32>())?
+    assert plan.newly_needed.contains("hook")
+    assert plan.recompile_units == [1u64]
+
+    // Duplicate strong symbols across the pre-prune avail inventory fail closed with E_LINK_DUPLICATE.
+    let d0 = parse_link_v2_str("version 2\nunit u0 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\navail fn dup strong\n", "d0.link")?
+    let d1 = parse_link_v2_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\navail fn dup strong\n", "d1.link")?
+    let dup_rejected = try {
+        let _ = plan_prune_pass([d0, d1], Set.new<str>(), Map.new<str, Native>(), Map.new<str, u32>())?
         false
     } catch {
-        CliError { msg } => msg.contains("E_LINK_VERSION")
+        CliError { msg } => msg.contains("E_LINK_DUPLICATE")
     }
-    assert v1_rejected
+    assert dup_rejected
 }
 
 test "run_unit_with_roots emits avail inventory and always seeds non-static constructors" {
@@ -51,8 +53,8 @@ test "run_unit_with_roots emits avail inventory and always seeds non-static cons
     let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
     let done = g.run_unit_with_roots("u.c", parse_roots("unrelated_root"))
     assert done.troubles.is_empty()
-    // Constructor is emitted and recorded in `ctor`, even though it is not in `roots`.
-    assert done.code.contains("pub fn rt.Cx.init_unit")
+    // Constructor is emitted as package-visible `pub fn` and recorded in `ctor`, even though not in `roots`.
+    assert done.code.contains("pub fn init_unit(mut c: rt.Cx")
     assert done.link.starts_with("version 2\nunit u wasm32-ilp32-ld64-v1\n")
     assert done.link.contains("ctor 65535 0 init_unit\n")
     // Unrequested symbols are pruned from codegen, yet advertised in `avail` for cross-unit fixpoint.
@@ -425,21 +427,21 @@ test "debug_safety disables hoisted raw-slice fast paths for both loops and stra
 test "Linker.place computes exact ro_lo/ro_hi for empty and non-empty RO sections" {
     provide { std.sys.Host } {
         let k_empty = Linker.new()
-        k_empty.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 16 0 16 16\n", "u1")?)
+        k_empty.read_parsed(parse_link_v2_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 16 0 16 16\n", "u1")?)
         assert k_empty.place()
         assert k_empty.ro_lo == 0x810000u32
         assert k_empty.ro_hi == 0x810000u32
 
         let k_ro = Linker.new()
-        k_ro.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 12 16 0 16 16\n", "u1")?)
+        k_ro.read_parsed(parse_link_v2_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 12 16 0 16 16\n", "u1")?)
         assert k_ro.place()
         assert k_ro.ro_lo == 0x810000u32
         assert k_ro.ro_hi == 0x811000u32
         assert k_ro.units[0].rw == 0x811000u32
 
         let k_multi = Linker.new()
-        k_multi.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 4100 8 0 16 16\n", "u1")?)
-        k_multi.read_parsed(parse_link_v2("version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 4 8 0 16 16\n", "u2")?)
+        k_multi.read_parsed(parse_link_v2_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 4100 8 0 16 16\n", "u1")?)
+        k_multi.read_parsed(parse_link_v2_str("version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 4 8 0 16 16\n", "u2")?)
         assert k_multi.place()
         assert k_multi.ro_lo == 0x810000u32
         assert k_multi.ro_hi == 0x812000u32
@@ -608,13 +610,19 @@ test "unit dispatch passes original callee id F + k to bad_call" {
     assert !done.code.contains("c.bad_call()?")
 }
 
-test "fn_throw_info ignores identifiers ending in fail while catching Blood fail keyword" {
-    let (t1, c1) = fn_throw_info("    let ld_fail: i32 = 0\n    if ld_fail != 0 { return 1 }\n")
-    assert !t1 && c1.is_empty()
-    let (t2, _) = fn_throw_info("    if cond { fail rt.Thrown {} }\n")
-    assert t2
-    let (t3, _) = fn_throw_info("fail rt.Thrown {}\n")
-    assert t3
+test "structural ef tracking ignores local variables named ld_fail and emits exact ef edges" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"leaf\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"ld_fail\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x13\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x15\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"ld_fail\",\"type\":{\"qualType\":\"int\"}}}]}]}")
+    json.push("]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.link.contains("ef u:leaf 0\n")
 }
 
 test "schema 2 validates macro_ops, include_paths, forced_includes, generated, and preserves __generated/ in native staging" {
@@ -1120,4 +1128,180 @@ test "strict flag policy preserves order without dedup, parses -Wp before -W*, a
         let v2 = compute_variant_key(work, "a.c", ["-std=c11", "-std=c99"], [], [], [])
         assert v1 != v2
     }
+}
+
+test "parse_text_ast_ctor_dtor_priorities and inject_json_attr_priorities parse Clang AST attributes accurately" {
+    let text_ast = "TranslationUnitDecl\n"
+    text_ast.push("|-FunctionDecl 0x10 init_a 'void (void)'\n")
+    text_ast.push("| `-ConstructorAttr 0x11 <col:1> 123\n")
+    text_ast.push("|-FunctionDecl 0x20 init_def 'void (void)'\n")
+    text_ast.push("| `-ConstructorAttr 0x21 <col:1>\n")
+    text_ast.push("`-FunctionDecl 0x30 fini_a 'void (void)'\n")
+    text_ast.push("  `-DestructorAttr 0x31 <col:1> Inherited 456\n")
+    let pairs = parse_text_ast_ctor_dtor_priorities(text_ast)
+    assert pairs.len() == 3u64
+    assert pairs[0] == ("ConstructorAttr", 123u32)
+    assert pairs[1] == ("ConstructorAttr", 65535u32)
+    assert pairs[2] == ("DestructorAttr", 456u32)
+
+    let raw_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    raw_json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"init_a\",\"type\":{\"qualType\":\"void (void)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"ConstructorAttr\"},{\"id\":\"0x12\",\"kind\":\"WeakAttr\"},{\"id\":\"0x13\",\"kind\":\"VisibilityAttr\",\"visibility\":\"hidden\"}]},")
+    raw_json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"init_def\",\"type\":{\"qualType\":\"void (void)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"ConstructorAttr\"},{\"id\":\"0x22\",\"kind\":\"AliasAttr\",\"aliasee\":\"init_a\"}]},")
+    raw_json.push("{\"id\":\"0x30\",\"kind\":\"FunctionDecl\",\"name\":\"fini_a\",\"type\":{\"qualType\":\"void (void)\"},\"inner\":[{\"id\":\"0x31\",\"kind\":\"DestructorAttr\",\"inherited\":true}]}")
+    raw_json.push("]}")
+    let .Some(enriched) = inject_json_attr_priorities(std.bytes.of_str(raw_json), pairs) else { assert false; return }
+    let t = Tree.read(move enriched)?
+    let saw_ctor_123 = false
+    let saw_ctor_def = false
+    let saw_dtor_inh = false
+    let saw_weak = false
+    let saw_alias = false
+    let saw_vis_hidden = false
+    for n in t.nodes {
+        if n.kind == .Constructor && t.text(n.val) == "123" { saw_ctor_123 = true }
+        if n.kind == .Constructor && t.text(n.val) == "65535" { saw_ctor_def = true }
+        if n.kind == .Destructor && t.text(n.val) == "456" && n.has(F_INHERITED) { saw_dtor_inh = true }
+        if n.kind == .Weak { saw_weak = true }
+        if n.kind == .Alias && t.text(n.val) == "init_a" { saw_alias = true }
+        if n.kind == .Visibility && t.text(n.val) == "hidden" { saw_vis_hidden = true }
+    }
+    assert saw_ctor_123 && saw_ctor_def && saw_dtor_inh && saw_weak && saw_alias && saw_vis_hidden
+}
+
+test "unit lowering never folds weak globals to local RO/RW and rejects weakref with E_UNSUPPORTED" {
+    // 1. Defined weak global (with Clang's real child order: initializer BEFORE WeakAttr) and undefined
+    //    extern weak global referenced in static initializers MUST emit kind-3 relocs (never kind 1/2).
+    let wjson = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    wjson.push("{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"wg\",\"type\":{\"qualType\":\"int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x12\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"11\"},{\"id\":\"0x11\",\"kind\":\"WeakAttr\"}]},")
+    wjson.push("{\"id\":\"0x15\",\"kind\":\"VarDecl\",\"name\":\"opt_wg\",\"storageClass\":\"extern\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x16\",\"kind\":\"WeakAttr\"}]},")
+    wjson.push("{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"p_wg\",\"type\":{\"qualType\":\"int *\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x21\",\"kind\":\"UnaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x22\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"wg\",\"type\":{\"qualType\":\"int\"}}}]}]},")
+    wjson.push("{\"id\":\"0x30\",\"kind\":\"VarDecl\",\"name\":\"p_opt\",\"type\":{\"qualType\":\"int *\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x31\",\"kind\":\"UnaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x32\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x15\",\"kind\":\"VarDecl\",\"name\":\"opt_wg\",\"type\":{\"qualType\":\"int\"}}}]}]}")
+    wjson.push("]}")
+    let wt = Tree.read(std.bytes.of_str(wjson))?
+    let wg = G.new(move wt, "u", "u.c", Map.new<str, Native>())
+    let wdone = wg.run_unit_with_roots("u.c", Set.new<str>())
+    assert wdone.troubles.is_empty()
+    assert wdone.link.contains("var wg rw 0 wg weak default\n")
+    assert wdone.link.contains("reloc rw 4 3 4 0 wg strong\n")
+    assert wdone.link.contains("reloc rw 8 3 4 0 opt_wg weak\n")
+    assert !wdone.link.contains("reloc rw 4 2 4")
+    // Verify `wg` initializer value 11 was actually written into rw[0..4] (not skipped by WeakAttr).
+    assert std.bytes.load_u32_le(wdone.rw.view_of(), 0u64) == 11u32
+
+    // 2. WeakRefAttr (even paired with Clang's synthesized AliasAttr) fails closed with E_UNSUPPORTED.
+    let rjson = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    rjson.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"wr\",\"storageClass\":\"static\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"WeakRefAttr\"},{\"id\":\"0x12\",\"kind\":\"AliasAttr\",\"aliasee\":\"target\"}]}")
+    rjson.push("]}")
+    let rt = Tree.read(std.bytes.of_str(rjson))?
+    let rg = G.new(move rt, "u", "u.c", Map.new<str, Native>())
+    let rdone = rg.run_unit_with_roots("u.c", Set.new<str>())
+    assert !rdone.troubles.is_empty()
+    assert rdone.troubles[0].contains("E_UNSUPPORTED")
+}
+
+test "Wave 2: three-tier frame prologue emits Tier 1 inline, Tier 2 defer c.leave, Tier 3 enter_frame/leave_frame/release_marks" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"clean_i\",\"storageClass\":\"static\",\"type\":{\"qualType\":\"void (int *)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}},{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[]}]},")
+    json.push("{\"id\":\"0x15\",\"kind\":\"FunctionDecl\",\"name\":\"setjmp\",\"type\":{\"qualType\":\"int (int *)\"}},")
+    json.push("{\"id\":\"0x16\",\"kind\":\"FunctionDecl\",\"name\":\"work\",\"type\":{\"qualType\":\"void (void)\"}},")
+    // Tier 1: plain static frame (addressed local int a[4], no cleanup/setjmp/VLA/alloca)
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"tier1_fn\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x22\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"VarDecl\",\"name\":\"buf\",\"type\":{\"qualType\":\"int[4]\"}}]},")
+    json.push("{\"id\":\"0x24\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x25\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}")
+    json.push("]}]},")
+    // Tier 2: cleanup-only static frame (no setjmp/VLA/alloca)
+    json.push("{\"id\":\"0x30\",\"kind\":\"FunctionDecl\",\"name\":\"tier2_fn\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x31\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x32\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x33\",\"kind\":\"VarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"},\"init\":\"c\",\"inner\":[")
+    json.push("{\"id\":\"0x34\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"},")
+    json.push("{\"id\":\"0x35\",\"kind\":\"CleanupAttr\",\"cleanup_function\":{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"clean_i\",\"type\":{\"qualType\":\"void (int *)\"}}}")
+    json.push("]}]},")
+    json.push("{\"id\":\"0x36\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x37\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x38\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x33\",\"kind\":\"VarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}")
+    json.push("]}]},")
+    // Tier 3: setjmp activation
+    json.push("{\"id\":\"0x40\",\"kind\":\"FunctionDecl\",\"name\":\"tier3_jmp\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x41\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x42\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x43\",\"kind\":\"VarDecl\",\"name\":\"env\",\"type\":{\"qualType\":\"int[48]\"}}]},")
+    json.push("{\"id\":\"0x44\",\"kind\":\"IfStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x45\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x46\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"int (*)(int *)\"},\"inner\":[{\"id\":\"0x47\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (int *)\"},\"referencedDecl\":{\"id\":\"0x15\",\"kind\":\"FunctionDecl\",\"name\":\"setjmp\",\"type\":{\"qualType\":\"int (int *)\"}}}]},{\"id\":\"0x48\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"ArrayToPointerDecay\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x49\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int[48]\"},\"referencedDecl\":{\"id\":\"0x43\",\"kind\":\"VarDecl\",\"name\":\"env\",\"type\":{\"qualType\":\"int[48]\"}}}]}]},")
+    json.push("{\"id\":\"0x4a\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x4b\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"9\"}]}")
+    json.push("]},")
+    json.push("{\"id\":\"0x4e\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"void\"},\"inner\":[{\"id\":\"0x4f\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"void (*)(void)\"},\"inner\":[{\"id\":\"0x50\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"void (void)\"},\"referencedDecl\":{\"id\":\"0x16\",\"kind\":\"FunctionDecl\",\"name\":\"work\",\"type\":{\"qualType\":\"void (void)\"}}}]}]},")
+    json.push("{\"id\":\"0x4c\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x4d\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]}")
+    json.push("]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    let t1_start = done.code.find("pub fn tier1_fn(") catch { NotFound => { assert false; return } }
+    let t2_start = done.code.find("pub fn tier2_fn(") catch { NotFound => { assert false; return } }
+    let t3_start = done.code.find("pub fn tier3_jmp(") catch { NotFound => { assert false; return } }
+    let t1_code = done.code[t1_start..t2_start]
+    let t2_code = done.code[t2_start..t3_start]
+    let t3_code = done.code[t3_start..done.code.len()]
+    // Tier 1: inline sp bump + inline sp restore, ZERO Vec/defer ops.
+    assert t1_code.contains("let fp = c.sp")
+    assert t1_code.contains("c.sp = fp\n    return 1")
+    assert !t1_code.contains("enter_frame") && !t1_code.contains("defer ") && !t1_code.contains("c.dyn")
+    // Tier 2: inline sp bump + defer c.leave(fp), ZERO Vec ops, ZERO pre-defer c.sp = fp return rewrite!
+    assert t2_code.contains("let fp = c.sp")
+    assert t2_code.contains("defer c.leave(fp)")
+    assert t2_code.contains("defer c2_cleanup_0(mut c, x)")
+    assert !t2_code.contains("enter_frame") && !t2_code.contains("c.dyn")
+    assert !t2_code.contains("c.sp = fp\n")
+    assert t2_code.contains("return c.i32(x)")
+    // Guard helper emitted with ef edge pointing at static clean_i.
+    assert done.code.contains("priv fn c2_cleanup_0(mut c: rt.Cx, p: u32)")
+    assert done.code.contains("if c.exc_group == 0u32")
+    assert done.link.contains("ef u:c2_cleanup_0 0 u:clean_i\n")
+    // Tier 3: enter_frame + dyn0 + defer leave_frame + mark_floor + defer release_marks, zero pre-defer c.sp = fp!
+    assert t3_code.contains("let fp = c.enter_frame(")
+    assert t3_code.contains("c.dyn.len()")
+    assert t3_code.contains("defer c.leave_frame(fp, ")
+    assert t3_code.contains("c.mark_floor()")
+    assert t3_code.contains("defer c.release_marks(")
+    assert t3_code.contains("c.mark(") && t3_code.contains("c.landed(")
+    assert !t3_code.contains("c.sp = fp\n")
+}
+
+test "Wave 2: R1 barrier parser accepts exact R1 forms and rejects R2, operands, non-empty, extra clobbers, and asm goto" {
+    assert is_exact_r1_asm_text("asm volatile (\"\" :  :  : \"memory\");")
+    assert is_exact_r1_asm_text("asm (\"\" :  :  : \"memory\");")
+    assert is_exact_r1_asm_text("__asm__ __volatile__(\"\" ::: \"memory\")")
+    assert is_exact_r1_asm_text("__asm __volatile(\"\" \"\" : : : \"memory\");")
+    // Reject R2, operands, non-empty template, bad/extra clobbers, bare asm, asm goto.
+    assert !is_exact_r1_asm_text("asm volatile (\"\" : \"+r\" (x) :  : \"memory\");")
+    assert !is_exact_r1_asm_text("asm volatile (\"\" : \"+g\" (x) :  : \"memory\");")
+    assert !is_exact_r1_asm_text("asm volatile (\"\" :  : \"r\" (x) : \"memory\");")
+    assert !is_exact_r1_asm_text("asm volatile (\"nop\" :  :  : \"memory\");")
+    assert !is_exact_r1_asm_text("asm volatile (\"\" :  :  : \"memory\", \"cc\");")
+    assert !is_exact_r1_asm_text("asm volatile (\"\" :  :  : \"cc\");")
+    assert !is_exact_r1_asm_text("asm (\"\");")
+    assert !is_exact_r1_asm_text("asm goto (\"\" :  :  : \"memory\" : done);")
+
+    // Verify parse_ast_print_gcc_asms ignores FileScopeAsmDecl, AsmLabelAttr, and string literals.
+    let printed = "__asm (\"top\");\nint g asm(\"g_lbl\");\nvoid f(void) {\n"
+    printed.push("    const char *s = \"asm (\\\"\\\" :  :  : \\\"memory\\\");\";\n")
+    printed.push("    asm volatile (\"\" :  :  : \"memory\");\n")
+    printed.push("    asm (\"\" :  :  : \"memory\");\n")
+    printed.push("}\n")
+    let asms = parse_ast_print_gcc_asms(printed)
+    assert asms.len() == 2u64
+    assert asms[0] == "asm volatile (\"\" :  :  : \"memory\");"
+    assert asms[1] == "asm (\"\" :  :  : \"memory\");"
+
+    let raw_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"f\",\"type\":{\"qualType\":\"void (int *)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}},{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x13\",\"kind\":\"GCCAsmStmt\"},{\"id\":\"0x14\",\"kind\":\"GCCAsmStmt\"}]}]}]}"
+    let .Some(patched) = inject_json_gcc_asm_texts(std.bytes.of_str(raw_json), asms) else { assert false; return }
+    let t = Tree.read(move patched)?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.code.contains("// c2blood: R1 compiler memory barrier")
+    assert !done.code.contains("slice_mut")
+
+    // R2 GCCAsmStmt with operand child MUST fail closed even if asmText were malformed or present.
+    let bad_r2 = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"bad\",\"type\":{\"qualType\":\"void (int)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}},{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x13\",\"kind\":\"GCCAsmStmt\",\"asmText\":\"asm volatile (\\\"\\\" : \\\"+r\\\" (x) :  : \\\"memory\\\");\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}"
+    let t2 = Tree.read(std.bytes.of_str(bad_r2))?
+    let g2 = G.new(move t2, "u", "u.c", Map.new<str, Native>())
+    let done2 = g2.run_unit_with_roots("u.c", Set.new<str>())
+    assert !done2.troubles.is_empty() && done2.troubles[0].contains("E_UNSUPPORTED")
 }

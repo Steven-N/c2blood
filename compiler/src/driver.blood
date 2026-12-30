@@ -10,7 +10,6 @@ namespace port
 pub const C2BLOOD_VERSION: str = "0.1.0-rc.2"
 pub const TESTED_BLOOD_VERSION: str = "0.0.26"
 priv const NOTICE_MIT: str = "MIT.txt"
-priv const NOTICE_BSD: str = "BSD-3-Clause-UCB.txt"
 
 pub fn parse_blood_version(raw: str) -> str {
     let trimmed = raw.trim()
@@ -605,8 +604,8 @@ priv fn emit_generated(
         e => { fail io_err(e, "cannot write image.blood") }
     }
     write_notice_asset(ws, NOTICE_MIT, path_join(gen, NOTICE_MIT))?
-    if recipe.modules.contains("sort") || recipe.modules.contains("scan") {
-        write_notice_asset(ws, NOTICE_BSD, path_join(gen, NOTICE_BSD))?
+    for notice in plan.notices {
+        write_notice_asset(ws, notice, path_join(gen, notice))?
     }
     for i in 0u64..recipe.notices.len() {
         let p = checked_in(src, recipe.notices[i])?
@@ -1136,6 +1135,8 @@ priv struct CompiledUnits {
     src: str
     sources: Vec<(str, str)>
     generated_hashes: Vec<(str, str)>
+    libc_unit_hashes: Vec<(str, str)>
+    private_shim_hashes: Vec<(str, str)>
     rt: str
     rt_hashes: Vec<(str, str)>
     rt_env: Vec<str>
@@ -1158,43 +1159,305 @@ priv struct CompiledUnits {
     cache_misses: u64
 }
 
-priv struct LinkDeps {
-    avails: Set<str>
-    def_fns: Set<str>
-    def_vars: Set<str>
-    need_fns: Set<str>
-    need_vars: Set<str>
+priv struct BuildUnit {
+    spec: UnitSpec
+    work_dir: str
+    overlay: str
+    owner_private: Option<str>
+    vfs_files: Vec<str>
+    vfs_hashes: Map<str, str>
+    is_libc: bool
 }
 
-pub fn parse_link_deps(text: str) -> LinkDeps fails { CliError } {
-    let parsed = parse_link_v2(text, "link") catch {
-        LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
-    }
-    let avails = Set.new<str>()
-    let def_fns = Set.new<str>()
-    let def_vars = Set.new<str>()
-    let need_fns = Set.new<str>()
-    let need_vars = Set.new<str>()
-    for a in parsed.avails { avails.insert(a.name.clone()) }
-    for f in parsed.fns {
-        if !f.key.contains(":") { def_fns.insert(f.key.clone()) }
-    }
-    for v in parsed.vars { def_vars.insert(v.name.clone()) }
-    for w in parsed.wants {
-        match w.kind {
-            .Var => { need_vars.insert(w.name.clone()) }
-            .Fn => { need_fns.insert(w.name.clone()) }
+priv fn read_libc_asset(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { CliError } {
+    match ws.root {
+        .Some(r) => {
+            let full = checked(r, path_join(r, "runtime/musl"), rel)?
+            std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "E_SOURCE: missing libc asset $rel" } }
+                std.Malformed { .. } => { fail CliError { msg: "E_SOURCE: non-UTF-8 libc asset $rel" } }
+            }
+        }
+        .None => {
+            let .Some(text) = embedded_libc_file(rel) else {
+                fail CliError { msg: "E_SOURCE: missing embedded libc asset $rel" }
+            }
+            text
         }
     }
-    for tk in parsed.takes { need_fns.insert(tk.name.clone()) }
-    for rel in parsed.relocs {
-        if rel.kind == 4u8 { need_fns.insert(rel.sym.clone()) }
-        else if rel.kind == 3u8 { need_vars.insert(rel.sym.clone()) }
+}
+
+priv fn list_libc_assets_under(ws: Workspace, prefix: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let out: Vec<(str, str)> = []
+    match ws.root {
+        .Some(r) => {
+            let dir = checked(r, path_join(r, "runtime/musl"), prefix)?
+            require(is_dir_nofollow(dir), "E_SOURCE: missing libc private directory $prefix")?
+            let files = list_files_sorted(dir)?
+            for rel in files {
+                let text = std.sys.Fs.read_text(path_join(dir, rel)) catch {
+                    std.sys.IoError { .. } => { fail CliError { msg: "E_SOURCE: cannot read libc private asset $prefix/$rel" } }
+                    std.Malformed { .. } => { fail CliError { msg: "E_SOURCE: non-UTF-8 libc private asset $prefix/$rel" } }
+                }
+                out.push((rel.clone(), text))
+            }
+        }
+        .None => {
+            let want_prefix = "$prefix/"
+            for name in embedded_libc_names() {
+                if !name.starts_with(want_prefix) { continue }
+                let rel = name[want_prefix.len()..name.len()].clone()
+                let .Some(text) = embedded_libc_file(name) else {
+                    fail CliError { msg: "E_SOURCE: missing embedded libc private asset $name" }
+                }
+                out.push((rel, text))
+            }
+        }
     }
-    for ct in parsed.ctors {
-        if !ct.key.contains(":") { need_fns.insert(ct.key.clone()) }
+    out
+}
+
+/// Stages internal C libc units from `plan.libc_units` into strictly isolated per-unit
+/// working directories and redirect-only VFS overlays exposing private shims SOLELY under
+/// `__c2private__/<unit>/` (never inside `src/__c2include` or visible to user TUs).
+priv fn stage_libc_units(
+    ws: Workspace,
+    plan: RuntimePlan,
+    src: str,
+    work: str
+) -> (Vec<BuildUnit>, Vec<(str, str)>, Vec<(str, str)>) needs { std.sys.Fs } fails { CliError } {
+    if plan.libc_units.is_empty() { return ([], [], []) }
+    let inc_dir = path_join(src, "__c2include")
+    let inc_hashes = hashes(inc_dir)?
+    let units: Vec<BuildUnit> = []
+    let libc_unit_hashes: Vec<(str, str)> = []
+    let private_shim_hashes: Vec<(str, str)> = []
+
+    for lu in plan.libc_units {
+        let u_root = path_join(work, "libc_src/${lu.name}")
+        std.sys.Fs.make_dir_all(u_root) catch { e => { fail io_err(e, "cannot create libc unit dir") } }
+
+        let src_text = read_libc_asset(ws, lu.source_asset)?
+        let real_src = checked_in(u_root, lu.source_asset)?
+        std.sys.Fs.make_dir_all(path_parent(real_src)) catch { e => { fail io_err(e, "cannot create libc source parent") } }
+        write_scratch_text(real_src, src_text) catch { e => { fail io_err(e, "cannot write libc unit source") } }
+        let src_sha = sha256_bytes(std.bytes.of_str(src_text))
+        libc_unit_hashes.push((lu.source_asset.clone(), src_sha.clone()))
+
+        let mappings: Vec<(str, str)> = []
+        let u_vfs_files: Vec<str> = []
+        let u_vfs_hashes = Map.new<str, str>()
+
+        for (inc_rel, inc_sha) in inc_hashes {
+            let virt_rel = "__c2include/$inc_rel"
+            mappings.push((path_join(u_root, virt_rel), path_join(inc_dir, inc_rel)))
+            u_vfs_files.push(virt_rel.clone())
+            u_vfs_hashes.insert(virt_rel, inc_sha.clone())
+        }
+
+        mappings.push((real_src.clone(), real_src))
+        u_vfs_files.push(lu.source_asset.clone())
+        u_vfs_hashes.insert(lu.source_asset.clone(), src_sha)
+
+        let priv_rel_dir = "__c2private__/${lu.name}"
+        for (shim_rel, shim_text) in list_libc_assets_under(ws, lu.private_dir)? {
+            let virt_rel = "$priv_rel_dir/$shim_rel"
+            let real_shim = checked_in(u_root, virt_rel)?
+            std.sys.Fs.make_dir_all(path_parent(real_shim)) catch { e => { fail io_err(e, "cannot create private shim dir") } }
+            write_scratch_text(real_shim, shim_text) catch { e => { fail io_err(e, "cannot write private shim") } }
+            let shim_sha = sha256_bytes(std.bytes.of_str(shim_text))
+            private_shim_hashes.push(("${lu.name}:$shim_rel", shim_sha.clone()))
+            mappings.push((real_shim.clone(), real_shim))
+            u_vfs_files.push(virt_rel.clone())
+            u_vfs_hashes.insert(virt_rel, shim_sha)
+        }
+
+        u_vfs_files.sort()
+        let u_overlay = frontend_write_mapped_vfs_overlay(mappings, path_join(work, "vfs_${lu.name}.json"))?
+        let uflags: Vec<str> = ["-I$priv_rel_dir"]
+        for f in lu.flags { uflags.push(f.clone()) }
+        let spec = UnitSpec {
+            name: lu.name.clone(),
+            path: lu.source_asset.clone(),
+            flags: move uflags,
+            raw_flags: lu.flags.clone(),
+            include_paths: [IncludePathSpec { kind: "i", path: priv_rel_dir }],
+            forced_includes: [],
+            macro_ops: [],
+            isolate: false
+        }
+        units.push(BuildUnit {
+            spec,
+            work_dir: u_root,
+            overlay: u_overlay,
+            owner_private: .Some(lu.name.clone()),
+            vfs_files: move u_vfs_files,
+            vfs_hashes: move u_vfs_hashes,
+            is_libc: true
+        })
     }
-    LinkDeps { avails, def_fns, def_vars, need_fns, need_vars }
+
+    libc_unit_hashes.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    private_shim_hashes.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    (units, libc_unit_hashes, private_shim_hashes)
+}
+
+pub struct PrunePlan {
+    pub newly_needed: Set<str>
+    pub recompile_units: Vec<u64>
+}
+
+/// Inventory-before-prune, winner-before-follow cross-unit reachability planner (§7.1 Invariant 5).
+/// Collects every unit's pre-prune `avail <fn|var> <sym> <strong|weak>` inventory (plus runtime
+/// natives), resolves global winners first (`>= 2` strong -> `E_LINK_DUPLICATE`; strong beats weak;
+/// multiple weak -> first in `(unit_order, rec_idx)`), and only then follows outgoing references to
+/// determine which winning units must be recompiled to emit referenced winners.
+pub fn plan_prune_pass(
+    parsed_units: Vec<ParsedLink>,
+    active_roots: Set<str>,
+    natives: Map<str, Native>,
+    native_vars: Map<str, u32>
+) -> PrunePlan fails { CliError } {
+    let n = parsed_units.len()
+    let avail_cands = Map.new<str, Vec<(u64, u64, LinkStrength)>>()
+    let emitted_in_unit: Vec<Set<str>> = []
+
+    for i in 0u64..n {
+        let pu = parsed_units[i]
+        let emitted = Set.new<str>()
+        let unit_seen_avail = Set.new<str>()
+        let rec_idx = 0u64
+        for a in pu.avails {
+            unit_seen_avail.insert(a.name.clone())
+            let list = avail_cands.remove(a.name) ?? Vec.new<(u64, u64, LinkStrength)>()
+            list.push((i, rec_idx, a.strength))
+            avail_cands.insert(a.name.clone(), move list)
+            rec_idx += 1u64
+        }
+        for f in pu.fns {
+            if !f.key.contains(":") {
+                emitted.insert(f.key.clone())
+                if unit_seen_avail.insert(f.key.clone()) {
+                    let list = avail_cands.remove(f.key) ?? Vec.new<(u64, u64, LinkStrength)>()
+                    list.push((i, rec_idx, f.strength))
+                    avail_cands.insert(f.key.clone(), move list)
+                    rec_idx += 1u64
+                }
+            }
+        }
+        for v in pu.vars {
+            if !v.name.contains(":") {
+                emitted.insert(v.name.clone())
+                if unit_seen_avail.insert(v.name.clone()) {
+                    let list = avail_cands.remove(v.name) ?? Vec.new<(u64, u64, LinkStrength)>()
+                    list.push((i, rec_idx, v.strength))
+                    avail_cands.insert(v.name.clone(), move list)
+                    rec_idx += 1u64
+                }
+            }
+        }
+        for al in pu.aliases {
+            if !al.alias_key.contains(":") {
+                emitted.insert(al.alias_key.clone())
+                if unit_seen_avail.insert(al.alias_key.clone()) {
+                    let list = avail_cands.remove(al.alias_key) ?? Vec.new<(u64, u64, LinkStrength)>()
+                    list.push((i, rec_idx, al.strength))
+                    avail_cands.insert(al.alias_key.clone(), move list)
+                    rec_idx += 1u64
+                }
+            }
+        }
+        emitted_in_unit.push(move emitted)
+    }
+
+    // Resolve global winners BEFORE following outgoing references.
+    let winner_unit = Map.new<str, Option<u64>>()
+    let sym_keys = avail_cands.keys()
+    sym_keys.sort()
+    for sym in sym_keys {
+        let has_native = natives.contains(sym) || native_vars.contains(sym)
+        let strong_count: u64 = if has_native { 1u64 } else { 0u64 }
+        let first_strong: Option<u64> = .None
+        let first_weak: Option<u64> = .None
+        if avail_cands.get_view(sym) is .Some(cands) {
+            for (u_idx, _, st) in cands {
+                if st == .Strong {
+                    strong_count += 1u64
+                    if first_strong.is_none() { first_strong = .Some(u_idx) }
+                } else if first_weak.is_none() {
+                    first_weak = .Some(u_idx)
+                }
+            }
+        }
+        if strong_count >= 2u64 {
+            fail CliError { msg: "E_LINK_DUPLICATE: duplicate strong definition $sym" }
+        }
+        if has_native {
+            winner_unit.insert(sym.clone(), .None)
+        } else if first_strong is .Some(wu) {
+            winner_unit.insert(sym.clone(), .Some(wu))
+        } else if first_weak is .Some(wu) {
+            winner_unit.insert(sym.clone(), .Some(wu))
+        }
+    }
+
+    // Follow outgoing references only from surviving/winning code and mandatory roots.
+    let referenced = Set.new<str>()
+    for sym in active_roots.items_view() { referenced.insert(sym.clone()) }
+    for i in 0u64..n {
+        let pu = parsed_units[i]
+        for w in pu.wants { referenced.insert(w.name.clone()) }
+        for tk in pu.takes { referenced.insert(tk.name.clone()) }
+        for rel in pu.relocs {
+            if rel.kind == 3u8 || rel.kind == 4u8 { referenced.insert(rel.sym.clone()) }
+        }
+        for al in pu.aliases {
+            if !al.alias_key.contains(":") && !al.target_key.contains(":") {
+                if winner_unit.lookup(al.alias_key) == .Some(.Some(i)) {
+                    referenced.insert(al.target_key.clone())
+                }
+            }
+        }
+        for ct in pu.ctors {
+            if !ct.key.contains(":") {
+                if !avail_cands.contains(ct.key) || winner_unit.lookup(ct.key) == .Some(.Some(i)) {
+                    referenced.insert(ct.key.clone())
+                }
+            }
+        }
+        for dt in pu.dtors {
+            if !dt.key.contains(":") {
+                if !avail_cands.contains(dt.key) || winner_unit.lookup(dt.key) == .Some(.Some(i)) {
+                    referenced.insert(dt.key.clone())
+                }
+            }
+        }
+        for rt_rec in pu.roots {
+            if !rt_rec.key.contains(":") && (rt_rec.kind == .Export || rt_rec.kind == .Dl) {
+                referenced.insert(rt_rec.key.clone())
+            }
+        }
+    }
+
+    let newly_needed = Set.new<str>()
+    let recompile_set = Set.new<u64>()
+    for sym in referenced.items_view() {
+        if winner_unit.lookup(sym) is .Some(.Some(w_idx)) {
+            if !emitted_in_unit[w_idx].contains(sym) {
+                newly_needed.insert(sym.clone())
+                recompile_set.insert(w_idx)
+            }
+        }
+    }
+    let recompile_units: Vec<u64> = []
+    for i in 0u64..n {
+        if recompile_set.contains(i) { recompile_units.push(i) }
+    }
+    PrunePlan { newly_needed, recompile_units }
 }
 
 priv fn sorted_roots_csv(roots: Set<str>) -> str {
@@ -1233,14 +1496,15 @@ priv fn scan_rt_own_roots(rt_dir: str) -> Vec<str> needs { std.sys.Fs } fails { 
 priv fn run_unit_batch(
     ws: Workspace,
     recipe: Recipe,
-    src: str,
+    units: Vec<BuildUnit>,
     objects: str,
     unit_env: Vec<str>,
     indices: Vec<u64>
 ) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if indices.is_empty() { return 0u64 }
     if indices.len() == 1u64 {
-        let u = recipe.units[indices[0]]
+        let bu = units[indices[0]]
+        let u = bu.spec
         let tree = path_join(objects, "${u.name}.json")
         let obj_prefix = path_join(objects, u.name)
         let t1 = std.perf.now_ns()
@@ -1249,12 +1513,13 @@ priv fn run_unit_batch(
         if recipe.single_threaded_atomics { unit_argv.push("--single-threaded-atomics") }
         if recipe.step_budget { unit_argv.push("--step-budget") }
         if recipe.debug_safety { unit_argv.push("--debug-safety") }
-        let _ = run_cmd(ws, unit_argv, src, unit_env, 180u64, .None)?
+        let _ = run_cmd(ws, unit_argv, bu.work_dir, unit_env, 180u64, .None)?
         return std.perf.now_ns() - t1
     }
     let sizes: Vec<u64> = []
     for idx in indices {
-        let sz = try { std.sys.Fs.lstat(path_join(src, recipe.units[idx].path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+        let bu = units[idx]
+        let sz = try { std.sys.Fs.lstat(path_join(bu.work_dir, bu.spec.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
         sizes.push(sz)
     }
     let rank: Vec<u64> = []
@@ -1272,14 +1537,15 @@ priv fn run_unit_batch(
     let unit_progs: Vec<str> = []
     let unit_arg_lists: Vec<Vec<str>> = []
     for idx in order {
-        let u = recipe.units[idx]
+        let bu = units[idx]
+        let u = bu.spec
         let tree = path_join(objects, "${u.name}.json")
         let argv: Vec<str> = [ws.self_bin.clone(), "unit", tree, u.name.clone(), u.path.clone(), path_join(objects, u.name)]
         if u.isolate { argv.push("alone") }
         if recipe.single_threaded_atomics { argv.push("--single-threaded-atomics") }
         if recipe.step_budget { argv.push("--step-budget") }
         if recipe.debug_safety { argv.push("--debug-safety") }
-        let cmd = build_command(ws, argv, src, unit_env, 180u64, .None)?
+        let cmd = build_command(ws, argv, bu.work_dir, unit_env, 180u64, .None)?
         unit_progs.push(cmd.program.clone())
         unit_arg_lists.push(cmd.args.clone())
         unit_cmds.push(move cmd)
@@ -1300,18 +1566,39 @@ priv fn run_unit_batch(
     elapsed_ns
 }
 
+priv fn validate_unit_depfiles(
+    units: Vec<BuildUnit>,
+    objects: str,
+    indices: Vec<u64>
+) needs { std.sys.Fs } fails { CliError } {
+    for idx in indices {
+        let bu = units[idx]
+        let depfile = path_join(objects, "${bu.spec.name}.d")
+        let dep_text = std.sys.Fs.read_text(depfile) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                fail CliError { msg: "E_FRONTEND: missing or unreadable depfile for ${bu.spec.name}" }
+            }
+        }
+        let .Some(raw_deps) = parse_depfile(dep_text) else {
+            fail CliError { msg: "E_FRONTEND: malformed depfile for ${bu.spec.name}" }
+        }
+        validate_depfile_private_isolation(raw_deps, bu.work_dir, bu.owner_private)?
+    }
+}
+
 priv fn dump_unit_asts(
     ws: Workspace,
-    recipe: Recipe,
+    units: Vec<BuildUnit>,
     src: str,
     overlay: str,
     objects: str,
-    eff_cache: CacheMode,
     indices: Vec<u64>
 ) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if indices.is_empty() { return 0u64 }
+    let elapsed = 0u64
     if indices.len() == 1u64 {
-        let u = recipe.units[indices[0]]
+        let bu = units[indices[0]]
+        let u = bu.spec
         let tree = path_join(objects, "${u.name}.json")
         let depfile = path_join(objects, "${u.name}.d")
         let fe_unit = FrontendUnit {
@@ -1319,28 +1606,34 @@ priv fn dump_unit_asts(
             path: u.path.clone(),
             flags: u.flags.clone(),
             ast_out: tree,
-            depfile: if eff_cache != .Disabled { .Some(depfile) } else { .None }
+            depfile: .Some(depfile),
+            work_dir: .Some(bu.work_dir.clone()),
+            overlay: .Some(bu.overlay.clone())
         }
-        return frontend_dump_unit(ws, src, overlay, fe_unit)?
+        elapsed = frontend_dump_unit(ws, src, overlay, fe_unit)?
+    } else {
+        let fe_units: Vec<FrontendUnit> = []
+        for idx in indices {
+            let bu = units[idx]
+            let u = bu.spec
+            let tree = path_join(objects, "${u.name}.json")
+            let depfile = path_join(objects, "${u.name}.d")
+            fe_units.push(FrontendUnit {
+                name: u.name.clone(),
+                path: u.path.clone(),
+                flags: u.flags.clone(),
+                ast_out: tree,
+                depfile: .Some(depfile),
+                work_dir: .Some(bu.work_dir.clone()),
+                overlay: .Some(bu.overlay.clone())
+            })
+        }
+        let width = if indices.len() < 4u64 { indices.len() } else { 4u64 }
+        let dump_times = frontend_dump_batch(ws, src, overlay, fe_units, width)?
+        for dt in dump_times { elapsed += dt }
     }
-    let fe_units: Vec<FrontendUnit> = []
-    for idx in indices {
-        let u = recipe.units[idx]
-        let tree = path_join(objects, "${u.name}.json")
-        let depfile = path_join(objects, "${u.name}.d")
-        fe_units.push(FrontendUnit {
-            name: u.name.clone(),
-            path: u.path.clone(),
-            flags: u.flags.clone(),
-            ast_out: tree,
-            depfile: if eff_cache != .Disabled { .Some(depfile) } else { .None }
-        })
-    }
-    let width = if indices.len() < 4u64 { indices.len() } else { 4u64 }
-    let dump_times = frontend_dump_batch(ws, src, overlay, fe_units, width)?
-    let total = 0u64
-    for dt in dump_times { total += dt }
-    total
+    validate_unit_depfiles(units, objects, indices)?
+    elapsed
 }
 
 priv fn make_unit_cache_key(
@@ -1351,7 +1644,9 @@ priv fn make_unit_cache_key(
     hdr_fp: str,
     drv_fp: str,
     rt_hashes: Vec<(str, str)>,
+    libc_unit_hashes: Vec<(str, str)>,
     generated_hashes: Vec<(str, str)>,
+    private_shim_hashes: Vec<(str, str)>,
     visible_vfs_files: Vec<str>,
     prune_hash: str,
     features: FeatureSet
@@ -1377,9 +1672,9 @@ priv fn make_unit_cache_key(
         headers_fp: hdr_fp.clone(),
         driver_fp: drv_fp.clone(),
         runtime_hashes: rt_hashes.clone(),
-        libc_unit_hashes: [],
+        libc_unit_hashes: libc_unit_hashes.clone(),
         generated_hashes: generated_hashes.clone(),
-        private_shim_hashes: [],
+        private_shim_hashes: private_shim_hashes.clone(),
         unit_name: u.name.clone(),
         unit_path: u.path.clone(),
         options,
@@ -1421,6 +1716,10 @@ priv fn compile_recipe_units(
     let unit_env = rt_env.clone()
     if recipe.prune_unexported {
         for sym in recipe.exports { active_roots.insert(sym.clone()) }
+        for sym in recipe.dl_symbols { active_roots.insert(sym.clone()) }
+        for (_, psyms) in recipe.dl_plugins {
+            for sym in psyms { active_roots.insert(sym.clone()) }
+        }
         for sym in scan_rt_own_roots(rt)? { active_roots.insert(sym.clone()) }
         unit_env = make_unit_env(rt_env, .Some(sorted_roots_csv(active_roots)))
     }
@@ -1460,29 +1759,48 @@ priv fn compile_recipe_units(
 
     for u in recipe.units { ensure_unit_inputs(src, u)? }
 
+    let (libc_units, libc_unit_hashes, private_shim_hashes) = stage_libc_units(ws, plan, src, work)?
+    let all_units: Vec<BuildUnit> = []
+    for u in recipe.units {
+        all_units.push(BuildUnit {
+            spec: u.clone(),
+            work_dir: src.clone(),
+            overlay: overlay.clone(),
+            owner_private: .None,
+            vfs_files: visible_vfs_files.clone(),
+            vfs_hashes: vfs_hash_map.clone(),
+            is_libc: false
+        })
+    }
+    for lu in move libc_units {
+        all_units.push(move lu)
+    }
+
     let units_start = std.perf.now_ns()
     let clang_ns = 0u64
     let unit_ns = 0u64
     let cache_hits = 0u64
     let cache_misses = 0u64
-    let ast_dumped = Vec.filled<bool>(recipe.units.len(), false)
+    let ast_dumped = Vec.filled<bool>(all_units.len(), false)
 
     // Pass 0: compute per-unit unit-cache-v2 keys and restore any verified hits directly into `objects/`.
     let pass0_prune_hash = prune_roots_hash(recipe.prune_unexported, active_roots)
     let unit_keys: Vec<str> = []
     let misses: Vec<u64> = []
-    for i in 0u64..recipe.units.len() {
-        let u = recipe.units[i]
+    for i in 0u64..all_units.len() {
+        let bu = all_units[i]
+        let u = bu.spec
         let key = if eff_cache == .Disabled {
             ""
         } else {
             make_unit_cache_key(
                 recipe, u, frontend, comp_fp, hdr_fp, drv_fp,
-                rt_hashes, generated_hashes, visible_vfs_files, pass0_prune_hash, features
+                rt_hashes, libc_unit_hashes, generated_hashes, private_shim_hashes,
+                bu.vfs_files, pass0_prune_hash, features
             )
         }
         let hit = eff_cache == .Enabled &&
-            unit_cache_restore(ws, key, u.path, vfs_hash_map, path_join(objects, u.name))
+            unit_cache_restore(ws, key, u.path, bu.vfs_hashes, path_join(objects, u.name))
         unit_keys.push(move key)
         if hit {
             cache_hits += 1u64
@@ -1494,89 +1812,76 @@ priv fn compile_recipe_units(
 
     // Phase A: C frontend AST dumps for Pass 0 misses (kept until any prune fixpoint finishes).
     if !misses.is_empty() {
-        clang_ns += dump_unit_asts(ws, recipe, src, overlay, objects, eff_cache, misses)?
+        clang_ns += dump_unit_asts(ws, all_units, src, overlay, objects, misses)?
         for idx in misses { ast_dumped[idx] = true }
     }
 
     // Phase B: Blood unit lowering for Pass 0 misses, then cache store under exact Pass 0 keys.
-    unit_ns += run_unit_batch(ws, recipe, src, objects, unit_env, misses)?
+    unit_ns += run_unit_batch(ws, recipe, all_units, objects, unit_env, misses)?
     if eff_cache != .Disabled {
         for idx in misses {
-            let u = recipe.units[idx]
+            let bu = all_units[idx]
+            let u = bu.spec
             let depfile = path_join(objects, "${u.name}.d")
             let _ = unit_cache_store(ws, UnitCacheStoreReq {
                 base_key: unit_keys[idx].clone(),
                 unit_path: u.path.clone(),
                 depfile_path: depfile,
-                src_root: src.clone(),
-                obj_prefix: path_join(objects, u.name)
-            }, vfs_hash_map)
+                src_root: bu.work_dir.clone(),
+                obj_prefix: path_join(objects, u.name),
+                owner_unit: bu.owner_private.clone()
+            }, bu.vfs_hashes)
         }
     }
 
-    // Bounded cross-unit reachability fixpoint when pruning is enabled, caching every pass under its exact prune_roots_hash.
-    if recipe.prune_unexported && recipe.units.len() > 1u64 {
+    // Bounded cross-unit reachability fixpoint when pruning is enabled:
+    // inventory all `avail` definitions BEFORE pruning and resolve winners BEFORE following references (§7.1).
+    if recipe.prune_unexported && !all_units.is_empty() {
         let natives = read_natives(rt) catch { e => { fail io_err(e, "cannot read staged runtime natives") } }
         let native_vars = read_native_vars_checked(rt) catch {
             LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
             e => { fail io_err(e, "cannot read staged runtime globals") }
         }
-        let max_iters = recipe.units.len() + 4u64
+        let max_iters = all_units.len() + 4u64
         for _iter in 0u64..max_iters {
-            let unit_avails: Vec<Set<str>> = []
-            let all_def_fns = Set.new<str>()
-            let all_def_vars = Set.new<str>()
-            let all_need_fns = Set.new<str>()
-            let all_need_vars = Set.new<str>()
-            for u in recipe.units {
-                let link_text = std.sys.Fs.read_text(path_join(objects, "${u.name}.link")) catch {
+            let parsed_pass: Vec<ParsedLink> = []
+            for bu in all_units {
+                let u = bu.spec
+                let link_path = path_join(objects, "${u.name}.link")
+                let link_raw = std.sys.Fs.read(link_path) catch {
                     std.sys.IoError { .. } => { fail CliError { msg: "missing link file for ${u.name}" } }
-                    std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in link file for ${u.name}" } }
                 }
-                let deps = parse_link_deps(link_text)?
-                for s in deps.def_fns.items_view() { all_def_fns.insert(s.clone()) }
-                for s in deps.def_vars.items_view() { all_def_vars.insert(s.clone()) }
-                for s in deps.need_fns.items_view() { all_need_fns.insert(s.clone()) }
-                for s in deps.need_vars.items_view() { all_need_vars.insert(s.clone()) }
-                unit_avails.push(move deps.avails)
-            }
-            let newly_needed = Set.new<str>()
-            for sym in all_need_fns.items_view() {
-                if !all_def_fns.contains(sym) && !natives.contains(sym) && !active_roots.contains(sym) {
-                    newly_needed.insert(sym.clone())
+                let parsed = parse_link_v2_bytes(link_raw.view_of(), link_path) catch {
+                    LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
                 }
+                parsed_pass.push(move parsed)
             }
-            for sym in all_need_vars.items_view() {
-                if !all_def_vars.contains(sym) && !native_vars.contains(sym) && !active_roots.contains(sym) {
-                    newly_needed.insert(sym.clone())
-                }
+            let pplan = plan_prune_pass(parsed_pass, active_roots, natives, native_vars)?
+            if pplan.recompile_units.is_empty() { break }
+            let changed_roots = false
+            for sym in pplan.newly_needed.items_view() {
+                if active_roots.insert(sym.clone()) { changed_roots = true }
             }
-            if newly_needed.is_empty() { break }
-            for sym in newly_needed.items_view() { active_roots.insert(sym.clone()) }
-            let to_recompile: Vec<u64> = []
-            for i in 0u64..recipe.units.len() {
-                let affected = for sym in newly_needed.items_view() {
-                    if unit_avails[i].contains(sym) { break true }
-                } else { false }
-                if affected { to_recompile.push(i) }
-            }
-            if to_recompile.is_empty() { break }
+            if !changed_roots { break }
+            let to_recompile = pplan.recompile_units
 
             let pass_prune_hash = prune_roots_hash(true, active_roots)
             let pass_misses: Vec<u64> = []
             let pass_keys = Map.new<u64, str>()
             for idx in to_recompile {
-                let u = recipe.units[idx]
+                let bu = all_units[idx]
+                let u = bu.spec
                 let pkey = if eff_cache == .Disabled {
                     ""
                 } else {
                     make_unit_cache_key(
                         recipe, u, frontend, comp_fp, hdr_fp, drv_fp,
-                        rt_hashes, generated_hashes, visible_vfs_files, pass_prune_hash, features
+                        rt_hashes, libc_unit_hashes, generated_hashes, private_shim_hashes,
+                        bu.vfs_files, pass_prune_hash, features
                     )
                 }
                 let hit = eff_cache == .Enabled &&
-                    unit_cache_restore(ws, pkey, u.path, vfs_hash_map, path_join(objects, u.name))
+                    unit_cache_restore(ws, pkey, u.path, bu.vfs_hashes, path_join(objects, u.name))
                 if hit {
                     cache_hits += 1u64
                 } else {
@@ -1593,24 +1898,26 @@ priv fn compile_recipe_units(
                 if !ast_dumped[idx] { need_ast.push(idx) }
             }
             if !need_ast.is_empty() {
-                clang_ns += dump_unit_asts(ws, recipe, src, overlay, objects, eff_cache, need_ast)?
+                clang_ns += dump_unit_asts(ws, all_units, src, overlay, objects, need_ast)?
                 for idx in need_ast { ast_dumped[idx] = true }
             }
 
             unit_env = make_unit_env(rt_env, .Some(sorted_roots_csv(active_roots)))
-            unit_ns += run_unit_batch(ws, recipe, src, objects, unit_env, pass_misses)?
+            unit_ns += run_unit_batch(ws, recipe, all_units, objects, unit_env, pass_misses)?
             if eff_cache != .Disabled {
                 for idx in pass_misses {
-                    let u = recipe.units[idx]
+                    let bu = all_units[idx]
+                    let u = bu.spec
                     let depfile = path_join(objects, "${u.name}.d")
                     if pass_keys.lookup(idx) is .Some(pkey) {
                         let _ = unit_cache_store(ws, UnitCacheStoreReq {
                             base_key: pkey,
                             unit_path: u.path.clone(),
                             depfile_path: depfile,
-                            src_root: src.clone(),
-                            obj_prefix: path_join(objects, u.name)
-                        }, vfs_hash_map)
+                            src_root: bu.work_dir.clone(),
+                            obj_prefix: path_join(objects, u.name),
+                            owner_unit: bu.owner_private.clone()
+                        }, bu.vfs_hashes)
                     }
                 }
             }
@@ -1618,9 +1925,9 @@ priv fn compile_recipe_units(
     }
 
     // Remove temporary AST and depfile scratch files for every unit dumped during this build.
-    for idx in 0u64..recipe.units.len() {
+    for idx in 0u64..all_units.len() {
         if !ast_dumped[idx] { continue }
-        let u = recipe.units[idx]
+        let u = all_units[idx].spec
         let tree = path_join(objects, "${u.name}.json")
         if is_file_nofollow(tree) {
             std.sys.Fs.remove(tree) catch { e => { fail io_err(e, "cannot remove temporary AST") } }
@@ -1636,9 +1943,10 @@ priv fn compile_recipe_units(
     let files: Vec<str> = []
     let constructors = false
     let exports_found = Set.new<str>()
-    for u in recipe.units {
+    for bu in all_units {
+        let u = bu.spec
         names.push(u.name.clone())
-        files.push(u.path.clone())
+        if !bu.is_libc { files.push(u.path.clone()) }
         let link_path = path_join(objects, "${u.name}.link")
         let link_raw = std.sys.Fs.read(link_path) catch {
             std.sys.IoError { .. } => { fail CliError { msg: "missing link file for ${u.name}" } }
@@ -1650,7 +1958,12 @@ priv fn compile_recipe_units(
         for f in parsed.fns {
             if !f.key.contains(":") { exports_found.insert(f.key.clone()) }
         }
-        for v in parsed.vars { exports_found.insert(v.name.clone()) }
+        for v in parsed.vars {
+            if !v.name.contains(":") { exports_found.insert(v.name.clone()) }
+        }
+        for a in parsed.aliases {
+            if !a.alias_key.contains(":") { exports_found.insert(a.alias_key.clone()) }
+        }
     }
 
     let units_file = path_join(objects, "units")
@@ -1659,7 +1972,8 @@ priv fn compile_recipe_units(
     write_scratch_text(units_file, ubuf.into_str_lossy()) catch { e => { fail io_err(e, "cannot write units list") } }
 
     CompiledUnits {
-        blood_ver, clang_ver, src, sources, generated_hashes, rt, rt_hashes, rt_env, comp_fp, hdr_fp,
+        blood_ver, clang_ver, src, sources, generated_hashes, libc_unit_hashes, private_shim_hashes,
+        rt, rt_hashes, rt_env, comp_fp, hdr_fp,
         base_flags, overlay, layout_unit, objects, linked, names, files, units_file,
         constructors, exports_found, clang_ns, unit_ns, units_wall_ns, cache_hits, cache_misses
     }
@@ -1876,6 +2190,41 @@ priv fn generate_layout_file(ws: Workspace, recipe: Recipe, cu: CompiledUnits) n
     }
 }
 
+priv fn write_dl_spec_arg(recipe: Recipe, objects: str) -> Option<str> needs { std.sys.Fs } fails { CliError } {
+    if !recipe.modules.contains("dl") && recipe.dl_symbols.is_empty() && recipe.dl_plugins.is_empty() {
+        return .None
+    }
+    let pfields: Vec<(str, std.json.Value)> = []
+    for (pname, psyms) in recipe.dl_plugins {
+        pfields.push((pname.clone(), json_str_list(psyms)))
+    }
+    let spec_json = json_obj([
+        ("dl_symbols", json_str_list(recipe.dl_symbols)),
+        ("dl_plugins", json_obj(pfields))
+    ])
+    let spec_path = path_join(objects, "__c2dl_spec.json")
+    save_json(spec_path, spec_json)?
+    .Some(spec_path)
+}
+
+priv fn make_link_argv(
+    ws: Workspace,
+    recipe: Recipe,
+    objects: str,
+    units_file: str,
+    linked: str
+) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let argv: Vec<str> = [
+        ws.self_bin.clone(), "link", objects.clone(), units_file.clone(), linked.clone(),
+        "--data-lo", std.text.show(recipe.data_lo())
+    ]
+    if write_dl_spec_arg(recipe, objects)? is .Some(dl_path) {
+        argv.push("--dl-spec")
+        argv.push(dl_path)
+    }
+    argv
+}
+
 pub fn analyze_recipe_suggest(
     ws: Workspace,
     recipe: Recipe,
@@ -1892,8 +2241,9 @@ pub fn analyze_recipe_suggest(
     let static_bytes: Option<u64> = .None
     let image_sha: Option<str> = .None
     if inspect.unresolved.is_empty() {
+        let link_argv = make_link_argv(ws, recipe, cu.objects, cu.units_file, cu.linked)?
         let linked_ok = try {
-            let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], cu.src, cu.rt_env, 180u64, .None)?
+            let _ = run_cmd(ws, link_argv, cu.src, cu.rt_env, 180u64, .None)?
             true
         } catch {
             CliError { msg } => {
@@ -1930,7 +2280,8 @@ pub fn scaffold_recipe(
     defer { let _ = try std.sys.Fs.remove_tree(work) }
 
     let cu = compile_recipe_units(ws, recipe, work, cache_mode, output)?
-    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", cu.objects.clone(), cu.units_file.clone(), cu.linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], cu.src, cu.rt_env, 180u64, .None) catch {
+    let link_argv = make_link_argv(ws, recipe, cu.objects, cu.units_file, cu.linked)?
+    let _ = run_cmd(ws, link_argv, cu.src, cu.rt_env, 180u64, .None) catch {
         e => {
             let hint = suggest_link_failure_hint(ws, recipe, cu.src, e.msg)
             let suffix = if hint.is_empty() { "" } else { "\n$hint" }
@@ -1951,6 +2302,16 @@ pub fn scaffold_recipe(
 
     let inspect = inspect_link_files(cu.objects, cu.names, cu.rt)?
     let sig_by_method = Map.new<str, ExportedFnSig>()
+    let bind_file = path_join(cu.linked, "bind.blood")
+    if is_file_nofollow(bind_file) {
+        let btext = std.sys.Fs.read_text(bind_file) catch {
+            std.sys.IoError { .. } => { fail CliError { msg: "missing linked bind file $bind_file" } }
+            std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $bind_file" } }
+        }
+        for sig in parse_linked_unit_sigs(btext) {
+            sig_by_method.insert(sig.blood_method.clone(), sig.clone())
+        }
+    }
     for uname in cu.names {
         let ufile = path_join(cu.linked, "$uname.blood")
         let text = std.sys.Fs.read_text(ufile) catch {
@@ -1959,6 +2320,23 @@ pub fn scaffold_recipe(
         }
         for sig in parse_linked_unit_sigs(text) {
             sig_by_method.insert(sig.blood_method.clone(), sig.clone())
+        }
+        for usig in parse_unit_impl_sigs(text) {
+            if sig_by_method.get_cloned(usig.blood_method) is .Some(existing) {
+                let merged_params = if usig.params.len() == existing.params.len() { usig.params } else { existing.params }
+                let merged_docs = if !usig.docs.is_empty() { usig.docs } else { existing.docs }
+                sig_by_method.insert(existing.blood_method.clone(), ExportedFnSig {
+                    c_name: existing.c_name,
+                    blood_method: existing.blood_method,
+                    params: merged_params,
+                    ret_type: existing.ret_type,
+                    fails: existing.fails,
+                    abi_sig: existing.abi_sig,
+                    docs: merged_docs
+                })
+            } else {
+                sig_by_method.insert(usig.blood_method.clone(), usig.clone())
+            }
         }
     }
 
@@ -2062,6 +2440,8 @@ pub fn translate_recipe(
     let src = cu.src.clone()
     let sources = cu.sources.clone()
     let generated_hashes = cu.generated_hashes.clone()
+    let libc_unit_hashes = cu.libc_unit_hashes.clone()
+    let private_shim_hashes = cu.private_shim_hashes.clone()
     let rt = cu.rt.clone()
     let rt_hashes = cu.rt_hashes.clone()
     let comp_fp = cu.comp_fp.clone()
@@ -2080,7 +2460,8 @@ pub fn translate_recipe(
     let cache_misses = cu.cache_misses
 
     let link_start = std.perf.now_ns()
-    let _ = run_cmd(ws, [ws.self_bin.clone(), "link", objects.clone(), cu.units_file.clone(), linked.clone(), "--data-lo", std.text.show(recipe.data_lo())], src, cu.rt_env, 180u64, .None) catch {
+    let link_argv = make_link_argv(ws, recipe, objects, cu.units_file, linked)?
+    let _ = run_cmd(ws, link_argv, src, cu.rt_env, 180u64, .None) catch {
         e => {
             let suffix = if mode == .Analyze {
                 let hint = suggest_link_failure_hint(ws, recipe, src, e.msg)
@@ -2126,7 +2507,11 @@ pub fn translate_recipe(
         alloc_canary: recipe.alloc_canary,
         alloc_quarantine: recipe.alloc_quarantine,
         macro_recovery: recipe.macro_recovery.clone(),
-        target_profile_fp: tp_fp.clone()
+        target_profile_fp: tp_fp.clone(),
+        dl_symbols: recipe.dl_symbols.clone(),
+        dl_plugins: recipe.dl_plugins.clone(),
+        libc_unit_hashes: libc_unit_hashes.clone(),
+        private_shim_hashes: private_shim_hashes.clone()
     }
     let link_stage_fp = link_stage_fingerprint(stage_in)
     let emit_stage_fp = emit_stage_fingerprint(stage_in)
@@ -2190,6 +2575,12 @@ pub fn translate_recipe(
     record_fields.push(("generated_files", gen_inputs_json))
     record_fields.push(("source_pin", pin_json))
     record_fields.push(("runtime", json_str_map(rt_hashes)))
+    if !libc_unit_hashes.is_empty() {
+        record_fields.push(("libc_units", json_str_map(libc_unit_hashes)))
+    }
+    if !private_shim_hashes.is_empty() {
+        record_fields.push(("private_shims", json_str_map(private_shim_hashes)))
+    }
     record_fields.push(("flags", json_str_list(base_flags)))
     record_fields.push(("compiler", std.json.Value.Str { value: comp_fp }))
     record_fields.push(("headers", std.json.Value.Str { value: hdr_fp }))
