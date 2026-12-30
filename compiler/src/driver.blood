@@ -1543,6 +1543,31 @@ priv fn scan_rt_own_roots(rt_dir: str) -> Vec<str> needs { std.sys.Fs } fails { 
     out
 }
 
+priv fn resolve_batch_width(ws: Workspace, task_count: u64, auto_cap: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if task_count <= 1u64 { return 1u64 }
+    let limit = if ws.jobs > 0u64 {
+        ws.jobs
+    } else {
+        let detected = auto_cap
+        let probe_argv: Vec<str> = match std.os.target() {
+            .MacOs => ["sysctl", "-n", "hw.ncpu"]
+            .Linux => ["nproc"]
+            _ => []
+        }
+        if !probe_argv.is_empty() {
+            let txt: Option<str> = try { .Some(run_cmd(ws, probe_argv, ws.build, [], 5u64, .None)?) } catch { CliError { .. } => .None }
+            if txt is .Some(s) {
+                if parse_strict_u32(s.trim()) is .Some(n) && n > 0u32 {
+                    let nv = n.to_u64()
+                    detected = if nv > auto_cap { auto_cap } else { nv }
+                }
+            }
+        }
+        detected
+    }
+    if task_count < limit { task_count } else { limit }
+}
+
 priv fn run_unit_batch(
     ws: Workspace,
     recipe: Recipe,
@@ -1582,7 +1607,7 @@ priv fn run_unit_batch(
     let pos_of = Map.new<u64, u64>()
     for k in 0u64..order.len() { pos_of.insert(order[k], k) }
 
-    let width = if order.len() < 4u64 { order.len() } else { 4u64 }
+    let width = resolve_batch_width(ws, order.len(), 8u64)
     let unit_cmds: Vec<std.sys.Command> = []
     let unit_progs: Vec<str> = []
     let unit_arg_lists: Vec<Vec<str>> = []
@@ -1678,7 +1703,7 @@ priv fn dump_unit_asts(
                 overlay: .Some(bu.overlay.clone())
             })
         }
-        let width = if indices.len() < 4u64 { indices.len() } else { 4u64 }
+        let width = resolve_batch_width(ws, indices.len(), 6u64)
         let dump_times = frontend_dump_batch(ws, src, overlay, fe_units, width)?
         for dt in dump_times { elapsed += dt }
     }

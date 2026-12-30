@@ -306,21 +306,37 @@ priv fn clang_ast_argv(flags: Vec<str>, overlay: str, depfile: Option<str>, src_
     frontend_phase_argv(.AstDump, FeatureSet.default(), flags, .Some(overlay.clone()), depfile, src_path)
 }
 
-priv fn bytes_contains_needle(hay: [u8], needle: [u8]) -> bool {
-    if needle.len() == 0u64 || hay.len() < needle.len() { return false }
-    let limit = hay.len() - needle.len() + 1u64
-    let first = needle[0u64]
-    let i = 0u64
-    while i < limit {
-        if hay[i] == first {
-            let ok = for j in 1u64..needle.len() {
-                if hay[i + j] != needle[j] { break false }
-            } else { true }
-            if ok { return true }
-        }
-        i += 1u64
+priv fn bytes_matches_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    for j in 1u64..needle.len() {
+        if hay[pos + j] != needle[j] { return false }
     }
-    false
+    true
+}
+
+/// Scans `hay` once via SIMD `find_byte3` to detect whether Clang's JSON AST contains
+/// `ConstructorAttr`/`DestructorAttr` or `GCCAsmStmt`.
+priv fn scan_ast_enrichment_markers(hay: [u8]) -> (bool, bool) {
+    let need_ctor = false
+    let need_asm = false
+    let n = hay.len()
+    if n < 10u64 { return (false, false) }
+    let limit = n - 9u64
+    let i = 0u64
+    while i < limit && (!need_ctor || !need_asm) {
+        let hit = std.bytes.find_byte3(hay, i, limit, 'C', 'D', 'G')
+        if hit >= limit { break }
+        let ch = hay[hit]
+        if ch == 'C' && !need_ctor && bytes_matches_at(hay, hit, b"ConstructorAttr") {
+            need_ctor = true
+        } else if ch == 'D' && !need_ctor && bytes_matches_at(hay, hit, b"DestructorAttr") {
+            need_ctor = true
+        } else if ch == 'G' && !need_asm && bytes_matches_at(hay, hit, b"GCCAsmStmt") {
+            need_asm = true
+        }
+        i = hit + 1u64
+    }
+    (need_ctor, need_asm)
 }
 
 /// Parses `(kind, priority)` pairs for every `ConstructorAttr` / `DestructorAttr` line
@@ -426,10 +442,9 @@ pub fn inject_json_attr_priorities(raw: [u8], attrs: Vec<(str, u32)>) -> Option<
     .Some(move out)
 }
 
-/// Normalizes Clang's JSON AST dump by populating `"priority"` on `ConstructorAttr` and
-/// `DestructorAttr` nodes (which Clang's JSONNodeDumper omits) via an on-demand text AST
-/// pass when and only when the unit contains constructor or destructor attributes.
-priv fn enrich_ctor_dtor_priorities(
+/// Normalizes Clang's JSON AST dump in a single file read + SIMD scan, populating `"priority"` on
+/// `ConstructorAttr`/`DestructorAttr` nodes and `"asmText"` on `GCCAsmStmt` nodes on demand.
+priv fn enrich_ast_json(
     ws: Workspace,
     src: str,
     overlay: str,
@@ -438,18 +453,35 @@ priv fn enrich_ctor_dtor_priorities(
     ast_out: str
 ) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     let raw = std.sys.Fs.read(ast_out) catch { e => { fail io_err(e, "cannot read dumped AST JSON") } }
-    if !bytes_contains_needle(raw.view_of(), b"ConstructorAttr") &&
-        !bytes_contains_needle(raw.view_of(), b"DestructorAttr") {
-        return
+    let (need_ctor, need_asm) = scan_ast_enrichment_markers(raw.view_of())
+    if !need_ctor && !need_asm { return }
+    let cur = move raw
+    let modified = false
+    if need_ctor {
+        let argv = frontend_phase_argv(.AstDumpText, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
+        let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
+        let attrs = parse_text_ast_ctor_dtor_priorities(txt)
+        if !attrs.is_empty() {
+            let .Some(patched) = inject_json_attr_priorities(cur.view_of(), attrs) else {
+                fail CliError { msg: "E_FRONTEND: failed to align ConstructorAttr/DestructorAttr priorities in $src_path" }
+            }
+            cur = move patched
+            modified = true
+        }
     }
-    let argv = frontend_phase_argv(.AstDumpText, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
-    let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
-    let attrs = parse_text_ast_ctor_dtor_priorities(txt)
-    if attrs.is_empty() { return }
-    let .Some(patched) = inject_json_attr_priorities(raw.view_of(), attrs) else {
-        fail CliError { msg: "E_FRONTEND: failed to align ConstructorAttr/DestructorAttr priorities in $src_path" }
+    if need_asm {
+        let argv = frontend_phase_argv(.AstPrint, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
+        let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
+        let asms = parse_ast_print_gcc_asms(txt)
+        let .Some(patched) = inject_json_gcc_asm_texts(cur.view_of(), asms) else {
+            fail CliError { msg: "E_FRONTEND: failed to align GCCAsmStmt nodes in $src_path" }
+        }
+        cur = move patched
+        modified = true
     }
-    write_scratch(ast_out, patched.view_of()) catch { e => { fail io_err(e, "cannot write normalized AST JSON") } }
+    if modified {
+        write_scratch(ast_out, cur.view_of()) catch { e => { fail io_err(e, "cannot write normalized AST JSON") } }
+    }
 }
 
 /// Extracts every canonical `GCCAsmStmt` statement from `clang -fsyntax-only -Xclang -ast-print`
@@ -618,30 +650,6 @@ pub fn inject_json_gcc_asm_texts(raw: [u8], asms: Vec<str>) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-/// Normalizes Clang's JSON AST dump by populating `"asmText"` on `GCCAsmStmt` nodes (which
-/// Clang's JSONNodeDumper omits) via an on-demand `-ast-print` pass when and only when the
-/// unit contains `GCCAsmStmt`.
-priv fn enrich_gcc_asm(
-    ws: Workspace,
-    src: str,
-    overlay: str,
-    flags: Vec<str>,
-    src_path: str,
-    ast_out: str
-) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let raw = std.sys.Fs.read(ast_out) catch { e => { fail io_err(e, "cannot read dumped AST JSON") } }
-    if !bytes_contains_needle(raw.view_of(), b"GCCAsmStmt") {
-        return
-    }
-    let argv = frontend_phase_argv(.AstPrint, FeatureSet.default(), flags, .Some(overlay.clone()), .None, src_path)
-    let txt = run_cmd(ws, argv, src, [], 180u64, .None)?
-    let asms = parse_ast_print_gcc_asms(txt)
-    let .Some(patched) = inject_json_gcc_asm_texts(raw.view_of(), asms) else {
-        fail CliError { msg: "E_FRONTEND: failed to align GCCAsmStmt nodes in $src_path" }
-    }
-    write_scratch(ast_out, patched.view_of()) catch { e => { fail io_err(e, "cannot write normalized AST JSON") } }
-}
-
 /// Dumps a single translation unit's normalized AST JSON to `unit.ast_out`, returning elapsed nanoseconds.
 pub fn frontend_dump_unit(
     ws: Workspace,
@@ -654,8 +662,7 @@ pub fn frontend_dump_unit(
     let argv = clang_ast_argv(unit.flags, ov, unit.depfile, unit.path)
     let t0 = std.perf.now_ns()
     let _ = run_cmd(ws, argv, wd, [], 180u64, .Some(unit.ast_out.clone()))?
-    enrich_ctor_dtor_priorities(ws, wd, ov, unit.flags, unit.path, unit.ast_out)?
-    enrich_gcc_asm(ws, wd, ov, unit.flags, unit.path, unit.ast_out)?
+    enrich_ast_json(ws, wd, ov, unit.flags, unit.path, unit.ast_out)?
     std.perf.now_ns() - t0
 }
 
@@ -722,8 +729,7 @@ pub fn frontend_dump_batch(
         let wd = u.work_dir ?? src
         let ov = u.overlay ?? overlay
         let t_enr = std.perf.now_ns()
-        enrich_ctor_dtor_priorities(ws, wd, ov, u.flags, u.path, u.ast_out)?
-        enrich_gcc_asm(ws, wd, ov, u.flags, u.path, u.ast_out)?
+        enrich_ast_json(ws, wd, ov, u.flags, u.path, u.ast_out)?
         elapsed.push(out_k.elapsed_ms * 1_000_000u64 + (std.perf.now_ns() - t_enr))
     }
     elapsed

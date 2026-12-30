@@ -107,6 +107,7 @@ pub struct Tree {
     pub src: Vec<u8>
     pub nodes: Vec<Node>
     pub files: Vec<str>
+    file_idx: Map<str, u16>
     p: u64
     file: u16
     line: u32
@@ -197,11 +198,20 @@ pub fn Tree.raw(t: Tree, s: Span) -> [u8] { t.src.view_of()[s.at.to_u64()..s.at.
 /// The text of a span, its JSON escapes undone.
 pub fn Tree.text(t: Tree, s: Span) -> str {
     let r = t.raw(s)
+    if r.len() == 0u64 { return "" }
+    let first_esc = std.bytes.find_byte(r, 0u64, r.len(), '\\')
+    if first_esc == r.len() { return std.text.from_utf8_lossy(r) }
     let o = std.bytes.Bytes.with_capacity(r.len())
-    let i: u64 = 0u64
+    if first_esc > 0u64 { o.push_bytes(r[0u64..first_esc]) }
+    let i: u64 = first_esc
     while i < r.len() {
         let ch = r[i]
-        if ch != '\\' { o.push_byte(ch); i += 1u64; continue }
+        if ch != '\\' {
+            let next_esc = std.bytes.find_byte(r, i + 1u64, r.len(), '\\')
+            o.push_bytes(r[i..next_esc])
+            i = next_esc
+            continue
+        }
         let e = r[i + 1u64]
         i += 2u64
         if e == 'n' { o.push_byte('\n') } else if e == 't' { o.push_byte('\t') } else if e == 'r' { o.push_byte('\r') }
@@ -235,13 +245,11 @@ priv fn Tree.ident(t: Tree, s: Span) -> u64 {
 
 priv fn Tree.file_of(mut t: Tree, s: Span) -> u16 {
     let name = t.text(s)
-    let i = t.files.len()
-    while i > 0u64 {
-        i -= 1u64
-        if t.files[i] == name { return i.to_u16() }
-    }
+    if t.file_idx.lookup(name) is .Some(idx) { return idx }
+    let idx = t.files.len().to_u16()
+    t.file_idx.insert(name.clone(), idx)
     t.files.push(name)
-    (t.files.len() - 1u64).to_u16()
+    idx
 }
 
 /// A place in the sources. Clang writes the file and the line only when they changed since the last
@@ -417,7 +425,8 @@ pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
 
 pub fn Tree.read(move src: Vec<u8>) -> Tree fails { BadTree } {
     let cap = src.len() / 400u64 + 16u64
-    let t = Tree { src: move src, nodes: Vec.with_capacity<Node>(cap), files: Vec.new<str>(), p: 0u64, file: 0u16, line: 0u32 }
+    let t = Tree { src: move src, nodes: Vec.with_capacity<Node>(cap), files: Vec.new<str>(), file_idx: Map.new<str, u16>(), p: 0u64, file: 0u16, line: 0u32 }
+    t.file_idx.insert("", 0u16)
     t.files.push("")
     // node 0 is "no node"
     t.nodes.push(Node {
