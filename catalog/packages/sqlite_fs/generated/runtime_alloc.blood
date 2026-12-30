@@ -126,15 +126,24 @@ priv const SMALL_MAX: u32 = 1024u32
 priv const HEAP_MAX: u64 = 0xf0000000u64
 priv const MAX_REQUEST: u64 = HEAP_MAX - DATA_LO.to_u64()
 
-// A slab's header.
+// A slab's header. `S_USED` packs the live-listed flag into bit 31 (`S_LISTED_BIT`),
+// and `S_INV` stores the exact fixed-point reciprocal of `slot_sz >> 4` in header padding.
 priv const S_FREE: u32 = 0u32
 priv const S_USED: u32 = 4u32
 priv const S_BUMP: u32 = 8u32
 priv const S_SIZE: u32 = 12u32
 priv const S_NEXT: u32 = 16u32
 priv const S_PREV: u32 = 20u32
-priv const S_LISTED: u32 = 24u32
 priv const S_KEY: u32 = 28u32
+priv const S_INV: u32 = 32u32
+priv const S_LISTED_BIT: u32 = 0x80000000u32
+priv const S_USED_MASK: u32 = 0x7fffffffu32
+
+@inline(always) @overflow(wrap) priv fn slab_inv(class: u32) -> u32 {
+    if class <= 1u32 { return 0u32 }
+    let k = class.to_u64()
+    ((0x100000000u64 + k - 1u64) / k).to_u32()
+}
 
 @inline @overflow(wrap) priv fn slab_key(slab: u32) -> u32 { (slab ^ 0x9e3779b9u32) | 1u32 }
 
@@ -325,13 +334,29 @@ priv const S_KEY: u32 = 28u32
 // Slabs
 // ---------------------------------------------------------------------------
 
-/// The first slab of its size has no freed slot: cut a new one off its end, or take another slab.
-@cold @overflow(wrap) priv fn alloc_small_slow(mut c: Cx, class: u32) -> u32 {
+/// Head slab has no freed slot: bump a fresh slot out of it on the hot path,
+/// delegating full-slab advancement and new-slab creation to `@cold alloc_small_new_slab`.
+@cold @overflow(wrap) priv fn slab_bump(mut c: Cx, class: u32, first_slab: u32) -> u32 {
+    let size = class * 16u32
+    if first_slab != 0u32 {
+        let m = c.all_mut()
+        let at = m.load_u32_le((first_slab + S_BUMP).to_u64())
+        if at + size <= first_slab + (SLAB - 8u32) {
+            std.bytes.store_u32_le_slice(mut m, (first_slab + S_BUMP).to_u64(), at + size)
+            std.bytes.store_u32_le_slice(mut m, (first_slab + S_USED).to_u64(), m.load_u32_le((first_slab + S_USED).to_u64()) + 1u32)
+            return at
+        }
+    }
+    alloc_small_new_slab(mut c, class, first_slab)
+}
+
+/// Unlists full slabs, drains any next slab in the class, or carves a fresh 64 KiB slab.
+@cold @overflow(wrap) priv fn alloc_small_new_slab(mut c: Cx, class: u32, start_slab: u32) -> u32 {
     let list = SLABS + class * 4u32
     let size = class * 16u32
     {
         let m = c.all_mut()
-        let slab = m.load_u32_le(list.to_u64())
+        let slab = start_slab
         while slab != 0u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
@@ -346,9 +371,9 @@ priv const S_KEY: u32 = 28u32
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 return at
             }
-            // Full: it comes back to the list when something in it is freed.
+            // Full: clear S_LISTED_BIT; it comes back to the list when something in it is freed.
             let next = m.load_u32_le((slab + S_NEXT).to_u64())
-            std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 0u32)
+            std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) & S_USED_MASK)
             std.bytes.store_u32_le_slice(mut m, list.to_u64(), next)
             if next != 0u32 { std.bytes.store_u32_le_slice(mut m, (next + S_PREV).to_u64(), 0u32) }
             slab = next
@@ -360,13 +385,13 @@ priv const S_KEY: u32 = 28u32
     let bit = (SLAB_BITS + (slab >> 19u32)).to_u64()
     m[bit] = m[bit] | (1u8 << ((slab >> 16u32) & 7u32).to_u8())
     std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), 0u32)
-    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), 1u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), 1u32 | S_LISTED_BIT)
     std.bytes.store_u32_le_slice(mut m, (slab + S_BUMP).to_u64(), slab + SLAB_HEAD + size)
     std.bytes.store_u32_le_slice(mut m, (slab + S_SIZE).to_u64(), size)
     std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), 0u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), 0u32)
-    std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
     std.bytes.store_u32_le_slice(mut m, (slab + S_KEY).to_u64(), slab_key(slab))
+    std.bytes.store_u32_le_slice(mut m, (slab + S_INV).to_u64(), slab_inv(class))
     std.bytes.store_u32_le_slice(mut m, list.to_u64(), slab)
     slab + SLAB_HEAD
 }
@@ -383,10 +408,11 @@ priv const S_KEY: u32 = 28u32
         let m = c.all_mut()
         let list = SLABS + (m.load_u32_le((slab + S_SIZE).to_u64()) >> 4u32) * 4u32
         let head = m.load_u32_le(list.to_u64())
-        if m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32 {
+        let used_word = m.load_u32_le((slab + S_USED).to_u64())
+        if (used_word & S_LISTED_BIT) == 0u32 {
             // Behind the first one, which goes on being used up.
             let after = if head == 0u32 { 0u32 } else { m.load_u32_le((head + S_NEXT).to_u64()) }
-            std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
+            std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used_word | S_LISTED_BIT)
             std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), head)
             std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), after)
             if after != 0u32 { std.bytes.store_u32_le_slice(mut m, (after + S_PREV).to_u64(), slab) }
@@ -439,9 +465,11 @@ priv const S_KEY: u32 = 28u32
     }
     let class = if n == 0u32 { 1u32 } else { (n + 15u32) >> 4u32 }
     let got = 0u32
+    let head_slab = 0u32
     {
         let m = c.all_mut()
         let slab = m.load_u32_le((SLABS + class * 4u32).to_u64())
+        head_slab = slab
         if slab != 0u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
@@ -460,7 +488,7 @@ priv const S_KEY: u32 = 28u32
         fill(mut c, got, 0xCDu8, n)
         return got
     }
-    let p = alloc_small_slow(mut c, class)
+    let p = slab_bump(mut c, class, head_slab)
     if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
     p
 }
@@ -487,12 +515,13 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     p
 }
 
-@inline(always) @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
-    slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
-        ((p - start) & (slot_sz - 1u32)) != 0u32
-    } else {
-        (p - start) % slot_sz != 0u32
-    })
+/// Exact division-free slot alignment check over `q <= 4092, k = slot_sz >> 4 <= 64`.
+@inline(always) @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32, inv: u32) -> bool {
+    if slot_sz <= 16u32 { return false }
+    let k = slot_sz >> 4u32
+    let q = (p - start) >> 4u32
+    let quot = ((q.to_u64() * inv.to_u64()) >> 32u64).to_u32()
+    q != quot * k
 }
 
 @inline(always) @overflow(wrap) priv fn free_backing(mut c: Cx, p: u32, poison: bool) {
@@ -510,22 +539,25 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
             slab = p & ~(SLAB - 1u32)
             let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
-            let cur_used = m.load_u32_le((slab + S_USED).to_u64())
+            let used_word = m.load_u32_le((slab + S_USED).to_u64())
+            let cur_used = used_word & S_USED_MASK
+            let inv = m.load_u32_le((slab + S_INV).to_u64())
             let start = slab + SLAB_HEAD
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz, inv) {
                 fault_kind = FAULT_BAD_FREE
             } else {
                 let key = m.load_u32_le((slab + S_KEY).to_u64())
                 if cur_used == 0u32 || (m.load_u32_le((p + 4u32).to_u64()) == key && is_in_slab_freelist(m, slab, p)) {
                     fault_kind = FAULT_DOUBLE_FREE
                 } else {
-                    used = cur_used - 1u32
+                    let new_word = used_word - 1u32
+                    used = new_word & S_USED_MASK
                     std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
                     std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
-                    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
+                    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), new_word)
                     if poison && DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
-                    slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+                    slow = new_word <= S_LISTED_BIT
                 }
             }
         }
@@ -630,7 +662,7 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
             let p = m.load_u32_le((slab + S_FREE).to_u64())
             if p != 0u32 {
                 std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
-                std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
+                if k < 8u32 { std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32) }
                 std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
                 if k == 0u32 { return p }
                 if k <= 128u32 { c2_fill_in(mut m, p, 0u8, k); return p }
@@ -669,8 +701,9 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
             let slab = p & ~(SLAB - 1u32)
             let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let inv = m.load_u32_le((slab + S_INV).to_u64())
             let start = slab + SLAB_HEAD
-            if (p & 15u32) == 0u32 && p >= start && p < bump && slot_sz != 0u32 && !slab_slot_misaligned(p, start, slot_sz) {
+            if (p & 15u32) == 0u32 && p >= start && p < bump && slot_sz != 0u32 && !slab_slot_misaligned(p, start, slot_sz, inv) {
                 sz = slot_sz
                 ok = true
             }
@@ -774,8 +807,9 @@ pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
             let slab = p & ~(SLAB - 1u32)
             let slot_sz = m.load_u32_le((slab + S_SIZE).to_u64())
             let bump = m.load_u32_le((slab + S_BUMP).to_u64())
+            let inv = m.load_u32_le((slab + S_INV).to_u64())
             let start = slab + SLAB_HEAD
-            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz) {
+            if (p & 15u32) != 0u32 || p < start || p >= bump || slot_sz == 0u32 || slab_slot_misaligned(p, start, slot_sz, inv) {
                 bad = true
             } else {
                 had = slot_sz

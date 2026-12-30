@@ -62,17 +62,27 @@ pub const NAN: f64 = 0.0 / 0.0
     if width == 0u32 { return 0u64 }
     let base = p + (bit >> 3u32)
     let shift = bit & 7u32
+    let span = (shift + width + 7u32) >> 3u32
     let mask = if width >= 64u32 { 0xffffffffffffffffu64 } else { (1u64 << width.to_u64()) - 1u64 }
     let at = base.to_u64()
     if !(DYN_MEM || std.os.target() is .Windows) {
-        // Default POSIX backing is MEMORY = 2^32 + 16, so at + 8 and at + 9 are always in-bounds.
-        let v = m.load_u64_le(at) >> shift.to_u64()
-        if shift + width > 64u32 {
+        // Match write_bits_in store widths on spans 1/2/4 to preserve store-to-load forwarding;
+        // default POSIX MEMORY = 2^32 + 16 makes a single load_u64_le (+ byte 8 for span 9) safe on spans 3/5/6/7/8/9.
+        let raw = if span == 1u32 {
+            m[at].to_u64()
+        } else if span == 2u32 {
+            m.load_u16_le(at).to_u64()
+        } else if span == 4u32 {
+            m.load_u32_le(at).to_u64()
+        } else {
+            m.load_u64_le(at)
+        }
+        let v = raw >> shift.to_u64()
+        if span > 8u32 {
             v = v | (m[at + 8u64].to_u64() << (64u32 - shift).to_u64())
         }
         return v & mask
     }
-    let span = (shift + width + 7u32) >> 3u32
     let end = at + span.to_u64()
     if end > m.len() { return 0u64 }
     let s = m[at..end]
@@ -183,16 +193,16 @@ pub const NAN: f64 = 0.0 / 0.0
     std.bytes.store_u64_le_slice(mut m, at, (cur & km) | ins)
 }
 
-@inline(always) @overflow(wrap) pub fn Cx.bits(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> u64 {
+@inline @overflow(wrap) pub fn Cx.bits(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> u64 {
     let _ = size
     read_bits_in(c.all(), p, bit, width)
 }
-@inline(always) @overflow(wrap) pub fn Cx.bits_signed(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> i64 {
+@inline @overflow(wrap) pub fn Cx.bits_signed(c: Cx, p: u32, size: u32, bit: u32, width: u32) -> i64 {
     let v = c.bits(p, size, bit, width)
     let up = (64u32 - width).to_u64()
     (v << up).to_i64() >> up.to_i64()
 }
-@inline(always) @overflow(wrap) pub fn Cx.set_bits(mut c: Cx, p: u32, size: u32, bit: u32, width: u32, v: u64) {
+@inline @overflow(wrap) pub fn Cx.set_bits(mut c: Cx, p: u32, size: u32, bit: u32, width: u32, v: u64) {
     let _ = size
     if width == 0u32 { return }
     let base = p + (bit >> 3u32)

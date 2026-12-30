@@ -4871,3 +4871,115 @@ test "E1.4 exhaustive bitfield spans 1..9 (default, DYN_MEM, DEBUG_SAFETY)" {
         }
     }
 }
+
+test "E1.5 allocator reciprocal-vs-modulo, packed S_LISTED, calloc, and snapshot parity" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e15-alloc-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        let r_dir = path_join(work, "port_alloc")
+        let p_dir = path_join(work, "pkg_alloc")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        // Exercises all 64 small classes, multi-slab exhaustion/unlist/relist/drop, calloc key clearing, and realloc.
+        let c_src = "#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
+        c_src.push("int alloc_stress(void) {\n")
+        // 1. All 64 small classes: allocate, fill, check, realloc, free
+        c_src.push("    void *ptrs[64];\n")
+        c_src.push("    for (int cls = 1; cls <= 64; cls++) {\n")
+        c_src.push("        size_t sz = (size_t)cls * 16;\n")
+        c_src.push("        ptrs[cls - 1] = malloc(sz);\n")
+        c_src.push("        if (!ptrs[cls - 1]) return -1;\n")
+        c_src.push("        memset(ptrs[cls - 1], cls, sz);\n")
+        c_src.push("    }\n")
+        c_src.push("    for (int cls = 1; cls <= 64; cls++) {\n")
+        c_src.push("        uint8_t *b = (uint8_t *)ptrs[cls - 1];\n")
+        c_src.push("        for (int i = 0; i < cls * 16; i++) if (b[i] != (uint8_t)cls) return -2;\n")
+        c_src.push("        free(ptrs[cls - 1]);\n")
+        c_src.push("    }\n")
+        // 2. Exhaust >2 full slabs of 48-byte (non-power-of-two!) and 640-byte slots to test unlist/relist/drop_slab!
+        c_src.push("    void *many[3000];\n")
+        c_src.push("    for (int i = 0; i < 3000; i++) { many[i] = malloc(48); if (!many[i]) return -3; ((uint32_t*)many[i])[0] = (uint32_t)i; ((uint32_t*)many[i])[1] = (uint32_t)(i ^ 0x55555555u); }\n")
+        c_src.push("    for (int i = 0; i < 3000; i++) { if (((uint32_t*)many[i])[0] != (uint32_t)i) return -4; }\n")
+        c_src.push("    for (int i = 2999; i >= 0; i--) free(many[i]);\n")
+        // Allocate again to verify recycled freelists & relisted slabs
+        c_src.push("    for (int i = 0; i < 2000; i++) { many[i] = calloc(1, 48); if (!many[i]) return -5; for (int j = 0; j < 48; j++) if (((uint8_t*)many[i])[j] != 0) return -6; }\n")
+        c_src.push("    for (int i = 0; i < 2000; i++) free(many[i]);\n")
+        // 3. calloc edge sizes (0, 1, 4, 7, 8, 9, 16, 48, 128, 129, 512, 1024, 2048) after dirtying recycled slots
+        c_src.push("    static const size_t csizes[] = {0, 1, 4, 7, 8, 9, 16, 48, 128, 129, 512, 1024, 2048};\n")
+        c_src.push("    for (int ci = 0; ci < (int)(sizeof(csizes)/sizeof(csizes[0])); ci++) {\n")
+        c_src.push("        size_t sz = csizes[ci];\n")
+        c_src.push("        void *dirty = malloc(sz);\n")
+        c_src.push("        if (sz > 0) memset(dirty, 0xFE, sz);\n")
+        c_src.push("        free(dirty);\n")
+        c_src.push("        void *z = calloc(1, sz);\n")
+        c_src.push("        if (!z) return -7;\n")
+        c_src.push("        for (size_t k = 0; k < sz; k++) if (((uint8_t*)z)[k] != 0) return -8;\n")
+        c_src.push("        free(z);\n")
+        c_src.push("    }\n")
+        c_src.push("    return 77;\n}\n")
+        std.sys.write_text(path_join(r_dir, "src/al.c"), c_src)?
+        std.sys.write_text(
+            path_join(r_dir, "recipe.json"),
+            "{\"schema\":2,\"package\":\"alloctest\",\"namespace\":\"alloctest\",\"files\":[\"al.c\"],\"units\":[{\"path\":\"al.c\"}],\"exports\":[\"alloc_stress\"],\"runtime\":[\"core\"]}\n"
+        )?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+        let atest = "namespace alloctest\n"
+        atest.push("test \"e15 reciprocal, alignment rejection, and snapshot rollback\" {\n")
+        // 1. Exhaustive mathematical verification of reciprocal vs modulo across ALL 64 classes x ALL q in 0..=4095
+        atest.push("    for k in 2u32..65u32 {\n")
+        atest.push("        let inv = ((0x100000000u64 + k.to_u64() - 1u64) / k.to_u64()).to_u32()\n")
+        atest.push("        for q in 0u32..4096u32 {\n")
+        atest.push("            let quot = ((q.to_u64() * inv.to_u64()) >> 32u64).to_u32()\n")
+        atest.push("            let mis_recip = q != quot * k\n")
+        atest.push("            let mis_mod = (q % k) != 0u32\n")
+        atest.push("            assert mis_recip == mis_mod\n")
+        atest.push("        }\n    }\n")
+        // 2. Run C stress workload + snapshot restore round-trip
+        atest.push("    let vm = machine()\n")
+        atest.push("    let r = provide { alloctest.code.call.All } { vm.alloc_stress()? }\n")
+        atest.push("    assert r == 77i32 && !vm.fault\n")
+        // 3. Snapshot rollback preserves S_INV and S_LISTED_BIT cleanly in guest memory
+        atest.push("    let p48 = vm.malloc(48u32)\n")
+        atest.push("    assert p48 != 0u32 && vm.malloc_usable_size(p48) == 48u32\n")
+        atest.push("    let snap: Vec<u8> = vm.m[0u64..vm.brk].to_vec()\n")
+        atest.push("    let p96 = vm.malloc(96u32)\n")
+        atest.push("    vm.free(p48)\n")
+        atest.push("    vm.free(p96)\n")
+        atest.push("    assert vm.restore_snapshot(snap.view_of())\n")
+        atest.push("    assert vm.malloc_usable_size(p48) == 48u32\n")
+        atest.push("    vm.free(p48)\n")
+        atest.push("    assert !vm.fault\n")
+        // 4. Interior / misaligned pointer in 48-byte (non-power-of-two) slab MUST trip FAULT_BAD_FREE!
+        atest.push("    let vm2 = machine()\n")
+        atest.push("    let q48 = vm2.malloc(48u32)\n")
+        atest.push("    let q48b = vm2.malloc(48u32)\n")
+        atest.push("    assert q48b == q48 + 48u32\n")
+        atest.push("    vm2.free(q48 + 16u32)\n")
+        atest.push("    assert vm2.fault && vm2.fault_code == alloctest.mem.FAULT_BAD_FREE\n")
+        atest.push("    let vm3 = machine()\n")
+        atest.push("    let r48 = vm3.malloc(48u32)\n")
+        atest.push("    let r48b = vm3.malloc(48u32)\n")
+        atest.push("    assert r48b == r48 + 48u32\n")
+        atest.push("    assert vm3.malloc_usable_size(r48 + 32u32) == 0u32 && vm3.fault && vm3.fault_code == alloctest.mem.FAULT_BAD_FREE\n")
+        atest.push("}\n")
+        std.sys.write_text(path_join(p_dir, "alloc_test.blood"), atest)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "test", r_dir, "--dest", p_dir
+        ], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty()
+        assert out_t.contains("passed=2 failed=0")
+    }
+}
