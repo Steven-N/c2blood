@@ -570,15 +570,15 @@ test "RuntimeRegistry, service_registry, and RuntimePlan enforce Blood 0.0.28 ca
     assert p_ctrl.stubs == ["host_close_stub.blood"]
 
     let p_fs = resolve_runtime_plan(["core", "os_fs"])?
-    assert p_fs.stubs == ["os_net_stub.blood", "control_fini_stub.blood"]
+    assert p_fs.stubs == ["os_net_stub.blood", "os_stdio_flush_stub.blood", "control_fini_stub.blood"]
     assert p_fs.caps == [".Fs"] && !p_fs.downgrade_calls
 
     let p_net = resolve_runtime_plan(["core", "os_net"])?
-    assert p_net.stubs == ["os_fs_stub.blood", "control_fini_stub.blood"]
+    assert p_net.stubs == ["os_fs_stub.blood", "os_stdio_flush_stub.blood", "control_fini_stub.blood"]
     assert p_net.caps == [".Net"] && p_net.downgrade_calls
 
     let p_both = resolve_runtime_plan(["core", "control", "os_fs", "os_net"])?
-    assert p_both.stubs == []
+    assert p_both.stubs == ["os_stdio_flush_stub.blood"]
     assert p_both.caps == [".Fs", ".Net"] && p_both.downgrade_calls
 
     let p_env = resolve_runtime_plan(["core", "os_env"])?
@@ -5828,6 +5828,284 @@ test "E2.4 shape-partitioned callback dispatch, exhaustive FAULT_CALL matrix, >6
         t_src.push("    }\n}\n")
         std.sys.write_text(path_join(p_dir, "cb_test.blood"), t_src)?
         let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+    }
+}
+
+test "E2.5 buffered os_stdio differential parity, setvbuf/ungetc/fseek/fflush(NULL), snapshot dirty-guard, zero-copy os_net, and os_fs OsPath" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-e25-io-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let r_dir = path_join(work, "port_e25")
+        let p_dir = path_join(work, "pkg_e25")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+
+        let c_src = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n"
+        c_src.push("#include <unistd.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <sys/socket.h>\n#include <netinet/in.h>\n#include <arpa/inet.h>\n#include <errno.h>\n\n")
+        c_src.push("static long file_size_on_disk(const char *path) {\n")
+        c_src.push("    struct stat st;\n")
+        c_src.push("    if (stat(path, &st) != 0) return -1;\n")
+        c_src.push("    return (long)st.st_size;\n")
+        c_src.push("}\n\n")
+        // 1. Differential stdio suite: _IOFBF, _IOLBF, _IONBF, setvbuf, fputc/fgetc/fgets/ungetc/fseek/ftell/fflush(NULL)/freopen/large bypass.
+        c_src.push("uint32_t run_stdio_suite(const char *dir) {\n")
+        c_src.push("    char p1[512], p2[512], p3[512], sub[512];\n")
+        c_src.push("    snprintf(p1, sizeof(p1), \"%s/f1.dat\", dir);\n")
+        c_src.push("    snprintf(p2, sizeof(p2), \"%s/f2.dat\", dir);\n")
+        c_src.push("    snprintf(p3, sizeof(p3), \"%s/f3.dat\", dir);\n")
+        c_src.push("    snprintf(sub, sizeof(sub), \"%s/sub\", dir);\n")
+        c_src.push("    uint32_t h = 2166136261u;\n")
+        c_src.push("    // A. _IOFBF buffering actually delays disk write until fflush, ftell reflects buffered pos.\n")
+        c_src.push("    FILE *f = fopen(p1, \"w+b\"); if (!f) return 1u;\n")
+        c_src.push("    for (int i = 0; i < 100; i++) { if (fputc('A' + (i % 26), f) < 0) return 2u; }\n")
+        c_src.push("    if (ftell(f) != 100) return 3u;\n")
+        c_src.push("    if (file_size_on_disk(p1) != 0) return 4u;\n")
+        c_src.push("    if (fflush(f) != 0) return 5u;\n")
+        c_src.push("    if (file_size_on_disk(p1) != 100) return 6u;\n")
+        c_src.push("    // B. Large fwrite (>8 KiB) bypasses buffer cleanly after small buffered prefix.\n")
+        c_src.push("    if (fputs(\"HEAD:\", f) < 0) return 7u;\n")
+        c_src.push("    unsigned char *big = (unsigned char *)malloc(20000);\n")
+        c_src.push("    for (int i = 0; i < 20000; i++) big[i] = (unsigned char)((i * 31 + 7) & 0xff);\n")
+        c_src.push("    if (fwrite(big, 1, 20000, f) != 20000) return 8u;\n")
+        c_src.push("    if (ftell(f) != 20105) return 9u;\n")
+        c_src.push("    if (fseek(f, 0, SEEK_SET) != 0) return 10u;\n")
+        c_src.push("    // C. Read-ahead + fgetc + ungetc + ftell + fseek(SEEK_CUR) + large fread.\n")
+        c_src.push("    for (int i = 0; i < 10; i++) {\n")
+        c_src.push("        int ch = fgetc(f); if (ch != 'A' + (i % 26)) return 11u;\n")
+        c_src.push("        h = (h ^ (uint32_t)ch) * 16777619u;\n")
+        c_src.push("    }\n")
+        c_src.push("    if (ftell(f) != 10) return 12u;\n")
+        c_src.push("    if (ungetc('Z', f) != 'Z') return 13u;\n")
+        c_src.push("    if (ftell(f) != 9) return 14u;\n")
+        c_src.push("    if (fgetc(f) != 'Z') return 15u;\n")
+        c_src.push("    if (ftell(f) != 10) return 16u;\n")
+        c_src.push("    if (ungetc('Q', f) != 'Q') return 17u;\n")
+        c_src.push("    if (fseek(f, 91, SEEK_CUR) != 0) return 18u;\n")
+        c_src.push("    if (ftell(f) != 100) return 19u;\n")
+        c_src.push("    char hdr[6] = {0};\n")
+        c_src.push("    if (fread(hdr, 1, 5, f) != 5 || memcmp(hdr, \"HEAD:\", 5) != 0) return 20u;\n")
+        c_src.push("    unsigned char *big2 = (unsigned char *)malloc(20000);\n")
+        c_src.push("    if (fread(big2, 1, 20000, f) != 20000 || memcmp(big, big2, 20000) != 0) return 21u;\n")
+        c_src.push("    for (int i = 0; i < 20000; i += 97) h = (h ^ big2[i]) * 16777619u;\n")
+        c_src.push("    free(big); free(big2);\n")
+        c_src.push("    if (fclose(f) != 0) return 22u;\n")
+        c_src.push("    // D. setvbuf(_IOLBF) with user buffer: buffers until newline, flushes on '\\n', keeps suffix buffered.\n")
+        c_src.push("    FILE *fl = fopen(p2, \"w+\"); if (!fl) return 23u;\n")
+        c_src.push("    char ubuf[256];\n")
+        c_src.push("    if (setvbuf(fl, ubuf, _IOLBF, sizeof(ubuf)) != 0) return 24u;\n")
+        c_src.push("    if (fputs(\"alpha\", fl) < 0) return 25u;\n")
+        c_src.push("    if (file_size_on_disk(p2) != 0) return 26u;\n")
+        c_src.push("    if (fputs(\"-one\\nbeta\", fl) < 0) return 27u;\n")
+        c_src.push("    if (file_size_on_disk(p2) != 10) return 28u;\n")
+        c_src.push("    // Open a read-only stream on p1 and verify fflush(NULL) flushes fl WITHOUT losing p1's read position!\n")
+        c_src.push("    FILE *fr = fopen(p1, \"rb\"); if (!fr) return 29u;\n")
+        c_src.push("    if (fgetc(fr) != 'A' || fgetc(fr) != 'B') return 30u;\n")
+        c_src.push("    if (fflush(NULL) != 0) return 31u;\n")
+        c_src.push("    if (file_size_on_disk(p2) != 14) return 32u;\n")
+        c_src.push("    if (fgetc(fr) != 'C') return 33u;\n")
+        c_src.push("    if (fclose(fr) != 0) return 34u;\n")
+        c_src.push("    // Switch to _IONBF and verify immediate unbuffered write.\n")
+        c_src.push("    if (setvbuf(fl, NULL, _IONBF, 0) != 0) return 35u;\n")
+        c_src.push("    if (fputc('!', fl) != '!') return 36u;\n")
+        c_src.push("    if (file_size_on_disk(p2) != 15) return 37u;\n")
+        c_src.push("    // freopen + multi-line fgets (empty line, long line > 500 bytes, no trailing NL).\n")
+        c_src.push("    fl = freopen(p3, \"w+\", fl); if (!fl) return 38u;\n")
+        c_src.push("    fprintf(fl, \"line1\\n\\n\");\n")
+        c_src.push("    for (int i = 0; i < 600; i++) fputc('a' + (i % 26), fl);\n")
+        c_src.push("    fputs(\"\\ntail-no-nl\", fl);\n")
+        c_src.push("    rewind(fl);\n")
+        c_src.push("    char lbuf[1024];\n")
+        c_src.push("    if (!fgets(lbuf, sizeof(lbuf), fl) || strcmp(lbuf, \"line1\\n\") != 0) return 39u;\n")
+        c_src.push("    if (!fgets(lbuf, sizeof(lbuf), fl) || strcmp(lbuf, \"\\n\") != 0) return 40u;\n")
+        c_src.push("    if (!fgets(lbuf, sizeof(lbuf), fl) || strlen(lbuf) != 601 || lbuf[600] != '\\n') return 41u;\n")
+        c_src.push("    for (int i = 0; i < 600; i++) h = (h ^ (uint32_t)(unsigned char)lbuf[i]) * 16777619u;\n")
+        c_src.push("    if (!fgets(lbuf, sizeof(lbuf), fl) || strcmp(lbuf, \"tail-no-nl\") != 0) return 42u;\n")
+        c_src.push("    if (fgets(lbuf, sizeof(lbuf), fl) != NULL || !feof(fl)) return 43u;\n")
+        c_src.push("    if (fclose(fl) != 0) return 44u;\n")
+        c_src.push("    // E. os_fs OsPath operations (mkdir, stat/lstat, rename, access, truncate, >64 KiB pread/pwrite, unlink/rmdir).\n")
+        c_src.push("    if (mkdir(sub, 0755) != 0) return 45u;\n")
+        c_src.push("    char fraw[512], fraw2[512];\n")
+        c_src.push("    snprintf(fraw, sizeof(fraw), \"%s/big.bin\", sub);\n")
+        c_src.push("    snprintf(fraw2, sizeof(fraw2), \"%s/big2.bin\", sub);\n")
+        c_src.push("    int fd = open(fraw, O_RDWR | O_CREAT | O_TRUNC, 0644); if (fd < 0) return 46u;\n")
+        c_src.push("    unsigned char *blk = (unsigned char *)malloc(90000);\n")
+        c_src.push("    unsigned char *blk2 = (unsigned char *)malloc(90000);\n")
+        c_src.push("    for (int i = 0; i < 90000; i++) blk[i] = (unsigned char)((i * 17 + 3) & 0xff);\n")
+        c_src.push("    if (pwrite(fd, blk, 90000, 0) != 90000) return 47u;\n")
+        c_src.push("    if (pread(fd, blk2, 90000, 0) != 90000 || memcmp(blk, blk2, 90000) != 0) return 48u;\n")
+        c_src.push("    if (lseek(fd, 1234, SEEK_SET) != 1234) return 49u;\n")
+        c_src.push("    if (read(fd, blk2, 4096) != 4096 || memcmp(blk + 1234, blk2, 4096) != 0) return 50u;\n")
+        c_src.push("    free(blk); free(blk2);\n")
+        c_src.push("    if (close(fd) != 0) return 51u;\n")
+        c_src.push("    if (access(fraw, R_OK | W_OK) != 0) return 52u;\n")
+        c_src.push("    if (truncate(fraw, 5000) != 0 || file_size_on_disk(fraw) != 5000) return 53u;\n")
+        c_src.push("    if (rename(fraw, fraw2) != 0 || file_size_on_disk(fraw2) != 5000) return 54u;\n")
+        c_src.push("    if (unlink(fraw2) != 0 || rmdir(sub) != 0) return 55u;\n")
+        c_src.push("    if (remove(p1) != 0 || remove(p2) != 0 || remove(p3) != 0) return 56u;\n")
+        c_src.push("    return h | 0x80000000u;\n")
+        c_src.push("}\n\n")
+        // 2. os_net zero-copy send_vectored2 + reusable net_scratch test (socketpair + TCP + UDP).
+        c_src.push("int run_net_suite(void) {\n")
+        c_src.push("    int sv[2];\n")
+        c_src.push("    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;\n")
+        c_src.push("    unsigned char tx[8192], rx[8192];\n")
+        c_src.push("    for (int i = 0; i < 8192; i++) tx[i] = (unsigned char)((i * 13 + 5) & 0xff);\n")
+        c_src.push("    int s = (int)send(sv[0], tx, sizeof(tx), 0);\n")
+        c_src.push("    if (s != 8192) return -2;\n")
+        c_src.push("    int r = (int)recv(sv[1], rx, sizeof(rx), MSG_WAITALL);\n")
+        c_src.push("    if (r != 8192 || memcmp(tx, rx, 8192) != 0) return -3;\n")
+        c_src.push("    errno = 0;\n")
+        c_src.push("    if (recv(sv[1], rx, 16, MSG_DONTWAIT) != -1 || (errno != EAGAIN && errno != EWOULDBLOCK)) return -4;\n")
+        c_src.push("    close(sv[0]); close(sv[1]);\n")
+        c_src.push("    // TCP loopback send/recv (>64 KiB across chunks)\n")
+        c_src.push("    int ls = socket(AF_INET, SOCK_STREAM, 0); if (ls < 0) return -5;\n")
+        c_src.push("    int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n")
+        c_src.push("    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n")
+        c_src.push("    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK); sa.sin_port = 0;\n")
+        c_src.push("    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(ls, 4) != 0) return -6;\n")
+        c_src.push("    socklen_t sl = sizeof(sa);\n")
+        c_src.push("    if (getsockname(ls, (struct sockaddr *)&sa, &sl) != 0) return -7;\n")
+        c_src.push("    int cl = socket(AF_INET, SOCK_STREAM, 0); if (cl < 0) return -8;\n")
+        c_src.push("    if (connect(cl, (struct sockaddr *)&sa, sizeof(sa)) != 0) return -9;\n")
+        c_src.push("    int ac = accept(ls, NULL, NULL); if (ac < 0) return -10;\n")
+        c_src.push("    unsigned char *tbuf = (unsigned char *)malloc(70000);\n")
+        c_src.push("    unsigned char *rbuf = (unsigned char *)malloc(70000);\n")
+        c_src.push("    for (int i = 0; i < 70000; i++) tbuf[i] = (unsigned char)((i * 29 + 11) & 0xff);\n")
+        c_src.push("    int sent = 0;\n")
+        c_src.push("    while (sent < 70000) {\n")
+        c_src.push("        int k = (int)send(cl, tbuf + sent, (size_t)(70000 - sent), 0);\n")
+        c_src.push("        if (k <= 0) return -11;\n")
+        c_src.push("        sent += k;\n")
+        c_src.push("    }\n")
+        c_src.push("    int got = (int)recv(ac, rbuf, 70000, MSG_WAITALL);\n")
+        c_src.push("    if (got != 70000 || memcmp(tbuf, rbuf, 70000) != 0) return -12;\n")
+        c_src.push("    free(tbuf); free(rbuf);\n")
+        c_src.push("    close(ac); close(cl); close(ls);\n")
+        c_src.push("    // UDP loopback sendto/recvfrom\n")
+        c_src.push("    int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);\n")
+        c_src.push("    if (u1 < 0 || u2 < 0) return -13;\n")
+        c_src.push("    memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK); sa.sin_port = 0;\n")
+        c_src.push("    if (bind(u1, (struct sockaddr *)&sa, sizeof(sa)) != 0) return -14;\n")
+        c_src.push("    sl = sizeof(sa); if (getsockname(u1, (struct sockaddr *)&sa, &sl) != 0) return -15;\n")
+        c_src.push("    if (sendto(u2, \"udp-e25\", 7, 0, (struct sockaddr *)&sa, sizeof(sa)) != 7) return -16;\n")
+        c_src.push("    char ub[16]; struct sockaddr_in from; socklen_t fl = sizeof(from);\n")
+        c_src.push("    if (recvfrom(u1, ub, sizeof(ub), 0, (struct sockaddr *)&from, &fl) != 7 || memcmp(ub, \"udp-e25\", 7) != 0) return -17;\n")
+        c_src.push("    close(u1); close(u2);\n")
+        c_src.push("    return 0;\n")
+        c_src.push("}\n\n")
+        // 3. Stdout buffering + finalize/exit vs _Exit + snapshot dirty-guard helpers.
+        c_src.push("void write_stdout_partial(void) { fputs(\"partial-out\", stdout); }\n")
+        c_src.push("void write_stdout_line(void) { fputs(\"line-out\\n\", stdout); }\n")
+        c_src.push("void write_stderr_partial(void) { fputs(\"err-now\", stderr); }\n")
+        c_src.push("void flush_stdout_now(void) { fflush(stdout); }\n")
+        c_src.push("void dirty_file_and_exit(const char *p, int use_quick) {\n")
+        c_src.push("    FILE *f = fopen(p, \"wb\");\n")
+        c_src.push("    if (f) { fputs(\"buffered-payload\", f); }\n")
+        c_src.push("    if (use_quick) _Exit(7); else exit(5);\n")
+        c_src.push("}\n")
+        c_src.push("int check_symlink_stat(const char *lnk, const char *tgt) {\n")
+        c_src.push("    struct stat sl, sf;\n")
+        c_src.push("    if (lstat(lnk, &sl) != 0 || stat(lnk, &sf) != 0) return -1;\n")
+        c_src.push("    if (!S_ISLNK(sl.st_mode)) return -2;\n")
+        c_src.push("    if (!S_ISREG(sf.st_mode)) return -3;\n")
+        c_src.push("    struct stat st;\n")
+        c_src.push("    if (stat(tgt, &st) != 0 || sf.st_size != st.st_size) return -4;\n")
+        c_src.push("    return 0;\n")
+        c_src.push("}\n")
+        std.sys.write_text(path_join(r_dir, "src/io25.c"), c_src)?
+
+        // Compile and run native C oracle for `run_stdio_suite` + `run_net_suite`.
+        let nat_c = "$c_src\nint main(int argc, char **argv) {\n    if (argc < 2) return 2;\n    uint32_t h = run_stdio_suite(argv[1]);\n    int nr = run_net_suite();\n    printf(\"%u %d\\n\", h, nr);\n    return 0;\n}\n"
+        let nat_src = path_join(work, "nat_io25.c")
+        let nat_bin = path_join(work, "nat_io25")
+        let nat_dir = path_join(work, "nat_run")
+        let bld_dir = path_join(work, "bld_run")
+        std.sys.Fs.make_dir_all(nat_dir)?
+        std.sys.Fs.make_dir_all(bld_dir)?
+        std.sys.write_text(nat_src, nat_c)?
+        let _ = run_cmd(ws, [ws.clang_bin.clone(), "-O2", "-o", nat_bin.clone(), nat_src], work, [], 60u64, .None)?
+        let nat_out = run_cmd(ws, [nat_bin, nat_dir], work, [], 60u64, .None)?.trim()
+        let nat_parts = nat_out.split(" ")
+        assert nat_parts.len() == 2u64 && nat_parts[1] == "0"
+        let expected_hash = nat_parts[0].clone()
+
+        // Create a real symlink to verify `os_fs` `lstat` (`stat_os`) vs `stat` (`stat_follow_os`).
+        let sym_tgt = path_join(bld_dir, "real_target.txt")
+        let sym_lnk = path_join(bld_dir, "sym_link.txt")
+        std.sys.write_text(sym_tgt, "symlink-target-bytes")?
+        let _ = run_cmd(ws, ["/bin/ln", "-s", sym_tgt.clone(), sym_lnk.clone()], work, [], 30u64, .None)?
+
+        let rj = "{\"schema\":2,\"package\":\"io25\",\"namespace\":\"io25\",\"files\":[\"io25.c\"],\"units\":[{\"path\":\"io25.c\"}],"
+        rj.push("\"exports\":[\"run_stdio_suite\",\"run_net_suite\",\"write_stdout_partial\",\"write_stdout_line\",\"write_stderr_partial\",\"flush_stdout_now\",\"dirty_file_and_exit\",\"check_symlink_stat\"],")
+        rj.push("\"runtime\":[\"core\",\"text\",\"control\",\"os_fs\",\"os_stdio\",\"os_net\"]}\n")
+        std.sys.write_text(path_join(r_dir, "recipe.json"), rj)?
+
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone(), "--no-cache"
+        ], root, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        let esc_bld = escape_blood_str_lit(bld_dir)
+        let esc_lnk = escape_blood_str_lit(sym_lnk)
+        let esc_tgt = escape_blood_str_lit(sym_tgt)
+        let t_src = "namespace io25\n"
+        t_src.push("test \"e25 buffered os_stdio differential, os_fs OsPath, os_net zero-copy, finalize/exit vs _Exit, and snapshot dirty guard\" {\n")
+        t_src.push("    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, io25.code.call.All } {\n")
+        t_src.push("        // 1. Bit-exact differential parity with native clang for stdio + os_fs + os_net.\n")
+        t_src.push("        let vm = machine()\n")
+        t_src.push("        let .Some(dp) = io25.mem.alloc_str(mut vm, \"$esc_bld\") else { assert false; return }\n")
+        t_src.push("        assert vm.run_stdio_suite(dp)? == ${expected_hash}u32\n")
+        t_src.push("        assert vm.run_net_suite()? == 0i32\n")
+        t_src.push("        let .Some(lp) = io25.mem.alloc_str(mut vm, \"$esc_lnk\") else { assert false; return }\n")
+        t_src.push("        let .Some(tp) = io25.mem.alloc_str(mut vm, \"$esc_tgt\") else { assert false; return }\n")
+        t_src.push("        assert vm.check_symlink_stat(lp, tp)? == 0i32\n")
+        t_src.push("        // 2. stdout is _IOLBF (buffers partial, flushes on \\n); stderr is _IONBF (immediate).\n")
+        t_src.push("        std.sys.Stdio.Capture.clear_stdout()\n")
+        t_src.push("        std.sys.Stdio.Capture.clear_stderr()\n")
+        t_src.push("        vm.write_stderr_partial()\n")
+        t_src.push("        assert std.sys.Stdio.Capture.stderr_text()? == \"err-now\"\n")
+        t_src.push("        assert vm.can_restore_snapshot()\n")
+        t_src.push("        vm.write_stdout_partial()\n")
+        t_src.push("        assert std.sys.Stdio.Capture.stdout_text()? == \"\"\n")
+        t_src.push("        // Dirty stdout buffer MUST make can_restore_snapshot() / restore_snapshot() fail closed!\n")
+        t_src.push("        assert !vm.can_restore_snapshot()\n")
+        t_src.push("        let snap = Vec.zeroed_u8(64u64)\n")
+        t_src.push("        assert !vm.restore_snapshot(snap.view_of())\n")
+        t_src.push("        vm.write_stdout_line()\n")
+        t_src.push("        assert std.sys.Stdio.Capture.stdout_text()? == \"partial-outline-out\\n\"\n")
+        t_src.push("        assert vm.can_restore_snapshot()\n")
+        t_src.push("        // 3. finalize() flushes partial stdout before teardown.\n")
+        t_src.push("        std.sys.Stdio.Capture.clear_stdout()\n")
+        t_src.push("        vm.write_stdout_partial()\n")
+        t_src.push("        assert std.sys.Stdio.Capture.stdout_text()? == \"\"\n")
+        t_src.push("        vm.finalize()?\n")
+        t_src.push("        assert std.sys.Stdio.Capture.stdout_text()? == \"partial-out\"\n")
+        t_src.push("        // 4. exit() flushes dirty FILE* buffer; _Exit() does NOT flush dirty FILE* buffer.\n")
+        t_src.push("        let vm_ex = machine()\n")
+        t_src.push("        let .Some(pex) = io25.mem.alloc_str(mut vm_ex, \"$esc_bld/exit_flush.txt\") else { assert false; return }\n")
+        t_src.push("        let _ = try { vm_ex.dirty_file_and_exit(pex, 0i32)? } catch { io25.mem.Thrown { .. } => {} }\n")
+        t_src.push("        assert std.sys.Fs.read_text(\"$esc_bld/exit_flush.txt\")? == \"buffered-payload\"\n")
+        t_src.push("        let vm_q = machine()\n")
+        t_src.push("        let .Some(pq) = io25.mem.alloc_str(mut vm_q, \"$esc_bld/quick_noflush.txt\") else { assert false; return }\n")
+        t_src.push("        let _ = try { vm_q.dirty_file_and_exit(pq, 1i32)? } catch { io25.mem.Thrown { .. } => {} }\n")
+        t_src.push("        assert std.sys.Fs.read_text(\"$esc_bld/quick_noflush.txt\")? == \"\"\n")
+        t_src.push("    } }\n}\n")
+        std.sys.write_text(path_join(p_dir, "io25_test.blood"), t_src)?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        if rc_t != 0u8 { std.sys.Stdio.eprintln("E25 TEST FAIL out=$out_t err=$err_t") }
         assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
     }
 }

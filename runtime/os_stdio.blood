@@ -10,6 +10,16 @@ namespace rt
 // Requires `text` (`vsnprintf`, `text_len`, `strnlen`) and `os_fs` (`os_fd`, `os_fs`).
 // Conflicts with pure `stdio` and `capture`.
 //
+// Implements C99/POSIX per-stream buffering:
+//   - Disk files (`fopen`, `fdopen(disk)`, `freopen`): 8 KiB `_IOFBF` (lazy alloc)
+//   - Console `stdout`: 4 KiB `_IOLBF` (flushes on `\n`, full buffer, `fflush`, `finalize`/exit)
+//   - Console `stdin`: 4 KiB read-ahead buffer (`_IOFBF`, non-blocking partial refill via `read_in_max`)
+//   - Console `stderr`: `_IONBF` (unbuffered)
+//   - Full `setvbuf` / `setbuf` / `setlinebuf` support (including caller-supplied guest buffers)
+//   - Large `fread`/`fwrite` bypass the per-stream buffer directly to/from guest memory
+//   - Dirty output stream count tracked on `Cx.res.stdio_dirty` so `Cx.can_restore_snapshot()`
+//     and `Cx.restore_snapshot()` fail closed while unflushed buffered output exists
+//
 // RT_LO 0xd000..0xdfff:
 //   0xd000..0xd03f  FILE struct for stdin  (fd 0)
 //   0xd040..0xd07f  FILE struct for stdout (fd 1)
@@ -18,9 +28,9 @@ namespace rt
 //   0xd0cc..0xd0cf  head of open dynamic FILE* list (for fflush(NULL))
 //   0xd0d0..0xd0d3  lazy initialization flag
 //   0xd100..0xd8ff  2048-byte scratch buffer for vfprintf fast path
-//   0xd900..0xdcff  1024-byte stdin read-ahead buffer (for read_in fallback)
-//   0xdd00..0xdd03  stdin read-ahead pos
-//   0xdd04..0xdd07  stdin read-ahead len
+//   0xd900..0xdcff  1024-byte stdin read-ahead fallback buffer (for ENOTSUP read_in)
+//   0xdd00..0xdd03  stdin fallback pos
+//   0xdd04..0xdd07  stdin fallback len
 
 pub const var___c2_stdin: u32 = 0xd000u32
 pub const var___c2_stdout: u32 = 0xd040u32
@@ -40,6 +50,11 @@ priv const OS_STDIO_IN_BUF: u32 = 0xd900u32
 priv const OS_STDIO_IN_CAP: u32 = 1024u32
 priv const OS_STDIO_IN_POS: u32 = 0xdd00u32
 priv const OS_STDIO_IN_LEN: u32 = 0xdd04u32
+
+// Default per-stream buffer sizes.
+priv const OS_STDIO_DISK_BUF: u32 = 8192u32
+priv const OS_STDIO_CON_BUF: u32 = 4096u32
+priv const OS_STDIO_MAX_USER_ALLOC: u32 = 1048576u32
 
 // Guest FILE struct layout (64 bytes).
 priv const OF_SIZE: u32 = 64u32
@@ -74,6 +89,14 @@ priv const OSF_DISK: u32 = 4096u32
 priv const OSF_CONSOLE_IN: u32 = 8192u32
 priv const OSF_CONSOLE_OUT: u32 = 16384u32
 priv const OSF_CONSOLE_ERR: u32 = 32768u32
+// Buffering mode and direction state (for disk/console streams).
+priv const OSF_IOFBF: u32 = 0x00010000u32
+priv const OSF_IOLBF: u32 = 0x00020000u32
+priv const OSF_IONBF: u32 = 0x00040000u32
+priv const OSF_BUF_MODE_MASK: u32 = 0x00070000u32
+priv const OSF_DIR_READ: u32 = 0x00080000u32
+priv const OSF_DIR_WRITE: u32 = 0x00100000u32
+priv const OSF_USER_BUF: u32 = 0x00200000u32
 
 @overflow(wrap) priv fn os_init_std_file(mut c: Cx, fp: u32, flags: u32, fd: i32) {
     fill(mut c, fp, 0u8, OF_SIZE)
@@ -87,9 +110,9 @@ priv fn os_ensure_stdio(mut c: Cx) {
     os_fd_ensure(mut c)
     if c.u32(OS_STDIO_READY) != 0u32 { return }
     c.set_u32(OS_STDIO_READY, 1u32)
-    os_init_std_file(mut c, var___c2_stdin, OSF_READ | OSF_STD | OSF_CONSOLE_IN, 0i32)
-    os_init_std_file(mut c, var___c2_stdout, OSF_WRITE | OSF_STD | OSF_CONSOLE_OUT, 1i32)
-    os_init_std_file(mut c, var___c2_stderr, OSF_WRITE | OSF_STD | OSF_CONSOLE_ERR, 2i32)
+    os_init_std_file(mut c, var___c2_stdin, OSF_READ | OSF_STD | OSF_CONSOLE_IN | OSF_IOFBF, 0i32)
+    os_init_std_file(mut c, var___c2_stdout, OSF_WRITE | OSF_STD | OSF_CONSOLE_OUT | OSF_IOLBF, 1i32)
+    os_init_std_file(mut c, var___c2_stderr, OSF_WRITE | OSF_STD | OSF_CONSOLE_ERR | OSF_IONBF, 2i32)
     c.set_u32(var_stdin, var___c2_stdin)
     c.set_u32(var_stdout, var___c2_stdout)
     c.set_u32(var_stderr, var___c2_stderr)
@@ -119,6 +142,63 @@ priv fn os_ensure_stdio(mut c: Cx) {
     if next != 0u32 { c.set_u32(next + OF_PREV, prev) }
     c.set_u32(fp + OF_NEXT, 0u32)
     c.set_u32(fp + OF_PREV, 0u32)
+}
+
+/// Maintains the exact host-side count of streams holding dirty buffered output
+/// so `Cx.can_restore_snapshot()` fails closed while buffered output is unflushed.
+@inline @overflow(wrap) priv fn os_mark_dirty(mut c: Cx, f: u32, dirty: bool) {
+    let flags = c.u32(f + OF_FLAGS)
+    let was = (flags & OSF_DIR_WRITE) != 0u32
+    if dirty && !was {
+        c.set_u32(f + OF_FLAGS, flags | OSF_DIR_WRITE)
+        c.res.stdio_dirty += 1u32
+    } else if !dirty && was {
+        c.set_u32(f + OF_FLAGS, flags & ~OSF_DIR_WRITE)
+        if c.res.stdio_dirty > 0u32 { c.res.stdio_dirty -= 1u32 }
+    }
+}
+
+/// Lazily allocates a per-stream guest I/O buffer for disk/console streams unless already assigned.
+@overflow(wrap) priv fn os_ensure_buf(mut c: Cx, f: u32) -> bool {
+    let buf = c.u32(f + OF_BUF)
+    let cap = c.u32(f + OF_CAP)
+    if buf != 0u32 && cap > 0u32 {
+        if buf >= RT_LO && fits(c, buf, cap) && c.write_ok(buf, cap) { return true }
+        // Guard against guest corruption of user-provided/owned buffer pointer.
+        c.set_u32(f + OF_BUF, 0u32)
+        c.set_u32(f + OF_CAP, 0u32)
+        c.set_u32(f + OF_POS, 0u32)
+        c.set_u32(f + OF_LEN, 0u32)
+        return false
+    }
+    let flags = c.u32(f + OF_FLAGS)
+    let sz = if (flags & OSF_DISK) != 0u32 { OS_STDIO_DISK_BUF } else { OS_STDIO_CON_BUF }
+    let nb = c.malloc(sz)
+    if nb == 0u32 { return false }
+    c.set_u32(f + OF_BUF, nb)
+    c.set_u32(f + OF_CAP, sz)
+    c.set_u32(f + OF_POS, 0u32)
+    c.set_u32(f + OF_LEN, 0u32)
+    c.set_u32(f + OF_FLAGS, flags | OSF_OWN_BUF)
+    true
+}
+
+/// Discards buffered read-ahead bytes on `f` and rewinds the underlying disk fd offset
+/// by the unread count so subsequent writes or raw fd operations see the exact logical offset.
+@overflow(wrap) priv fn os_stream_discard_read_buf(mut c: Cx, f: u32) {
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_DIR_READ) == 0u32 { return }
+    let rpos = c.u32(f + OF_POS)
+    let rlen = c.u32(f + OF_LEN)
+    if (flags & OSF_DISK) != 0u32 && rlen > rpos {
+        let fd = c.i32(f + OF_FD)
+        let unread = (rlen - rpos).to_u64()
+        let off = os_fd_offset(mut c, fd)
+        os_fd_set_offset(mut c, fd, if off >= unread { off - unread } else { 0u64 })
+    }
+    c.set_u32(f + OF_POS, 0u32)
+    c.set_u32(f + OF_LEN, 0u32)
+    c.set_u32(f + OF_FLAGS, flags & ~OSF_DIR_READ)
 }
 
 @overflow(wrap) priv fn os_grow_mem_stream(mut c: Cx, fp: u32, need_min: u64) -> bool {
@@ -191,48 +271,164 @@ priv fn os_ensure_stdio(mut c: Cx) {
     if done >= want { return (done, false, false) }
 
     let rem = std.num.min((want - done).to_u64(), 65536u64)
-    let tmp = std.bytes.Bytes.with_capacity(std.num.min(rem, 4096u64))
-    let r = try { std.sys.Stdio.read_in_max(mut tmp, rem)? }
+    c.res.fs_scratch.clear()
+    let r = try { std.sys.Stdio.read_in_max(mut c.res.fs_scratch, rem)? }
     match r {
         .Ok(got) => {
-            if got == 0u64 { return (done, done == 0u32, false) }
-            if !put_bytes(mut c, dst + done, tmp.view_of()[0u64..got]) {
+            if got == 0u64 {
+                c.res.fs_scratch.clear()
+                return (done, done == 0u32, false)
+            }
+            if !put_bytes(mut c, dst + done, c.res.fs_scratch.view_of()[0u64..got]) {
+                c.res.fs_scratch.clear()
                 c.set_errno(EFAULT)
                 return (done, false, true)
             }
+            c.res.fs_scratch.clear()
             return (done + got.to_u32(), false, false)
         }
         .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ENOTSUP => {
-            tmp.clear()
-            let r2 = try { std.sys.Stdio.read_in(mut tmp)? }
+            c.res.fs_scratch.clear()
+            let r2 = try { std.sys.Stdio.read_in(mut c.res.fs_scratch)? }
             match r2 {
                 .Ok(got) => {
-                    if got == 0u64 { return (done, done == 0u32, false) }
+                    if got == 0u64 {
+                        c.res.fs_scratch.clear()
+                        return (done, done == 0u32, false)
+                    }
                     let take = std.num.min(got, (want - done).to_u64())
-                    if !put_bytes(mut c, dst + done, tmp.view_of()[0u64..take]) {
+                    if !put_bytes(mut c, dst + done, c.res.fs_scratch.view_of()[0u64..take]) {
+                        c.res.fs_scratch.clear()
                         c.set_errno(EFAULT)
                         return (done, false, true)
                     }
                     let left = got - take
                     if left > 0u64 {
                         let keep = std.num.min(left, OS_STDIO_IN_CAP.to_u64())
-                        let _ = put_bytes(mut c, OS_STDIO_IN_BUF, tmp.view_of()[take..take + keep])
+                        let _ = put_bytes(mut c, OS_STDIO_IN_BUF, c.res.fs_scratch.view_of()[take..take + keep])
                         c.set_u32(OS_STDIO_IN_POS, 0u32)
                         c.set_u32(OS_STDIO_IN_LEN, keep.to_u32())
                     }
+                    c.res.fs_scratch.clear()
                     return (done + take.to_u32(), false, false)
                 }
                 .Err(e2) => {
+                    c.res.fs_scratch.clear()
                     c.set_errno(errno_from_io(e2))
                     return (done, false, true)
                 }
             }
         }
         .Err(e) => {
+            c.res.fs_scratch.clear()
             c.set_errno(errno_from_io(e))
             return (done, false, true)
         }
     }
+}
+
+/// Unbuffered raw write of guest range `c.m[src..src+n]` to a disk or console stream.
+@overflow(wrap) priv fn os_stream_write_raw(mut c: Cx, f: u32, src: u32, n: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    if n == 0u32 { return 0u32 }
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_CONSOLE_OUT) != 0u32 {
+        let start = src.to_u64()
+        let r = try { std.sys.Stdio.write_out(c.m[start..start + n.to_u64()])? }
+        return match r {
+            .Ok(_) => n
+            .Err(e) => {
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                c.set_errno(errno_from_io(e))
+                0u32
+            }
+        }
+    }
+    if (flags & OSF_CONSOLE_ERR) != 0u32 {
+        let start = src.to_u64()
+        let r = try { std.sys.Stdio.write_err_bytes(c.m[start..start + n.to_u64()])? }
+        return match r {
+            .Ok(_) => n
+            .Err(e) => {
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                c.set_errno(errno_from_io(e))
+                0u32
+            }
+        }
+    }
+    if (flags & OSF_DISK) != 0u32 {
+        let fd = c.i32(f + OF_FD)
+        let done = 0u32
+        while done < n {
+            let k = c.write(fd, src + done, n - done)
+            if k <= 0i32 {
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                break
+            }
+            done = done + k.to_u32()
+        }
+        return done
+    }
+    0u32
+}
+
+/// Flushes buffered dirty write bytes on a disk/console stream `f`, clearing `OSF_DIR_WRITE`.
+@overflow(wrap) priv fn os_stream_flush_write(mut c: Cx, f: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_DIR_WRITE) == 0u32 { return 0i32 }
+    let wpos = c.u32(f + OF_POS)
+    let buf = c.u32(f + OF_BUF)
+    let cap = c.u32(f + OF_CAP)
+    c.set_u32(f + OF_POS, 0u32)
+    os_mark_dirty(mut c, f, false)
+    if wpos == 0u32 || buf == 0u32 { return 0i32 }
+    let clamped = std.num.min(wpos, cap)
+    if buf < RT_LO || !fits(c, buf, clamped) {
+        c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+        c.set_errno(EFAULT)
+        return -1i32
+    }
+    let wrote = os_stream_write_raw(mut c, f, buf, clamped)
+    if wrote == clamped { 0i32 } else { -1i32 }
+}
+
+/// Refills the read-ahead buffer of a disk/console stream `f` in a single syscall.
+/// Returns `(got, eof, err)`.
+@overflow(wrap) priv fn os_stream_fill_read(mut c: Cx, f: u32) -> (u32, bool, bool) needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    let buf = c.u32(f + OF_BUF)
+    let cap = c.u32(f + OF_CAP)
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_CONSOLE_IN) != 0u32 {
+        let (got, eof, err) = os_console_read(mut c, buf, cap)
+        if err {
+            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+            return (0u32, false, true)
+        }
+        if got == 0u32 || eof {
+            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
+            return (0u32, true, false)
+        }
+        c.set_u32(f + OF_POS, 0u32)
+        c.set_u32(f + OF_LEN, got)
+        c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_DIR_READ)
+        return (got, false, false)
+    }
+    if (flags & OSF_DISK) != 0u32 {
+        let k = c.read(c.i32(f + OF_FD), buf, cap)
+        if k < 0i32 {
+            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+            return (0u32, false, true)
+        }
+        if k == 0i32 {
+            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
+            return (0u32, true, false)
+        }
+        let got = k.to_u32()
+        c.set_u32(f + OF_POS, 0u32)
+        c.set_u32(f + OF_LEN, got)
+        c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_DIR_READ)
+        return (got, false, false)
+    }
+    (0u32, true, false)
 }
 
 @overflow(wrap) priv fn os_stream_write_slice(mut c: Cx, fp: u32, data: [u8]) -> u32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
@@ -247,18 +443,7 @@ priv fn os_ensure_stdio(mut c: Cx) {
     if data.len() == 0u64 { return 0u32 }
     c.set_i32(f + OF_UNGET, -1i32)
 
-    if (flags & OSF_CONSOLE_OUT) != 0u32 {
-        let r = try { std.sys.Stdio.write_out(data)? }
-        return match r {
-            .Ok(_) => data.len().to_u32()
-            .Err(e) => {
-                c.set_u32(f + OF_FLAGS, flags | OSF_ERR)
-                c.set_errno(errno_from_io(e))
-                0u32
-            }
-        }
-    }
-    if (flags & OSF_CONSOLE_ERR) != 0u32 {
+    if (flags & OSF_CONSOLE_ERR) != 0u32 && (flags & OSF_IONBF) != 0u32 {
         let r = try { std.sys.Stdio.write_err_bytes(data)? }
         return match r {
             .Ok(_) => data.len().to_u32()
@@ -269,7 +454,6 @@ priv fn os_ensure_stdio(mut c: Cx) {
             }
         }
     }
-    // Memory / disk write via scratch slice copy if caller passed host bytes.
     let n = std.num.min(data.len(), 0x7fffffffu64).to_u32()
     if n <= OS_STDIO_FMT_CAP {
         if !put_bytes(mut c, OS_STDIO_FMT_BUF, data[0u64..n.to_u64()]) {
@@ -312,43 +496,91 @@ priv fn os_ensure_stdio(mut c: Cx) {
     }
     c.set_i32(f + OF_UNGET, -1i32)
 
-    if (flags & OSF_CONSOLE_OUT) != 0u32 {
-        let start = src.to_u64()
-        let r = try { std.sys.Stdio.write_out(c.m[start..start + n.to_u64()])? }
-        return match r {
-            .Ok(_) => n
-            .Err(e) => {
-                c.set_u32(f + OF_FLAGS, flags | OSF_ERR)
-                c.set_errno(errno_from_io(e))
-                0u32
+    if (flags & (OSF_DISK | OSF_CONSOLE_OUT | OSF_CONSOLE_ERR)) != 0u32 {
+        if (flags & OSF_DIR_READ) != 0u32 {
+            os_stream_discard_read_buf(mut c, f)
+            flags = c.u32(f + OF_FLAGS)
+        }
+        if (flags & OSF_IONBF) != 0u32 || !os_ensure_buf(mut c, f) {
+            return os_stream_write_raw(mut c, f, src, n)
+        }
+        flags = c.u32(f + OF_FLAGS)
+        let buf = c.u32(f + OF_BUF)
+        let cap = c.u32(f + OF_CAP)
+        let wpos = if (flags & OSF_DIR_WRITE) != 0u32 { c.u32(f + OF_POS) } else { 0u32 }
+        if wpos > cap { wpos = cap }
+
+        // Line-buffered mode (`_IOLBF`): flush through the last `\n` in `src[0..n]`.
+        if (flags & OSF_IOLBF) != 0u32 {
+            let nl_end = 0u32
+            let j = n
+            let src64 = src.to_u64()
+            while j > 0u32 {
+                if c.m[src64 + (j - 1u32).to_u64()] == 10u8 {
+                    nl_end = j
+                    break
+                }
+                j = j - 1u32
+            }
+            if nl_end > 0u32 {
+                if wpos.to_u64() + nl_end.to_u64() <= cap.to_u64() {
+                    copy(mut c, buf + wpos, src, nl_end)
+                    c.set_u32(f + OF_POS, wpos + nl_end)
+                    os_mark_dirty(mut c, f, true)
+                    if os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+                } else {
+                    if wpos > 0u32 && os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+                    let w1 = os_stream_write_raw(mut c, f, src, nl_end)
+                    if w1 != nl_end { return w1 }
+                }
+                let rem = n - nl_end
+                if rem == 0u32 { return n }
+                if rem >= cap {
+                    return nl_end + os_stream_write_raw(mut c, f, src + nl_end, rem)
+                }
+                copy(mut c, buf, src + nl_end, rem)
+                c.set_u32(f + OF_POS, rem)
+                os_mark_dirty(mut c, f, true)
+                return n
             }
         }
-    }
-    if (flags & OSF_CONSOLE_ERR) != 0u32 {
-        let start = src.to_u64()
-        let r = try { std.sys.Stdio.write_err_bytes(c.m[start..start + n.to_u64()])? }
-        return match r {
-            .Ok(_) => n
-            .Err(e) => {
-                c.set_u32(f + OF_FLAGS, flags | OSF_ERR)
-                c.set_errno(errno_from_io(e))
-                0u32
-            }
+
+        // Full-buffered mode (`_IOFBF`) or `_IOLBF` with no newline.
+        let total = wpos.to_u64() + n.to_u64()
+        if total < cap.to_u64() {
+            copy(mut c, buf + wpos, src, n)
+            c.set_u32(f + OF_POS, total.to_u32())
+            os_mark_dirty(mut c, f, true)
+            return n
         }
-    }
-    if (flags & OSF_DISK) != 0u32 {
-        let fd = c.i32(f + OF_FD)
-        let done = 0u32
-        while done < n {
-            let k = c.write(fd, src + done, n - done)
-            if k <= 0i32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
-                break
-            }
-            done = done + k.to_u32()
+        if total == cap.to_u64() {
+            copy(mut c, buf + wpos, src, n)
+            c.set_u32(f + OF_POS, cap)
+            os_mark_dirty(mut c, f, true)
+            return if os_stream_flush_write(mut c, f) == 0i32 { n } else { 0u32 }
         }
-        return done
+        // Does not fit in remaining buffer space.
+        if wpos > 0u32 {
+            if n < cap {
+                let space = cap - wpos
+                if space > 0u32 { copy(mut c, buf + wpos, src, space) }
+                c.set_u32(f + OF_POS, cap)
+                os_mark_dirty(mut c, f, true)
+                if os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+                let rem = n - space
+                if rem > 0u32 {
+                    copy(mut c, buf, src + space, rem)
+                    c.set_u32(f + OF_POS, rem)
+                    os_mark_dirty(mut c, f, true)
+                }
+                return n
+            }
+            // Large write bypass: flush pending buffer, then write directly from caller memory.
+            if os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+        }
+        return os_stream_write_raw(mut c, f, src, n)
     }
+
     // Memory stream (fmemopen / open_memstream).
     let len = c.u32(f + OF_LEN)
     let pos = if (flags & OSF_APPEND) != 0u32 { len } else { c.u32(f + OF_POS) }
@@ -390,9 +622,36 @@ priv fn os_ensure_stdio(mut c: Cx) {
     k
 }
 
-priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
-    let one: [u8; 1] = [b]
-    let wrote = os_stream_write_slice(mut c, fp, one[0u64..1u64])
+@overflow(wrap) priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    let f = os_resolve_file(mut c, fp)
+    if f == 0u32 { c.set_errno(EBADF); return -1i32 }
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_WRITE) == 0u32 {
+        c.set_u32(f + OF_FLAGS, flags | OSF_ERR)
+        c.set_errno(EBADF)
+        return -1i32
+    }
+    // Hot buffered single-byte fast path (zero allocation, zero syscall until full or `\n` on _IOLBF).
+    if (flags & (OSF_DISK | OSF_CONSOLE_OUT)) != 0u32 && (flags & (OSF_IONBF | OSF_DIR_READ)) == 0u32 {
+        let buf = c.u32(f + OF_BUF)
+        let cap = c.u32(f + OF_CAP)
+        if buf != 0u32 && cap > 0u32 {
+            let wpos = if (flags & OSF_DIR_WRITE) != 0u32 { c.u32(f + OF_POS) } else { 0u32 }
+            if wpos < cap {
+                c.set_i32(f + OF_UNGET, -1i32)
+                c.set_u8(buf + wpos, b)
+                let nw = wpos + 1u32
+                c.set_u32(f + OF_POS, nw)
+                if (flags & OSF_DIR_WRITE) == 0u32 { os_mark_dirty(mut c, f, true) }
+                if nw >= cap || ((flags & OSF_IOLBF) != 0u32 && b == 10u8) {
+                    if os_stream_flush_write(mut c, f) != 0i32 { return -1i32 }
+                }
+                return b.to_i32()
+            }
+        }
+    }
+    c.set_u8(OS_STDIO_FMT_BUF, b)
+    let wrote = os_stream_write(mut c, f, OS_STDIO_FMT_BUF, 1u32)
     if wrote == 1u32 { b.to_i32() } else { -1i32 }
 }
 
@@ -411,6 +670,11 @@ priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.F
         c.set_errno(EFAULT)
         return 0u32
     }
+    if (flags & (OSF_DISK | OSF_CONSOLE_IN)) != 0u32 && (flags & OSF_DIR_WRITE) != 0u32 {
+        if os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+        flags = c.u32(f + OF_FLAGS)
+    }
+
     let done = 0u32
     let unget = c.i32(f + OF_UNGET)
     if unget >= 0i32 {
@@ -420,37 +684,87 @@ priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.F
     }
     if done >= n { return done }
 
-    if (flags & OSF_CONSOLE_IN) != 0u32 {
-        while done < n {
-            let (got, eof, err) = os_console_read(mut c, dst + done, n - done)
-            done = done + got
-            if err {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
-                break
+    if (flags & (OSF_DISK | OSF_CONSOLE_IN)) != 0u32 {
+        // Drain any already-buffered read-ahead bytes first.
+        if (flags & OSF_DIR_READ) != 0u32 {
+            let sbuf = c.u32(f + OF_BUF)
+            let rpos = c.u32(f + OF_POS)
+            let rlen = c.u32(f + OF_LEN)
+            if sbuf != 0u32 && rpos < rlen {
+                let k = std.num.min(n - done, rlen - rpos)
+                copy(mut c, dst + done, sbuf + rpos, k)
+                rpos = rpos + k
+                c.set_u32(f + OF_POS, rpos)
+                done = done + k
+                if rpos >= rlen {
+                    c.set_u32(f + OF_POS, 0u32)
+                    c.set_u32(f + OF_LEN, 0u32)
+                    c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) & ~OSF_DIR_READ)
+                }
+            } else {
+                c.set_u32(f + OF_POS, 0u32)
+                c.set_u32(f + OF_LEN, 0u32)
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) & ~OSF_DIR_READ)
             }
-            if eof || got == 0u32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
-                break
+        }
+        if done >= n { return done }
+
+        let rem = n - done
+        let buffered = (c.u32(f + OF_FLAGS) & OSF_IONBF) == 0u32 && os_ensure_buf(mut c, f)
+        let cap = if buffered { c.u32(f + OF_CAP) } else { 0u32 }
+
+        // Large fread bypass (or unbuffered): read directly into caller's destination.
+        if !buffered || rem >= cap {
+            if (flags & OSF_CONSOLE_IN) != 0u32 {
+                while done < n {
+                    let (got, eof, err) = os_console_read(mut c, dst + done, n - done)
+                    done = done + got
+                    if err {
+                        c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                        break
+                    }
+                    if eof || got == 0u32 {
+                        c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
+                        break
+                    }
+                }
+                return done
+            }
+            let fd = c.i32(f + OF_FD)
+            while done < n {
+                let k = c.read(fd, dst + done, n - done)
+                if k < 0i32 {
+                    c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                    break
+                }
+                if k == 0i32 {
+                    c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
+                    break
+                }
+                done = done + k.to_u32()
+            }
+            return done
+        }
+
+        // Small buffered read: refill stream buffer and satisfy caller from guest RAM.
+        let sbuf = c.u32(f + OF_BUF)
+        while done < n {
+            let (got, eof, err) = os_stream_fill_read(mut c, f)
+            if err || eof || got == 0u32 { break }
+            let k = std.num.min(n - done, got)
+            copy(mut c, dst + done, sbuf, k)
+            done = done + k
+            if k >= got {
+                c.set_u32(f + OF_POS, 0u32)
+                c.set_u32(f + OF_LEN, 0u32)
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) & ~OSF_DIR_READ)
+            } else {
+                c.set_u32(f + OF_POS, k)
             }
         }
         return done
     }
-    if (flags & OSF_DISK) != 0u32 {
-        let fd = c.i32(f + OF_FD)
-        while done < n {
-            let k = c.read(fd, dst + done, n - done)
-            if k < 0i32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
-                break
-            }
-            if k == 0i32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
-                break
-            }
-            done = done + k.to_u32()
-        }
-        return done
-    }
+
     // Memory stream.
     let pos = c.u32(f + OF_POS)
     let len = c.u32(f + OF_LEN)
@@ -466,8 +780,14 @@ priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.F
     done
 }
 
-@overflow(wrap) priv fn os_stream_flush_one(mut c: Cx, f: u32) -> i32 {
+/// Flushes output on stream `f` (used by `fflush(NULL)` and `host_flush_stdio`: does not discard
+/// unread input on read-mode streams per C99 §7.19.5.2).
+@overflow(wrap) priv fn os_stream_flush_output(mut c: Cx, f: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let flags = c.u32(f + OF_FLAGS)
+    if (flags & OSF_CLOSED) != 0u32 { return 0i32 }
+    if (flags & (OSF_DISK | OSF_CONSOLE_OUT | OSF_CONSOLE_ERR)) != 0u32 {
+        return os_stream_flush_write(mut c, f)
+    }
     if (flags & OSF_MEMSTREAM) != 0u32 {
         let pos = c.u32(f + OF_POS)
         if !os_grow_mem_stream(mut c, f, pos.to_u64() + 1u64) {
@@ -492,6 +812,29 @@ priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.F
         if buf != 0u32 && pos < cap { c.set_u8(buf + pos, 0u8) }
     }
     0i32
+}
+
+/// Flushes an explicit stream `f` (syncs dirty writes, or discards & rewinds seekable read buffer).
+@overflow(wrap) priv fn os_stream_flush_one(mut c: Cx, f: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    let flags = c.u32(f + OF_FLAGS)
+    if (flags & (OSF_DISK | OSF_CONSOLE_IN | OSF_CONSOLE_OUT | OSF_CONSOLE_ERR)) != 0u32 {
+        if (flags & OSF_DIR_WRITE) != 0u32 {
+            return os_stream_flush_write(mut c, f)
+        }
+        if (flags & OSF_DIR_READ) != 0u32 {
+            os_stream_discard_read_buf(mut c, f)
+            c.set_i32(f + OF_UNGET, -1i32)
+        }
+        return 0i32
+    }
+    os_stream_flush_output(mut c, f)
+}
+
+/// Lifecycle teardown hook invoked by `Cx.finalize()` (and `Cx.exit()`) before `host_close_all()`.
+/// Not invoked by `_Exit()` or after a guest fault.
+pub fn host_flush_stdio(mut c: Cx) needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
+    if c.u32(OS_STDIO_READY) == 0u32 { return }
+    let _ = c.fflush(0u32)
 }
 
 priv fn os_errno_msg(code: i32) -> str {
@@ -546,7 +889,7 @@ priv fn os_errno_msg(code: i32) -> str {
         return 0u32
     }
     c.set_u32(fp + OF_MAGIC, OF_MAGIC_VAL)
-    c.set_u32(fp + OF_FLAGS, sflags | OSF_DISK)
+    c.set_u32(fp + OF_FLAGS, sflags | OSF_DISK | OSF_IOFBF)
     c.set_i32(fp + OF_FD, fd)
     c.set_i32(fp + OF_UNGET, -1i32)
     os_link_stream(mut c, fp)
@@ -561,10 +904,10 @@ priv fn os_errno_msg(code: i32) -> str {
     if kind == OS_FD_NONE { c.set_errno(EBADF); return 0u32 }
     let fp = c.calloc(1u32, OF_SIZE)
     if fp == 0u32 { return 0u32 }
-    let extra = if kind == OS_FD_STDIN { OSF_CONSOLE_IN }
-        else if kind == OS_FD_STDOUT { OSF_CONSOLE_OUT }
-        else if kind == OS_FD_STDERR { OSF_CONSOLE_ERR }
-        else { OSF_DISK }
+    let extra = if kind == OS_FD_STDIN { OSF_CONSOLE_IN | OSF_IOFBF }
+        else if kind == OS_FD_STDOUT { OSF_CONSOLE_OUT | OSF_IOLBF }
+        else if kind == OS_FD_STDERR { OSF_CONSOLE_ERR | OSF_IONBF }
+        else { OSF_DISK | OSF_IOFBF }
     c.set_u32(fp + OF_MAGIC, OF_MAGIC_VAL)
     c.set_u32(fp + OF_FLAGS, sflags | extra)
     c.set_i32(fp + OF_FD, fd)
@@ -573,13 +916,14 @@ priv fn os_errno_msg(code: i32) -> str {
     fp
 }
 
-@overflow(wrap) pub fn Cx.freopen(mut c: Cx, path: u32, mode: u32, fp: u32) -> u32 needs { std.sys.Fs, SockCaps } {
+@overflow(wrap) pub fn Cx.freopen(mut c: Cx, path: u32, mode: u32, fp: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return 0u32 }
     let (ok, sflags, oflags, _) = os_parse_mode(c, mode)
     if !ok { c.set_errno(EINVAL); return 0u32 }
-    let old_flags = c.u32(f + OF_FLAGS)
     let _ = os_stream_flush_one(mut c, f)
+    os_mark_dirty(mut c, f, false)
+    let old_flags = c.u32(f + OF_FLAGS)
     if (old_flags & OSF_DISK) != 0u32 {
         let old_fd = c.i32(f + OF_FD)
         if old_fd >= 0i32 { let _ = c.close(old_fd) }
@@ -593,7 +937,7 @@ priv fn os_errno_msg(code: i32) -> str {
     let fd = os_open_mode(mut c, path, oflags, 0o644u32)
     if fd < 0i32 { return 0u32 }
     let keep_std = old_flags & OSF_STD
-    c.set_u32(f + OF_FLAGS, sflags | OSF_DISK | keep_std)
+    c.set_u32(f + OF_FLAGS, sflags | OSF_DISK | OSF_IOFBF | keep_std)
     c.set_u32(f + OF_BUF, 0u32)
     c.set_u32(f + OF_LEN, 0u32)
     c.set_u32(f + OF_CAP, 0u32)
@@ -664,17 +1008,17 @@ priv fn os_errno_msg(code: i32) -> str {
     fp
 }
 
-@overflow(wrap) pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 {
+@overflow(wrap) pub fn Cx.fflush(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     os_ensure_stdio(mut c)
     if fp == 0u32 {
         let rc = 0i32
-        if os_stream_flush_one(mut c, var___c2_stdout) != 0i32 { rc = -1i32 }
-        if os_stream_flush_one(mut c, var___c2_stderr) != 0i32 { rc = -1i32 }
+        if os_stream_flush_output(mut c, var___c2_stdout) != 0i32 { rc = -1i32 }
+        if os_stream_flush_output(mut c, var___c2_stderr) != 0i32 { rc = -1i32 }
         let cur = c.u32(OS_STDIO_HEAD)
         let steps = 0u32
         while cur != 0u32 && steps < 65536u32 {
             let next = c.u32(cur + OF_NEXT)
-            if os_stream_flush_one(mut c, cur) != 0i32 { rc = -1i32 }
+            if os_stream_flush_output(mut c, cur) != 0i32 { rc = -1i32 }
             cur = next
             steps = steps + 1u32
         }
@@ -685,37 +1029,36 @@ priv fn os_errno_msg(code: i32) -> str {
     os_stream_flush_one(mut c, f)
 }
 
-@overflow(wrap) pub fn Cx.fclose(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs, SockCaps } {
+@overflow(wrap) pub fn Cx.fclose(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return -1i32 }
     let rc = os_stream_flush_one(mut c, f)
+    os_mark_dirty(mut c, f, false)
     let flags = c.u32(f + OF_FLAGS)
     if (flags & OSF_DISK) != 0u32 {
         let fd = c.i32(f + OF_FD)
         if fd >= 0i32 && c.close(fd) != 0i32 { rc = -1i32 }
     }
+    let buf = c.u32(f + OF_BUF)
+    if (flags & OSF_OWN_BUF) != 0u32 && buf != 0u32 {
+        c.free(buf)
+        c.set_u32(f + OF_BUF, 0u32)
+        c.set_u32(f + OF_CAP, 0u32)
+    }
     if (flags & OSF_STD) != 0u32 {
-        c.set_u32(f + OF_FLAGS, flags | OSF_CLOSED)
+        c.set_u32(f + OF_FLAGS, (flags & ~(OSF_OWN_BUF | OSF_DIR_READ | OSF_DIR_WRITE)) | OSF_CLOSED)
         return rc
     }
     os_unlink_stream(mut c, f)
-    let buf = c.u32(f + OF_BUF)
-    if (flags & OSF_OWN_BUF) != 0u32 && buf != 0u32 { c.free(buf) }
     c.set_u32(f + OF_MAGIC, 0u32)
     c.free(f)
     rc
 }
 
 pub fn Cx.remove(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
-    if path == 0u32 { c.set_errno(EFAULT); return -1i32 }
-    let start = path.to_u64()
-    let n = text_len(c, path).to_u64()
-    if n == 0u64 { c.set_errno(ENOENT); return -1i32 }
-    let p = try { std.text.from_utf8_slice(c.m[start..start + n])? } catch {
-        std.Malformed { .. } => { c.set_errno(EINVAL); return -1i32 }
-    }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
     try {
-        std.sys.Fs.remove(p)?
+        std.sys.Fs.remove_os(op)?
         0i32
     } catch {
         e => {
@@ -800,12 +1143,19 @@ pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 needs { std.sys.Fs, std.sy
         if n2 < 0i32 { c.free(heap); return -1i32 }
         src = heap
     }
+    // POSIX dprintf writes directly to the underlying descriptor without stdio buffering.
     let res = if kind == OS_FD_STDOUT {
-        let wrote = os_stream_write(mut c, var___c2_stdout, src, count)
-        if wrote == count { n } else { -1i32 }
+        let start = src.to_u64()
+        match (try { std.sys.Stdio.write_out(c.m[start..start + count.to_u64()])? }) {
+            .Ok(_) => n
+            .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+        }
     } else if kind == OS_FD_STDERR {
-        let wrote = os_stream_write(mut c, var___c2_stderr, src, count)
-        if wrote == count { n } else { -1i32 }
+        let start = src.to_u64()
+        match (try { std.sys.Stdio.write_err_bytes(c.m[start..start + count.to_u64()])? }) {
+            .Ok(_) => n
+            .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
+        }
     } else {
         let wrote = c.write(fd, src, count)
         if wrote == n { n } else { -1i32 }
@@ -878,19 +1228,47 @@ pub fn Cx.perror(mut c: Cx, s: u32) needs { std.sys.Fs, std.sys.Stdio, SockCaps 
         c.set_i32(f + OF_UNGET, -1i32)
         return unget
     }
-    if (flags & OSF_CONSOLE_IN) != 0u32 {
-        let (got, eof, err) = os_console_read(mut c, OS_STDIO_FMT_BUF, 1u32)
-        if err {
-            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
-            return -1i32
+    if (flags & (OSF_DISK | OSF_CONSOLE_IN)) != 0u32 {
+        // Hot buffered read fast path: serve directly from guest RAM without syscall.
+        if (flags & OSF_DIR_READ) != 0u32 {
+            let rpos = c.u32(f + OF_POS)
+            let rlen = c.u32(f + OF_LEN)
+            if rpos < rlen {
+                let sbuf = c.u32(f + OF_BUF)
+                let ch = c.u8(sbuf + rpos).to_i32()
+                c.set_u32(f + OF_POS, rpos + 1u32)
+                return ch
+            }
+            c.set_u32(f + OF_POS, 0u32)
+            c.set_u32(f + OF_LEN, 0u32)
+            c.set_u32(f + OF_FLAGS, flags & ~OSF_DIR_READ)
+            flags = c.u32(f + OF_FLAGS)
         }
-        if got == 0u32 || eof {
-            c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
-            return -1i32
+        if (flags & OSF_DIR_WRITE) != 0u32 {
+            if os_stream_flush_write(mut c, f) != 0i32 { return -1i32 }
+            flags = c.u32(f + OF_FLAGS)
         }
-        return c.u8(OS_STDIO_FMT_BUF).to_i32()
-    }
-    if (flags & OSF_DISK) != 0u32 {
+        if (flags & OSF_IONBF) == 0u32 && os_ensure_buf(mut c, f) {
+            let (got, eof, err) = os_stream_fill_read(mut c, f)
+            if err || eof || got == 0u32 { return -1i32 }
+            let sbuf = c.u32(f + OF_BUF)
+            let ch = c.u8(sbuf).to_i32()
+            c.set_u32(f + OF_POS, 1u32)
+            return ch
+        }
+        // Unbuffered (_IONBF) or OOM fallback.
+        if (flags & OSF_CONSOLE_IN) != 0u32 {
+            let (got, eof, err) = os_console_read(mut c, OS_STDIO_FMT_BUF, 1u32)
+            if err {
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
+                return -1i32
+            }
+            if got == 0u32 || eof {
+                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
+                return -1i32
+            }
+            return c.u8(OS_STDIO_FMT_BUF).to_i32()
+        }
         let k = c.read(c.i32(f + OF_FD), OS_STDIO_FMT_BUF, 1u32)
         if k < 0i32 {
             c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
@@ -942,7 +1320,11 @@ pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 needs { std.sys.Fs, std.sys.Stdio, 
     }
     let limit = (n - 1i32).to_u32()
     let i = 0u32
-    if (flags & OSF_DISK) != 0u32 && os_fd_kind(mut c, c.i32(f + OF_FD)) == OS_FD_FILE {
+    if (flags & (OSF_DISK | OSF_CONSOLE_IN)) != 0u32 {
+        if (flags & OSF_DIR_WRITE) != 0u32 {
+            if os_stream_flush_write(mut c, f) != 0i32 { return 0u32 }
+            flags = c.u32(f + OF_FLAGS)
+        }
         let unget = c.i32(f + OF_UNGET)
         if unget >= 0i32 && i < limit {
             c.set_u8(buf, unget.to_u8())
@@ -953,34 +1335,49 @@ pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 needs { std.sys.Fs, std.sys.Stdio, 
                 return buf
             }
         }
-        let fd = c.i32(f + OF_FD)
-        while i < limit {
-            let chunk = std.num.min(limit - i, 256u32)
-            let off = os_fd_offset(mut c, fd)
-            let got = c.pread(fd, buf + i, chunk, off.to_i64())
-            if got < 0i32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_ERR)
-                if i == 0u32 { return 0u32 }
-                break
-            }
-            if got == 0i32 {
-                c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) | OSF_EOF)
-                break
-            }
-            let take = got.to_u32()
-            let hit_nl = for j in 0u32..take {
-                if c.u8(buf + i + j) == 10u8 {
-                    take = j + 1u32
-                    break true
+        if (flags & OSF_IONBF) == 0u32 && os_ensure_buf(mut c, f) {
+            let sbuf = c.u32(f + OF_BUF)
+            let sbuf64 = sbuf.to_u64()
+            while i < limit {
+                let rpos = if (c.u32(f + OF_FLAGS) & OSF_DIR_READ) != 0u32 { c.u32(f + OF_POS) } else { 0u32 }
+                let rlen = if (c.u32(f + OF_FLAGS) & OSF_DIR_READ) != 0u32 { c.u32(f + OF_LEN) } else { 0u32 }
+                if rpos >= rlen {
+                    let (got, eof, err) = os_stream_fill_read(mut c, f)
+                    if err {
+                        if i == 0u32 { return 0u32 }
+                        break
+                    }
+                    if eof || got == 0u32 { break }
+                    rpos = 0u32
+                    rlen = got
                 }
-            } else { false }
-            os_fd_set_offset(mut c, fd, off + take.to_u64())
-            i = i + take
-            if hit_nl { break }
+                let avail = std.num.min(limit - i, rlen - rpos)
+                let take = avail
+                let hit_nl = false
+                let base = sbuf64 + rpos.to_u64()
+                for j in 0u32..avail {
+                    if c.m[base + j.to_u64()] == 10u8 {
+                        take = j + 1u32
+                        hit_nl = true
+                        break
+                    }
+                }
+                copy(mut c, buf + i, sbuf + rpos, take)
+                i = i + take
+                rpos = rpos + take
+                if rpos >= rlen {
+                    c.set_u32(f + OF_POS, 0u32)
+                    c.set_u32(f + OF_LEN, 0u32)
+                    c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) & ~OSF_DIR_READ)
+                } else {
+                    c.set_u32(f + OF_POS, rpos)
+                }
+                if hit_nl { break }
+            }
+            if i == 0u32 && n > 1i32 { return 0u32 }
+            c.set_u8(buf + i, 0u8)
+            return buf
         }
-        if i == 0u32 && n > 1i32 { return 0u32 }
-        c.set_u8(buf + i, 0u8)
-        return buf
     }
     while i < limit {
         let ch = c.fgetc(f)
@@ -1068,7 +1465,7 @@ pub fn Cx.clearerr(mut c: Cx, fp: u32) {
     c.set_u32(f + OF_FLAGS, c.u32(f + OF_FLAGS) & ~(OSF_EOF | OSF_ERR))
 }
 
-@overflow(wrap) pub fn Cx.ftello(mut c: Cx, fp: u32) -> i64 needs { std.sys.Fs } {
+@overflow(wrap) pub fn Cx.ftello(mut c: Cx, fp: u32) -> i64 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return -1i64 }
     let flags = c.u32(f + OF_FLAGS)
@@ -1077,22 +1474,36 @@ pub fn Cx.clearerr(mut c: Cx, fp: u32) {
         return -1i64
     }
     if (flags & OSF_DISK) != 0u32 {
-        let pos = c.lseek(c.i32(f + OF_FD), 0i64, 1i32)
-        if pos < 0i64 { return -1i64 }
+        if (flags & OSF_DIR_WRITE) != 0u32 && (flags & OSF_APPEND) != 0u32 {
+            if os_stream_flush_write(mut c, f) != 0i32 { return -1i64 }
+            flags = c.u32(f + OF_FLAGS)
+        }
+        let raw_pos = c.lseek(c.i32(f + OF_FD), 0i64, 1i32)
+        if raw_pos < 0i64 { return -1i64 }
+        let pos = if (flags & OSF_DIR_WRITE) != 0u32 {
+            raw_pos + c.u32(f + OF_POS).to_i64()
+        } else if (flags & OSF_DIR_READ) != 0u32 {
+            let rpos = c.u32(f + OF_POS)
+            let rlen = c.u32(f + OF_LEN)
+            let unread = if rlen > rpos { (rlen - rpos).to_i64() } else { 0i64 }
+            if raw_pos >= unread { raw_pos - unread } else { 0i64 }
+        } else {
+            raw_pos
+        }
         return if c.i32(f + OF_UNGET) >= 0i32 && pos > 0i64 { pos - 1i64 } else { pos }
     }
     let pos = c.u32(f + OF_POS).to_i64()
     if c.i32(f + OF_UNGET) >= 0i32 && pos > 0i64 { pos - 1i64 } else { pos }
 }
 
-pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs } {
+pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let pos = c.ftello(fp)
     if pos < 0i64 { return -1i32 }
     if pos > 0x7fffffffi64 { c.set_errno(EOVERFLOW); return -1i32 }
     pos.to_i32()
 }
 
-@overflow(wrap) pub fn Cx.fseeko(mut c: Cx, fp: u32, offset: i64, whence: i32) -> i32 needs { std.sys.Fs } {
+@overflow(wrap) pub fn Cx.fseeko(mut c: Cx, fp: u32, offset: i64, whence: i32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return -1i32 }
     let flags = c.u32(f + OF_FLAGS)
@@ -1101,11 +1512,25 @@ pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs } {
         return -1i32
     }
     if (flags & OSF_DISK) != 0u32 {
-        let adj = if whence == 1i32 && c.i32(f + OF_UNGET) >= 0i32 { offset - 1i64 } else { offset }
+        if (flags & OSF_DIR_WRITE) != 0u32 {
+            if os_stream_flush_write(mut c, f) != 0i32 { return -1i32 }
+            flags = c.u32(f + OF_FLAGS)
+        }
+        let adj = offset
+        if whence == 1i32 {
+            if (flags & OSF_DIR_READ) != 0u32 {
+                let rpos = c.u32(f + OF_POS)
+                let rlen = c.u32(f + OF_LEN)
+                if rlen > rpos { adj = adj - (rlen - rpos).to_i64() }
+            }
+            if c.i32(f + OF_UNGET) >= 0i32 { adj = adj - 1i64 }
+        }
         let res = c.lseek(c.i32(f + OF_FD), adj, whence)
         if res < 0i64 { return -1i32 }
+        c.set_u32(f + OF_POS, 0u32)
+        c.set_u32(f + OF_LEN, 0u32)
         c.set_i32(f + OF_UNGET, -1i32)
-        c.set_u32(f + OF_FLAGS, flags & ~OSF_EOF)
+        c.set_u32(f + OF_FLAGS, flags & ~(OSF_EOF | OSF_DIR_READ))
         return 0i32
     }
     let cur = c.u32(f + OF_POS).to_i64()
@@ -1127,16 +1552,16 @@ pub fn Cx.ftell(mut c: Cx, fp: u32) -> i32 needs { std.sys.Fs } {
     0i32
 }
 
-pub fn Cx.fseek(mut c: Cx, fp: u32, offset: i32, whence: i32) -> i32 needs { std.sys.Fs } {
+pub fn Cx.fseek(mut c: Cx, fp: u32, offset: i32, whence: i32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     c.fseeko(fp, offset.to_i64(), whence)
 }
 
-pub fn Cx.rewind(mut c: Cx, fp: u32) needs { std.sys.Fs } {
+pub fn Cx.rewind(mut c: Cx, fp: u32) needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let _ = c.fseeko(fp, 0i64, 0i32)
     c.clearerr(fp)
 }
 
-pub fn Cx.fgetpos(mut c: Cx, fp: u32, pos: u32) -> i32 needs { std.sys.Fs } {
+pub fn Cx.fgetpos(mut c: Cx, fp: u32, pos: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     if pos == 0u32 { c.set_errno(EINVAL); return -1i32 }
     let off = c.ftello(fp)
     if off < 0i64 { return -1i32 }
@@ -1144,7 +1569,7 @@ pub fn Cx.fgetpos(mut c: Cx, fp: u32, pos: u32) -> i32 needs { std.sys.Fs } {
     0i32
 }
 
-pub fn Cx.fsetpos(mut c: Cx, fp: u32, pos: u32) -> i32 needs { std.sys.Fs } {
+pub fn Cx.fsetpos(mut c: Cx, fp: u32, pos: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     if pos == 0u32 { c.set_errno(EINVAL); return -1i32 }
     c.fseeko(fp, c.i64(pos), 0i32)
 }
@@ -1157,18 +1582,61 @@ pub fn Cx.fileno(mut c: Cx, fp: u32) -> i32 {
     fd
 }
 
-pub fn Cx.setvbuf(mut c: Cx, fp: u32, buf: u32, mode: i32, size: u32) -> i32 {
-    let _ = buf
-    let _ = size
+@overflow(wrap) pub fn Cx.setvbuf(mut c: Cx, fp: u32, buf: u32, mode: i32, size: u32) -> i32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return -1i32 }
     if mode != 0i32 && mode != 1i32 && mode != 2i32 { c.set_errno(EINVAL); return -1i32 }
+    let flags = c.u32(f + OF_FLAGS)
+    // Memory streams already manage their own backing buffer; accept valid mode as a no-op.
+    if (flags & (OSF_MEMSTREAM | OSF_FMEMOPEN)) != 0u32 { return 0i32 }
+    if os_stream_flush_one(mut c, f) != 0i32 { return -1i32 }
+    flags = c.u32(f + OF_FLAGS)
+
+    let old_buf = c.u32(f + OF_BUF)
+    if (flags & OSF_OWN_BUF) != 0u32 && old_buf != 0u32 { c.free(old_buf) }
+    let base_flags = flags & ~(OSF_BUF_MODE_MASK | OSF_OWN_BUF | OSF_USER_BUF | OSF_DIR_READ | OSF_DIR_WRITE)
+    c.set_u32(f + OF_BUF, 0u32)
+    c.set_u32(f + OF_CAP, 0u32)
+    c.set_u32(f + OF_POS, 0u32)
+    c.set_u32(f + OF_LEN, 0u32)
+
+    if mode == 2i32 {
+        c.set_u32(f + OF_FLAGS, base_flags | OSF_IONBF)
+        return 0i32
+    }
+    let mode_bit = if mode == 0i32 { OSF_IOFBF } else { OSF_IOLBF }
+    if buf != 0u32 && size > 0u32 {
+        if buf < RT_LO || !fits(c, buf, size) || !c.write_ok(buf, size) {
+            c.set_u32(f + OF_FLAGS, base_flags | OSF_IONBF)
+            c.set_errno(EINVAL)
+            return -1i32
+        }
+        c.set_u32(f + OF_BUF, buf)
+        c.set_u32(f + OF_CAP, size)
+        c.set_u32(f + OF_FLAGS, base_flags | mode_bit | OSF_USER_BUF)
+        return 0i32
+    }
+    if size > 0u32 {
+        let alloc_sz = std.num.min(size, OS_STDIO_MAX_USER_ALLOC)
+        let nb = c.malloc(alloc_sz)
+        if nb == 0u32 {
+            c.set_u32(f + OF_FLAGS, base_flags | OSF_IONBF)
+            c.set_errno(ENOMEM)
+            return -1i32
+        }
+        c.set_u32(f + OF_BUF, nb)
+        c.set_u32(f + OF_CAP, alloc_sz)
+        c.set_u32(f + OF_FLAGS, base_flags | mode_bit | OSF_OWN_BUF)
+        return 0i32
+    }
+    // `buf == NULL && size == 0`: select mode and let lazy allocation create default buffer.
+    c.set_u32(f + OF_FLAGS, base_flags | mode_bit)
     0i32
 }
-pub fn Cx.setbuf(mut c: Cx, fp: u32, buf: u32) {
+pub fn Cx.setbuf(mut c: Cx, fp: u32, buf: u32) needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     let _ = c.setvbuf(fp, buf, if buf == 0u32 { 2i32 } else { 0i32 }, 1024u32)
 }
-pub fn Cx.setlinebuf(mut c: Cx, fp: u32) { let _ = c.setvbuf(fp, 0u32, 1i32, 0u32) }
+pub fn Cx.setlinebuf(mut c: Cx, fp: u32) needs { std.sys.Fs, std.sys.Stdio, SockCaps } { let _ = c.setvbuf(fp, 0u32, 1i32, 0u32) }
 
 pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = c; let _ = fp }
 pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = c; let _ = fp; 0i32 }

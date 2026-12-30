@@ -192,6 +192,7 @@ pub struct Cx {
 pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
     if c.finalized || c.finalizing != 0u8 { return }
     defer {
+        if !c.fault && !c.exited { host_flush_stdio(mut c) }
         c.finalized = true
         c.finalizing = 0u8
         host_close_all(mut c)
@@ -200,10 +201,11 @@ pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
     control_run_atexit_and_dtors(mut c)?
 }
 
-/// Returns `true` iff `c.res` holds no live unborrowed host handles, so restoring
-/// a guest memory snapshot cannot orphan or alias live host descriptors.
+/// Returns `true` iff `c.res` holds no live unborrowed host handles and no dirty
+/// unflushed `os_stdio` output buffers, so restoring a guest memory snapshot
+/// cannot orphan/alias live host descriptors or lose/duplicate buffered output.
 @inline pub fn Cx.can_restore_snapshot(c: Cx) -> bool {
-    !c.res.has_live_unborrowed()
+    !c.res.has_live_unborrowed() && c.res.stdio_dirty == 0u32
 }
 
 /// Restores a guest memory snapshot into `c.m[0..snap.len()]`, failing closed

@@ -71,6 +71,24 @@ priv const DIR_OFF_INDEX: u32 = 16u32
 priv const DIR_OFF_ENTRY: u32 = 24u32
 priv const DIR_STRUCT_SIZE: u32 = 304u32
 
+/// Reads a NUL-terminated guest path directly into `std.path.OsPath` from guest bytes
+/// without UTF-8 validation or intermediate `str` allocation, supporting raw POSIX byte paths.
+@overflow(wrap) pub fn os_fs_read_os_path(mut c: Cx, p: u32) -> Option<std.path.OsPath> {
+    if p == 0u32 { c.set_errno(EFAULT); return .None }
+    let start = p.to_u64()
+    let mlen = c.mem_len()
+    if start >= mlen { c.set_errno(EFAULT); return .None }
+    let limit = std.num.min(mlen - start, 4096u64)
+    let n = 0u64
+    while n < limit && c.m[start + n] != 0u8 { n += 1u64 }
+    if n == limit && (start + n >= mlen || c.m[start + n] != 0u8) {
+        c.set_errno(ENAMETOOLONG)
+        return .None
+    }
+    if n == 0u64 { c.set_errno(ENOENT); return .None }
+    .Some(std.path.OsPath.from_bytes(c.m[start..start + n]))
+}
+
 @overflow(wrap) priv fn os_fs_read_path(mut c: Cx, p: u32) -> Option<str> {
     if p == 0u32 { c.set_errno(EFAULT); return .None }
     let start = p.to_u64()
@@ -140,7 +158,7 @@ priv const DIR_STRUCT_SIZE: u32 = 304u32
 
 /// Shared open helper (also callable from `os_stdio` without variadic `va`).
 @overflow(wrap) pub fn os_open_mode(mut c: Cx, path: u32, flags: i32, mode: u32) -> i32 needs { std.sys.Fs } {
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
     let uflags = flags.to_u32()
     let acc = uflags & OS_O_ACCMODE
     let creat = (uflags & OS_O_CREAT) != 0u32
@@ -197,9 +215,9 @@ priv const DIR_STRUCT_SIZE: u32 = 304u32
     let eff_mode = if mode == 0u32 { 0o644u32 } else { mode & 0o7777u32 }
     let opened = try {
         if creat {
-            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), how, eff_mode)?
+            std.sys.Fs.open_mode_os(op, how, eff_mode)?
         } else {
-            std.sys.Fs.open(p, how)?
+            std.sys.Fs.open_os(op, how)?
         }
     }
     let h = match opened {
@@ -269,31 +287,23 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
 // Read / write / pread / pwrite / lseek
 // ---------------------------------------------------------------------------
 
-@overflow(wrap) pub fn Cx.pread(mut c: Cx, fd: i32, buf: u32, count: u32, offset: i64) -> i32 needs { std.sys.Fs } {
-    if offset < 0i64 { c.set_errno(EINVAL); return -1i32 }
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
-    if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
-    if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
-    if count == 0u32 { return 0i32 }
-    if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
-
-    let raw = os_fd_raw(mut c, fd)
+/// Shared positioned read using reusable capped 64 KiB `c.res.fs_scratch` (cleared before/after).
+@overflow(wrap) priv fn os_fs_pread_raw(mut c: Cx, raw: i32, buf: u32, count: u32, offset: u64) -> i32 needs { std.sys.Fs } {
     let want = std.num.min(count.to_u64(), 0x7fffffffu64)
-    let tmp = std.bytes.Bytes.with_capacity(std.num.min(want, OS_RW_CHUNK))
     let total = 0u64
-    let cur_off = offset.to_u64()
+    let cur_off = offset
 
     while total < want {
         let chunk = std.num.min(want - total, OS_RW_CHUNK)
-        tmp.clear()
+        c.res.fs_scratch.clear()
         let h = os_fd_borrow(raw)
-        let r = try { std.sys.Fs.read_at(h, cur_off, chunk, mut tmp)? }
+        let r = try { std.sys.Fs.read_at(h, cur_off, chunk, mut c.res.fs_scratch)? }
         os_fd_release(move h)
         match r {
             .Ok(got) => {
                 if got == 0u64 { break }
-                if !put_bytes(mut c, buf + total.to_u32(), tmp.view_of()[0u64..got]) {
+                if !put_bytes(mut c, buf + total.to_u32(), c.res.fs_scratch.view_of()[0u64..got]) {
+                    c.res.fs_scratch.clear()
                     c.set_errno(EFAULT)
                     return -1i32
                 }
@@ -302,47 +312,66 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
                 if got < chunk { break }
             }
             .Err(e) => {
+                c.res.fs_scratch.clear()
                 if total > 0u64 { break }
                 c.set_errno(errno_from_io(e))
                 return -1i32
             }
         }
     }
+    c.res.fs_scratch.clear()
     total.to_i32()
 }
 
+@overflow(wrap) pub fn Cx.pread(mut c: Cx, fd: i32, buf: u32, count: u32, offset: i64) -> i32 needs { std.sys.Fs } {
+    if offset < 0i64 { c.set_errno(EINVAL); return -1i32 }
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { c.set_errno(EBADF); return -1i32 }
+    let ofd = c.res.ofds[oidx.to_u64()]
+    if ofd.kind != .File { c.set_errno(ESPIPE); return -1i32 }
+    if (ofd.status_flags & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
+    if count == 0u32 { return 0i32 }
+    if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
+    os_fs_pread_raw(mut c, ofd.raw_fd, buf, count, offset.to_u64())
+}
+
 @overflow(wrap) pub fn os_fs_read_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
-    if kind == OS_FD_FILE {
-        if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
-        let off = os_fd_offset(mut c, fd)
-        let n = c.pread(fd, buf, count, off.to_i64())
-        if n > 0i32 { os_fd_set_offset(mut c, fd, off + n.to_u64()) }
-        return n
-    }
-    if kind == OS_FD_STDIN {
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { c.set_errno(EBADF); return -1i32 }
+    let ou = oidx.to_u64()
+    let ofd = c.res.ofds[ou]
+    if ofd.kind == .File {
+        if (ofd.status_flags & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
         if count == 0u32 { return 0i32 }
         if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
-        let raw = os_fd_raw(mut c, fd)
+        let n = os_fs_pread_raw(mut c, ofd.raw_fd, buf, count, ofd.offset)
+        if n > 0i32 { c.res.ofds[ou].offset = ofd.offset + n.to_u64() }
+        return n
+    }
+    if ofd.kind == .Stdin {
+        if count == 0u32 { return 0i32 }
+        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
         let want = std.num.min(count.to_u64(), OS_RW_CHUNK)
-        let tmp = std.bytes.Bytes.with_capacity(want)
-        let h = os_fd_borrow(raw)
-        let r = try { std.sys.Fs.read_some_max(h, mut tmp, want)? }
+        c.res.fs_scratch.clear()
+        let h = os_fd_borrow(ofd.raw_fd)
+        let r = try { std.sys.Fs.read_some_max(h, mut c.res.fs_scratch, want)? }
         os_fd_release(move h)
-        match r {
+        let res = match r {
             .Ok(got) => {
-                if got > 0u64 && !put_bytes(mut c, buf, tmp.view_of()[0u64..got]) {
+                if got > 0u64 && !put_bytes(mut c, buf, c.res.fs_scratch.view_of()[0u64..got]) {
+                    c.res.fs_scratch.clear()
                     c.set_errno(EFAULT)
                     return -1i32
                 }
-                return got.to_i32()
+                got.to_i32()
             }
             .Err(e) => {
                 c.set_errno(errno_from_io(e))
-                return -1i32
+                -1i32
             }
         }
+        c.res.fs_scratch.clear()
+        return res
     }
     c.set_errno(EBADF)
     -1i32
@@ -350,17 +379,17 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
 
 @overflow(wrap) pub fn Cx.pwrite(mut c: Cx, fd: i32, buf: u32, count: u32, offset: i64) -> i32 needs { std.sys.Fs } {
     if offset < 0i64 { c.set_errno(EINVAL); return -1i32 }
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
-    if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
-    if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EBADF); return -1i32 }
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { c.set_errno(EBADF); return -1i32 }
+    let ofd = c.res.ofds[oidx.to_u64()]
+    if ofd.kind != .File { c.set_errno(ESPIPE); return -1i32 }
+    if (ofd.status_flags & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EBADF); return -1i32 }
     if count == 0u32 { return 0i32 }
     if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
 
-    let raw = os_fd_raw(mut c, fd)
     let want = std.num.min(count.to_u64(), 0x7fffffffu64)
     let start = buf.to_u64()
-    let h = os_fd_borrow(raw)
+    let h = os_fd_borrow(ofd.raw_fd)
     let r = try { std.sys.Fs.write_at(h, offset.to_u64(), c.m[start..start + want])? }
     os_fd_release(move h)
     match r {
@@ -373,15 +402,17 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
 }
 
 @overflow(wrap) pub fn os_fs_write_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { FsCaps } {
-    let kind = os_fd_kind(mut c, fd)
-    if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
-    if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
+    c.res.ensure_init()
+    let .Some(oidx) = c.res.lookup_ofde_idx(fd) else { c.set_errno(EBADF); return -1i32 }
+    let ou = oidx.to_u64()
+    let ofd = c.res.ofds[ou]
+    if ofd.kind == .Stdin { c.set_errno(EBADF); return -1i32 }
+    if ofd.kind == .Stdout || ofd.kind == .Stderr {
         if count == 0u32 { return 0i32 }
         if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
-        let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), 0x7fffffffu64)
         let start = buf.to_u64()
-        let h = os_fd_borrow(raw)
+        let h = os_fd_borrow(ofd.raw_fd)
         let r = try { std.sys.Fs.write_all(h, c.m[start..start + want])? }
         os_fd_release(move h)
         return match r {
@@ -389,17 +420,16 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
             .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
         }
     }
-    let flags = os_fd_flags(mut c, fd)
+    let flags = ofd.status_flags
     if (flags & OS_O_ACCMODE) == OS_O_RDONLY { c.set_errno(EBADF); return -1i32 }
     if count == 0u32 { return 0i32 }
     if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
 
-    let raw = os_fd_raw(mut c, fd)
     let want = std.num.min(count.to_u64(), 0x7fffffffu64)
     let start = buf.to_u64()
 
     if (flags & OS_FD_HOST_APPEND) != 0u32 {
-        let h = os_fd_borrow(raw)
+        let h = os_fd_borrow(ofd.raw_fd)
         let r = try { std.sys.Fs.write_all(h, c.m[start..start + want])? }
         let new_sz: Option<u64> = if r is .Ok(_) {
             try { .Some(std.sys.Fs.size(h)?) } catch { std.sys.IoError { .. } => .None }
@@ -409,14 +439,14 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
         os_fd_release(move h)
         return match r {
             .Ok(_) => {
-                if new_sz is .Some(sz) { os_fd_set_offset(mut c, fd, sz) }
+                if new_sz is .Some(sz) { c.res.ofds[ou].offset = sz }
                 want.to_i32()
             }
             .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
         }
     }
     if (flags & OS_O_APPEND) != 0u32 {
-        let h = os_fd_borrow(raw)
+        let h = os_fd_borrow(ofd.raw_fd)
         let sz_r = try { std.sys.Fs.size(h)? }
         let end = match sz_r {
             .Ok(sz) => sz
@@ -430,19 +460,19 @@ pub fn os_fs_close_raw_quiet(raw: i32) needs { FsCaps } {
         os_fd_release(move h)
         return match r {
             .Ok(wrote) => {
-                os_fd_set_offset(mut c, fd, end + wrote)
+                c.res.ofds[ou].offset = end + wrote
                 wrote.to_i32()
             }
             .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
         }
     }
-    let off = os_fd_offset(mut c, fd)
-    let h = os_fd_borrow(raw)
+    let off = ofd.offset
+    let h = os_fd_borrow(ofd.raw_fd)
     let r = try { std.sys.Fs.write_at(h, off, c.m[start..start + want])? }
     os_fd_release(move h)
     match r {
         .Ok(wrote) => {
-            os_fd_set_offset(mut c, fd, off + wrote)
+            c.res.ofds[ou].offset = off + wrote
             wrote.to_i32()
         }
         .Err(e) => {
@@ -511,8 +541,8 @@ pub fn Cx.ftruncate(mut c: Cx, fd: i32, length: i64) -> i32 needs { std.sys.Fs }
 
 pub fn Cx.truncate(mut c: Cx, path: u32, length: i64) -> i32 needs { std.sys.Fs } {
     if length < 0i64 { c.set_errno(EINVAL); return -1i32 }
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let opened = try { std.sys.Fs.open(p, std.sys.OpenHow.WriteOnly)? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let opened = try { std.sys.Fs.open_os(op, std.sys.OpenHow.WriteOnly)? }
     let h = match opened {
         .Ok(fd_h) => fd_h
         .Err(e) => {
@@ -681,8 +711,8 @@ pub fn os_fs_fcntl_ofd_setlk(
 
 pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
     if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.stat_follow_os(op)? }
     match r {
         .Ok(st) => { os_fs_write_stat(mut c, out, st); 0i32 }
         .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
@@ -691,8 +721,8 @@ pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 
 pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
     if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let r = try { std.sys.Fs.lstat(p)? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.stat_os(op)? }
     match r {
         .Ok(st) => { os_fs_write_stat(mut c, out, st); 0i32 }
         .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
@@ -721,8 +751,8 @@ pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 }
 
 pub fn Cx.unlink(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let st_r = try { std.sys.Fs.lstat(p)? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let st_r = try { std.sys.Fs.stat_os(op)? }
     match st_r {
         .Ok(st) => {
             if st.kind is .Dir {
@@ -736,7 +766,7 @@ pub fn Cx.unlink(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
         }
     }
     try {
-        std.sys.Fs.remove(p)?
+        std.sys.Fs.remove_os(op)?
         0i32
     } catch {
         e => {
@@ -747,8 +777,8 @@ pub fn Cx.unlink(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
 }
 
 pub fn Cx.rmdir(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let st_r = try { std.sys.Fs.lstat(p)? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let st_r = try { std.sys.Fs.stat_os(op)? }
     match st_r {
         .Ok(st) => {
             if !(st.kind is .Dir) {
@@ -762,7 +792,7 @@ pub fn Cx.rmdir(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
         }
     }
     try {
-        std.sys.Fs.remove(p)?
+        std.sys.Fs.remove_os(op)?
         0i32
     } catch {
         e => {
@@ -773,10 +803,10 @@ pub fn Cx.rmdir(mut c: Cx, path: u32) -> i32 needs { std.sys.Fs } {
 }
 
 pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 needs { std.sys.Fs } {
-    let .Some(src) = os_fs_read_path(mut c, old_path) else { return -1i32 }
-    let .Some(dst) = os_fs_read_path(mut c, new_path) else { return -1i32 }
+    let .Some(src) = os_fs_read_os_path(mut c, old_path) else { return -1i32 }
+    let .Some(dst) = os_fs_read_os_path(mut c, new_path) else { return -1i32 }
     try {
-        std.sys.Fs.rename(src, dst)?
+        std.sys.Fs.rename_os(src, dst)?
         0i32
     } catch {
         e => {
@@ -787,9 +817,9 @@ pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 needs { std.sys
 }
 
 pub fn Cx.mkdir(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
     try {
-        std.sys.Fs.create_dir_mode(p, mode.to_u32())?
+        std.sys.Fs.create_dir_mode_os(op, mode.to_u32())?
         0i32
     } catch {
         e => {
@@ -801,8 +831,8 @@ pub fn Cx.mkdir(mut c: Cx, path: u32, mode: u16) -> i32 needs { std.sys.Fs } {
 
 pub fn Cx.access(mut c: Cx, path: u32, amode: i32) -> i32 needs { std.sys.Fs } {
     if (amode & ~7i32) != 0i32 { c.set_errno(EINVAL); return -1i32 }
-    let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
-    let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+    let .Some(op) = os_fs_read_os_path(mut c, path) else { return -1i32 }
+    let r = try { std.sys.Fs.stat_follow_os(op)? }
     let st = match r {
         .Ok(s) => s
         .Err(e) => { c.set_errno(errno_from_io(e)); return -1i32 }

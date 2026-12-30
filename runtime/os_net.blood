@@ -1116,11 +1116,10 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     let start = buf.to_u64()
     let max_chunk = if stype == OS_SOCK_DGRAM { OS_NET_DGRAM_CHUNK } else { OS_NET_IO_CHUNK }
     let want = std.num.min(len.to_u64(), max_chunk)
-    let tx = std.bytes.Bytes.with_capacity(want)
-    tx.push_bytes(c.m[start..start + want])
+    let empty: [u8; 0] = []
     let h = os_fd_borrow(raw)
     if temp_nb { os_set_nb_quiet(h, true) }
-    let r = try { std.sys.Net.send_from(h, tx, 0u64)? }
+    let r = try { std.sys.Net.send_vectored2(h, c.m[start..start + want], empty[0u64..0u64])? }
     if temp_nb { os_set_nb_quiet(h, false) }
     os_fd_release(move h)
     match r {
@@ -1220,26 +1219,32 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
         let raw = c.res.ofds[oidx.to_u64()].raw_fd
         let want = std.num.min(len.to_u64(), OS_NET_DGRAM_CHUNK)
         let cap = if want == 0u64 { 1u64 } else { want }
-        let tmp = std.bytes.Bytes.with_capacity(std.num.min(cap, 4096u64))
+        c.res.net_scratch.clear()
         let h = os_fd_borrow(raw)
         if temp_nb { os_set_nb_quiet(h, true) }
-        let r = try { std.sys.Net.recv_from(h, mut tmp, cap)? }
+        let r = try { std.sys.Net.recv_from(h, mut c.res.net_scratch, cap)? }
         if temp_nb { os_set_nb_quiet(h, false) }
         os_fd_release(move h)
-        return match r {
+        let res = match r {
             .Ok(info) => {
                 let copy_n = std.num.min(info.len, want)
-                if copy_n > 0u64 && !put_bytes(mut c, buf, tmp.view_of()[0u64..copy_n]) {
+                if copy_n > 0u64 && !put_bytes(mut c, buf, c.res.net_scratch.view_of()[0u64..copy_n]) {
+                    c.res.net_scratch.clear()
                     c.set_errno(EFAULT)
                     return -1i32
                 }
                 if src_addr != 0u32 && addrlen != 0u32 {
-                    if !os_write_ip_sockaddr_trunc(mut c, src_addr, addrlen, info.addr) { return -1i32 }
+                    if !os_write_ip_sockaddr_trunc(mut c, src_addr, addrlen, info.addr) {
+                        c.res.net_scratch.clear()
+                        return -1i32
+                    }
                 }
                 copy_n.to_i32()
             }
             .Err(e) => { c.set_errno(errno_from_io(e)); -1i32 }
         }
+        c.res.net_scratch.clear()
+        return res
     }
 
     if st == SOCK_ST_CONNECTING {
@@ -1259,21 +1264,21 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     let raw = c.res.ofds[oidx.to_u64()].raw_fd
     let want = std.num.min(len.to_u64(), OS_NET_IO_CHUNK)
     let waitall = (mflags & OS_MSG_WAITALL) != 0i32 && (flags & SF_NONBLOCK) == 0u32 && (mflags & OS_MSG_DONTWAIT) == 0i32
-    let tmp = std.bytes.Bytes.with_capacity(std.num.min(want, 65536u64))
     let total = 0u64
 
     while total < want {
-        tmp.clear()
-        let chunk = want - total
+        c.res.net_scratch.clear()
+        let chunk = std.num.min(want - total, OS_NET_DGRAM_CHUNK)
         let h = os_fd_borrow(raw)
         if temp_nb { os_set_nb_quiet(h, true) }
-        let r = try { std.sys.Net.recv_upto(h, mut tmp, chunk)? }
+        let r = try { std.sys.Net.recv_upto(h, mut c.res.net_scratch, chunk)? }
         if temp_nb { os_set_nb_quiet(h, false) }
         os_fd_release(move h)
         match r {
             .Ok(got) => {
                 if got == 0u64 { break }
-                if !put_bytes(mut c, buf + total.to_u32(), tmp.view_of()[0u64..got]) {
+                if !put_bytes(mut c, buf + total.to_u32(), c.res.net_scratch.view_of()[0u64..got]) {
+                    c.res.net_scratch.clear()
                     c.set_errno(EFAULT)
                     return -1i32
                 }
@@ -1281,12 +1286,14 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
                 if !waitall { break }
             }
             .Err(e) => {
+                c.res.net_scratch.clear()
                 if total > 0u64 { break }
                 c.set_errno(errno_from_io(e))
                 return -1i32
             }
         }
     }
+    c.res.net_scratch.clear()
 
     if src_addr != 0u32 && addrlen != 0u32 {
         let fam = c.res.socks[su].domain.to_i32()
