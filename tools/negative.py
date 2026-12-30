@@ -94,12 +94,13 @@ def check():
         for name in ("compiler", "runtime", "include", "tools", "notices", "tests/harness",
                      "recipes/answer", "recipes/lz4", "catalog/packages/answer"):
             shutil.copytree(ROOT / name, p / name)
-        for f in ["c2blood", "sources.lock.json"]:
+        for f in ["c2blood", "dev", "sources.lock.json"]:
             shutil.copy2(ROOT / f, p)
         pkg = p / "catalog/packages/answer"
         (pkg / "handwritten.txt").write_text("preserve this")
         env = dict(ENV, C2BLOOD_BLOOD=TOOLS["blood"], C2BLOOD_CLANG=TOOLS["clang"])
         cli = str(p / "c2blood")
+        dev_cli = str(p / "dev")
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         good = hashes(pkg)
         passes = []
@@ -109,8 +110,8 @@ def check():
         original_manifest = manifest.read_bytes()
         m = json.loads(original_manifest)
 
-        def bad(name, message, args=("build", "answer"), override=None):
-            child = subprocess.run([cli, *args], cwd=BUILD, env={**env, **(override or {})},
+        def bad(name, message, args=("build", "answer"), override=None, prog=None):
+            child = subprocess.run([prog or cli, *args], cwd=BUILD, env={**env, **(override or {})},
                                    capture_output=True, text=True, timeout=60)
             require(child.returncode > 0 and message in child.stderr and "Traceback" not in child.stderr,
                     f"{name} expected failure containing {message!r}: {child.returncode} {child.stderr[:700]}")
@@ -357,16 +358,16 @@ def check():
         run(["blood", "--db", p / ".local/verify-db", "test", "."], cwd=pkg, env={"BLOOD_NO_VERDICT_CACHE": "1"})
         run([cli, "build", "answer"], cwd=BUILD, env=env)
         require(hashes(pkg) == good, "regeneration changed a wrapper or an unrelated file")
-        # Exercise standalone installation (`c2blood install`) and isolated binary execution
+        # Exercise standalone installation (`./dev install`) and isolated binary execution
         # with no c2blood checkout, no C2BLOOD_HOME, and an unrelated working directory.
         solo_bin_dir = p / ".local/tmp/standalone bin"
         mit_notice = p / "notices/MIT.txt"
         mit_orig = mit_notice.read_bytes()
         mit_notice.write_bytes(mit_orig + b"\n")
         bad("stale-assets-install", "embedded asset content mismatch",
-            ("install", "--dir", str(solo_bin_dir)))
+            ("install", "--dir", str(solo_bin_dir)), prog=dev_cli)
         mit_notice.write_bytes(mit_orig)
-        inst = json.loads(run([cli, "install", "--dir", str(solo_bin_dir)], cwd=BUILD, env=env).decode())
+        inst = json.loads(run([dev_cli, "install", "--dir", str(solo_bin_dir)], cwd=BUILD, env=env).decode())
         solo_bin = Path(inst["binary"])
         require(solo_bin.is_file() and not solo_bin.is_symlink() and os.access(solo_bin, os.X_OK),
                 f"installed binary invalid: {inst}")
@@ -496,11 +497,25 @@ def check():
         require(c_rec["cache"] == {"hits": 0, "misses": 2} and c_nc["cache"] == {"hits": 0, "misses": 2}
                 and c_rec["result"]["tree_sha256"] == c_nc["result"]["tree_sha256"],
                 f"corrupted cache recovery failed: {c_rec} vs {c_nc}")
-        # Checkout-only command fails cleanly in standalone mode.
+        # Repo-only dev commands are not exposed on standalone installed c2blood,
+        # and internal `_dev` dispatch refuses cleanly outside a checkout.
         job_fail = subprocess.run([str(solo_bin), "job"], cwd=solo_work, env=solo_env,
                                   capture_output=True, text=True, timeout=30)
-        require(job_fail.returncode > 0 and "requires a c2blood repository checkout" in job_fail.stderr,
-                f"standalone job did not refuse cleanly: {job_fail.returncode} {job_fail.stderr[:400]}")
+        require(job_fail.returncode == 2 and "unrecognized subcommand" in job_fail.stderr
+                and "Traceback" not in job_fail.stderr,
+                f"standalone job did not fail as unknown command: {job_fail.returncode} {job_fail.stderr[:400]}")
+        passes.append("standalone-unknown-job")
+        cons_fail = subprocess.run([str(solo_bin), "consumer", "sql", "sqlite"], cwd=solo_work, env=solo_env,
+                                   capture_output=True, text=True, timeout=30)
+        require(cons_fail.returncode == 2 and "unrecognized subcommand" in cons_fail.stderr
+                and "Traceback" not in cons_fail.stderr,
+                f"standalone consumer did not fail as unknown command: {cons_fail.returncode} {cons_fail.stderr[:400]}")
+        passes.append("standalone-unknown-consumer")
+        dev_fail = subprocess.run([str(solo_bin), "_dev", "job"], cwd=solo_work, env=solo_env,
+                                  capture_output=True, text=True, timeout=30)
+        require(dev_fail.returncode > 0 and "requires a c2blood repository checkout" in dev_fail.stderr
+                and "Traceback" not in dev_fail.stderr,
+                f"standalone _dev job did not refuse cleanly: {dev_fail.returncode} {dev_fail.stderr[:400]}")
         passes.append("standalone-checkout-only")
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
                 "isolated_patch_test": "passed", "nested_wildcard_test": "passed",

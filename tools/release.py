@@ -21,7 +21,7 @@ NAME = "c2blood-" + VERSION
 ARCHIVE = NAME + ".tar.gz"
 AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "packaging",
          "recipes", "runtime", "tests", "tools"}
-TOP = {"c2blood", "ci", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
+TOP = {"c2blood", "ci", "dev", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
        "PROVENANCE.md", "sources.lock.json", ".gitignore"}
 TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml", ".sh", ".rb",
         ".cmake", ".ini", ".cmd", ".ps1"}
@@ -117,7 +117,7 @@ def member_path(entry):
                     for p in relative.parts), f"private path in archive {entry.name}")
     if not entry.isdir():
         require(0 <= entry.size < MEMBER_MAX_BYTES, f"oversize file {entry.name}")
-        expected_exec = relative.as_posix() in ("ci", "c2blood", "install.sh") or is_capture_wrapper(relative)
+        expected_exec = relative.as_posix() in ("ci", "c2blood", "dev", "install.sh") or is_capture_wrapper(relative)
         require(expected_exec == bool(entry.mode & 0o111),
                 f"unexpected executable bit {entry.name}")
     return relative
@@ -211,6 +211,7 @@ def self_test():
     # Positive path & content allowances
     for rel, mode, sample in (
         (".github/workflows/ci.yml", 0o644, b"name: ci\n"),
+        ("dev", 0o755, b"#!/bin/sh\n"),
         ("install.sh", 0o755, b"#!/bin/sh\n"),
         ("packaging/homebrew/c2blood.rb", 0o644, b"class C2blood; end\n"),
         ("packaging/toolchain.cmake", 0o644, b"set(FOO 1)\n"),
@@ -252,6 +253,7 @@ def self_test():
         (NAME + "/compiler/__pycache__/obj", tarfile.REGTYPE, 0o644, 1),
         (NAME + "/vendor/musl/fnmatch.c", tarfile.REGTYPE, 0o644, 1),
         (NAME + "/tools/c2blood-cc", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/dev", tarfile.REGTYPE, 0o644, 1),
         (NAME + "/docs/too_big.txt", tarfile.REGTYPE, 0o644, MEMBER_MAX_BYTES),
     ):
         entry = tarfile.TarInfo(path)

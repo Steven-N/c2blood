@@ -126,7 +126,43 @@ test "fingerprint matches python sha256 of sorted compact json" {
     assert got == "0e09eeab5bdeab40e2af08a4432d53de29fc2ba94dfa38fae0871d749681cf68"
 }
 
-test "std.cli parser handles subcommands, flags, help, version, and empty option values" {
+test "std.cli parser handles end-user subcommands, workflow help order, version, and rejects dev commands" {
+    let d = parse_cli(["doctor", "--json"])?
+    match d.cmd {
+        .Doctor { json } => { assert json }
+        _ => { assert false }
+    }
+
+    let ini = parse_cli(["init", "greet", "--recipe", "./ports/greet", "--dest", "./packages/greet"])?
+    match ini.cmd {
+        .Init { name, recipe, dest, json } => {
+            assert name == "greet" && recipe == .Some("./ports/greet") && dest == .Some("./packages/greet") && !json
+        }
+        _ => { assert false }
+    }
+
+    let imp = parse_cli(["import", "--capture", "./cap", "--name", "mylib", "--target", "libmylib.a", "--json"])?
+    match imp.cmd {
+        .Import { capture, name, target, json, .. } => {
+            assert capture == .Some("./cap") && name == "mylib" && target == .Some("libmylib.a") && json
+        }
+        _ => { assert false }
+    }
+
+    let fa = parse_cli(["fetch", "--all"])?
+    match fa.cmd {
+        .Fetch { all, recipes, .. } => { assert all && recipes.is_empty() }
+        _ => { assert false }
+    }
+
+    let an = parse_cli(["analyze", "answer", "--suggest", "--no-cache"])?
+    match an.cmd {
+        .Analyze { suggest, no_cache, recipes, .. } => {
+            assert suggest && no_cache && recipes.len() == 1u64 && recipes[0] == "answer"
+        }
+        _ => { assert false }
+    }
+
     let b = parse_cli(["--no-lock", "build", "answer", "--out", "", "--phases"])?
     assert b.no_lock
     match b.cmd {
@@ -134,6 +170,22 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
             assert out == .Some("")
             assert phases
             assert recipes.len() == 1u64 && recipes[0] == "answer"
+        }
+        _ => { assert false }
+    }
+
+    let sc = parse_cli(["scaffold", "answer", "--dest", "./pkg", "--force"])?
+    match sc.cmd {
+        .Scaffold { recipe, dest, force, .. } => {
+            assert recipe == "answer" && dest == .Some("./pkg") && force
+        }
+        _ => { assert false }
+    }
+
+    let vf = parse_cli(["verify", "answer", "--dest", "./pkg"])?
+    match vf.cmd {
+        .Verify { dest, recipes, .. } => {
+            assert dest == .Some("./pkg") && recipes.len() == 1u64 && recipes[0] == "answer"
         }
         _ => { assert false }
     }
@@ -149,25 +201,6 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
         _ => { assert false }
     }
 
-    let u = parse_cli(["update", "lz4", "lz4-1.9.4", "--full"])?
-    match u.cmd {
-        .Update { full, key, pin } => {
-            assert full && key == "lz4" && pin == "lz4-1.9.4"
-        }
-        _ => { assert false }
-    }
-
-    let bd = parse_cli(["bench"])?
-    match bd.cmd {
-        .Bench { target } => { assert target == .Blocks }
-        _ => { assert false }
-    }
-    let bj = parse_cli(["bench", "build"])?
-    match bj.cmd {
-        .Bench { target } => { assert target == .Build }
-        _ => { assert false }
-    }
-
     let ver_ok = try {
         let _ = parse_cli(["--version"])?
         false
@@ -177,14 +210,34 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
     }
     assert ver_ok
 
-    let help_ok = try {
+    let help_msg = try {
         let _ = parse_cli(["--help"])?
-        false
+        assert false
+        ""
     } catch {
-        cli.Usage { code, kind: .Help { .. }, message, .. } => code == 0u8 && message.contains("c2blood") && message.contains("build")
-        cli.Usage { .. } => false
+        cli.Usage { code, kind: .Help { .. }, message, .. } => {
+            assert code == 0u8
+            message
+        }
+        cli.Usage { message, .. } => {
+            assert false
+            message
+        }
     }
-    assert help_ok
+    assert help_msg.contains("c2blood")
+    let ordered: Vec<str> = [
+        "\n  doctor ", "\n  init ", "\n  import ", "\n  fetch ",
+        "\n  analyze ", "\n  build ", "\n  scaffold ", "\n  verify ", "\n  test "
+    ]
+    let prev_pos = 0u64
+    for tok in ordered {
+        let pos = help_msg.find(tok) catch { NotFound => { assert false; 0u64 } }
+        assert pos > prev_pos
+        prev_pos = pos
+    }
+    for removed in ["\n  consumer", "\n  update", "\n  bench", "\n  job", "\n  demo", "\n  install"] {
+        assert !help_msg.contains(removed)
+    }
 
     let empty_err = try {
         let _ = parse_cli([])?
@@ -195,8 +248,67 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
     }
     assert empty_err
 
+    // Repo-development commands are rejected on end-user c2blood.
+    let rejected_dev: Vec<Vec<str>> = [
+        ["job"],
+        ["demo"],
+        ["consumer", "sql", "sqlite"],
+        ["update", "lz4", "lz4-1.9.4", "--full"],
+        ["bench"],
+        ["install", "--dir", "/tmp/mybin"]
+    ]
+    for argv in rejected_dev {
+        let rejected = try {
+            let _ = parse_cli(argv)?
+            false
+        } catch {
+            cli.Usage { code, kind: .Error { .. }, .. } => code == 2u8
+            cli.Usage { .. } => false
+        }
+        assert rejected
+    }
+}
+
+test "_dev CLI parser handles all seven repo-development commands and help" {
+    let dm = parse_dev_cli(["demo"])?
+    assert dm.cmd is .Demo
+
+    let jb = parse_dev_cli(["job"])?
+    assert jb.cmd is .Job
+
+    let cn = parse_dev_cli(["consumer", "sql", "sqlite", "--json"])?
+    match cn.cmd {
+        .Consumer { json, example, packages } => {
+            assert json && example == "sql" && packages.len() == 1u64 && packages[0] == "sqlite"
+        }
+        _ => { assert false }
+    }
+
+    let u = parse_dev_cli(["update", "lz4", "lz4-1.9.4", "--full", "--json"])?
+    match u.cmd {
+        .Update { full, json, key, pin } => {
+            assert full && json && key == "lz4" && pin == "lz4-1.9.4"
+        }
+        _ => { assert false }
+    }
+
+    let bd = parse_dev_cli(["bench"])?
+    match bd.cmd {
+        .Bench { target, json } => { assert target == .Blocks && !json }
+        _ => { assert false }
+    }
+    let bjob = parse_dev_cli(["bench", "job"])?
+    match bjob.cmd {
+        .Bench { target, .. } => { assert target == .Job }
+        _ => { assert false }
+    }
+    let bj = parse_dev_cli(["bench", "build", "--json"])?
+    match bj.cmd {
+        .Bench { target, json } => { assert target == .Build && json }
+        _ => { assert false }
+    }
     let bad_bench = try {
-        let _ = parse_cli(["bench", "bogus"])?
+        let _ = parse_dev_cli(["bench", "bogus"])?
         false
     } catch {
         cli.Usage { code, kind: .Error { .. }, .. } => code == 2u8
@@ -204,16 +316,55 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
     }
     assert bad_bench
 
-    let inst = parse_cli(["install", "--dir", "/tmp/mybin"])?
+    let inst = parse_dev_cli(["install", "--dir", "/tmp/mybin", "--json"])?
     match inst.cmd {
-        .Install { dir } => { assert dir == .Some("/tmp/mybin") }
+        .Install { dir, json } => { assert dir == .Some("/tmp/mybin") && json }
         _ => { assert false }
     }
-    let inst_default = parse_cli(["install"])?
+    let inst_default = parse_dev_cli(["install"])?
     match inst_default.cmd {
-        .Install { dir } => { assert dir.is_none() }
+        .Install { dir, json } => { assert dir.is_none() && !json }
         _ => { assert false }
     }
+
+    let ba_default = parse_dev_cli(["bundle-assets"])?
+    match ba_default.cmd {
+        .BundleAssets { root } => { assert root.is_none() }
+        _ => { assert false }
+    }
+    let ba_root = parse_dev_cli(["bundle-assets", "/tmp/repo"])?
+    match ba_root.cmd {
+        .BundleAssets { root } => { assert root == .Some("/tmp/repo") }
+        _ => { assert false }
+    }
+
+    let dev_help = try {
+        let _ = parse_dev_cli(["--help"])?
+        assert false
+        ""
+    } catch {
+        cli.Usage { code, kind: .Help { .. }, message, .. } => {
+            assert code == 0u8
+            message
+        }
+        cli.Usage { message, .. } => {
+            assert false
+            message
+        }
+    }
+    assert dev_help.contains("./dev")
+    for cmd_tok in ["\n  demo ", "\n  job ", "\n  consumer ", "\n  update ", "\n  bench ", "\n  install ", "\n  bundle-assets "] {
+        assert dev_help.contains(cmd_tok)
+    }
+
+    let empty_dev = try {
+        let _ = parse_dev_cli([])?
+        false
+    } catch {
+        cli.Usage { code, kind: .Error { .. }, .. } => code == 2u8
+        cli.Usage { .. } => false
+    }
+    assert empty_dev
 }
 
 priv fn assert_manifest_parity(

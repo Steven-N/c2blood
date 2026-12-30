@@ -1,12 +1,18 @@
 # Porting a C Library (`v1.0` Guide)
 
-`c2blood` runs either as a standalone installed binary (recommended for external Blood workspaces) or directly inside a `c2blood` checkout (`./c2blood`). Installing via `install.sh` or `./c2blood install` places `c2blood` alongside the build-capture wrappers `c2blood-cc` and `c2blood-ar` (defaulting to `~/.local/bin`, override with `--dir DIR`). A standalone binary embeds all five split asset groups (runtime modules, freestanding C headers, pinned `musl 1.2.6` libc sources, capture wrappers, and the stdlib-only Python oracle harness) and stores caches in `$XDG_CACHE_HOME/c2blood` (`~/.cache/c2blood`) or `$C2BLOOD_STATE`. Checkout runs read repository assets directly and default to `<checkout>/.local/`.
+`c2blood` runs either as a standalone installed binary (recommended for external Blood workspaces) or directly inside a `c2blood` checkout (`./c2blood`). Installing via `install.sh` or `./dev install` places `c2blood` alongside the build-capture wrappers `c2blood-cc` and `c2blood-ar` (defaulting to `~/.local/bin`, override with `--dir DIR`). A standalone binary embeds all five split asset groups (runtime modules, freestanding C headers, pinned `musl 1.2.6` libc sources, capture wrappers, and the stdlib-only Python oracle harness) and stores caches in `$XDG_CACHE_HOME/c2blood` (`~/.cache/c2blood`) or `$C2BLOOD_STATE`. Checkout runs read repository assets directly and default to `<checkout>/.local/`, with repository-only demos, benchmarks, upgrade trials, asset bundling, and source installs under `./dev`.
 
 Always port reviewed C sources. Clang, translated guest code, and native comparison harnesses execute with your local permissions.
 
 ---
 
 ## 1. End-to-End `v1.0` Porting Workflow
+
+`c2blood --help` lists all nine end-user porting commands in the exact order you run them:
+
+`doctor` -> `init` / `import` -> `fetch` -> `analyze` -> `build` -> `scaffold` -> `verify` -> `test`
+
+Start with `c2blood doctor` to confirm Blood `0.0.26`, Clang, the frozen `wasm32-ilp32-ld64-v1` target profile, and embedded assets are healthy.
 
 ### Step 1: Capture the Upstream Build (`c2blood-cc` and `c2blood-ar`)
 
@@ -105,8 +111,8 @@ Inside a `c2blood` checkout, you can run the full cycle offline on the tiny loca
 ```sh
 ./c2blood analyze answer
 ./c2blood build answer
-./c2blood test answer
 ./c2blood verify answer
+./c2blood test answer
 ```
 
 ```json
@@ -140,10 +146,10 @@ test "reads initialized static values" {
 To verify a downstream Blood consumer binary in an isolated workspace with linkage auditing:
 
 ```sh
-./c2blood consumer mydemo myport
+./dev consumer mydemo myport
 ```
 
-If you modify `runtime/`, `include/`, `notices/`, `tools/wrappers/`, or the bundled oracle harness files inside a checkout, run `./c2blood bundle-assets` to refresh the five split files (`compiler/src/assets_rt.blood`, `assets_inc.blood`, `assets_musl.blood`, `assets_wrappers.blood`, and `oracle_assets.blood`; legacy `assets.blood` is removed and rejected by `tools/release.py`) before running `./c2blood install`.
+If you modify `runtime/`, `include/`, `notices/`, `tools/wrappers/`, or the bundled oracle harness files inside a checkout, run `./dev bundle-assets` to refresh the five split files (`compiler/src/assets_rt.blood`, `assets_inc.blood`, `assets_musl.blood`, `assets_wrappers.blood`, and `oracle_assets.blood`; legacy `assets.blood` is removed and rejected by `tools/release.py`) before running `./dev install`.
 
 ---
 
@@ -192,4 +198,4 @@ To test a small translation-only patch without altering the original C tree or n
 ]
 ```
 
-To upgrade a pinned upstream archive, keep the existing lock entry in `sources.lock.json`, add the new pin, stage it with `./c2blood fetch myport --source NEWKEY`, and trial it in an isolated output directory via `./c2blood update myport NEWKEY --full`. Inspect updated sources, notices, and any patch contexts before switching `"source"` in `recipe.json` and re-running `build`, `test`, and `verify`.
+To upgrade a pinned upstream archive, keep the existing lock entry in `sources.lock.json`, add the new pin, stage it with `./c2blood fetch myport --source NEWKEY`, and trial it in an isolated output directory via `./dev update myport NEWKEY --full`. Inspect updated sources, notices, and any patch contexts before switching `"source"` in `recipe.json` and re-running `build`, `verify`, and `test`.

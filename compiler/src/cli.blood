@@ -14,7 +14,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { CliError } {
 }
 
 @derive(Copy, Eq, cli.Value)
-priv enum BenchTarget {
+pub enum BenchTarget {
     Blocks,
     Job,
     Build,
@@ -34,7 +34,12 @@ priv struct Cli {
 
 @derive(cli.Command)
 priv enum Subcmd {
-    /// Scaffold an external recipe and package directory
+    /// Check toolchain availability, versions, workspace mode, and embedded assets
+    Doctor {
+        /// Emit machine-readable JSON instead of human-readable text
+        json: bool = false
+    },
+    /// Create a starter C recipe and Blood package directory
     Init {
         /// Package name (lowercase identifier)
         @cli.Command(positional: true, value_name: "NAME")
@@ -122,6 +127,28 @@ priv enum Subcmd {
         @cli.Command(positional: true, value_name: "RECIPE")
         recipes: Vec<str>
     },
+    /// Build and install generated Blood packages from C recipes
+    Build {
+        /// Override the source pin from sources.lock.json
+        @cli.Command(value_name: "PIN")
+        source: Option<str>
+        /// Write into .local/exports/NAME instead of catalog/packages
+        @cli.Command(value_name: "NAME")
+        out: Option<str>
+        /// Write into an external package directory
+        @cli.Command(value_name: "DIR")
+        dest: Option<str>
+        /// Bypass the per-unit incremental build cache
+        no_cache: bool = false
+        /// Emit phase timings and toolchain versions as JSON (internal)
+        @cli.Command(hidden: true)
+        phases: bool = false
+        /// Emit machine-readable JSON envelope
+        json: bool = false
+        /// Recipe names or paths to build
+        @cli.Command(positional: true, value_name: "RECIPE")
+        recipes: Vec<str>
+    },
     /// Generate a starter api.scaffold.blood wrapper from exported C signatures and layouts
     Scaffold {
         /// Override the source pin from sources.lock.json
@@ -146,29 +173,7 @@ priv enum Subcmd {
         @cli.Command(positional: true, value_name: "RECIPE")
         recipe: str
     },
-    /// Build and install generated Blood packages from C recipes
-    Build {
-        /// Override the source pin from sources.lock.json
-        @cli.Command(value_name: "PIN")
-        source: Option<str>
-        /// Write into .local/exports/NAME instead of catalog/packages
-        @cli.Command(value_name: "NAME")
-        out: Option<str>
-        /// Write into an external package directory
-        @cli.Command(value_name: "DIR")
-        dest: Option<str>
-        /// Bypass the per-unit incremental build cache
-        no_cache: bool = false
-        /// Emit phase timings and toolchain versions as JSON (internal)
-        @cli.Command(hidden: true)
-        phases: bool = false
-        /// Emit machine-readable JSON envelope
-        json: bool = false
-        /// Recipe names or paths to build
-        @cli.Command(positional: true, value_name: "RECIPE")
-        recipes: Vec<str>
-    },
-    /// Rebuild into a temporary tree and confirm generated output matches
+    /// Rebuild into a temporary tree and confirm generated output matches byte-for-byte
     Verify {
         /// Override the source pin from sources.lock.json
         @cli.Command(value_name: "PIN")
@@ -202,6 +207,26 @@ priv enum Subcmd {
         @cli.Command(positional: true, value_name: "RECIPE")
         recipes: Vec<str>
     },
+}
+
+/// Repository development helper for c2blood checkouts
+@derive(cli.Command)
+@cli.Command(name: "./dev", about: "Repository development helper for c2blood checkouts")
+priv struct DevCli {
+    /// Skip acquiring the workspace build lock (internal)
+    @cli.Command(hidden: true)
+    no_lock: bool = false
+    /// Emit single LF-terminated JSON envelope on stdout with empty stderr
+    json: bool = false
+    cmd: DevSubcmd
+}
+
+@derive(cli.Command)
+priv enum DevSubcmd {
+    /// Build and run the single-package LZ4 blocks demo
+    Demo,
+    /// Build and run the four-package composed job example
+    Job,
     /// Build and run a catalog example in an isolated temporary workspace
     Consumer {
         /// Emit machine-readable JSON envelope
@@ -234,10 +259,6 @@ priv enum Subcmd {
         @cli.Command(positional: true, value_name: "TARGET")
         target: BenchTarget = .Blocks
     },
-    /// Build and run the four-package composed job example
-    Job,
-    /// Build and run the single-package LZ4 blocks demo
-    Demo,
     /// Build and install a standalone c2blood binary onto PATH
     Install {
         /// Installation directory (default: ~/.local/bin)
@@ -246,10 +267,11 @@ priv enum Subcmd {
         /// Emit machine-readable JSON envelope
         json: bool = false
     },
-    /// Check toolchain availability, versions, workspace mode, and embedded assets
-    Doctor {
-        /// Emit machine-readable JSON instead of human-readable text
-        json: bool = false
+    /// Regenerate the split embedded asset Blood sources from repository files
+    BundleAssets {
+        /// Repository root directory (default: current checkout)
+        @cli.Command(positional: true, value_name: "ROOT")
+        root: Option<str>
     },
 }
 
@@ -801,25 +823,34 @@ priv fn raw_args_want_json(raw_args: Vec<str>) -> bool {
 
 priv fn subcmd_wants_json(cmd: Subcmd) -> bool {
     match cmd {
+        .Doctor { json } => json
         .Init { json, .. } => json
         .Import { json, .. } => json
         .Fetch { json, .. } => json
         .Analyze { json, .. } => json
-        .Scaffold { json, .. } => json
         .Build { json, .. } => json
+        .Scaffold { json, .. } => json
         .Verify { json, .. } => json
         .Test { json, .. } => json
+    }
+}
+
+priv fn dev_subcmd_wants_json(cmd: DevSubcmd) -> bool {
+    match cmd {
         .Consumer { json, .. } => json
         .Update { json, .. } => json
         .Bench { json, .. } => json
         .Install { json, .. } => json
-        .Doctor { json } => json
-        .Job | .Demo => false
+        .Demo | .Job | .BundleAssets { .. } => false
     }
 }
 
 priv fn parse_cli(raw_args: Vec<str>) -> Cli fails { cli.Usage } {
     cli.parse_versioned<Cli>("c2blood", C2BLOOD_VERSION, raw_args)?
+}
+
+priv fn parse_dev_cli(raw_args: Vec<str>) -> DevCli fails { cli.Usage } {
+    cli.parse_versioned<DevCli>("./dev", C2BLOOD_VERSION, raw_args)?
 }
 
 pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
@@ -842,6 +873,50 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         } else {
             let lock_path = ws.lock_path()?
             std.sys.Fs.with_lock(lock_path, .Exclusive, || run_cli_locked(ws, parsed.cmd, json_mode)?) catch {
+                CliError { msg } => { fail CliError { msg } }
+                e => { fail io_err(e, "cannot acquire build lock") }
+            }
+        }
+    } catch {
+        CliError { msg } => {
+            if json_mode {
+                let (code, clean) = classify_error(msg)
+                let env = error_envelope_json(code, clean, "", .None)
+                write_stdout("${json_encode_compact(env)}\n")?
+                return if code == "E_USAGE" { 2u8 } else { 1u8 }
+            }
+            fail CliError { msg }
+        }
+    }
+    res
+}
+
+pub fn run_dev_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let dev_args: Vec<str> = []
+    let start = if !args.is_empty() && args[0] == "_dev" { 1u64 } else { 0u64 }
+    for i in start..args.len() {
+        dev_args.push(args[i].clone())
+    }
+    let want_json = raw_args_want_json(dev_args)
+    let parsed = parse_dev_cli(dev_args) catch {
+        u => {
+            if want_json && u.kind is .Error { .. } {
+                let env = error_envelope_json("E_USAGE", u.message.trim(), "", .None)
+                write_stdout("${json_encode_compact(env)}\n")?
+                return 2u8
+            }
+            return cli.report(move u)
+        }
+    }
+    let json_mode = want_json || parsed.json || dev_subcmd_wants_json(parsed.cmd)
+    let res = try {
+        let ws = Workspace.init()?
+        let _ = ws.require_checkout("dev")?
+        if parsed.no_lock {
+            run_dev_locked(ws, parsed.cmd, json_mode)?
+        } else {
+            let lock_path = ws.lock_path()?
+            std.sys.Fs.with_lock(lock_path, .Exclusive, || run_dev_locked(ws, parsed.cmd, json_mode)?) catch {
                 CliError { msg } => { fail CliError { msg } }
                 e => { fail io_err(e, "cannot acquire build lock") }
             }
@@ -937,8 +1012,113 @@ priv fn run_example_entry(ws: Workspace, entry: str) needs { std.sys.Fs, std.sys
     write_stdout(out)?
 }
 
+pub fn run_demo(ws: Workspace) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let _ = ws.require_checkout("demo")?
+    run_example_entry(ws, "blocks")?
+}
+
+pub fn run_job(ws: Workspace) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    run_example_entry(ws, "job")?
+}
+
+pub fn run_bench(ws: Workspace, target: BenchTarget, json_mode: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    match target {
+        .Build => {
+            let res = bench_build(ws, 5u64)?
+            if json_mode {
+                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
+            } else {
+                write_stdout(json_encode_pretty(res))?
+            }
+        }
+        .Blocks | .Job => {
+            let root = ws.require_checkout("bench")?
+            let argv: Vec<str> = ["python3", "-B", path_join(root, "tools/benchmark.py")]
+            if target == .Job { argv.push("--job") }
+            let out = run_cmd(ws, argv, root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
+            write_stdout(out)?
+        }
+    }
+}
+
+priv fn run_dev_locked(ws: Workspace, cmd: DevSubcmd, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let root = ws.require_checkout("dev")?
+    match cmd {
+        .Demo => { run_demo(ws)? }
+        .Job => { run_job(ws)? }
+        .Consumer { example, packages, .. } => {
+            let .Some(pkg_root) = ws.packages else { fail CliError { msg: "consumer requires a c2blood repository checkout" } }
+            require(!packages.is_empty(), "E_USAGE: consumer requires EXAMPLE and at least one PACKAGE")?
+            let pkgs: Vec<(str, str)> = []
+            for p in packages {
+                let pname = check_ident_str(p, "name")?
+                let pdir = checked(root, pkg_root, pname)?
+                pkgs.push((pname, pdir))
+            }
+            let res = run_consumer(ws, example, pkgs)?
+            if json_mode {
+                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
+            } else {
+                write_stdout("${json_encode_compact(res)}\n")?
+            }
+        }
+        .Update { full, key, pin, .. } => {
+            let _ = ws.require_checkout("update")?
+            let res = run_update(ws, key, pin, full)?
+            if json_mode {
+                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
+            } else {
+                write_stdout("${json_encode_compact(res)}\n")?
+            }
+        }
+        .Bench { target, .. } => {
+            run_bench(ws, target, json_mode)?
+        }
+        .Install { dir, .. } => {
+            let res = install_binary(ws, dir)?
+            if !json_mode {
+                if json_get(res, "in_path") is .Some(.Bool { value: false }) {
+                    if json_get(res, "binary") is .Some(.Str { value: bin }) {
+                        let bin_dir = path_parent(bin)
+                        std.sys.Stdio.eprintln("note: $bin_dir is not on PATH; add: export PATH=\"$bin_dir:$$PATH\"")
+                    }
+                }
+                write_stdout("${json_encode_compact(res)}\n")?
+            } else {
+                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
+            }
+        }
+        .BundleAssets { root: target_root } => {
+            let dest_root = match target_root {
+                .Some(r) => external_path(r)?
+                .None => root.clone()
+            }
+            let digest = write_assets_bundle(dest_root)?
+            if json_mode {
+                let payload = json_obj([
+                    ("files", std.json.Value.Str { value: "compiler/src/assets_*.blood" }),
+                    ("digest", std.json.Value.Str { value: digest })
+                ])
+                write_stdout("${json_encode_compact(success_envelope_json(payload))}\n")?
+            } else {
+                write_stdout("compiler/src/assets_*.blood $digest\n")?
+            }
+        }
+    }
+    0u8
+}
+
 priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
     match cmd {
+        .Doctor { .. } => {
+            let (healthy, report_json, report_text) = run_doctor(ws)
+            if json_mode {
+                write_stdout("${json_encode_compact(report_json)}\n")?
+            } else {
+                write_stdout(report_text)?
+            }
+            if !healthy { return 1u8 }
+        }
         .Init { name, recipe, dest, .. } => {
             let res = init_project(ws, name, recipe, dest)?
             if json_mode {
@@ -974,76 +1154,6 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                 write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
             } else {
                 write_stdout(json_encode_pretty(res))?
-            }
-        }
-        .Install { dir, .. } => {
-            let res = install_binary(ws, dir)?
-            if !json_mode {
-                if json_get(res, "in_path") is .Some(.Bool { value: false }) {
-                    if json_get(res, "binary") is .Some(.Str { value: bin }) {
-                        let bin_dir = path_parent(bin)
-                        std.sys.Stdio.eprintln("note: $bin_dir is not on PATH; add: export PATH=\"$bin_dir:$$PATH\"")
-                    }
-                }
-                write_stdout("${json_encode_compact(res)}\n")?
-            } else {
-                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
-            }
-        }
-        .Doctor { .. } => {
-            let (healthy, report_json, report_text) = run_doctor(ws)
-            if json_mode {
-                write_stdout("${json_encode_compact(report_json)}\n")?
-            } else {
-                write_stdout(report_text)?
-            }
-            if !healthy { return 1u8 }
-        }
-        .Demo => { run_example_entry(ws, "blocks")? }
-        .Job => { run_example_entry(ws, "job")? }
-        .Consumer { example, packages, .. } => {
-            let root = ws.require_checkout("consumer")?
-            let .Some(pkg_root) = ws.packages else { fail CliError { msg: "consumer requires a c2blood repository checkout" } }
-            require(!packages.is_empty(), "E_USAGE: consumer requires EXAMPLE and at least one PACKAGE")?
-            let pkgs: Vec<(str, str)> = []
-            for p in packages {
-                let pname = check_ident_str(p, "name")?
-                let pdir = checked(root, pkg_root, pname)?
-                pkgs.push((pname, pdir))
-            }
-            let res = run_consumer(ws, example, pkgs)?
-            if json_mode {
-                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
-            } else {
-                write_stdout("${json_encode_compact(res)}\n")?
-            }
-        }
-        .Update { full, key, pin, .. } => {
-            let _ = ws.require_checkout("update")?
-            let res = run_update(ws, key, pin, full)?
-            if json_mode {
-                write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
-            } else {
-                write_stdout("${json_encode_compact(res)}\n")?
-            }
-        }
-        .Bench { target, .. } => {
-            match target {
-                .Build => {
-                    let res = bench_build(ws, 5u64)?
-                    if json_mode {
-                        write_stdout("${json_encode_compact(success_envelope_json(res))}\n")?
-                    } else {
-                        write_stdout(json_encode_pretty(res))?
-                    }
-                }
-                .Blocks | .Job => {
-                    let root = ws.require_checkout("bench")?
-                    let argv: Vec<str> = ["python3", "-B", path_join(root, "tools/benchmark.py")]
-                    if target == .Job { argv.push("--job") }
-                    let out = run_cmd(ws, argv, root, ["C2BLOOD_BLOOD=${ws.blood_bin}", "C2BLOOD_CLANG=${ws.clang_bin}"], 600u64, .None)?
-                    write_stdout(out)?
-                }
             }
         }
         .Fetch { all, source, recipes, .. } => {
@@ -1122,6 +1232,9 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
                 run_translate_batch(ws, "analyze", recipes, source, .None, .None, .Analyze, cmode, false, json_mode)?
             }
         }
+        .Build { source, out, dest, no_cache, phases, recipes, .. } => {
+            run_translate_batch(ws, "build", recipes, source, out, dest, .Build, resolve_cache_mode(no_cache), phases, json_mode)?
+        }
         .Scaffold { source, dest, no_cache, macro_recovery, recover, force, recipe, .. } => {
             let (mr_mode, mr_names) = parse_macro_recovery_cli(macro_recovery, recover)?
             let r = load_recipe(ws, recipe, source)?
@@ -1136,9 +1249,6 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd, json_mode: bool) -> u8 needs 
             } else {
                 write_stdout(json_encode_pretty(res))?
             }
-        }
-        .Build { source, out, dest, no_cache, phases, recipes, .. } => {
-            run_translate_batch(ws, "build", recipes, source, out, dest, .Build, resolve_cache_mode(no_cache), phases, json_mode)?
         }
         .Verify { source, dest, no_cache, recipes, .. } => {
             run_translate_batch(ws, "verify", recipes, source, .None, dest, .Verify, resolve_cache_mode(no_cache), false, json_mode)?

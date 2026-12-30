@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with `./c2blood --help` and `./c2blood analyze answer`. All paths below are relative to the release root. Run commands from a writable copy. `./c2blood job` uses the checked-in packages and is a quick independent check even when staging fails.
+Start with `./c2blood --help` and `./c2blood analyze answer`. All paths below are relative to the release root. Run commands from a writable copy. `./dev job` uses the checked-in packages and is a quick independent check even when staging fails.
 
 | Diagnostic or symptom | What to check |
 | --- | --- |

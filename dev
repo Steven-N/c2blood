@@ -1,0 +1,65 @@
+#!/bin/sh
+# Bootstrap the native Blood c2blood binary and run repo-development commands.
+set -eu
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+    DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+    LINK=$(readlink "$SELF")
+    case "$LINK" in
+        /*) SELF="$LINK" ;;
+        *) SELF="$DIR/$LINK" ;;
+    esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+BIN="$ROOT/.local/bin/c2blood"
+
+if [ -n "${C2BLOOD_BLOOD:-}" ]; then
+    BLOOD="$C2BLOOD_BLOOD"
+elif command -v blood >/dev/null 2>&1; then
+    BLOOD=$(command -v blood)
+else
+    BLOOD="${HOME:-}/.blood/bin/blood"
+fi
+
+REBUILD=0
+if [ ! -x "$BIN" ]; then
+    REBUILD=1
+else
+    for src in "$ROOT/compiler/package.blood" "$ROOT/compiler/src/"*.blood; do
+        if [ "$src" -nt "$BIN" ]; then
+            REBUILD=1
+            break
+        fi
+    done
+fi
+
+if [ "$REBUILD" -eq 1 ]; then
+    if [ ! -x "$BLOOD" ]; then
+        printf 'dev: missing tool or input %s\n' "$BLOOD" >&2
+        exit 1
+    fi
+    mkdir -p "$ROOT/.local/bin" "$ROOT/.local/tmp" "$ROOT/.local/cache" \
+             "$ROOT/.local/home" "$ROOT/.local/config" "$ROOT/.local/data"
+    TMP_BIN="$BIN.tmp.$$"
+    TMP_LOG="$ROOT/.local/tmp/c2blood-build.$$.log"
+    if ! (
+        cd "$ROOT/compiler" &&
+        HOME="$ROOT/.local/home" \
+        TMPDIR="$ROOT/.local/tmp/" \
+        XDG_CACHE_HOME="$ROOT/.local/cache" \
+        XDG_CONFIG_HOME="$ROOT/.local/config" \
+        XDG_DATA_HOME="$ROOT/.local/data" \
+        BLOOD_OFFLINE=1 \
+        BLOOD_TOOLCHAIN=local \
+        "$BLOOD" build port.main --opt 2 -o "$TMP_BIN"
+    ) >"$TMP_LOG" 2>&1; then
+        cat "$TMP_LOG" >&2
+        rm -f "$TMP_BIN" "$TMP_LOG"
+        exit 1
+    fi
+    rm -f "$TMP_LOG"
+    mv -f "$TMP_BIN" "$BIN"
+fi
+
+exec "$BIN" _dev "$@"

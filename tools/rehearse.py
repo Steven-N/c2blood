@@ -209,11 +209,11 @@ def gate1_assets_and_archive(root, manifest, work, other, child_env, steps):
             shutil.copytree(src, regen_ws / rel_dir)
 
     _run_step(
-        [root / "c2blood", "bundle-assets", regen_ws],
+        [root / "dev", "bundle-assets", regen_ws],
         cwd=other,
         env=child_env,
         steps=steps,
-        display="./c2blood bundle-assets <temp-workspace>",
+        display="./dev bundle-assets <temp-workspace>",
     )
 
     expected_assets = _collect_asset_files(root)
@@ -255,11 +255,11 @@ def gate2_offline_install(root, work, other, child_env, steps):
         d.mkdir(parents=True)
 
     _run_step(
-        [root / "c2blood", "install", "--dir", stage_bin],
+        [root / "dev", "install", "--dir", stage_bin],
         cwd=other,
         env=child_env,
         steps=steps,
-        display="./c2blood install --dir <stage-bin>",
+        display="./dev install --dir <stage-bin>",
     )
     staged_bin = stage_bin / "c2blood"
     require(staged_bin.is_file() and not staged_bin.is_symlink(), "staged c2blood binary missing")
@@ -555,11 +555,12 @@ def exercise(root, manifest, *, include_catalog=True):
         )
 
     # ---- Extended Offline Catalog, Pin, Damage & Full CI Workflows ----
-    require("Pixels and metadata verified" in execute("job"), "job did not verify")
-    require("65 -> 16 -> 65" in execute("demo"), "block demo did not verify")
+    require("Pixels and metadata verified" in execute("job", program="dev"), "job did not verify")
+    require("65 -> 16 -> 65" in execute("demo", program="dev"), "block demo did not verify")
     execute("--help")
     execute("--version")
-    execute("consumer", "job", "cjson", "lua", "qoi", "lz4")
+    execute("--help", program="dev")
+    execute("consumer", "job", "cjson", "lua", "qoi", "lz4", program="dev")
     execute("analyze", "answer")
     execute("build", "answer")
     execute("test", "answer")
@@ -603,16 +604,16 @@ def exercise(root, manifest, *, include_catalog=True):
     local_archive.write_bytes(b"intentional checksum failure in disposable rehearsal")
     execute("build", "lz4", failure="SHA-256 mismatch")
     execute("test", "lz4", failure="SHA-256 mismatch")
-    proof = json.loads(execute("consumer", "blocks", "lz4"))
+    proof = json.loads(execute("consumer", "blocks", "lz4", program="dev"))
     require("65 -> 16 -> 65" in proof["output"], "broken release after bad input")
     check_files()
     shutil.copyfile(damaged.archive, local_archive)
     execute("verify", "lz4")
-    execute("update", "lz4", "lz4-1.9.4", "--full")
-    execute("update", "cjson", "cjson-1.7.18", "--full")
+    execute("update", "lz4", "lz4-1.9.4", "--full", program="dev")
+    execute("update", "cjson", "cjson-1.7.18", "--full", program="dev")
     execute("3", "17", "29", "33", "126", program="tools/conformance.py")
     for task in ("blocks", "job", "build"):
-        require(json.loads(execute("bench", task)), f"missing {task} benchmark")
+        require(json.loads(execute("bench", task, program="dev")), f"missing {task} benchmark")
     execute("smoke", program="ci")
     execute("full", program="ci", timeout=1200)
     result = json.loads((state / "full.json").read_text())
