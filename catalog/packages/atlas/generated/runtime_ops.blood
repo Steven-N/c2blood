@@ -153,41 +153,26 @@ pub const NAN: f64 = 0.0 / 0.0
 ///
 /// Nearly always `n` is a constant, so that only one of these lines is left.
 @inline(always) @overflow(wrap) pub fn Cx.copy_to(mut c: Cx, to: u32, from: u32, n: u32) {
+    if n == 0u32 { return }
     if n == 1u32 { let _ = c.c2_copy1(to, from); return }
     if n == 2u32 { let _ = c.c2_copy2(to, from); return }
     if n == 4u32 { let _ = c.c2_copy4(to, from); return }
     if n == 8u32 { let _ = c.c2_copy8(to, from); return }
     if n == 16u32 { let _ = c.c2_copy16(to, from); return }
-    if n == 24u32 {
-        if !c.write_ok(to, 24u32) { return }
-        if !fits(c, to, 24u32) { c.trip(FAULT_OOB, to); return }
-        if !fits(c, from, 24u32) { c.trip(FAULT_OOB, from); return }
-        let m = c.all_mut()
-        let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        std.bytes.store_u64_le_slice(mut m, (to + 8u32).to_u64(), b)
-        std.bytes.store_u64_le_slice(mut m, (to + 16u32).to_u64(), d)
-        return
-    }
+    if n == 32u32 { let _ = c.c2_copy32(to, from); return }
+    if n <= 64u32 { let _ = c.c2_copy_const(to, from, n); return }
     let _ = c.memmove(to, from, n)
 }
 
 @inline(always) @overflow(wrap) pub fn Cx.zero(mut c: Cx, p: u32, n: u32) {
+    if n == 0u32 { return }
     if n == 1u32 { let _ = c.c2_fill1(p, 0u8); return }
     if n == 2u32 { let _ = c.c2_fill2(p, 0u8); return }
     if n == 4u32 { let _ = c.c2_fill4(p, 0u8); return }
     if n == 8u32 { let _ = c.c2_fill8(p, 0u8); return }
     if n == 16u32 { let _ = c.c2_fill16(p, 0u8); return }
-    if n == 24u32 {
-        if !c.write_ok(p, 24u32) { return }
-        if !fits(c, p, 24u32) { c.trip(FAULT_OOB, p); return }
-        let m = c.all_mut()
-        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
-        std.bytes.store_u64_le_slice(mut m, (p + 16u32).to_u64(), 0u64)
-        return
-    }
     if n == 32u32 { let _ = c.c2_fill32(p, 0u8); return }
+    if n <= 128u32 { let _ = c.c2_fill_const(p, 0u8, n); return }
     let _ = c.memset(p, 0i32, n)
 }
 
@@ -264,34 +249,26 @@ pub const NAN: f64 = 0.0 / 0.0
     }
 }
 @inline(always) @overflow(wrap) pub fn m_copy_to(to: u32, from: u32, n: u32, mut m: [u8], mut fault: bool) {
+    if n == 0u32 { return }
     if n == 1u32 { let _ = m_copy1(to, from, mut m, mut fault); return }
     if n == 2u32 { let _ = m_copy2(to, from, mut m, mut fault); return }
     if n == 4u32 { let _ = m_copy4(to, from, mut m, mut fault); return }
     if n == 8u32 { let _ = m_copy8(to, from, mut m, mut fault); return }
     if n == 16u32 { let _ = m_copy16(to, from, mut m, mut fault); return }
-    if n == 24u32 {
-        if (DYN_MEM || std.os.target() is .Windows) && (to.to_u64() + 24u64 > m.len() || from.to_u64() + 24u64 > m.len()) { fault = true; return }
-        let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
-        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
-        std.bytes.store_u64_le_slice(mut m, (to + 8u32).to_u64(), b)
-        std.bytes.store_u64_le_slice(mut m, (to + 16u32).to_u64(), d)
-        return
-    }
+    if n == 32u32 { let _ = m_copy32(to, from, mut m, mut fault); return }
+    if n <= 64u32 { let _ = m_copy_const(to, from, n, mut m, mut fault); return }
     let len = m.len()
     let _ = m_copy_dyn(to, from, n, mut m[0u64..len], mut fault)
 }
 @inline(always) @overflow(wrap) pub fn m_zero(p: u32, n: u32, mut m: [u8], mut fault: bool) {
+    if n == 0u32 { return }
     if n == 1u32 { let _ = m_fill1(p, 0u8, mut m, mut fault); return }
     if n == 2u32 { let _ = m_fill2(p, 0u8, mut m, mut fault); return }
     if n == 4u32 { let _ = m_fill4(p, 0u8, mut m, mut fault); return }
     if n == 8u32 { let _ = m_fill8(p, 0u8, mut m, mut fault); return }
     if n == 16u32 { let _ = m_fill16(p, 0u8, mut m, mut fault); return }
-    if n == 24u32 {
-        let _ = m_fill16(p, 0u8, mut m, mut fault)
-        let _ = m_fill8(p + 16u32, 0u8, mut m, mut fault)
-        return
-    }
     if n == 32u32 { let _ = m_fill32(p, 0u8, mut m, mut fault); return }
+    if n <= 128u32 { let _ = m_fill_const(p, 0u8, n, mut m, mut fault); return }
     let len = m.len()
     let _ = m_fill_dyn(p, 0i32, n, mut m[0u64..len], mut fault)
 }

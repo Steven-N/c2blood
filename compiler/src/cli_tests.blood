@@ -4632,3 +4632,111 @@ test "build --dest auto-generates starter api.blood and README.md, preserves edi
         assert json_get(j_bj, "readme_created") == .Some(std.json.Value.Bool { value: false })
     }
 }
+
+test "E1.3 bulk copy, constant struct copy/zero, and SIMD memcmp edge parity" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let root = std.sys.Fs.resolve("..")?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "e13-memops-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let state_dir = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}",
+            "C2BLOOD_STATE=$state_dir"
+        ]
+        let r_dir = path_join(work, "port_mem")
+        let p_dir = path_join(work, "pkg_mem")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        let c_src = "#include <string.h>\n#include <stdint.h>\n"
+        c_src.push("struct s24 { uint8_t b[24]; };\nstruct s32 { uint8_t b[32]; };\n")
+        c_src.push("struct s48 { uint8_t b[48]; };\nstruct s64 { uint8_t b[64]; };\n")
+        c_src.push("struct s96 { uint8_t b[96]; };\nstruct s128 { uint8_t b[128]; };\n")
+        // Pure hoisted loop using dynamic memmove (triggers m_copy_dyn -> m_move_large for n > 64)
+        c_src.push("int test_hoisted_moves(uint8_t *buf, uint8_t *ref_buf) {\n")
+        c_src.push("    static const int lens[] = {0,1,2,3,4,7,8,15,16,17,24,31,32,33,48,63,64,65,66,79,80,96,127,128,129,191,192,193,255,256,257,384,512};\n")
+        c_src.push("    static const int offs[] = {-64,-63,-33,-32,-31,-17,-16,-15,-8,-7,-1,0,1,7,8,15,16,17,31,32,33,63,64};\n")
+        c_src.push("    for (int li = 0; li < (int)(sizeof(lens)/sizeof(lens[0])); li++) {\n")
+        c_src.push("        int n = lens[li];\n")
+        c_src.push("        for (int oi = 0; oi < (int)(sizeof(offs)/sizeof(offs[0])); oi++) {\n")
+        c_src.push("            int off = offs[oi];\n")
+        c_src.push("            for (int k = 0; k < 700; k++) { uint8_t v = (uint8_t)((k * 37 + li * 13 + oi * 7 + 1) & 0xff); buf[k] = v; ref_buf[k] = v; }\n")
+        c_src.push("            int src = 96; int dst = 96 + off;\n")
+        c_src.push("            memmove(buf + dst, buf + src, (size_t)n);\n")
+        c_src.push("            if (dst < src) { for (int i = 0; i < n; i++) ref_buf[dst + i] = ref_buf[src + i]; }\n")
+        c_src.push("            else if (dst > src) { for (int i = n - 1; i >= 0; i--) ref_buf[dst + i] = ref_buf[src + i]; }\n")
+        c_src.push("            for (int k = 0; k < 700; k++) { if (buf[k] != ref_buf[k]) return -(li * 1000 + oi + 1); }\n")
+        c_src.push("        }\n    }\n    return 0;\n}\n")
+        // Constant struct copy & zero across 24, 32, 48, 64, 96, 128 bytes
+        c_src.push("int test_struct_ops(void) {\n")
+        c_src.push("    struct s24 a24, b24 = {0}; struct s32 a32, b32 = {0}; struct s48 a48, b48 = {0};\n")
+        c_src.push("    struct s64 a64, b64 = {0}; struct s96 a96, b96 = {0}; struct s128 a128, b128 = {0};\n")
+        c_src.push("    for (int i = 0; i < 24; i++) a24.b[i] = (uint8_t)(i + 1);\n")
+        c_src.push("    for (int i = 0; i < 32; i++) a32.b[i] = (uint8_t)(i + 2);\n")
+        c_src.push("    for (int i = 0; i < 48; i++) a48.b[i] = (uint8_t)(i + 3);\n")
+        c_src.push("    for (int i = 0; i < 64; i++) a64.b[i] = (uint8_t)(i + 4);\n")
+        c_src.push("    for (int i = 0; i < 96; i++) a96.b[i] = (uint8_t)(i + 5);\n")
+        c_src.push("    for (int i = 0; i < 128; i++) a128.b[i] = (uint8_t)(i + 6);\n")
+        c_src.push("    b24 = a24; b32 = a32; b48 = a48; b64 = a64; b96 = a96; b128 = a128;\n")
+        c_src.push("    for (int i = 0; i < 24; i++) if (b24.b[i] != (uint8_t)(i + 1)) return -1;\n")
+        c_src.push("    for (int i = 0; i < 32; i++) if (b32.b[i] != (uint8_t)(i + 2)) return -2;\n")
+        c_src.push("    for (int i = 0; i < 48; i++) if (b48.b[i] != (uint8_t)(i + 3)) return -3;\n")
+        c_src.push("    for (int i = 0; i < 64; i++) if (b64.b[i] != (uint8_t)(i + 4)) return -4;\n")
+        c_src.push("    for (int i = 0; i < 96; i++) if (b96.b[i] != (uint8_t)(i + 5)) return -5;\n")
+        c_src.push("    for (int i = 0; i < 128; i++) if (b128.b[i] != (uint8_t)(i + 6)) return -6;\n")
+        c_src.push("    struct s32 z32 = {0}; struct s48 z48 = {0}; struct s96 z96 = {0}; struct s128 z128 = {0};\n")
+        c_src.push("    for (int i = 0; i < 32; i++) if (z32.b[i] != 0) return -7;\n")
+        c_src.push("    for (int i = 0; i < 48; i++) if (z48.b[i] != 0) return -8;\n")
+        c_src.push("    for (int i = 0; i < 96; i++) if (z96.b[i] != 0) return -9;\n")
+        c_src.push("    for (int i = 0; i < 128; i++) if (z128.b[i] != 0) return -10;\n")
+        c_src.push("    return 0;\n}\n")
+        // Exhaustive memcmp over 0..160 with unsigned edge values 0x00, 0x7f, 0x80, 0xff
+        c_src.push("int test_memcmp_edges(uint8_t *a, uint8_t *b) {\n")
+        c_src.push("    static const uint8_t vals[] = {0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff};\n")
+        c_src.push("    for (int n = 0; n <= 160; n++) {\n")
+        c_src.push("        for (int i = 0; i < 168; i++) { a[i] = (uint8_t)(i * 3 + 11); b[i] = a[i]; }\n")
+        c_src.push("        if (memcmp(a, b, (size_t)n) != 0) return -(n * 1000 + 1);\n")
+        c_src.push("        if (n > 0) {\n")
+        c_src.push("            int pos_list[8] = {0, n - 1, n / 2, n > 15 ? 15 : 0, n > 16 ? 16 : 0, n > 31 ? 31 : 0, n > 32 ? 32 : 0, n > 64 ? 64 : 0};\n")
+        c_src.push("            for (int pi = 0; pi < 8; pi++) {\n")
+        c_src.push("                int pos = pos_list[pi];\n")
+        c_src.push("                for (int vi = 0; vi < 6; vi++) for (int vj = 0; vj < 6; vj++) {\n")
+        c_src.push("                    a[pos] = vals[vi]; b[pos] = vals[vj];\n")
+        c_src.push("                    int got = memcmp(a, b, (size_t)n);\n")
+        c_src.push("                    int exp = (int)vals[vi] - (int)vals[vj];\n")
+        c_src.push("                    if (got != exp) return -(n * 1000 + pos + 10);\n")
+        c_src.push("                }\n")
+        c_src.push("                a[pos] = (uint8_t)(pos * 3 + 11); b[pos] = a[pos];\n")
+        c_src.push("            }\n        }\n    }\n    return 0;\n}\n")
+        c_src.push("int run_all(void) {\n")
+        c_src.push("    static uint8_t b1[700], b2[700];\n")
+        c_src.push("    int r = test_hoisted_moves(b1, b2); if (r != 0) return r;\n")
+        c_src.push("    r = test_struct_ops(); if (r != 0) return r - 100000;\n")
+        c_src.push("    r = test_memcmp_edges(b1, b2); if (r != 0) return r - 200000;\n")
+        c_src.push("    return 42;\n}\n")
+        std.sys.write_text(path_join(r_dir, "src/mem.c"), c_src)?
+        std.sys.write_text(
+            path_join(r_dir, "recipe.json"),
+            "{\"schema\":2,\"package\":\"memtest\",\"namespace\":\"memtest\",\"files\":[\"mem.c\"],\"units\":[{\"path\":\"mem.c\"}],\"exports\":[\"run_all\"],\"runtime\":[\"core\"]}\n"
+        )?
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone()
+        ], work, extra_env)?
+        assert rc_b == 0u8 && err_b.is_empty()
+        let gen_code = std.sys.Fs.read_text(path_join(p_dir, "generated/code_unit_mem.blood"))?
+        assert gen_code.contains("rt.m_copy_dyn(") || gen_code.contains("c.memmove(")
+        assert gen_code.contains("m_copy_to(") || gen_code.contains("copy_to(")
+        std.sys.write_text(
+            path_join(p_dir, "mem_test.blood"),
+            "namespace memtest\ntest \"e13 memops parity\" {\n    let vm = machine()\n    let r = provide { memtest.code.call.All } { vm.run_all()? }\n    assert r == 42i32 && !vm.fault\n}\n"
+        )?
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [
+            cli_prog, "--no-lock", "test", r_dir, "--dest", p_dir
+        ], work, extra_env)?
+        assert rc_t == 0u8 && err_t.is_empty()
+        assert out_t.contains("passed=2 failed=0")
+    }
+}
