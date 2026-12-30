@@ -269,7 +269,7 @@ fn G.label_live(g: G, n: u32) -> bool {
 fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
     let i = from
     while i < to {
-        if !g.hoist_mem {
+        if !g.debug_safety && !g.hoist_mem {
             let first = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
             if g.can_hoist_run_item(items[i], mut first) && (first.loads + first.stores > 0u32) {
                 let s = first
@@ -610,6 +610,7 @@ priv fn G.if_both_store(mut g: G, n: u32) -> bool {
 
 /// Checks whether a statement item can join a call-free hoisted statement run in `G.run`.
 priv fn G.can_hoist_run_item(mut g: G, n: u32, mut s: HoistScan) -> bool {
+    if g.debug_safety { return false }
     let x = g.t.at(n)
     if x.kind == .If && g.leap_buffer(x.child) != 0u32 { return false }
     if x.kind == .Compound {
@@ -769,7 +770,7 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
 
 /// Whole-function hoisting mode for call-free functions: 0 = none, 1 = read-only slice, 2 = mutable slice.
 pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
-    if g.has_leap { return 0u8 }
+    if g.debug_safety || g.has_leap { return 0u8 }
     let s = HoistScan { loads: 0u32, stores: param_stores, after_store: if param_stores > 1u32 { param_stores - 1u32 } else { 0u32 }, has_loop: false }
     if !g.hoist_scan(body, true, mut s) { return 0u8 }
     if s.after_store >= 1u32 || (s.stores >= 1u32 && s.has_loop) { return 2u8 }
@@ -778,7 +779,7 @@ pub fn G.fn_hoist_mode(mut g: G, body: u32, param_stores: u32) -> u8 {
 }
 
 priv fn G.can_hoist_mem(mut g: G, n: u32) -> bool {
-    if g.hoist_mem { return false }
+    if g.debug_safety || g.hoist_mem { return false }
     let s = HoistScan { loads: 0u32, stores: 0u32, after_store: 0u32, has_loop: false }
     g.hoist_scan(n, false, mut s) && (s.loads + s.stores > 0u32)
 }
@@ -1192,7 +1193,7 @@ pub fn G.declare(mut g: G, n: u32) {
     g.y.spare = T_BAD
     let q = g.y.at(ty)
     let name = g.local_name(g.t.text(v.name))
-    let is_vol = is_volatile_type(g.t.text(v.ty)) || is_volatile_type(g.t.text(v.dty))
+    let is_vol = is_volatile_type(g.t.text(v.ty)) || is_volatile_type(g.t.text(v.dty)) || (g.y.object_quals(ty) & Q_VOLATILE) != 0u8
     let mem = q.shape == .Arr || q.shape == .Rec || g.mem_ids.contains(v.id) || is_vol
     let off: u32 = 0u32
     let _ = off

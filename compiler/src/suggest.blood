@@ -29,15 +29,15 @@ pub struct LinkInspect {
 }
 
 priv fn runtime_module_meta(mod_name: str) -> RuntimeOption {
-    let mode = if mod_name.starts_with("os_") { "os" } else { "pure" }
-    match mod_name {
-        "stdio" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: ["capture", "os_stdio"] }
-        "os_stdio" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text", "os_fs"], conflicts: ["capture", "stdio"] }
-        "capture" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: ["stdio", "os_stdio"] }
-        "scan" => RuntimeOption { module: mod_name.clone(), mode, deps: ["text"], conflicts: [] }
-        "time" => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: ["os_clock"] }
-        "os_clock" => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: ["time"] }
-        _ => RuntimeOption { module: mod_name.clone(), mode, deps: [], conflicts: [] }
+    match runtime_module_spec(mod_name) {
+        .Some(spec) => {
+            let deps: Vec<str> = []
+            for r in spec.deps {
+                if r != "core" { deps.push(r.clone()) }
+            }
+            RuntimeOption { module: spec.name, mode: spec.mode, deps, conflicts: spec.conflicts }
+        }
+        .None => RuntimeOption { module: mod_name.clone(), mode: if mod_name.starts_with("os_") { "os" } else { "pure" }, deps: [], conflicts: [] }
     }
 }
 
@@ -121,24 +121,12 @@ priv fn build_runtime_symbol_index(
     let stem_to_mods = Map.new<str, Vec<str>>()
     let avail_set = Set.new<str>()
 
-    let probe_mods: Vec<str> = [
-        "core", "text", "scan", "math", "sort", "control", "capture",
-        "stdio", "time", "wchar", "st_pthread", "os_stdio", "os_clock", "os_fs",
-        "os_env", "os_random", "os_net"
-    ]
-    for (stem, _) in sources {
-        if stem != "host" && !probe_mods.contains(stem) {
-            probe_mods.push(stem.clone())
-        }
-    }
-    for mod_name in probe_mods {
-        if runtime_module_files(mod_name) is .Some(stems) {
-            avail_set.insert(mod_name.clone())
-            for stem in stems {
-                let list = stem_to_mods.get_cloned(stem) ?? []
-                if !list.contains(mod_name) { list.push(mod_name.clone()) }
-                stem_to_mods.insert(stem.clone(), move list)
-            }
+    for spec in runtime_registry() {
+        avail_set.insert(spec.name.clone())
+        for stem in spec.files {
+            let list = stem_to_mods.get_cloned(stem) ?? []
+            if !list.contains(spec.name) { list.push(spec.name.clone()) }
+            stem_to_mods.insert(stem.clone(), move list)
         }
     }
 
@@ -167,7 +155,12 @@ pub fn parse_unresolved_from_linker(msg: str) -> Vec<UnresolvedSym> {
     let out: Vec<UnresolvedSym> = []
     let seen = Set.new<str>()
     for raw in msg.lines() {
-        let line = raw.trim()
+        let trimmed = raw.trim()
+        let line = if trimmed.starts_with("E_LINK_UNRESOLVED: ") {
+            trimmed[19u64..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
         let markers: Vec<(str, str)> = [
             (": unresolved function ", "function"),
             (": unresolved global ", "global"),
@@ -208,7 +201,10 @@ pub fn inspect_link_files(
     rt_dir: str
 ) -> LinkInspect needs { std.sys.Fs } fails { CliError } {
     let natives = read_natives(rt_dir) catch { e => { fail io_err(e, "cannot read staged runtime natives") } }
-    let native_vars = read_native_vars(rt_dir) catch { e => { fail io_err(e, "cannot read staged runtime globals") } }
+    let native_vars = read_native_vars_checked(rt_dir) catch {
+        LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
+        e => { fail io_err(e, "cannot read staged runtime globals") }
+    }
 
     let defined_fn_set = Set.new<str>()
     let defined_var_set = Set.new<str>()
@@ -221,53 +217,34 @@ pub fn inspect_link_files(
 
     for uname in unit_names {
         let link_path = path_join(objects_dir, "$uname.link")
-        let text = std.sys.Fs.read_text(link_path) catch {
+        let raw = std.sys.Fs.read(link_path) catch {
             std.sys.IoError { .. } => { fail CliError { msg: "missing link file for $uname" } }
-            std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in link file for $uname" } }
         }
-        for l in text.lines() {
-            let w = l.split(" ")
-            if w.is_empty() { continue }
-            match w[0] {
-                "var" => {
-                    if w.len() >= 2u64 { defined_var_set.insert(w[1].clone()) }
-                }
-                "fn" => {
-                    if w.len() >= 2u64 { defined_fn_set.insert(w[1].clone()) }
-                }
-                "want" => {
-                    if w.len() >= 3u64 {
-                        if w[1] == "var" { want_var.insert(w[2].clone()) }
-                        else { want_fn.insert(w[2].clone()) }
-                    }
-                }
-                "take" => {
-                    if w.len() >= 3u64 { take_fn.insert(w[2].clone()) }
-                }
-                "reloc" => {
-                    if w.len() >= 6u64 {
-                        if w[3] == "4" { take_fn.insert(w[5].clone()) }
-                        else if w[3] == "3" { want_var.insert(w[5].clone()) }
-                    }
-                }
-                "start" => { constructors = true }
-                "site" => {
-                    if w.len() >= 3u64 && !sites.contains(w[1]) {
-                        let off = 6u64 + w[1].len()
-                        if off <= l.len() {
-                            sites.insert(w[1].clone(), l[off..l.len()].clone())
-                        }
-                    }
-                }
-                "type" => {
-                    if w.len() >= 3u64 && !w[1].contains(".") {
-                        let off = 6u64 + w[1].len()
-                        if off <= l.len() && !fn_types.contains(w[1]) {
-                            fn_types.insert(w[1].clone(), l[off..l.len()].clone())
-                        }
-                    }
-                }
-                _ => {}
+        let parsed = parse_link_v2_bytes(raw.view_of(), link_path) catch {
+            LinkError { code, msg } => { fail CliError { msg: "$code: $msg" } }
+        }
+        for v in parsed.vars { defined_var_set.insert(v.name.clone()) }
+        for f in parsed.fns {
+            if !f.key.contains(":") { defined_fn_set.insert(f.key.clone()) }
+        }
+        for w in parsed.wants {
+            match w.kind {
+                .Var => { want_var.insert(w.name.clone()) }
+                .Fn => { want_fn.insert(w.name.clone()) }
+            }
+        }
+        for tk in parsed.takes { take_fn.insert(tk.name.clone()) }
+        for rel in parsed.relocs {
+            if rel.kind == 4u8 { take_fn.insert(rel.sym.clone()) }
+            else if rel.kind == 3u8 { want_var.insert(rel.sym.clone()) }
+        }
+        if !parsed.ctors.is_empty() { constructors = true }
+        for (sym, loc) in parsed.sites {
+            if !sites.contains(sym) { sites.insert(sym.clone(), loc.clone()) }
+        }
+        for (sym, ty) in parsed.types {
+            if !sym.contains(".") && !fn_types.contains(sym) {
+                fn_types.insert(sym.clone(), ty.clone())
             }
         }
     }

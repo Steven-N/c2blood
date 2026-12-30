@@ -9,7 +9,9 @@ priv fn structural_sig(mut y: Types, t: Tree, ty: u32) -> str {
     sig
 }
 
-priv fn thunk_without_qmark(t: str) -> str { settle_thunk(t, false) }
+priv fn read_v2_unit(mut k: Linker, text: str) fails { LinkError } {
+    k.read_parsed(parse_link_v2(text, "link")?)
+}
 
 // Adapted for standalone c2blood.
 
@@ -99,7 +101,7 @@ test "settled strips fails and ? for proven non-throwing extern/static functions
     let raw = "\x05pure_ext\n@overflow(wrap)\npub fn rt.Cx.pure_ext(mut c: rt.Cx) -> u32 needs { rt.World }\x0epure_ext\x04 {\n    return leaf(mut c)\x03u:leaf\x04\n}\n\x06\n"
     raw.push("@inline(always) @overflow(wrap)\nfn leaf(mut c: rt.Cx) -> u32 needs { rt.World }\x0eu:leaf\x04 {\n    return c.strlen(0)\x03strlen\x04\n}\n")
     raw.push("@overflow(wrap)\nfn thrower(mut c: rt.Cx) -> u32 needs { rt.World }\x0eu:thrower\x04 {\n    c.raise_error(1, 1, 0)\x03raise_error\x04; return 0\n}\n")
-    raw.push("pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n        0u32 => leaf(mut c)\x03u:leaf\x04.to_u64()\n        1u32 => thrower(mut c)\x03u:thrower\x04.to_u64()\n        _ => c.bad_call()?\n    }\n}\n")
+    raw.push("pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n    match k {\n        0u32 => leaf(mut c)\x03u:leaf\x04.to_u64()\n        1u32 => thrower(mut c)\x03u:thrower\x04.to_u64()\n        _ => c.bad_call(k)?\n    }\n}\n")
     let natives = Map.new<str, Native>()
     natives.insert("strlen", Native { fails: false })
     natives.insert("raise_error", Native { fails: true })
@@ -116,8 +118,8 @@ test "settled strips fails and ? for proven non-throwing extern/static functions
     assert out.contains("c.raise_error(1, 1, 0)?; return 0")
     assert out.contains("0u32 => leaf(mut c).to_u64()")
     assert out.contains("1u32 => thrower(mut c)?.to_u64()")
-    assert thunk_without_qmark("c.foo(rt.arg(a, 0).to_u32())?.to_u64()") == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
-    assert thunk_without_qmark("{ c.bar()?; 0u64 }") == "{ c.bar(); 0u64 }"
+    assert outer_thunk("i32,u32", "c.foo(", false) == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
+    assert outer_thunk("()", "c.bar(", false) == "{ c.bar(); 0u64 }"
 }
 
 test "can_reg_overflow accepts sound register combinations and rejects exotic mixed 64-bit cases" {
@@ -200,10 +202,10 @@ test "structural linker checks reject mismatched pointed-to complete record layo
     assert !sig_compatible(sig_a, sig_b)
 
     let k = Linker.new()
-    k.read("unit u1\nsize 0 0 0\ntype f $sig_a\n")
-    k.read("unit u2\nsize 0 0 0\ntype f $sig_b\n")
-    assert k.double.len() == 1u64
-    assert k.double[0].contains("incompatible signatures for f")
+    read_v2_unit(mut k, "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype f $sig_a\n")?
+    read_v2_unit(mut k, "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype f $sig_b\n")?
+    assert k.type_errors.len() == 1u64
+    assert k.type_errors[0].contains("incompatible signatures for f")
 
     // Union vs struct and bitfield offset/width mismatches also fail.
     let yc = Types.new()
@@ -244,10 +246,10 @@ test "structural linker checks reject mismatched by-value record return layouts"
 
     assert !sig_compatible(sig_a, sig_b)
     let k = Linker.new()
-    k.read("unit u1\nsize 0 0 0\ntype make_val $sig_a\n")
-    k.read("unit u2\nsize 0 0 0\ntype make_val $sig_b\n")
-    assert k.double.len() == 1u64
-    assert k.double[0].contains("incompatible signatures for make_val")
+    read_v2_unit(mut k, "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype make_val $sig_a\n")?
+    read_v2_unit(mut k, "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype make_val $sig_b\n")?
+    assert k.type_errors.len() == 1u64
+    assert k.type_errors[0].contains("incompatible signatures for make_val")
 
     // Identical anonymous by-value record returns match structurally.
     let yc = Types.new()
@@ -257,9 +259,9 @@ test "structural linker checks reject mismatched by-value record return layouts"
     let sig_c = structural_sig(mut yc, t, fn_c)
     assert sig_compatible(sig_a, sig_c)
     let k_ok = Linker.new()
-    k_ok.read("unit u1\nsize 0 0 0\ntype make_val $sig_a\n")
-    k_ok.read("unit u2\nsize 0 0 0\ntype make_val $sig_c\n")
-    assert k_ok.double.is_empty()
+    read_v2_unit(mut k_ok, "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype make_val $sig_a\n")?
+    read_v2_unit(mut k_ok, "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype make_val $sig_c\n")?
+    assert k_ok.type_errors.is_empty() && k_ok.double.is_empty()
 }
 
 test "opaque struct Cell* matches complete struct Cell* and catches conflicting complete definitions" {
@@ -283,9 +285,9 @@ test "opaque struct Cell* matches complete struct Cell* and catches conflicting 
     assert sig_compatible(sig_full, sig_opaque)
 
     let k = Linker.new()
-    k.read("unit consumer\nsize 0 0 0\ntype cell_value $sig_opaque\n")
-    k.read("unit provider\nsize 0 0 0\ntype cell_value $sig_full\n")
-    assert k.double.is_empty()
+    read_v2_unit(mut k, "version 2\nunit consumer wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype cell_value $sig_opaque\n")?
+    read_v2_unit(mut k, "version 2\nunit provider wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype cell_value $sig_full\n")?
+    assert k.type_errors.is_empty() && k.double.is_empty()
 
     // A third unit with a conflicting complete `struct Cell` layout must still fail against `provider`.
     let y_bad = Types.new()
@@ -294,9 +296,9 @@ test "opaque struct Cell* matches complete struct Cell* and catches conflicting 
     set_complete_rec(mut y_bad, cell_bad, false, 16u32, 8u32, [plain_member(T_F64, 0u32), plain_member(cell_bad_ptr, 8u32)])
     let fn_bad = make_fn_ty(mut y_bad, T_I32, [cell_bad_ptr], false)
     let sig_bad = structural_sig(mut y_bad, t, fn_bad)
-    k.read("unit conflict\nsize 0 0 0\ntype cell_value $sig_bad\n")
-    assert k.double.len() == 1u64
-    assert k.double[0].contains("incompatible signatures for cell_value")
+    read_v2_unit(mut k, "version 2\nunit conflict wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype cell_value $sig_bad\n")?
+    assert k.type_errors.len() == 1u64
+    assert k.type_errors[0].contains("incompatible signatures for cell_value")
 
     // Opaque `struct Cell*` must not match a scalar pointer `int*`.
     assert !sig_compatible(sig_opaque, "fn(i32;ptr(i32))")
@@ -322,9 +324,9 @@ test "recursive struct Node matches itself cleanly across units and rejects fiel
     assert sig_compatible(sig1, sig2)
 
     let k = Linker.new()
-    k.read("unit u1\nsize 0 0 0\ntype walk $sig1\n")
-    k.read("unit u2\nsize 0 0 0\ntype walk $sig2\n")
-    assert k.double.is_empty()
+    read_v2_unit(mut k, "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype walk $sig1\n")?
+    read_v2_unit(mut k, "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype walk $sig2\n")?
+    assert k.type_errors.is_empty() && k.double.is_empty()
 
     // Renumbered recursive def IDs (due to an earlier opaque vs complete param) still match co-inductively.
     let renum_a = "fn(i32;ptr(opaque(Ctx)),ptr(def(0,s,Node,8,4;0:ptr(ref(0)),4:i32)))"
@@ -346,16 +348,16 @@ test "recursive struct Node matches itself cleanly across units and rejects fiel
     assert !sig_compatible("ptr(fn(i32;i32,...))", "ptr(fn(i32;i32))")
 }
 
-test "settle_thunk and thunk_without_qmark handle markers and exact suffixes without global replace" {
-    assert settle_thunk("c.foo(rt.arg(a, 0).to_u32())\x03.to_u64()", true) == "c.foo(rt.arg(a, 0).to_u32())?.to_u64()"
-    assert settle_thunk("c.foo(rt.arg(a, 0).to_u32())\x03.to_u64()", false) == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
-    assert settle_thunk("{ c.bar()\x03; 0u64 }", false) == "{ c.bar(); 0u64 }"
-    assert thunk_without_qmark("rt.int(c.flag()?).to_u64()") == "rt.int(c.flag()).to_u64()"
-    assert thunk_without_qmark("std.f64.to_bits(c.real()?)") == "std.f64.to_bits(c.real())"
-    assert thunk_without_qmark("std.f64.to_bits(c.real32()?.to_f64())") == "std.f64.to_bits(c.real32().to_f64())"
-    assert thunk_without_qmark("c.wide()?") == "c.wide()"
-    // Inner `)?` inside an argument expression is preserved untouched.
-    assert thunk_without_qmark("c.foo(c.helper()?)?.to_u64()") == "c.foo(c.helper()?).to_u64()"
+test "outer_thunk constructs exact failing and non-failing link-v2 callback thunks" {
+    assert outer_thunk("i32,u32", "c.foo(", true) == "c.foo(rt.arg(a, 0).to_u32())?.to_u64()"
+    assert outer_thunk("i32,u32", "c.foo(", false) == "c.foo(rt.arg(a, 0).to_u32()).to_u64()"
+    assert outer_thunk("()", "c.bar(", true) == "{ c.bar()?; 0u64 }"
+    assert outer_thunk("()", "c.bar(", false) == "{ c.bar(); 0u64 }"
+    assert outer_thunk("bool", "c.flag(", false) == "rt.int(c.flag()).to_u64()"
+    assert outer_thunk("f64,f64,f64", "c.mix_ld(", true) == "std.f64.to_bits(c.mix_ld(std.f64.from_bits(rt.arg(a, 0)), std.f64.from_bits(rt.arg(a, 1)))?)"
+    assert outer_thunk("f64", "c.real(", false) == "std.f64.to_bits(c.real())"
+    assert outer_thunk("f32", "c.real32(", false) == "std.f64.to_bits(c.real32().to_f64())"
+    assert outer_thunk("u64", "c.wide(", false) == "c.wide()"
 }
 
 test "C2BLOOD_NEEDS helpers preserve pure defaults and format extra service clauses" {
@@ -422,4 +424,560 @@ test "Linker.read_own registers both rt.Cx.cb_* and Cx.cb_* callbacks with accur
     assert k.signatures.lookup("cb_short") == .Some("i32,i32,i32")
     assert k.signatures.lookup("cb_tight") == .Some("f64,f32,bool")
     assert k.signatures.lookup("cb_multi") == .Some("i64,u32")
+}
+
+// ============================================================================
+// §3.1 Strict `var_*` literal parsing & non-tautological `validate_memmap`
+// ============================================================================
+
+priv struct MemZone {
+    name: str
+    lo: u32
+    hi: u32
+    reserved: bool
+    owners: Vec<str>
+}
+
+priv struct MemAlloc {
+    owner: str
+    zone: str
+    name: str
+    addr: u32
+    width: u32
+    align: u32
+    count: u32
+    stride: u32
+    is_alias: bool
+}
+
+priv fn parse_memmap_u32_lit(rhs: str) -> Option<u32> {
+    if rhs.len() < 6u64 || !rhs.starts_with("0x") || !rhs.ends_with("u32") { return .None }
+    let hex_part = rhs[2u64..rhs.len() - 3u64]
+    if hex_part.is_empty() || hex_part.len() > 8u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..hex_part.len() {
+        let b = hex_part.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+        if v > 4294967295u64 { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+priv fn memzone_owners(zone: str) -> (bool, Vec<str>) {
+    match zone {
+        "RT_ERRNO" => (false, ["errno"])
+        "RT_STRINGS" => (false, ["strings"])
+        "RT_LOCALE" => (false, ["ctype", "wchar", "format", "scan"])
+        "RT_CAPTURE" => (false, ["capture"])
+        "RT_FP" => (false, ["math", "format"])
+        "RT_LCONV" => (false, ["ctype"])
+        "RT_ALLOC" => (false, ["alloc"])
+        "RT_DIGITS" => (false, ["real_text"])
+        "RT_NET" => (false, ["os_net"])
+        "RT_SCAN" => (false, ["scan"])
+        "RT_CONTROL" => (false, ["control"])
+        "RT_LIFECYCLE" => (false, ["control"])
+        "RT_STDIO" => (false, ["stdio"])
+        "RT_TIME" => (false, ["time"])
+        "RT_WCHAR" => (false, ["wchar"])
+        "RT_OS_CLOCK" => (false, ["os_clock"])
+        "RT_OS_ENV" => (false, ["os_env"])
+        "RT_OS_FD" => (false, ["os_fd"])
+        "RT_OS_FS" => (false, ["os_fs"])
+        "RT_OS_STDIO" => (false, ["os_stdio"])
+        "RT_ST_PTHREAD" => (false, ["st_pthread"])
+        "RT_OS_PROCESS" => (false, ["os_process"])
+        "RT_DL" => (false, ["dl"])
+        _ => (true, [])
+    }
+}
+
+priv fn parse_memmap_zones(text: str) -> Option<(u32, u32, Vec<MemZone>)> {
+    let rt_lo: Option<u32> = .None
+    let rt_hi: Option<u32> = .None
+    let los = Map.new<str, u32>()
+    let his = Map.new<str, u32>()
+    let order: Vec<str> = []
+
+    for l in text.lines() {
+        let t = l.trim()
+        if t.contains("pub fn Cx.") || t.starts_with("pub const var_") { return .None }
+        if !t.starts_with("pub const RT_") { continue }
+        let sep = t.find(": u32 = ") catch { NotFound => { return .None } }
+        let name = t[10u64..sep].clone()
+        let rhs = t[sep + 8u64..t.len()]
+        let .Some(val) = parse_memmap_u32_lit(rhs) else { return .None }
+        if name == "RT_LO" {
+            if rt_lo.is_some() { return .None }
+            rt_lo = .Some(val)
+        } else if name == "RT_HI" {
+            if rt_hi.is_some() { return .None }
+            rt_hi = .Some(val)
+        } else if name.ends_with("_LO") {
+            let z = name[0u64..name.len() - 3u64].clone()
+            if los.contains(z) { return .None }
+            los.insert(z.clone(), val)
+            order.push(z)
+        } else if name.ends_with("_HI") {
+            let z = name[0u64..name.len() - 3u64].clone()
+            if his.contains(z) { return .None }
+            his.insert(z, val)
+        } else {
+            return .None
+        }
+    }
+    let .Some(lo_v) = rt_lo else { return .None }
+    let .Some(hi_v) = rt_hi else { return .None }
+    if los.len() != his.len() || order.is_empty() { return .None }
+
+    let zones: Vec<MemZone> = []
+    for z in order {
+        let .Some(zlo) = los.lookup(z) else { return .None }
+        let .Some(zhi) = his.lookup(z) else { return .None }
+        let (is_res, owners) = memzone_owners(z)
+        let reserved = is_res || z.starts_with("RT_RES_")
+        zones.push(MemZone { name: z.clone(), lo: zlo, hi: zhi, reserved, owners })
+    }
+    zones.sort_by { a, b =>
+        if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
+    }
+    .Some((lo_v, hi_v, move zones))
+}
+
+priv fn validate_memmap_partition(rt_lo: u32, rt_hi: u32, zones: Vec<MemZone>) -> Option<str> {
+    if rt_lo != 0x1000u32 || rt_hi != 0x10000u32 {
+        return .Some("RT_LO/RT_HI must be 0x1000..0x10000")
+    }
+    if zones.is_empty() { return .Some("no zones") }
+    let cur = rt_lo
+    let seen = Set.new<str>()
+    for z in zones {
+        if !seen.insert(z.name.clone()) { return .Some("duplicate zone ${z.name}") }
+        if z.lo >= z.hi { return .Some("empty or inverted zone ${z.name}") }
+        if z.lo != cur { return .Some("partition gap or overlap before ${z.name}: expected $cur, got ${z.lo}") }
+        cur = z.hi
+    }
+    if cur != rt_hi { return .Some("partition ends at $cur, expected $rt_hi") }
+    .None
+}
+
+priv fn validate_memmap_allocations(zones: Vec<MemZone>, allocs: Vec<MemAlloc>) -> Option<str> {
+    let zone_map = Map.new<str, u64>()
+    for i in 0u64..zones.len() { zone_map.insert(zones[i].name.clone(), i) }
+
+    // Per-zone non-alias spans `(lo, hi, name)` for intra-zone overlap detection.
+    let spans_by_zone = Map.new<str, Vec<(u64, u64, str)>>()
+
+    for a in allocs {
+        if a.width == 0u32 { return .Some("${a.owner}.${a.name}: width must be > 0") }
+        if a.count == 0u32 { return .Some("${a.owner}.${a.name}: count must be >= 1") }
+        if a.align == 0u32 || (a.align & (a.align - 1u32)) != 0u32 || (a.addr % a.align) != 0u32 {
+            return .Some("${a.owner}.${a.name}: address ${a.addr} misaligned for align ${a.align}")
+        }
+        if a.count > 1u32 && a.stride < a.width {
+            return .Some("${a.owner}.${a.name}: stride ${a.stride} < width ${a.width}")
+        }
+        let .Some(zidx) = zone_map.lookup(a.zone) else {
+            return .Some("${a.owner}.${a.name}: unknown zone ${a.zone}")
+        }
+        let z = zones[zidx]
+        if z.reserved {
+            return .Some("${a.owner}.${a.name}: targets reserved zone ${z.name}")
+        }
+        if !z.owners.contains(a.owner) {
+            return .Some("${a.owner}.${a.name}: owner '${a.owner}' does not own zone ${z.name}")
+        }
+        let lo = a.addr.to_u64()
+        let hi = lo + (a.count - 1u32).to_u64() * a.stride.to_u64() + a.width.to_u64()
+        if lo < z.lo.to_u64() || hi > z.hi.to_u64() {
+            return .Some("${a.owner}.${a.name}: extent [$lo, $hi) escapes zone ${z.name} [${z.lo}, ${z.hi})")
+        }
+        if !a.is_alias {
+            let list = spans_by_zone.get_cloned(a.zone) ?? []
+            for (olo, ohi, oname) in list {
+                if lo < ohi && hi > olo {
+                    return .Some("${a.owner}.${a.name} [$lo,$hi) overlaps $oname [$olo,$ohi) in ${a.zone}")
+                }
+            }
+            list.push((lo, hi, "${a.owner}.${a.name}"))
+            spans_by_zone.insert(a.zone.clone(), move list)
+        }
+    }
+    .None
+}
+
+priv fn registered_runtime_allocs() -> Vec<MemAlloc> {
+    [
+        // errno
+        MemAlloc { owner: "errno", zone: "RT_ERRNO", name: "ERRNO", addr: 0x1000u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // strings
+        MemAlloc { owner: "strings", zone: "RT_STRINGS", name: "STRTOK_AT", addr: 0x1010u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // locale (shared across ctype/wchar/format/scan)
+        MemAlloc { owner: "ctype", zone: "RT_LOCALE", name: "CTYPE_IS_C", addr: 0x1020u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_LOCALE", name: "WCHAR_LOCALE_IS_C", addr: 0x1020u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "format", zone: "RT_LOCALE", name: "COMMAS", addr: 0x1024u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "format", zone: "RT_LOCALE", name: "DECIMAL", addr: 0x102cu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // capture
+        MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "RESULT_BASE", addr: 0x1050u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "capture", zone: "RT_CAPTURE", name: "RESULT_N", addr: 0x1054u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // fp / thread locale
+        MemAlloc { owner: "math", zone: "RT_FP", name: "FP_FLAGS", addr: 0x1194u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "format", zone: "RT_FP", name: "THREAD_LOCALE", addr: 0x119cu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // ctype static lconv
+        MemAlloc { owner: "ctype", zone: "RT_LCONV", name: "LCONV_STATIC", addr: 0x1200u32, width: 128u32, align: 4u32, count: 1u32, stride: 128u32, is_alias: false },
+        // alloc
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "HEAP_READY", addr: 0x1400u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "FL_MAP", addr: 0x1404u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "SL_MAPS", addr: 0x1408u32, width: 4u32, align: 4u32, count: 25u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "BINS", addr: 0x1480u32, width: 4u32, align: 4u32, count: 400u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "SLABS", addr: 0x1b00u32, width: 4u32, align: 4u32, count: 65u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "alloc", zone: "RT_ALLOC", name: "SLAB_BITS", addr: 0x2000u32, width: 1u32, align: 1u32, count: 8192u32, stride: 1u32, is_alias: false },
+        // real_text
+        MemAlloc { owner: "real_text", zone: "RT_DIGITS", name: "DIGITS", addr: 0x4000u32, width: 4096u32, align: 4u32, count: 1u32, stride: 4096u32, is_alias: false },
+        // os_net
+        MemAlloc { owner: "os_net", zone: "RT_NET", name: "OS_NET_READY", addr: 0x5000u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_net", zone: "RT_NET", name: "OS_NET_NTOA_BUF", addr: 0x5010u32, width: 24u32, align: 4u32, count: 1u32, stride: 24u32, is_alias: false },
+        MemAlloc { owner: "os_net", zone: "RT_NET", name: "OS_NET_GAI_PTRS", addr: 0x5040u32, width: 4u32, align: 4u32, count: 16u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_net", zone: "RT_NET", name: "OS_NET_TABLE", addr: 0x5100u32, width: 96u32, align: 4u32, count: 64u32, stride: 96u32, is_alias: false },
+        MemAlloc { owner: "os_net", zone: "RT_NET", name: "OS_NET_GAI_STRS", addr: 0x6900u32, width: 1792u32, align: 4u32, count: 1u32, stride: 1792u32, is_alias: false },
+        // scan
+        MemAlloc { owner: "scan", zone: "RT_SCAN", name: "SCAN_TEXT", addr: 0x8000u32, width: 513u32, align: 4u32, count: 1u32, stride: 513u32, is_alias: false },
+        // control + lifecycle mirror words
+        MemAlloc { owner: "control", zone: "RT_CONTROL", name: "ATEXIT_COUNT", addr: 0x9000u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_CONTROL", name: "ATEXIT_RUNNING", addr: 0x9004u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_CONTROL", name: "EXIT_STATUS", addr: 0x9008u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_CONTROL", name: "EXIT_CALLED", addr: 0x900cu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_CONTROL", name: "ATEXIT_TABLE", addr: 0x9010u32, width: 4u32, align: 4u32, count: 64u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_LIFECYCLE", name: "LIFE_FINALIZING", addr: 0x9110u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_LIFECYCLE", name: "LIFE_FINALIZED", addr: 0x9114u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "control", zone: "RT_LIFECYCLE", name: "LIFE_CTOR_STATE", addr: 0x9118u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // stdio
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___c2_stdin", addr: 0x9200u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___c2_stdout", addr: 0x9240u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___c2_stderr", addr: 0x9280u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var_stdin", addr: 0x92c0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var_stdout", addr: 0x92c4u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var_stderr", addr: 0x92c8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___stdinp", addr: 0x92c0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___stdoutp", addr: 0x92c4u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "var___stderrp", addr: 0x92c8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "STDIO_HEAD", addr: 0x92ccu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "STDIO_READY", addr: 0x92d0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "stdio", zone: "RT_STDIO", name: "STDIO_FMT_BUF", addr: 0x9300u32, width: 768u32, align: 4u32, count: 1u32, stride: 768u32, is_alias: false },
+        // time
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TM_STATIC", addr: 0x9600u32, width: 44u32, align: 4u32, count: 1u32, stride: 44u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TIME_STR_BUF", addr: 0x9640u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TZ_UTC_STR", addr: 0x9680u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "var_tzname", addr: 0x9688u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "var_timezone", addr: 0x9690u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "var_daylight", addr: 0x9694u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TIME_TICKS_NS", addr: 0x9698u32, width: 8u32, align: 8u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TIME_EPOCH_SEC", addr: 0x96a0u32, width: 8u32, align: 8u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TIME_EPOCH_NSEC", addr: 0x96a8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "time", zone: "RT_TIME", name: "TIME_CUSTOM", addr: 0x96acu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // wchar
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_MBRTOWC", addr: 0x9800u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_WCRTOMB", addr: 0x9810u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_MBRLEN", addr: 0x9820u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_MBSRTOWCS", addr: 0x9830u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_WCSRTOMBS", addr: 0x9840u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        MemAlloc { owner: "wchar", zone: "RT_WCHAR", name: "WCHAR_ST_SCRATCH", addr: 0x9850u32, width: 16u32, align: 4u32, count: 1u32, stride: 16u32, is_alias: false },
+        // os_clock
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_TM_STATIC", addr: 0x9900u32, width: 44u32, align: 4u32, count: 1u32, stride: 44u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_TIME_STR_BUF", addr: 0x9940u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_TZ_UTC_STR", addr: 0x9980u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_TZ_LOCAL_STR", addr: 0x9988u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "var_tzname", addr: 0x9990u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "var_timezone", addr: 0x9998u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "var_daylight", addr: 0x999cu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_CLOCK_START_NS", addr: 0x99a0u32, width: 8u32, align: 8u32, count: 1u32, stride: 8u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_CLOCK_INIT", addr: 0x99a8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_clock", zone: "RT_OS_CLOCK", name: "OS_TM_CTIME", addr: 0x99b0u32, width: 44u32, align: 4u32, count: 1u32, stride: 44u32, is_alias: false },
+        // os_env
+        MemAlloc { owner: "os_env", zone: "RT_OS_ENV", name: "OS_ENV_CURSOR", addr: 0x9a00u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_env", zone: "RT_OS_ENV", name: "OS_ENV_OVER_PTR", addr: 0x9a04u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_env", zone: "RT_OS_ENV", name: "OS_ENV_OVER_CAP", addr: 0x9a08u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_env", zone: "RT_OS_ENV", name: "OS_ENV_DATA", addr: 0x9a10u32, width: 8176u32, align: 4u32, count: 1u32, stride: 8176u32, is_alias: false },
+        // os_fd
+        MemAlloc { owner: "os_fd", zone: "RT_OS_FD", name: "OS_FD_READY", addr: 0xba00u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_fd", zone: "RT_OS_FD", name: "OS_FD_TABLE", addr: 0xba10u32, width: 32u32, align: 4u32, count: 64u32, stride: 32u32, is_alias: false },
+        // os_stdio
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___c2_stdin", addr: 0xd000u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___c2_stdout", addr: 0xd040u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___c2_stderr", addr: 0xd080u32, width: 64u32, align: 4u32, count: 1u32, stride: 64u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var_stdin", addr: 0xd0c0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var_stdout", addr: 0xd0c4u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var_stderr", addr: 0xd0c8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___stdinp", addr: 0xd0c0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___stdoutp", addr: 0xd0c4u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "var___stderrp", addr: 0xd0c8u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: true },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_HEAD", addr: 0xd0ccu32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_READY", addr: 0xd0d0u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_FMT_BUF", addr: 0xd100u32, width: 2048u32, align: 4u32, count: 1u32, stride: 2048u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_IN_BUF", addr: 0xd900u32, width: 1024u32, align: 4u32, count: 1u32, stride: 1024u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_IN_POS", addr: 0xdd00u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        MemAlloc { owner: "os_stdio", zone: "RT_OS_STDIO", name: "OS_STDIO_IN_LEN", addr: 0xdd04u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false },
+        // st_pthread
+        MemAlloc { owner: "st_pthread", zone: "RT_ST_PTHREAD", name: "PTHREAD_KEYS_BASE", addr: 0xe000u32, width: 16u32, align: 4u32, count: 64u32, stride: 16u32, is_alias: false }
+    ]
+}
+
+priv fn is_non_addr_rt_const(owner: str, name: str) -> bool {
+    owner == "os_net" && (name == "SF_HAS_LOCAL" || name == "SF_HAS_PEER" || name == "SF_HAS_HOST_FD" || name == "SF_UNIX_PAIR")
+}
+
+test "validate_memmap enforces contiguous partition, zone ownership, strides, var_* parity, and negative literals" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let rt_dir = path_join(root, "runtime")
+
+        // Property 1: Contiguous zero-overlap partition [0x1000, 0x10000) in runtime/memmap.blood.
+        let memmap_text = std.sys.Fs.read_text(path_join(rt_dir, "memmap.blood"))?
+        let .Some((rt_lo, rt_hi, zones)) = parse_memmap_zones(memmap_text) else {
+            assert false
+            return
+        }
+        assert validate_memmap_partition(rt_lo, rt_hi, zones).is_none()
+
+        // Property 2: Structured allocation table satisfies alignment, width, count, stride,
+        // non-reserved zone ownership, and zero intra-zone overlap.
+        let allocs = registered_runtime_allocs()
+        assert validate_memmap_allocations(zones, allocs).is_none()
+
+        // Non-tautological cross-check: every declared u32 hex constant in [0x1000, 0xffff]
+        // across runtime/*.blood (except memmap.blood and explicit socket bitmasks) must match
+        // its registered descriptor address, and every `pub const var_*` must parse strictly.
+        let alloc_addr = Map.new<str, u32>()
+        for a in allocs { alloc_addr.insert("${a.owner}:${a.name}", a.addr) }
+
+        let entries = std.sys.Fs.list(rt_dir)?
+        let rt_files: Vec<str> = []
+        for e in entries {
+            if e.name.ends_with(".blood") { rt_files.push(e.name.clone()) }
+        }
+        rt_files.sort()
+
+        let file_texts = Map.new<str, str>()
+        for fname in rt_files {
+            let stem = path_stem(fname)
+            let text = std.sys.Fs.read_text(path_join(rt_dir, fname))?
+            file_texts.insert(stem.clone(), text.clone())
+            if stem == "memmap" { continue }
+
+            // Strictly validate all `pub const var_*` in this single file.
+            let file_vars = Map.new<str, u32>()
+            let file_sites = Map.new<str, str>()
+            parse_native_vars_text(text, fname, mut file_vars, mut file_sites)?
+            for vname in file_vars.keys() {
+                let .Some(vaddr) = file_vars.lookup(vname) else { assert false; return }
+                let reg_key = "$stem:var_$vname"
+                assert alloc_addr.lookup(reg_key) == .Some(vaddr)
+            }
+
+            // Cross-check every `const <NAME>: u32 = 0x...` in [0x1000, 0xffff].
+            for raw_l in text.lines() {
+                let l = raw_l.trim()
+                let rest = if l.starts_with("pub const ") { l[10u64..l.len()] }
+                    else if l.starts_with("priv const ") { l[11u64..l.len()] }
+                    else if l.starts_with("const ") { l[6u64..l.len()] }
+                    else { continue }
+                let sep = rest.find(": u32 = ") catch { NotFound => { continue } }
+                let cname = rest[0u64..sep].clone()
+                let rhs = rest[sep + 8u64..rest.len()]
+                if !rhs.starts_with("0x") { continue }
+                let .Some(val) = parse_memmap_u32_lit(rhs) else { continue }
+                if val < 0x1000u32 || val > 0xffffu32 { continue }
+                if is_non_addr_rt_const(stem, cname) { continue }
+                assert alloc_addr.lookup("$stem:$cname") == .Some(val)
+            }
+        }
+
+        // Property 3: Zero duplicate `var_*` names in every valid staged runtime closure,
+        // while conflicting providers (`stdio`+`os_stdio`, `time`+`os_clock`) are rejected.
+        let valid_closures: Vec<Vec<str>> = [
+            ["core", "text", "scan", "math", "sort", "control", "stdio", "time", "wchar", "st_pthread"],
+            ["core", "text", "scan", "math", "sort", "control", "capture", "time", "wchar", "st_pthread"],
+            ["core", "text", "scan", "math", "sort", "control", "wchar", "st_pthread", "os_clock", "os_random", "os_env", "os_fs", "os_net", "os_stdio"]
+        ]
+        for mods in valid_closures {
+            let plan = resolve_runtime_plan(mods)?
+            let closure_vars = Map.new<str, u32>()
+            let closure_sites = Map.new<str, str>()
+            for stem in plan.files {
+                let .Some(txt) = file_texts.get_cloned(stem) else { assert false; return }
+                parse_native_vars_text(txt, "$stem.blood", mut closure_vars, mut closure_sites)?
+            }
+        }
+        // Conflicting stdio + os_stdio produces E_LINK_DUPLICATE on var_stdin.
+        let dup_stdio = try {
+            let m = Map.new<str, u32>()
+            let s = Map.new<str, str>()
+            parse_native_vars_text(file_texts.get_cloned("stdio") ?? "", "stdio.blood", mut m, mut s)?
+            parse_native_vars_text(file_texts.get_cloned("os_stdio") ?? "", "os_stdio.blood", mut m, mut s)?
+            false
+        } catch {
+            LinkError { code, .. } => code == "E_LINK_DUPLICATE"
+        }
+        assert dup_stdio
+
+        // Property 4: Negative `var_*` literal tests fail with E_LINK_SYNTAX naming file:line, never 0u32.
+        let bad_rhs: Vec<str> = [
+            "rt.RT_ERRNO_LO", "0x", "12", "0x10000u32", "0x0fffu32",
+            "0x1000", "0x100Au32", "0X1000u32", "0x1000 u32", " 0x1000u32", "0x1000u32 "
+        ]
+        for rhs in bad_rhs {
+            assert parse_var_address(rhs).is_none()
+            let sample = "namespace rt\npub const var_bad: u32 = $rhs\n"
+            let got = try {
+                let m = Map.new<str, u32>()
+                let s = Map.new<str, str>()
+                parse_native_vars_text(sample, "bad.blood", mut m, mut s)?
+                false
+            } catch {
+                LinkError { code, msg } => code == "E_LINK_SYNTAX" && msg.contains("bad.blood:2:")
+            }
+            assert got
+        }
+        assert parse_var_address("0x1000u32") == .Some(0x1000u32)
+        assert parse_var_address("0xffffu32") == .Some(0xffffu32)
+
+        // Property 5: Negative validator self-checks prove non-tautological detection.
+        let bad_reserved: Vec<MemAlloc> = [MemAlloc { owner: "errno", zone: "RT_RES_1030", name: "X", addr: 0x1030u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false }]
+        assert validate_memmap_allocations(zones, bad_reserved).is_some()
+        let bad_owner: Vec<MemAlloc> = [MemAlloc { owner: "strings", zone: "RT_ERRNO", name: "X", addr: 0x1000u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false }]
+        assert validate_memmap_allocations(zones, bad_owner).is_some()
+        let bad_overlap: Vec<MemAlloc> = [
+            MemAlloc { owner: "errno", zone: "RT_ERRNO", name: "A", addr: 0x1000u32, width: 8u32, align: 4u32, count: 1u32, stride: 8u32, is_alias: false },
+            MemAlloc { owner: "errno", zone: "RT_ERRNO", name: "B", addr: 0x1004u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false }
+        ]
+        assert validate_memmap_allocations(zones, bad_overlap).is_some()
+        let bad_align: Vec<MemAlloc> = [MemAlloc { owner: "errno", zone: "RT_ERRNO", name: "A", addr: 0x1002u32, width: 4u32, align: 4u32, count: 1u32, stride: 4u32, is_alias: false }]
+        assert validate_memmap_allocations(zones, bad_align).is_some()
+        let bad_stride: Vec<MemAlloc> = [MemAlloc { owner: "errno", zone: "RT_ERRNO", name: "A", addr: 0x1000u32, width: 8u32, align: 4u32, count: 2u32, stride: 4u32, is_alias: false }]
+        assert validate_memmap_allocations(zones, bad_stride).is_some()
+    }
+}
+
+// ============================================================================
+// §7.1 Strict `link-v2` parser & fail-closed before output creation tests
+// ============================================================================
+
+priv fn expect_link_err(raw: [u8], want_code: str) -> bool {
+    try {
+        let _ = parse_link_v2_bytes(raw, "test.link")?
+        false
+    } catch {
+        LinkError { code, .. } => code == want_code
+    }
+}
+
+test "parse_link_v2 accepts all valid link-v2 records and rejects malformed inputs with exact E_LINK_* codes" {
+    let valid = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 16 16 2 16 16\n"
+    valid.push("avail fn helper strong\navail var g_shared weak\n")
+    valid.push("var g_ro ro 0 g_ro strong default\nvar g_rw rw 4 g_rw weak hidden\n")
+    valid.push("fn f_pub f_pub strong default i32,u32,f64\n")
+    valid.push("alias f_alias f_pub weak fn\n")
+    valid.push("want fn ext_fn strong\nwant var ext_var weak\n")
+    valid.push("take 0 ext_cb strong\n")
+    valid.push("ctor 65535 0 f_pub\nctor 101 1 u1:_0\ndtor 65535 0 u1:_1\n")
+    valid.push("reloc ro 0 1 4 4 - -\nreloc rw 0 2 4 0 - -\n")
+    valid.push("reloc rw 4 3 4 8 ext_var strong\nreloc rw 8 4 4 0 ext_cb strong\nreloc rw 12 5 4 1 - -\n")
+    valid.push("root export f_pub\nroot ctor u1:_0\nroot dl ext_cb\n")
+    valid.push("ef f_pub 0 u1:helper\nef u1:helper 1\nef_catch f_pub 0 ext_fn\n")
+    valid.push("sig ext_cb i32,u32\ntype f_pub fn(i32;u32,ld64)\n")
+    valid.push("site ext_fn path with spaces/a.c:12:5\n")
+    let parsed = parse_link_v2(valid, "valid.link")?
+    assert parsed.version == 2u32 && parsed.unit == "u1" && parsed.abi_profile == "wasm32-ilp32-ld64-v1"
+    assert parsed.ro_len == 16u32 && parsed.rw_len == 16u32 && parsed.local_cb_count == 2u32
+    assert parsed.avails.len() == 2u64 && parsed.vars.len() == 2u64 && parsed.fns.len() == 1u64
+    assert parsed.aliases.len() == 1u64 && parsed.wants.len() == 2u64 && parsed.takes.len() == 1u64
+    assert parsed.ctors.len() == 2u64 && parsed.dtors.len() == 1u64 && parsed.relocs.len() == 5u64
+    assert parsed.roots.len() == 3u64 && parsed.efs.len() == 2u64 && parsed.ef_catches.len() == 1u64
+    assert parsed.sigs.len() == 1u64 && parsed.types.len() == 1u64 && parsed.sites.len() == 1u64
+
+    // E_LINK_VERSION
+    assert expect_link_err(std.bytes.of_str("version 1\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n"), "E_LINK_VERSION")
+    assert expect_link_err(std.bytes.of_str("version 3\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n"), "E_LINK_VERSION")
+    assert expect_link_err(std.bytes.of_str("unit u1\nsize 0 0 0\n"), "E_LINK_VERSION")
+
+    // E_LINK_ABI
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 x86_64-linux-gnu\nsize 0 0 0 16 16\n"), "E_LINK_ABI")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld128-v1\nsize 0 0 0 16 16\n"), "E_LINK_ABI")
+
+    // E_LINK_SYNTAX (BOM, CR, tab, NUL, no final LF, blank line, trailing/double spaces, unknown tag, legacy start, bad align/priority)
+    let bom: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+    for b in std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n") { bom.push(b) }
+    assert expect_link_err(bom.view_of(), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str(""), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\r\nunit u1 wasm32-ilp32-ld64-v1\r\nsize 0 0 0 16 16\r\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit\tu1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16 \n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nbogus foo\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nstart 0\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 3 16\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nctor 70000 0 f\n"), "E_LINK_SYNTAX")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\ntype f invalid(\n"), "E_LINK_SYNTAX")
+
+    // E_LINK_RELOC (OOB, width 8, bad kind, nonzero addend on kind 4, OOB local slot kind 5, bad sym/- pairing)
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 4 0 0 16 16\nreloc ro 2 1 4 0 - -\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 0 16 16\nreloc ro 0 1 8 0 - -\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 0 16 16\nreloc ro 0 6 4 0 - -\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 0 16 16\nreloc ro 0 4 4 4 f strong\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 1 16 16\nreloc ro 0 5 4 1 - -\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 0 16 16\nreloc ro 0 1 4 0 sym strong\n"), "E_LINK_RELOC")
+    assert expect_link_err(std.bytes.of_str("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 8 0 0 16 16\nreloc ro 0 3 4 0 - -\n"), "E_LINK_RELOC")
+}
+
+test "link_with_needs fails closed BEFORE creating linked/ outputs for every E_LINK_* failure" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-linkv2-failclosed-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let rt_dir = path_join(work, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(path_join(rt_dir, "empty.blood"), "namespace rt\n")?
+
+        let cases: Vec<(str, str, str)> = [
+            ("bad_ver", "version 9\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\n", ""),
+            ("bad_abi", "version 2\nunit u1 bogus-abi\nsize 0 0 0 16 16\n", ""),
+            ("bad_syn", "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nunknown_rec x\n", ""),
+            ("bad_rel", "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 4 0 0 16 16\nreloc ro 0 4 4 8 f strong\n", ""),
+            ("bad_unres", "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nwant fn missing strong\n", ""),
+            ("bad_dup", "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nfn dup dup strong default i32\n",
+                        "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nfn dup dup strong default i32\n"),
+            ("bad_type", "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nfn f f strong default i32\ntype f fn(i32;)\n",
+                         "version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nwant fn f strong\ntype f fn(f64;)\n")
+        ]
+
+        for (name, l1, l2) in cases {
+            let cdir = path_join(work, name)
+            std.sys.Fs.make_dir_all(cdir)?
+            std.sys.write_text(path_join(cdir, "u1.link"), l1)?
+            std.sys.Fs.write(path_join(cdir, "u1.ro"), [])?
+            std.sys.Fs.write(path_join(cdir, "u1.rw"), [])?
+            let ulist = "u1\n"
+            if !l2.is_empty() {
+                std.sys.write_text(path_join(cdir, "u2.link"), l2)?
+                std.sys.Fs.write(path_join(cdir, "u2.ro"), [])?
+                std.sys.Fs.write(path_join(cdir, "u2.rw"), [])?
+                ulist = "u1\nu2\n"
+            }
+            let units_file = path_join(cdir, "units")
+            std.sys.write_text(units_file, ulist)?
+            let rc = link_with_needs_rt(["link", cdir.clone(), units_file], [], rt_dir) catch { e => { fail e } }
+            assert rc == 1u8
+            // Fail-closed: linked/ directory must NOT exist on any error!
+            assert !path_exists_nofollow(path_join(cdir, "linked"))
+        }
+    }
 }

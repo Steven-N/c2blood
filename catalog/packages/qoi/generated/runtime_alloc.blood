@@ -19,6 +19,97 @@ namespace qoi.mem
 // A free block holds the next and previous free blocks of its list in its first 8 bytes.
 // The last block of all has distance 0. The slabs are such blocks too, of exactly 64 KB.
 
+/// Opt-in compile-time allocator safety flags specialized by `driver.blood:emit_generated`.
+/// Constant-folded completely away when disabled (`false` / `0u32`).
+pub const ALLOC_CANARY: bool = false
+pub const ALLOC_QUARANTINE: u32 = 0u32
+
+@derive(Copy, Eq)
+pub enum AllocState { Live, Quarantined }
+
+@derive(Copy)
+pub struct AllocMeta {
+    pub requested: u32
+    pub extent: u32
+    pub state: AllocState
+}
+
+priv const CANARY_TRAILER_LEN: u32 = 24u32
+
+@inline(always) priv fn track_alloc() -> bool { ALLOC_CANARY || ALLOC_QUARANTINE > 0u32 }
+
+@inline @overflow(wrap) priv fn mix64(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic 24-byte canary trailer for allocation `(p, n)`:
+///   +0..7   8B redzone bytes derived from SplitMix64
+///   +8..15  8B LE guard word
+///   +16..19 4B LE requested length `n`
+///   +20..23 4B LE magic `(0xCA35EED0 ^ p ^ (n * 0x9E3779B1))`
+@overflow(wrap) priv fn canary_trailer_bytes(p: u32, n: u32) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let seed = (p.to_u64() << 32u64) | n.to_u64()
+    for i in 0u64..8u64 {
+        let w = mix64(seed ^ ((i + 1u64) * 0x9e3779b97f4a7c15u64))
+        out[i] = ((w >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    let guard = mix64(seed ^ 0xa5a5a5a5a5a5a5a5u64)
+    for j in 0u64..8u64 {
+        out[8u64 + j] = ((guard >> (j * 8u64)) & 0xffu64).to_u8()
+    }
+    for j in 0u64..4u64 {
+        out[16u64 + j] = ((n >> (j.to_u32() * 8u32)) & 0xffu32).to_u8()
+    }
+    let magic = 0xca35eed0u32 ^ p ^ (n * 0x9e3779b1u32)
+    for j in 0u64..4u64 {
+        out[20u64 + j] = ((magic >> (j.to_u32() * 8u32)) & 0xffu32).to_u8()
+    }
+    out
+}
+
+@overflow(wrap) priv fn write_canary_trailer(mut c: Cx, p: u32, n: u32) {
+    let tr = canary_trailer_bytes(p, n)
+    let base = p.to_u64() + n.to_u64()
+    let m = c.all_mut()
+    for i in 0u64..24u64 {
+        m[base + i] = tr[i]
+    }
+}
+
+/// Validates `[p, p + requested + 24)` inside logical heap bounds and backing length,
+/// then compares all 24 trailer bytes in strictly ascending order `+0..+23`.
+/// On mismatch, trips `FAULT_CANARY` at the exact first corrupted byte address.
+@cold @overflow(wrap) priv fn check_canary_trailer(mut c: Cx, p: u32, meta: AllocMeta) -> bool {
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    let p64 = p.to_u64()
+    let end64 = p64 + meta.requested.to_u64() + CANARY_TRAILER_LEN.to_u64()
+    if p64 < heap_lo || end64 > c.brk || end64 > c.mem_len() {
+        c.trip(FAULT_CANARY, p)
+        return false
+    }
+    let expected = canary_trailer_bytes(p, meta.requested)
+    let base = p64 + meta.requested.to_u64()
+    let bad_off = 24u64
+    {
+        let m = c.all()
+        for i in 0u64..24u64 {
+            if m[base + i] != expected[i] {
+                bad_off = i
+                break
+            }
+        }
+    }
+    if bad_off < 24u64 {
+        c.trip(FAULT_CANARY, (base + bad_off).to_u32())
+        return false
+    }
+    true
+}
+
 priv const HEAP_READY: u32 = 0x1400u32
 priv const FL_MAP: u32 = 0x1404u32
 /// For each of 25 powers of two, which of its 16 lists have blocks.
@@ -340,8 +431,7 @@ priv const S_KEY: u32 = 28u32
     false
 }
 
-@inline @overflow(wrap)
-pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
+@inline @overflow(wrap) priv fn malloc_untracked(mut c: Cx, n: u32) -> u32 {
     if n > SMALL_MAX {
         let p = alloc_block(mut c, n)
         if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
@@ -375,6 +465,28 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     p
 }
 
+@inline @overflow(wrap)
+pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
+    if ALLOC_CANARY {
+        let need64 = n.to_u64() + CANARY_TRAILER_LEN.to_u64()
+        if need64 > MAX_REQUEST || (c.limit != 0u64 && need64 > c.limit) {
+            return no_memory(mut c)
+        }
+        let extent = need64.to_u32()
+        let p = alloc_block(mut c, extent)
+        if p == 0u32 { return 0u32 }
+        if DEBUG_SAFETY && n > 0u32 { fill(mut c, p, 0xCDu8, n) }
+        write_canary_trailer(mut c, p, n)
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent, state: .Live })
+        return p
+    }
+    let p = malloc_untracked(mut c, n)
+    if ALLOC_QUARANTINE > 0u32 && p != 0u32 {
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent: n, state: .Live })
+    }
+    p
+}
+
 @inline @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
     slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
         ((p - start) & (slot_sz - 1u32)) != 0u32
@@ -383,9 +495,7 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     })
 }
 
-@inline @overflow(wrap)
-pub fn Cx.free(mut c: Cx, p: u32) {
-    if p == 0u32 { return }
+@inline @overflow(wrap) priv fn free_backing(mut c: Cx, p: u32, poison: bool) {
     if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return }
     let small = false
     let slab = 0u32
@@ -414,19 +524,75 @@ pub fn Cx.free(mut c: Cx, p: u32) {
                     std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
-                    if DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
+                    if poison && DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
                     slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
                 }
             }
         }
     }
     if fault_kind != FAULT_NONE { c.trip(fault_kind, p); return }
-    if !small { free_block(mut c, p); return }
-    if DEBUG_SAFETY && poison_len > 0u32 { fill(mut c, p + 8u32, 0xDDu8, poison_len) }
+    if !small { free_block(mut c, p, poison); return }
+    if poison && DEBUG_SAFETY && poison_len > 0u32 { fill(mut c, p + 8u32, 0xDDu8, poison_len) }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
-@cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
+@cold priv fn evict_quarantine(mut c: Cx) {
+    while c.quarantine.len() > ALLOC_QUARANTINE.to_u64() {
+        let q = c.quarantine[0u64]
+        let qlen = c.quarantine.len()
+        let i = 1u64
+        while i < qlen {
+            c.quarantine[i - 1u64] = c.quarantine[i]
+            i += 1u64
+        }
+        c.quarantine.truncate(qlen - 1u64)
+        let .Some(qmeta) = c.alloc_meta.lookup(q) else { continue }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, q, qmeta) {
+                // Corrupted while quarantined: FAULT_CANARY recorded; keep quarantined forever,
+                // never releasing this block back to the allocator.
+                continue
+            }
+        }
+        let _ = c.alloc_meta.remove(q)
+        free_backing(mut c, q, false)
+    }
+}
+
+@inline @overflow(wrap)
+pub fn Cx.free(mut c: Cx, p: u32) {
+    if p == 0u32 { return }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return }
+        }
+        if ALLOC_QUARANTINE > 0u32 {
+            c.alloc_meta.insert(p, AllocMeta { requested: meta.requested, extent: meta.extent, state: .Quarantined })
+            if DEBUG_SAFETY && meta.requested > 0u32 {
+                fill(mut c, p, 0xDDu8, meta.requested)
+            }
+            c.quarantine.push(p)
+            if c.quarantine.len() > ALLOC_QUARANTINE.to_u64() {
+                evict_quarantine(mut c)
+            }
+            return
+        }
+        let _ = c.alloc_meta.remove(p)
+        free_backing(mut c, p, true)
+        return
+    }
+    free_backing(mut c, p, true)
+}
+
+@cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32, poison: bool) {
     let heap_lo = c.u32(HEAP_READY).to_u64()
     if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.trip(FAULT_BAD_FREE, p); return }
     let tag = c.u32(p - 4u32)
@@ -436,7 +602,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let sz = tag & ~15u32
     if p.to_u64() + sz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return }
     if (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
-    if DEBUG_SAFETY && sz > 8u32 { fill(mut c, p, 0xDDu8, sz - 8u32) }
+    if poison && DEBUG_SAFETY && sz > 8u32 { fill(mut c, p, 0xDDu8, sz - 8u32) }
     release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
@@ -444,7 +610,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     if n > MAX_REQUEST || (c.limit != 0u64 && n > c.limit) { return no_memory(mut c) }
     let k = n.to_u32()
     let p = c.malloc(k)
-    if p != 0u32 {
+    if p != 0u32 && k > 0u32 {
         if k > 128u32 { fill_long(mut c, p, 0u8, k) } else { fill(mut c, p, 0u8, k) }
     }
     p
@@ -453,7 +619,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
 @inline @overflow(wrap)
 pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
     let n = count.to_u64() * size.to_u64()
-    if n > SMALL_MAX.to_u64() { return calloc_slow(mut c, n) }
+    if track_alloc() || n > SMALL_MAX.to_u64() { return calloc_slow(mut c, n) }
     let k = n.to_u32()
     let class = if k == 0u32 { 1u32 } else { (k + 15u32) >> 4u32 }
     let got = 0u32
@@ -480,7 +646,21 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
     if p == 0u32 { return 0u32 }
-    if p < DATA_LO { c.trip(FAULT_HEAP, p); return 0u32 }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return 0u32
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return 0u32 }
+        }
+        return meta.requested
+    }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     let sz = 0u32
     let ok = false
     {
@@ -505,7 +685,7 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
             }
         }
     }
-    if !ok { c.trip(FAULT_HEAP, p); return 0u32 }
+    if !ok { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     sz
 }
 
@@ -559,6 +739,29 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
     if p == 0u32 { return c.malloc(n) }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return 0u32
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return 0u32 }
+        }
+        if n == 0u32 {
+            c.free(p)
+            return c.malloc(0u32)
+        }
+        let q = c.malloc(n)
+        if q == 0u32 { return 0u32 }
+        let to_copy = std.num.min(meta.requested, n)
+        if to_copy > 0u32 { copy(mut c, q, p, to_copy) }
+        c.free(p)
+        return q
+    }
     if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if n == 0u32 { c.free(p); return c.malloc(0u32) }
     let small = false
@@ -589,7 +792,7 @@ pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
 
 pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
     let q = c.realloc(p, n)
-    if q == 0u32 && n != 0u32 { c.free(p) }
+    if q == 0u32 && n != 0u32 && !c.fault { c.free(p) }
     q
 }
 
@@ -597,8 +800,24 @@ pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
 pub fn Cx.aligned_alloc(mut c: Cx, align: u32, n: u32) -> u32 {
     if align == 0u32 || (align & (align - 1u32)) != 0u32 { c.set_errno(EINVAL); return 0u32 }
     if align <= 16u32 { return c.malloc(n) }
+    if ALLOC_CANARY {
+        let need64 = n.to_u64() + CANARY_TRAILER_LEN.to_u64()
+        if align > 0x40000000u32 || need64 + align.to_u64() > MAX_REQUEST || (c.limit != 0u64 && need64 > c.limit) {
+            return no_memory(mut c)
+        }
+        let extent = need64.to_u32()
+        let p = alloc_aligned(mut c, align, extent)
+        if p == 0u32 { return 0u32 }
+        if DEBUG_SAFETY && n > 0u32 { fill(mut c, p, 0xCDu8, n) }
+        write_canary_trailer(mut c, p, n)
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent, state: .Live })
+        return p
+    }
     let p = alloc_aligned(mut c, align, n)
     if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
+    if ALLOC_QUARANTINE > 0u32 && p != 0u32 {
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent: n, state: .Live })
+    }
     p
 }
 pub fn Cx.memalign(mut c: Cx, align: u32, n: u32) -> u32 { c.aligned_alloc(align, n) }
@@ -656,6 +875,11 @@ priv fn empty_machine_sized(win_min: u64) -> Cx {
     Cx {
         m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u32,
         fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
-        exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
+        exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
+        finalized: false, finalizing: 0u8, exited: false, exit_status: 0i32,
+        ctor_state: 0u8, jump_target_seq: 0u64,
+        ro_lo: 0u32, ro_hi: 0u32,
+        alloc_meta: Map.new<u32, AllocMeta>(), quarantine: [],
+        res: HostResources.new()
     }
 }

@@ -8,13 +8,18 @@ pub const JUMP_GROUP: u32 = 0x6a756d70u32
 /// A clean process exit (`exit` / `_Exit`) is a typed failure caught by the host caller.
 pub const EXIT_GROUP: u32 = 0x65786974u32
 
-// RT_LO 0x9000..0x91ff: process exit and atexit state.
+// RT_CONTROL 0x9000..0x910f: process exit and atexit state.
 priv const ATEXIT_COUNT: u32 = 0x9000u32
 priv const ATEXIT_RUNNING: u32 = 0x9004u32
 priv const EXIT_STATUS: u32 = 0x9008u32
 priv const EXIT_CALLED: u32 = 0x900cu32
 priv const ATEXIT_TABLE: u32 = 0x9010u32
 priv const ATEXIT_MAX: u32 = 64u32
+
+// RT_LIFECYCLE 0x9110..0x911f: guest-readable mirror words (authoritative state lives on host Cx).
+priv const LIFE_FINALIZING: u32 = 0x9110u32
+priv const LIFE_FINALIZED: u32 = 0x9114u32
+priv const LIFE_CTOR_STATE: u32 = 0x9118u32
 
 @derive(Copy)
 pub struct Mark { sp: u32, seq: u32 }
@@ -35,23 +40,45 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     c.exc_data = 0u32
     c.exc_msg = 0u32
     c.exc_code = 0u32
+    c.jump_target_seq = 0u64
 }
 
+/// Type-level throw witness for `try` regions whose body may not syntactically throw.
+/// Never promotes recorded non-unwinding sentinel faults (`FAULT_OOB`, `FAULT_RO_WRITE`, etc.) into `Thrown`.
 @inline pub fn Cx.may_throw(c: Cx) fails { Thrown } {
-    if c.fault { fail Thrown {} }
+    let _ = c
+}
+
+@cold priv fn fail_bad_jmp(mut c: Cx, env: u32) fails { Thrown } {
+    c.trip(FAULT_BAD_JMP, env)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_BAD_JMP.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = env
+    fail Thrown {}
 }
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
+    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 4u64 > c.brk || !fits(c, env, 4u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let seq = c.u32(env)
+    if seq == 0u32 { fail_bad_jmp(mut c, env)? }
     c.exc_group = JUMP_GROUP
     c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
-    c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
+    c.exc_msg = seq
+    c.jump_target_seq = seq.to_u64()
     fail Thrown {}
 }
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 @cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 @overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
+    if c.finalizing == 2u8 || c.finalized || c.exited {
+        c.set_errno(EPERM)
+        return -1i32
+    }
     if f == 0u32 { c.set_errno(EINVAL); return -1i32 }
     let n = c.u32(ATEXIT_COUNT)
     if n >= ATEXIT_MAX { c.set_errno(ENOMEM); return -1i32 }
@@ -60,25 +87,55 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     0i32
 }
 
-@cold @overflow(wrap) pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
-    if c.u32(ATEXIT_RUNNING) == 0u32 {
-        c.set_u32(ATEXIT_RUNNING, 1u32)
-        while c.u32(ATEXIT_COUNT) > 0u32 {
-            let n = c.u32(ATEXIT_COUNT) - 1u32
-            c.set_u32(ATEXIT_COUNT, n)
-            let f = c.u32(ATEXIT_TABLE + n * 4u32)
-            if f != 0u32 {
-                let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
-            }
-        }
+/// Runs registered LIFO `atexit` handlers (capped at 64 total invocations), then destructors.
+/// Mirrors lifecycle state into `RT_LIFECYCLE` while host-controlled `Cx` fields remain authoritative.
+@overflow(wrap) pub fn control_run_atexit_and_dtors(mut c: Cx) needs { World } fails { Thrown } {
+    defer {
         c.set_u32(ATEXIT_RUNNING, 0u32)
+        c.set_u32(LIFE_FINALIZING, 0u32)
+        c.set_u32(LIFE_FINALIZED, 1u32)
+        c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    }
+    c.finalizing = 1u8
+    c.set_u32(ATEXIT_RUNNING, 1u32)
+    c.set_u32(LIFE_FINALIZING, 1u32)
+    c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    let ran = 0u32
+    while ran < ATEXIT_MAX {
+        let cnt = c.u32(ATEXIT_COUNT)
+        if cnt == 0u32 { break }
+        if cnt > ATEXIT_MAX { cnt = ATEXIT_MAX }
+        let n = cnt - 1u32
+        c.set_u32(ATEXIT_COUNT, n)
+        let f = c.u32(ATEXIT_TABLE + n * 4u32)
+        ran = ran + 1u32
+        if f != 0u32 {
+            let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+        }
+    }
+    c.finalizing = 2u8
+    c.set_u32(ATEXIT_RUNNING, 0u32)
+    c.set_u32(LIFE_FINALIZING, 2u32)
+}
+
+@cold pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
+    if !c.finalized && c.finalizing == 0u8 {
+        c.finalize()?
     }
     c._Exit(status)?
 }
 
 @cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } {
+    c.exited = true
+    c.exit_status = status
+    c.finalized = true
+    c.finalizing = 0u8
     c.set_i32(EXIT_STATUS, status)
     c.set_u32(EXIT_CALLED, 1u32)
+    c.set_u32(LIFE_FINALIZING, 0u32)
+    c.set_u32(LIFE_FINALIZED, 1u32)
+    c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    host_close_all(mut c)
     c.exc_group = EXIT_GROUP
     c.exc_code = status.to_u32()
     c.exc_msg = 0u32
@@ -88,8 +145,9 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 @cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { c._Exit(status)? }
 
 /// Returns the exit status if guest code terminated via `exit` or `_Exit`.
+/// Authoritatively reads host-controlled `Cx` fields rather than guest-writable memory.
 pub fn Cx.c2_exit_status(c: Cx) -> Option<i32> {
-    if c.u32(EXIT_CALLED) != 0u32 { .Some(c.i32(EXIT_STATUS)) } else { .None }
+    if c.exited { .Some(c.exit_status) } else { .None }
 }
 
 @cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }

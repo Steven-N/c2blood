@@ -32,8 +32,8 @@ namespace cjson.mem
 //
 // The scanner works on in-memory text. Wide string conversions are unsupported.
 
-priv const SCAN_TEXT: u32 = 0x8000
-priv const SCAN_ROOM: u32 = 513
+priv const SCAN_TEXT: u32 = 0x8000u32
+priv const SCAN_ROOM: u32 = 513u32
 
 priv struct Scan {
     p: u32
@@ -197,15 +197,19 @@ priv struct Scan {
 
 /// Copies a piece of the text to where it can end with a zero.
 @overflow(wrap) priv fn piece(mut c: Cx, from: u32, n: u32) -> u32 {
-    let to = if n < 2048 { SCAN_TEXT } else { c.malloc(n + 1) }
+    let to = if n < SCAN_ROOM { SCAN_TEXT } else { c.malloc(n + 1u32) }
+    if to == 0u32 { return 0u32 }
     copy(mut c, to, from, n)
-    c.set_u8(to + n, 0)
+    c.set_u8(to + n, 0u8)
     to
 }
 
 /// Stores a whole number in a variable of `size` bytes.
 @inline priv fn store_whole(mut c: Cx, p: u32, v: u64, size: u32) {
-    if p == 0 { c.fault = true; return }
+    if p == 0u32 {
+        c.trip(if DEBUG_SAFETY { FAULT_NULL_DEREF } else { FAULT_OOB }, 0u32)
+        return
+    }
     match size {
         1u32 => c.set_u8(p, v.to_u8())
         2u32 => c.set_u16(p, v.to_u16())
@@ -295,6 +299,7 @@ priv struct Scan {
                 if !quiet {
                     let to = c.u32(va)
                     va = va + 8u32
+                    if !c.write_ok(to, got * 4u32) { return count }
                     let q = start_p
                     let out_i = 0u32
                     while out_i < got {
@@ -322,7 +327,7 @@ priv struct Scan {
             skip_space(mut c, mut s)
             if !has(mut s) { return ended(count) }
         }
-        if width == 0 && (ch == '[' || ch == 's' || ch == 'S') { width = 0xffffffff }
+        if width == 0 && (ch == '[' || ch == 's' || ch == 'S') { width = 0xffffffffu32 }
         match ch {
             '[' | 's' | 'S' => {
                 let from = s.p
@@ -339,18 +344,28 @@ priv struct Scan {
                     va = va + 8
                     if wide {
                         let q = from
+                        let wcount = 0u32
+                        while q < s.p {
+                            let (_, adv) = scan_wide_char(c, q, s.p)
+                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
+                            q = q + adv
+                            wcount = wcount + 1u32
+                        }
+                        if !c.write_ok(to, (wcount + 1u32) * 4u32) { return count }
+                        q = from
                         let out_i = 0u32
                         while q < s.p {
                             let (cp, adv) = scan_wide_char(c, q, s.p)
-                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
                             c.set_u32(to + out_i * 4u32, cp)
                             q = q + adv
                             out_i = out_i + 1u32
                         }
                         c.set_u32(to + out_i * 4u32, 0u32)
                     } else {
-                        copy(mut c, to, from, s.p - from)
-                        c.set_u8(to + (s.p - from), 0)
+                        let slen = s.p - from
+                        if !c.write_ok(to, slen + 1u32) { return count }
+                        copy(mut c, to, from, slen)
+                        c.set_u8(to + slen, 0)
                     }
                     count = count + 1
                 }
@@ -363,6 +378,7 @@ priv struct Scan {
                 if s.hit && s.more { return count }
                 if !quiet {
                     let at = piece(mut c, from, n)
+                    if at == 0u32 { return count }
                     let to = c.u32(va)
                     va = va + 8
                     if long || size == 8 { let v = c.strtod(at, 0); c.set_f64(to, v) } else { let v = c.strtof(at, 0); c.set_f32(to, v) }
@@ -379,7 +395,9 @@ priv struct Scan {
                 if s.hit && s.more { return count }
                 if !quiet {
                     let at = piece(mut c, from, n)
+                    if at == 0u32 { return count }
                     let v = if ch == 'd' || ch == 'i' { c.strtoll(at, 0, base.to_i32()).to_u64() } else { c.strtoull(at, 0, base.to_i32()) }
+                    if at != SCAN_TEXT { c.free(at) }
                     store_whole(mut c, c.u32(va), v, if ch == 'p' { 4u32 } else { size })
                     va = va + 8
                     count = count + 1

@@ -10,12 +10,19 @@ namespace port
 @derive(Copy, Eq)
 pub enum Shape { Void, Bool, Int, Float, Ptr, Arr, Rec, Fun, Bad }
 
+pub const Q_CONST: u8 = 1u8
+pub const Q_VOLATILE: u8 = 2u8
+
 @derive(Copy)
 pub struct Ty {
     shape: Shape
     size: u32
     align: u32
     signed: bool
+    /// Semantic C type qualifiers (`Q_CONST`, `Q_VOLATILE`).
+    quals: u8 = 0u8
+    /// True iff this floating type is C `long double` (`T_LDOUBLE`, binary64).
+    is_ldouble: bool = false
     /// What a pointer points at, an array holds, a function returns; the number of a record.
     of: u32
     count: u32
@@ -65,19 +72,30 @@ pub const T_U64: u32 = 9u32
 pub const T_F32: u32 = 10u32
 pub const T_F64: u32 = 11u32
 pub const T_BAD: u32 = 12u32
-// wasm32 binary128 storage, permitted only for layout. Never lower its value to f64.
-pub const T_WIDE_STORAGE: u32 = 13u32
+/// Canonical wasm32-ilp32-ld64-v1 binary64 `long double`, distinct from `T_F64`.
+pub const T_LDOUBLE: u32 = 13u32
+/// Reserved post-v1.0 slots (initialized `.Bad` so dynamic types start at 18).
+pub const T_C32: u32 = 14u32
+pub const T_C64: u32 = 15u32
+pub const T_I128: u32 = 16u32
+pub const T_U128: u32 = 17u32
 
 priv fn plain(shape: Shape, size: u32, signed: bool) -> Ty {
-    Ty { shape, size, align: if size == 0u32 { 1u32 } else { size }, signed, of: 0u32, count: 0u32, first: 0u32, variadic: false }
+    Ty { shape, size, align: if size == 0u32 { 1u32 } else { size }, signed, quals: 0u8, is_ldouble: false, of: 0u32, count: 0u32, first: 0u32, variadic: false }
 }
 
 pub fn Types.new() -> Types {
+    let ldouble = Ty { shape: .Float, size: 8u32, align: 8u32, signed: true, quals: 0u8, is_ldouble: true, of: 0u32, count: 0u32, first: 0u32, variadic: false }
     let all: Vec<Ty> = [
         plain(.Void, 1u32, false), plain(.Bool, 1u32, false), plain(.Int, 1u32, true), plain(.Int, 1u32, false),
         plain(.Int, 2u32, true), plain(.Int, 2u32, false), plain(.Int, 4u32, true), plain(.Int, 4u32, false),
-        plain(.Int, 8u32, true), plain(.Int, 8u32, false), plain(.Float, 4u32, true), plain(.Float, 8u32, true), plain(.Bad, 0u32, false),
-        plain(.Bad, 16u32, false),
+        plain(.Int, 8u32, true), plain(.Int, 8u32, false), plain(.Float, 4u32, true), plain(.Float, 8u32, true),
+        plain(.Bad, 0u32, false),
+        ldouble,
+        plain(.Bad, 0u32, false),
+        plain(.Bad, 0u32, false),
+        plain(.Bad, 0u32, false),
+        plain(.Bad, 0u32, false),
     ]
     Types {
         all: move all, params: Vec.new<u32>(), recs: Vec.new<Rec>(), known: Map.new<str, u32>(), typedefs: Map.new<str, u32>(),
@@ -91,11 +109,69 @@ pub fn Types.new() -> Types {
 pub fn Types.add(mut t: Types, x: Ty) -> u32 { t.all.push(x); (t.all.len() - 1u64).to_u32() }
 
 pub fn Types.ptr_to(mut t: Types, of: u32) -> u32 {
-    t.add(Ty { shape: .Ptr, size: 4u32, align: 4u32, signed: false, of, count: 0u32, first: 0u32, variadic: false })
+    t.add(Ty { shape: .Ptr, size: 4u32, align: 4u32, signed: false, quals: 0u8, is_ldouble: false, of, count: 0u32, first: 0u32, variadic: false })
 }
 
 priv fn Types.array_of(mut t: Types, of: u32, count: u32) -> u32 {
-    t.add(Ty { shape: .Arr, size: 0u32, align: 1u32, signed: false, of, count, first: 0u32, variadic: false })
+    t.add(Ty { shape: .Arr, size: 0u32, align: 1u32, signed: false, quals: 0u8, is_ldouble: false, of, count, first: 0u32, variadic: false })
+}
+
+pub fn Types.is_ldouble(t: Types, i: u32) -> bool { t.at(i).is_ldouble }
+
+pub fn Types.quals(t: Types, i: u32) -> u8 { t.at(i).quals }
+
+pub fn Types.is_const(t: Types, i: u32) -> bool { (t.quals(i) & Q_CONST) != 0u8 }
+
+pub fn Types.is_volatile(t: Types, i: u32) -> bool { (t.quals(i) & Q_VOLATILE) != 0u8 }
+
+/// Returns a type identical to `ty` with semantic qualifier bits `quals` merged in.
+/// Qualifying an array qualifies its element type per C11 6.7.3p9.
+pub fn Types.with_qual(mut t: Types, ty: u32, quals: u8) -> u32 {
+    if ty == T_BAD || quals == 0u8 { return ty }
+    let q = t.at(ty)
+    if q.shape == .Arr {
+        let elem = t.with_qual(q.of, quals)
+        let nq = q.quals | quals
+        if elem == q.of && nq == q.quals { return ty }
+        return t.add(Ty { of: elem, quals: nq, ..q })
+    }
+    let nq = q.quals | quals
+    if nq == q.quals { return ty }
+    t.add(Ty { quals: nq, ..q })
+}
+
+/// Top-level semantic qualifier bits of an object of type `i`, descending through array layers
+/// to inspect element qualifiers (never descending through pointers or struct members).
+pub fn Types.object_quals(t: Types, i: u32) -> u8 {
+    if i == T_BAD { return 0u8 }
+    let cur = i
+    let out: u8 = 0u8
+    let depth: u32 = 0u32
+    while depth < 64u32 {
+        out = out | t.quals(cur)
+        let x = t.at(cur)
+        if x.shape == .Arr {
+            cur = x.of
+            depth += 1u32
+            continue
+        }
+        break
+    }
+    out
+}
+
+/// Whether a defined static-storage object of type `i` belongs in the read-only section:
+/// top-level object type (inspecting element type for arrays) has `Q_CONST` and lacks `Q_VOLATILE`.
+pub fn Types.is_readonly_object(t: Types, i: u32) -> bool {
+    if i == T_BAD { return false }
+    let cur = i
+    let depth: u32 = 0u32
+    while depth < 64u32 && t.at(cur).shape == .Arr {
+        if t.is_volatile(cur) { return false }
+        cur = t.at(cur).of
+        depth += 1u32
+    }
+    t.is_const(cur) && !t.is_volatile(cur)
 }
 
 /// The name of the Blood type that holds a value of this C type.
@@ -121,7 +197,7 @@ pub fn Types.is_scalar(t: Types, i: u32) -> bool {
 
 /// Whether `i` is a 1/2/4/8-byte scalar supported inside `_Atomic(T)` and atomic operations.
 pub fn Types.is_atomic_scalar(t: Types, i: u32) -> bool {
-    if i == T_BAD || i == T_WIDE_STORAGE { return false }
+    if i == T_BAD { return false }
     let x = t.at(i)
     match x.shape {
         .Bool | .Int | .Float | .Ptr => x.size == 1u32 || x.size == 2u32 || x.size == 4u32 || x.size == 8u32
@@ -185,8 +261,17 @@ pub fn Types.found_at(mut t: Types, place: str, ty: u32) {
     t.tags.insert("@$place", ty)
 }
 
+priv fn qual_bit(w: str) -> u8 {
+    if w == "const" || w == "__const" || w == "__const__" { return Q_CONST }
+    if w == "volatile" || w == "__volatile" || w == "__volatile__" { return Q_VOLATILE }
+    0u8
+}
+
 priv fn is_qualifier(w: str) -> bool {
-    w == "const" || w == "volatile" || w == "restrict" || w == "__restrict" || w == "_Nonnull" || w == "_Nullable" || w == "register" || w == "static" || w == "_Noreturn"
+    w == "const" || w == "__const" || w == "__const__"
+        || w == "volatile" || w == "__volatile" || w == "__volatile__"
+        || w == "restrict" || w == "__restrict" || w == "__restrict__"
+        || w == "_Nonnull" || w == "_Nullable" || w == "register" || w == "static" || w == "_Noreturn"
 }
 
 priv fn Types.read_type(mut t: Types, g: Tree, mut r: Rd) -> u32 {
@@ -227,13 +312,14 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
     let is_char = false
     let is_int = false
     let is_atomic = false
+    let base_quals: u8 = 0u8
     let got = T_BAD
     while true {
         r.ws()
         let mark = r.p
         let w = r.word()
         if w.is_empty() { break }
-        if is_qualifier(w) { continue }
+        if is_qualifier(w) { base_quals = base_quals | qual_bit(w); continue }
         if w == "unsigned" { sign = 1u32; continue }
         if w == "signed" { sign = 2u32; continue }
         if w == "long" { longs += 1u32; continue }
@@ -295,7 +381,7 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
         got = t.typedefs.lookup(w) ?? builtin_type(w)
         if got == T_BAD { return T_BAD }
     }
-    let res = if longs > 0u32 && got == T_F64 { T_WIDE_STORAGE }
+    let res = if longs > 0u32 && got == T_F64 { T_LDOUBLE }
         else if longs >= 2u32 { if sign == 1u32 { T_U64 } else { T_I64 } }
         else if short { if sign == 1u32 { T_U16 } else { T_I16 } }
         else if is_char { if sign == 1u32 { T_U8 } else { T_I8 } }
@@ -305,7 +391,7 @@ priv fn Types.read_base(mut t: Types, g: Tree, mut r: Rd, owned: u32) -> u32 {
         if res != T_BAD { t.odd.push("unsupported type _Atomic (requires 1/2/4/8-byte scalar)") }
         return T_BAD
     }
-    res
+    t.with_qual(res, base_quals)
 }
 
 priv fn builtin_type(w: str) -> u32 {
@@ -348,7 +434,7 @@ pub fn Types.forget(mut t: Types, mark: u64) {
 pub fn Types.new_record(mut t: Types, name: str) -> u32 {
     t.recs.push(Rec { name: name.clone(), id: 0u64, node: 0u32, is_union: false, done: false, busy: false, size: 0u32, align: 1u32, members: Vec.new<Member>() })
     let k = (t.recs.len() - 1u64).to_u32()
-    t.add(Ty { shape: .Rec, size: 0u32, align: 1u32, signed: false, of: k, count: 0u32, first: 0u32, variadic: false })
+    t.add(Ty { shape: .Rec, size: 0u32, align: 1u32, signed: false, quals: 0u8, is_ldouble: false, of: k, count: 0u32, first: 0u32, variadic: false })
 }
 
 /// What follows the base type: pointers, arrays, parameter lists, and parentheses around a part.
@@ -361,7 +447,11 @@ priv fn Types.read_declarator(mut t: Types, g: Tree, mut r: Rd, base: u32) -> u3
         if is_word(ch) {
             let mark = r.p
             let w = r.word()
-            if is_qualifier(w) { continue }
+            if is_qualifier(w) {
+                let qb = qual_bit(w)
+                if qb != 0u8 { ty = t.with_qual(ty, qb) }
+                continue
+            }
             r.p = mark
             break
         }
@@ -479,7 +569,7 @@ priv fn Types.read_suffix(mut t: Types, g: Tree, mut r: Rd, ty: u32) -> u32 {
         let first = t.params.len().to_u32()
         let count = list.len().to_u32()
         for x in list { t.params.push(x) }
-        return t.add(Ty { shape: .Fun, size: 1u32, align: 1u32, signed: false, of: ty, count, first, variadic })
+        return t.add(Ty { shape: .Fun, size: 1u32, align: 1u32, signed: false, quals: 0u8, is_ldouble: false, of: ty, count, first, variadic })
     }
     ty
 }

@@ -645,23 +645,117 @@ priv fn resolve_cache_mode(no_cache_flag: bool) -> CacheMode needs { std.sys.Env
     }
 }
 
+/// Extracts an explicit `E_<CODE>: ` prefix or maps a legacy diagnostic message onto the §3.6 error registry.
+pub fn classify_error(msg: str) -> (str, str) {
+    if msg.starts_with("E_") {
+        let colon = msg.find(": ") catch { NotFound => 0u64 }
+        if colon > 2u64 {
+            let code = msg[0u64..colon]
+            let valid = for i in 0u64..code.len() {
+                let b = code.byte(i)
+                if !(std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_') { break false }
+            } else { true }
+            if valid {
+                return (code.clone(), msg[colon + 2u64..msg.len()].clone())
+            }
+        }
+    }
+    let link_codes: Vec<str> = [
+        "E_LINK_VERSION", "E_LINK_SYNTAX", "E_LINK_ABI", "E_LINK_DUPLICATE",
+        "E_LINK_UNRESOLVED", "E_LINK_TYPE", "E_LINK_RELOC"
+    ]
+    for lc in link_codes {
+        if msg.contains(lc) { return (lc.clone(), msg.clone()) }
+    }
+    if msg.contains("unsupported compiler flag") { return ("E_UNSUPPORTED_FLAG", msg.clone()) }
+    if msg.contains("unsafe path") || msg.contains("unsafe symlink") || msg.contains("unsafe package entry") ||
+        msg.contains("unsafe project directory") || msg.contains("inside generated") || msg.contains("inside a package") ||
+        msg.contains("c2blood repository path") || msg.contains("c2blood state path") {
+        return ("E_UNSAFE_PATH", msg.clone())
+    }
+    if msg.contains("SHA-256 mismatch") || msg.contains("unknown source pin") || msg.contains("sources.lock.json") {
+        return ("E_PIN", msg.clone())
+    }
+    if msg.contains("missing source") || msg.contains("missing translation unit") || msg.contains("missing layout header") {
+        return ("E_SOURCE", msg.clone())
+    }
+    if msg.contains("missing tool") { return ("E_TOOLCHAIN", msg.clone()) }
+    if msg.contains("exceeded ") && msg.ends_with("s") { return ("E_TIMEOUT", msg.clone()) }
+    if msg.contains("missing declared exports") { return ("E_EXPORT", msg.clone()) }
+    if msg.contains("generated files are out of date") { return ("E_GENERATED", msg.clone()) }
+    if msg.contains("unknown keys") || msg.contains("duplicate unit") || msg.contains("unknown runtime") ||
+        msg.contains("must be boolean") || msg.contains("invalid JSON") || msg.contains("duplicate key") {
+        return ("E_RECIPE", msg.clone())
+    }
+    if msg.contains("cannot ") { return ("E_IO", msg.clone()) }
+    ("E_INTERNAL", msg.clone())
+}
+
+/// Formats the canonical §3.6 CLI failure JSON envelope (`details` strictly inside `error`).
+pub fn error_envelope_json(code: str, message: str, hint: str, site: Option<str>) -> std.json.Value {
+    let err_fields: Vec<(str, std.json.Value)> = [
+        ("code", std.json.Value.Str { value: code.clone() }),
+        ("message", std.json.Value.Str { value: message.clone() }),
+        ("hint", std.json.Value.Str { value: hint.clone() }),
+        ("details", json_obj([]))
+    ]
+    if site is .Some(s) && !s.is_empty() {
+        err_fields.push(("site", std.json.Value.Str { value: s.clone() }))
+    }
+    json_obj([
+        ("ok", std.json.Value.Bool { value: false }),
+        ("schema", std.json.Value.from_i64(1i64)),
+        ("error", json_obj(err_fields))
+    ])
+}
+
+priv fn raw_args_want_json(raw_args: Vec<str>) -> bool {
+    for arg in raw_args {
+        if arg == "--" { break }
+        if arg == "--json" { return true }
+    }
+    false
+}
+
 priv fn parse_cli(raw_args: Vec<str>) -> Cli fails { cli.Usage } {
     cli.parse_versioned<Cli>("c2blood", C2BLOOD_VERSION, raw_args)?
 }
 
 pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let want_json = raw_args_want_json(raw_args)
     let parsed = parse_cli(raw_args) catch {
-        u => { return cli.report(move u) }
+        u => {
+            if want_json && u.kind is .Error { .. } {
+                let env = error_envelope_json("E_USAGE", u.message.trim(), "", .None)
+                write_stdout("${json_encode_compact(env)}\n")?
+                return 2u8
+            }
+            return cli.report(move u)
+        }
     }
-    let ws = Workspace.init()?
-    if parsed.no_lock {
-        return run_cli_locked(ws, parsed.cmd)?
+    let res = try {
+        let ws = Workspace.init()?
+        if parsed.no_lock {
+            run_cli_locked(ws, parsed.cmd)?
+        } else {
+            let lock_path = ws.lock_path()?
+            std.sys.Fs.with_lock(lock_path, .Exclusive, || run_cli_locked(ws, parsed.cmd)?) catch {
+                CliError { msg } => { fail CliError { msg } }
+                e => { fail io_err(e, "cannot acquire build lock") }
+            }
+        }
+    } catch {
+        CliError { msg } => {
+            if want_json {
+                let (code, clean) = classify_error(msg)
+                let env = error_envelope_json(code, clean, "", .None)
+                write_stdout("${json_encode_compact(env)}\n")?
+                return 1u8
+            }
+            fail CliError { msg }
+        }
     }
-    let lock_path = ws.lock_path()?
-    std.sys.Fs.with_lock(lock_path, .Exclusive, || run_cli_locked(ws, parsed.cmd)?) catch {
-        CliError { msg } => { fail CliError { msg } }
-        e => { fail io_err(e, "cannot acquire build lock") }
-    }
+    res
 }
 
 priv fn run_translate_batch(
@@ -733,13 +827,13 @@ priv fn run_cli_locked(ws: Workspace, cmd: Subcmd) -> u8 needs { std.sys.Fs, std
             write_stdout("${json_encode_compact(res)}\n")?
         }
         .Doctor { json } => {
-            let (ok, report_json, report_text) = run_doctor(ws)
+            let (healthy, report_json, report_text) = run_doctor(ws)
             if json {
-                write_stdout(json_encode_pretty(report_json))?
+                write_stdout("${json_encode_compact(report_json)}\n")?
             } else {
                 write_stdout(report_text)?
             }
-            if !ok { return 1u8 }
+            if !healthy { return 1u8 }
         }
         .Demo => { run_example_entry(ws, "blocks")? }
         .Job => { run_example_entry(ws, "job")? }

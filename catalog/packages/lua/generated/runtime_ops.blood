@@ -136,9 +136,11 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 }
 @inline @overflow(wrap) pub fn Cx.set_bits(mut c: Cx, p: u32, size: u32, bit: u32, width: u32, v: u64) {
     let _ = size
+    if width == 0u32 { return }
     let base = p + (bit >> 3u32)
     let span = ((bit & 7u32) + width + 7u32) >> 3u32
-    if (DYN_MEM || std.os.target() is .Windows) && (base.to_u64() + span.to_u64() > c.m.len()) { c.trip(FAULT_OOB, base); return }
+    if !c.write_ok(base, span) { return }
+    if !fits(c, base, span) { c.trip(FAULT_OOB, base); return }
     let m = c.all_mut()
     write_bits_in(mut m, p, bit, width, v)
 }
@@ -157,10 +159,9 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 8u32 { let _ = c.c2_copy8(to, from); return }
     if n == 16u32 { let _ = c.c2_copy16(to, from); return }
     if n == 24u32 {
-        if DYN_MEM || std.os.target() is .Windows {
-            if to.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, to); return }
-            if from.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, from); return }
-        }
+        if !c.write_ok(to, 24u32) { return }
+        if !fits(c, to, 24u32) { c.trip(FAULT_OOB, to); return }
+        if !fits(c, from, 24u32) { c.trip(FAULT_OOB, from); return }
         let m = c.all_mut()
         let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
@@ -178,7 +179,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 8u32 { let _ = c.c2_fill8(p, 0u8); return }
     if n == 16u32 { let _ = c.c2_fill16(p, 0u8); return }
     if n == 24u32 {
-        if (DYN_MEM || std.os.target() is .Windows) && p.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, p); return }
+        if !c.write_ok(p, 24u32) { return }
+        if !fits(c, p, 24u32) { c.trip(FAULT_OOB, p); return }
         let m = c.all_mut()
         std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)

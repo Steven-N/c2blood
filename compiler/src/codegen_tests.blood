@@ -5,12 +5,14 @@
 /// `__builtin_constant_p` (B3), and 4 KiB static image chunking (B5).
 namespace port
 
-test "parse_link_deps extracts avail, defined, want, take, reloc, and extern start symbols" {
-    let text = "unit u1\nsize 16 8 1\navail helper\navail g_tbl\nfn entry c.entry()\nvar g_pub ro 0 g_pub\n"
-    text.push("want fn ext_fn\nwant var ext_var\ntake fn cb_fn\n")
-    text.push("reloc ro 0 3 0 reloc_var\nreloc rw 4 4 0 reloc_cb\nreloc ro 8 1 0 \n")
-    text.push("start 0\nstart ext_ctor\n")
-    let d = parse_link_deps(text)
+test "parse_link_deps extracts avail, defined, want, take, reloc, and extern ctor symbols" {
+    let text = "version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 16 8 1 16 16\n"
+    text.push("avail fn helper strong\navail var g_tbl strong\n")
+    text.push("fn entry entry strong default ()\nvar g_pub ro 0 g_pub strong default\n")
+    text.push("want fn ext_fn strong\nwant var ext_var strong\ntake 0 cb_fn strong\n")
+    text.push("reloc ro 0 3 4 0 reloc_var strong\nreloc rw 4 4 4 0 reloc_cb strong\nreloc ro 8 1 4 0 - -\n")
+    text.push("ctor 65535 0 u1:_0\nctor 65535 1 ext_ctor\n")
+    let d = parse_link_deps(text)?
     assert d.avails.contains("helper") && d.avails.contains("g_tbl") && d.avails.len() == 2u64
     assert d.def_fns.contains("entry") && d.def_fns.len() == 1u64
     assert d.def_vars.contains("g_pub") && d.def_vars.len() == 1u64
@@ -18,8 +20,17 @@ test "parse_link_deps extracts avail, defined, want, take, reloc, and extern sta
     assert d.need_fns.contains("cb_fn")
     assert d.need_fns.contains("reloc_cb")
     assert d.need_fns.contains("ext_ctor")
-    assert !d.need_fns.contains("0")
+    assert !d.need_fns.contains("u1:_0")
     assert d.need_vars.contains("ext_var") && d.need_vars.contains("reloc_var")
+
+    // Legacy v1 text is rejected fail-closed with E_LINK_VERSION.
+    let v1_rejected = try {
+        let _ = parse_link_deps("unit u1\nsize 0 0 0\n")?
+        false
+    } catch {
+        CliError { msg } => msg.contains("E_LINK_VERSION")
+    }
+    assert v1_rejected
 }
 
 test "run_unit_with_roots emits avail inventory and always seeds non-static constructors" {
@@ -40,13 +51,14 @@ test "run_unit_with_roots emits avail inventory and always seeds non-static cons
     let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
     let done = g.run_unit_with_roots("u.c", parse_roots("unrelated_root"))
     assert done.troubles.is_empty()
-    // Constructor is emitted and recorded in `start`, even though it is not in `roots`.
+    // Constructor is emitted and recorded in `ctor`, even though it is not in `roots`.
     assert done.code.contains("pub fn rt.Cx.init_unit")
-    assert done.link.contains("start init_unit\n")
+    assert done.link.starts_with("version 2\nunit u wasm32-ilp32-ld64-v1\n")
+    assert done.link.contains("ctor 65535 0 init_unit\n")
     // Unrequested symbols are pruned from codegen, yet advertised in `avail` for cross-unit fixpoint.
     assert !done.code.contains("helper_b")
-    assert done.link.contains("avail helper_b\n")
-    assert done.link.contains("avail shared_val\n")
+    assert done.link.contains("avail fn helper_b strong\n")
+    assert done.link.contains("avail var shared_val strong\n")
 }
 
 test "deep logical || and && chains emit balanced parenthesized binary trees" {
@@ -143,4 +155,450 @@ test "embed_image_with_needs chunks static data at 4 KiB boundaries and trims ze
     let scode = embed_image_with_needs(sparse.view_of(), "demo", false, [])
     assert scode.contains("data.copy_from_slice(100u64, b\"\\x5a\", 0u64, 1u64)")
     assert scode.contains("data.copy_from_slice(4500u64, b\"\\x7f\", 0u64, 1u64)")
+}
+
+test "TargetProfile JSON, fingerprint determinism, and unified frontend phase builder" {
+    let f0 = FeatureSet.default()
+    let p = TargetProfile.default()
+    assert p.schema == 1u32
+    assert p.id == "wasm32-ilp32-ld64-v1"
+    assert p.triple == "wasm32-unknown-unknown"
+    assert p.endian == "little"
+    assert p.plain_char_signed
+
+    let abi = target_abi_flags()
+    assert abi == ["-target", "wasm32-unknown-unknown", "-Xclang", "-mlong-double-64"]
+
+    let base = frontend_base_flags()
+    assert base.contains("-target") && base.contains("wasm32-unknown-unknown")
+    assert base.contains("-Xclang") && base.contains("-mlong-double-64")
+    assert base.contains("-U__SIZEOF_INT128__")
+    assert !base.contains("-Dvisibility(x)=")
+    assert !base.contains("-fsyntax-only")
+
+    let f_i128 = FeatureSet { int128: true, ..f0 }
+    assert !frontend_base_flags_for(f_i128).contains("-U__SIZEOF_INT128__")
+
+    // Unified phase builder keeps identical base+unit prefix across all 4 phases.
+    let uflags: Vec<str> = ["-std=c11", "-DFOO=1"]
+    let a_ast = frontend_phase_argv(.AstDump, f0, uflags, .Some("ov.json"), .Some("u.d"), "a.c")
+    let a_pp = frontend_phase_argv(.Preprocess, f0, uflags, .Some("ov.json"), .None, "a.c")
+    let a_mac = frontend_phase_argv(.PreprocessMacros, f0, uflags, .Some("ov.json"), .None, "a.c")
+    let a_ir = frontend_phase_argv(.EmitLlvm, f0, uflags, .Some("ov.json"), .None, "a.c")
+    let shared_len = 1u64 + base.len() + uflags.len() + 2u64
+    for i in 0u64..shared_len {
+        assert a_ast[i] == a_pp[i] && a_ast[i] == a_mac[i] && a_ast[i] == a_ir[i]
+    }
+    assert a_ast[a_ast.len() - 4u64] == "-fsyntax-only"
+    assert a_ast[a_ast.len() - 3u64] == "-Xclang"
+    assert a_ast[a_ast.len() - 2u64] == "-ast-dump=json"
+    assert a_ast[a_ast.len() - 1u64] == "a.c"
+    assert a_pp[a_pp.len() - 2u64] == "-E" && a_pp[a_pp.len() - 1u64] == "a.c"
+    assert a_mac[a_mac.len() - 3u64] == "-E" && a_mac[a_mac.len() - 2u64] == "-dM"
+    assert a_ir[a_ir.len() - 6u64] == "-emit-llvm" && a_ir[a_ir.len() - 2u64] == "-"
+
+    // Canonical sorted-keys JSON and SHA-256 fingerprint determinism.
+    let j1 = target_profile_json(f0)
+    let j2 = target_profile_json(f0)
+    assert j1 == j2
+    let fp1 = target_profile_fp(f0)
+    assert fp1 == target_profile_fp(f0) && fp1.len() == 64u64
+    assert fp1 == sha256_bytes(std.bytes.of_str(j1))
+    assert fp1 != target_profile_fp(f_i128)
+
+    let parsed = parse_json_strict(j1, "target_profile")?
+    assert json_encode_compact(parsed) == j1
+    assert j1.contains("\"id\": \"wasm32-ilp32-ld64-v1\"")
+    assert j1.contains("\"format\": \"ieee754-binary64\"")
+    assert j1.contains("\"long_double\": 8")
+    assert j1.contains("\"SIZEOF_LONG_DOUBLE\": 8")
+    assert j1.contains("\"HAVE_LONG_DOUBLE\": 1")
+}
+
+test "T_LDOUBLE=13, reserved 14..17, dynamic start 18, ld64 sig, _Complex rejection, _Atomic(long double)" {
+    let t = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+    let y = Types.new()
+    assert y.all.len() == 18u64
+    assert T_LDOUBLE == 13u32 && T_C32 == 14u32 && T_C64 == 15u32 && T_I128 == 16u32 && T_U128 == 17u32
+    assert y.at(T_LDOUBLE).shape == .Float && y.at(T_LDOUBLE).size == 8u32 && y.at(T_LDOUBLE).align == 8u32
+    assert y.is_ldouble(T_LDOUBLE) && !y.is_ldouble(T_F64)
+    assert y.blood(T_LDOUBLE) == "f64"
+    assert y.at(T_C32).shape == .Bad && y.at(T_C64).shape == .Bad
+    assert y.at(T_I128).shape == .Bad && y.at(T_U128).shape == .Bad
+    let first_dyn = y.ptr_to(T_I32)
+    assert first_dyn == 18u32
+    assert y.read(t, "long double") == T_LDOUBLE
+    let cld = y.read(t, "const long double")
+    assert y.is_ldouble(cld) && y.is_const(cld) && !y.is_volatile(cld)
+    assert y.is_atomic_scalar(T_LDOUBLE) && !y.is_atomic_scalar(T_C32) && !y.is_atomic_scalar(T_I128)
+
+    // Structural sig distinguishes ld64 from f64 while Blood callback representation stays f64.
+    let ld_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    ld_json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"mix_ld\",\"type\":{\"qualType\":\"long double (long double, double)\"},\"inner\":[")
+    ld_json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"a\",\"type\":{\"qualType\":\"long double\"}},")
+    ld_json.push("{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"double\"}},")
+    ld_json.push("{\"id\":\"0x13\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x14\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x15\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"long double\"},\"inner\":[")
+    ld_json.push("{\"id\":\"0x16\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"long double\"},\"inner\":[{\"id\":\"0x17\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"long double\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"a\",\"type\":{\"qualType\":\"long double\"}}}]},")
+    ld_json.push("{\"id\":\"0x18\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FloatingCast\",\"type\":{\"qualType\":\"long double\"},\"inner\":[{\"id\":\"0x19\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"double\"},\"inner\":[{\"id\":\"0x1a\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"double\"},\"referencedDecl\":{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"double\"}}}]}]}")
+    ld_json.push("]}]}]}")
+    ld_json.push("]}]}")
+    let t_ld = Tree.read(std.bytes.of_str(ld_json))?
+    let g_ld = G.new(move t_ld, "u", "u.c", Map.new<str, Native>())
+    let done_ld = g_ld.run_unit_with_roots("u.c", Set.new<str>())
+    assert done_ld.troubles.is_empty()
+    assert done_ld.link.contains("type mix_ld fn(ld64;ld64,f64)\n")
+    assert done_ld.link.contains("fn mix_ld mix_ld strong default f64,f64,f64\n")
+
+    // _Complex long double remains rejected.
+    let cx_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    cx_json.push("{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"bad_cx\",\"loc\":{\"file\":\"u.c\",\"line\":1,\"col\":1},\"range\":{\"begin\":{\"file\":\"u.c\",\"line\":1,\"col\":1,\"offset\":0},\"end\":{\"line\":1,\"col\":20,\"offset\":20}},\"type\":{\"qualType\":\"_Complex long double\"}}")
+    cx_json.push("]}")
+    let t_cx = Tree.read(std.bytes.of_str(cx_json))?
+    let g_cx = G.new(move t_cx, "u", "u.c", Map.new<str, Native>())
+    let done_cx = g_cx.run_unit_with_roots("u.c", Set.new<str>())
+    assert !done_cx.troubles.is_empty()
+
+    // _Atomic(long double) is rejected without single_threaded_atomics, accepted with it using 64-bit raw bits.
+    let at_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    at_json.push("{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"g_ald\",\"loc\":{\"file\":\"u.c\",\"line\":1,\"col\":1},\"range\":{\"begin\":{\"file\":\"u.c\",\"line\":1,\"col\":1,\"offset\":0},\"end\":{\"line\":1,\"col\":25,\"offset\":25}},\"type\":{\"qualType\":\"_Atomic(long double)\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x11\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"NonAtomicToAtomic\",\"type\":{\"qualType\":\"_Atomic(long double)\"},\"inner\":[{\"id\":\"0x12\",\"kind\":\"FloatingLiteral\",\"type\":{\"qualType\":\"long double\"},\"value\":\"1.5\"}]}]},")
+    at_json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"swap_ld\",\"type\":{\"qualType\":\"long double (long double)\"},\"inner\":[")
+    at_json.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"long double\"}},")
+    at_json.push("{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"ReturnStmt\",\"inner\":[")
+    at_json.push("{\"id\":\"0x24\",\"kind\":\"AtomicExpr\",\"name\":\"__c11_atomic_exchange\",\"type\":{\"qualType\":\"long double\"},\"inner\":[")
+    at_json.push("{\"id\":\"0x25\",\"kind\":\"UnaryOperator\",\"opcode\":\"&\",\"type\":{\"qualType\":\"_Atomic(long double) *\"},\"inner\":[{\"id\":\"0x26\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"_Atomic(long double)\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"VarDecl\",\"name\":\"g_ald\",\"type\":{\"qualType\":\"_Atomic(long double)\"}}}]},")
+    at_json.push("{\"id\":\"0x27\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"5\"},")
+    at_json.push("{\"id\":\"0x28\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"long double\"},\"inner\":[{\"id\":\"0x29\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"long double\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"long double\"}}}]}]}")
+    at_json.push("]}]}]}]}")
+    let t_at0 = Tree.read(std.bytes.of_str(at_json))?
+    let g_at0 = G.new(move t_at0, "u", "u.c", Map.new<str, Native>())
+    let done_at0 = g_at0.run_unit_with_roots("u.c", Set.new<str>())
+    assert !done_at0.troubles.is_empty()
+
+    let t_at1 = Tree.read(std.bytes.of_str(at_json))?
+    let g_at1 = G.new(move t_at1, "u", "u.c", Map.new<str, Native>())
+    g_at1.single_threaded_atomics = true
+    let done_at1 = g_at1.run_unit_with_roots("u.c", Set.new<str>())
+    assert done_at1.troubles.is_empty()
+    assert done_at1.code.contains("std.f64.to_bits(")
+    assert done_at1.code.contains("std.f64.from_bits(")
+}
+
+test "semantic Q_CONST and Q_VOLATILE qualifiers govern RO vs RW placement without string heuristics" {
+    let t0 = Tree.read(std.bytes.of_str("{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":[]}"))?
+    let y = Types.new()
+    let p_to_const = y.read(t0, "const int *")
+    assert y.quals(p_to_const) == 0u8
+    assert y.quals(y.at(p_to_const).of) == Q_CONST
+    assert !y.is_readonly_object(p_to_const)
+
+    let const_ptr = y.read(t0, "int *const")
+    assert y.quals(const_ptr) == Q_CONST
+    assert y.quals(y.at(const_ptr).of) == 0u8
+    assert y.is_readonly_object(const_ptr)
+
+    let vol_const = y.read(t0, "volatile const int")
+    assert y.quals(vol_const) == (Q_CONST | Q_VOLATILE)
+    assert !y.is_readonly_object(vol_const)
+
+    let const_arr = y.read(t0, "const int[4]")
+    assert y.is_readonly_object(const_arr)
+    assert y.is_const(y.at(const_arr).of)
+
+    // Full unit RO vs RW classification matrix:
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    // typedef const int CI;
+    json.push("{\"id\":\"0x10\",\"kind\":\"TypedefDecl\",\"name\":\"CI\",\"type\":{\"qualType\":\"const int\"}},")
+    // struct S { const int m; };
+    json.push("{\"id\":\"0x11\",\"kind\":\"RecordDecl\",\"name\":\"S\",\"tagUsed\":\"struct\",\"completeDefinition\":true,\"inner\":[{\"id\":\"0x12\",\"kind\":\"FieldDecl\",\"name\":\"m\",\"type\":{\"qualType\":\"const int\"}}]},")
+    // 1. const int ro_init = 1; -> RO
+    json.push("{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"ro_init\",\"type\":{\"qualType\":\"const int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x21\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]},")
+    // 2. tentative const int ro_tent; -> RO
+    json.push("{\"id\":\"0x22\",\"kind\":\"VarDecl\",\"name\":\"ro_tent\",\"type\":{\"qualType\":\"const int\"}},")
+    // 3. int *const ro_ptr_const = 0; -> RO
+    json.push("{\"id\":\"0x23\",\"kind\":\"VarDecl\",\"name\":\"ro_ptr_const\",\"type\":{\"qualType\":\"int *const\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x24\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"NullToPointer\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x25\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]}]},")
+    // 4. const int *rw_ptr_to_const = 0; -> RW
+    json.push("{\"id\":\"0x26\",\"kind\":\"VarDecl\",\"name\":\"rw_ptr_to_const\",\"type\":{\"qualType\":\"const int *\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x27\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"NullToPointer\",\"type\":{\"qualType\":\"const int *\"},\"inner\":[{\"id\":\"0x28\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]}]},")
+    // 5. volatile const int rw_vol_const = 1; -> RW
+    json.push("{\"id\":\"0x29\",\"kind\":\"VarDecl\",\"name\":\"rw_vol_const\",\"type\":{\"qualType\":\"const volatile int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x2a\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]},")
+    // 6. const int ro_arr[4] = {1,2,3,4}; -> RO
+    json.push("{\"id\":\"0x2b\",\"kind\":\"VarDecl\",\"name\":\"ro_arr\",\"type\":{\"qualType\":\"const int[4]\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x2c\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"const int[4]\"},\"inner\":[{\"id\":\"0x2d\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}]},")
+    // 7. CI ro_td = 5; -> RO (qualType is "CI", desugaredQualType is "const int")
+    json.push("{\"id\":\"0x2e\",\"kind\":\"VarDecl\",\"name\":\"ro_td\",\"type\":{\"qualType\":\"CI\",\"desugaredQualType\":\"const int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x2f\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"5\"}]},")
+    // 8. extern const int ext_c; -> declaration only, NOT placed in RO or RW
+    json.push("{\"id\":\"0x30\",\"kind\":\"VarDecl\",\"name\":\"ext_c\",\"storageClass\":\"extern\",\"type\":{\"qualType\":\"const int\"}},")
+    // 9. struct S rw_struct = { 1 }; -> RW (top-level struct non-const despite const member)
+    json.push("{\"id\":\"0x31\",\"kind\":\"VarDecl\",\"name\":\"rw_struct\",\"type\":{\"qualType\":\"struct S\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x32\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"struct S\"},\"inner\":[{\"id\":\"0x33\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}]},")
+    // 10. const struct S ro_struct = { 1 }; -> RO
+    json.push("{\"id\":\"0x34\",\"kind\":\"VarDecl\",\"name\":\"ro_struct\",\"type\":{\"qualType\":\"const struct S\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x35\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"const struct S\"},\"inner\":[{\"id\":\"0x36\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]}]},")
+    // Reference ext_c in a function so it appears as `want var ext_c`, never `var ext_c`.
+    json.push("{\"id\":\"0x40\",\"kind\":\"FunctionDecl\",\"name\":\"read_ext\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x41\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x42\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x43\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x44\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const int\"},\"referencedDecl\":{\"id\":\"0x30\",\"kind\":\"VarDecl\",\"name\":\"ext_c\",\"type\":{\"qualType\":\"const int\"}}}]}]}]}]}")
+    json.push("]}")
+
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.link.contains("var ro_init ro ")
+    assert done.link.contains("var ro_tent ro ")
+    assert done.link.contains("var ro_ptr_const ro ")
+    assert done.link.contains("var rw_ptr_to_const rw ")
+    assert done.link.contains("var rw_vol_const rw ")
+    assert done.link.contains("var ro_arr ro ")
+    assert done.link.contains("var ro_td ro ")
+    assert done.link.contains("var rw_struct rw ")
+    assert done.link.contains("var ro_struct ro ")
+    assert done.link.contains("want var ext_c strong\n")
+    assert !done.link.contains("\nvar ext_c ")
+
+    // Verify constant_variable folds non-volatile const scalars only during static folding (not volatile const).
+    let cv_json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    cv_json.push("{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"ro_c\",\"type\":{\"qualType\":\"const int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x21\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"42\"}]},")
+    cv_json.push("{\"id\":\"0x29\",\"kind\":\"VarDecl\",\"name\":\"vol_c\",\"type\":{\"qualType\":\"const volatile int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x2a\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"99\"}]},")
+    cv_json.push("{\"id\":\"0x30\",\"kind\":\"VarDecl\",\"name\":\"copy_ro\",\"type\":{\"qualType\":\"int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x31\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x32\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const int\"},\"referencedDecl\":{\"id\":\"0x20\",\"kind\":\"VarDecl\",\"name\":\"ro_c\",\"type\":{\"qualType\":\"const int\"}}}]}]},")
+    cv_json.push("{\"id\":\"0x33\",\"kind\":\"VarDecl\",\"name\":\"copy_vol\",\"type\":{\"qualType\":\"int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x34\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x35\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"const volatile int\"},\"referencedDecl\":{\"id\":\"0x29\",\"kind\":\"VarDecl\",\"name\":\"vol_c\",\"type\":{\"qualType\":\"const volatile int\"}}}]}]}")
+    cv_json.push("]}")
+    let t_cv = Tree.read(std.bytes.of_str(cv_json))?
+    let g_cv2 = G.new(move t_cv, "u", "u.c", Map.new<str, Native>())
+    for n in g_cv2.children(1u32) { g_cv2.collect(n) }
+    let copy_ro_init = g_cv2.globals[2u64].init
+    let copy_vol_init = g_cv2.globals[3u64].init
+    // Outside static folding, neither folds as an ICE.
+    assert !g_cv2.folding
+    assert g_cv2.constant(copy_ro_init).is_none()
+    assert g_cv2.constant(copy_vol_init).is_none()
+    // Inside static folding, verified non-volatile const scalar folds while volatile const does NOT.
+    g_cv2.folding = true
+    assert g_cv2.constant(copy_ro_init) == .Some(42i64)
+    assert g_cv2.constant(copy_vol_init).is_none()
+}
+
+test "debug_safety disables hoisted raw-slice fast paths for both loops and straight-line runs" {
+    // void fill_two(int *p) { p[0] = 1; p[1] = 2; }
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"fill_two\",\"type\":{\"qualType\":\"void (int *)\"},\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}},")
+    json.push("{\"id\":\"0x12\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x13\",\"kind\":\"BinaryOperator\",\"opcode\":\"=\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x14\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x15\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x16\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int *\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}}}]},{\"id\":\"0x17\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]},{\"id\":\"0x18\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]},")
+    json.push("{\"id\":\"0x19\",\"kind\":\"BinaryOperator\",\"opcode\":\"=\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1a\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1b\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x1c\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int *\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}}}]},{\"id\":\"0x1d\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"1\"}]},{\"id\":\"0x1e\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"2\"}]}")
+    json.push("]}]}]}")
+
+    let t0 = Tree.read(std.bytes.of_str(json))?
+    let g0 = G.new(move t0, "u", "u.c", Map.new<str, Native>())
+    let done0 = g0.run_unit_with_roots("u.c", Set.new<str>())
+    assert done0.troubles.is_empty()
+    assert done0.code.contains("slice_mut") && done0.code.contains("rt.m_set_i32")
+
+    let t1 = Tree.read(std.bytes.of_str(json))?
+    let g1 = G.new(move t1, "u", "u.c", Map.new<str, Native>())
+    g1.debug_safety = true
+    let done1 = g1.run_unit_with_roots("u.c", Set.new<str>())
+    assert done1.troubles.is_empty()
+    assert !done1.code.contains("slice_mut") && !done1.code.contains("rt.m_")
+    assert done1.code.contains("c.set_i32(")
+
+    // Loop hoisting (can_hoist_mem): external call prevents whole-fn hoist, loop still hoists unless debug_safety=true.
+    let ljson = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    ljson.push("{\"id\":\"0x5\",\"kind\":\"FunctionDecl\",\"name\":\"barrier\",\"type\":{\"qualType\":\"void (void)\"}},")
+    ljson.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"loop_fill\",\"type\":{\"qualType\":\"void (int *, int)\"},\"inner\":[")
+    ljson.push("{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}},")
+    ljson.push("{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}},")
+    ljson.push("{\"id\":\"0x13\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    ljson.push("{\"id\":\"0x14\",\"kind\":\"CallExpr\",\"type\":{\"qualType\":\"void\"},\"inner\":[{\"id\":\"0x15\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"void (*)(void)\"},\"inner\":[{\"id\":\"0x16\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"void (void)\"},\"referencedDecl\":{\"id\":\"0x5\",\"kind\":\"FunctionDecl\",\"name\":\"barrier\",\"type\":{\"qualType\":\"void (void)\"}}}]}]},")
+    ljson.push("{\"id\":\"0x17\",\"kind\":\"WhileStmt\",\"inner\":[{\"id\":\"0x18\",\"kind\":\"BinaryOperator\",\"opcode\":\">\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x19\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1a\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x1b\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]},{\"id\":\"0x1c\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x1d\",\"kind\":\"UnaryOperator\",\"opcode\":\"--\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x1e\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x1f\",\"kind\":\"BinaryOperator\",\"opcode\":\"=\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x20\",\"kind\":\"ArraySubscriptExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int *\"},\"inner\":[{\"id\":\"0x22\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int *\"},\"referencedDecl\":{\"id\":\"0x11\",\"kind\":\"ParmVarDecl\",\"name\":\"p\",\"type\":{\"qualType\":\"int *\"}}}]},{\"id\":\"0x23\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x24\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x12\",\"kind\":\"ParmVarDecl\",\"name\":\"n\",\"type\":{\"qualType\":\"int\"}}}]}]},{\"id\":\"0x25\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"}]}]}]}")
+    ljson.push("]}]}]}")
+
+    let lt0 = Tree.read(std.bytes.of_str(ljson))?
+    let lg0 = G.new(move lt0, "u", "u.c", Map.new<str, Native>())
+    let ldone0 = lg0.run_unit_with_roots("u.c", Set.new<str>())
+    assert ldone0.troubles.is_empty()
+    assert ldone0.code.contains("slice_mut") && ldone0.code.contains("rt.m_set_i32")
+
+    let lt1 = Tree.read(std.bytes.of_str(ljson))?
+    let lg1 = G.new(move lt1, "u", "u.c", Map.new<str, Native>())
+    lg1.debug_safety = true
+    let ldone1 = lg1.run_unit_with_roots("u.c", Set.new<str>())
+    assert ldone1.troubles.is_empty()
+    assert !ldone1.code.contains("slice_mut") && !ldone1.code.contains("rt.m_")
+    assert ldone1.code.contains("c.set_i32(")
+}
+
+test "Linker.place computes exact ro_lo/ro_hi for empty and non-empty RO sections" {
+    provide { std.sys.Host } {
+        let k_empty = Linker.new()
+        k_empty.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 0 16 0 16 16\n", "u1")?)
+        assert k_empty.place()
+        assert k_empty.ro_lo == 0x810000u32
+        assert k_empty.ro_hi == 0x810000u32
+
+        let k_ro = Linker.new()
+        k_ro.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 12 16 0 16 16\n", "u1")?)
+        assert k_ro.place()
+        assert k_ro.ro_lo == 0x810000u32
+        assert k_ro.ro_hi == 0x811000u32
+        assert k_ro.units[0].rw == 0x811000u32
+
+        let k_multi = Linker.new()
+        k_multi.read_parsed(parse_link_v2("version 2\nunit u1 wasm32-ilp32-ld64-v1\nsize 4100 8 0 16 16\n", "u1")?)
+        k_multi.read_parsed(parse_link_v2("version 2\nunit u2 wasm32-ilp32-ld64-v1\nsize 4 8 0 16 16\n", "u2")?)
+        assert k_multi.place()
+        assert k_multi.ro_lo == 0x810000u32
+        assert k_multi.ro_hi == 0x812000u32
+        assert k_multi.units[0].rw == 0x812000u32
+    }
+}
+
+test "embed_image_with_needs initializes ro_lo/ro_hi via machine_raw and closes host resources on ctor failure" {
+    let img: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let plain = embed_image_with_needs(img.view_of(), "demo", false, [])
+    assert plain.contains("priv fn machine_raw() -> demo.mem.Cx")
+    assert plain.contains("c.ro_lo = demo.code.at.RO_LO")
+    assert plain.contains("c.ro_hi = demo.code.at.RO_HI")
+    assert plain.contains("priv fn machine() -> demo.mem.Cx {\n    machine_raw()\n}")
+
+    let with_ctors = embed_image_with_needs(img.view_of(), "demo", true, ["std.sys.Fs"])
+    assert with_ctors.contains("priv fn machine() -> demo.mem.Cx needs { std.sys.Fs } fails { demo.mem.Thrown }")
+    assert with_ctors.contains("c.run_constructors() catch {")
+    assert with_ctors.contains("demo.mem.host_close_all(mut c)")
+}
+
+test "scaffold emits FaultInfo, Context.fault, is_terminal, constructor snapshot, and avoids reserved collisions" {
+    let reserved: Vec<str> = [
+        "fault", "finalize", "is_terminal", "enter_dyn", "release_dyn",
+        "enter_frame", "leave_frame", "mark", "mark_floor", "release_marks",
+        "landed", "write_ok", "bad_call", "unreachable", "fault_name"
+    ]
+    for name in reserved {
+        assert is_reserved_scaffold_method(name)
+        assert machine_own(name)
+    }
+    let dummy_recipe = Recipe {
+        schema: 1u32, external: true, path: ".", file: "recipe.json", data: std.json.Value.Null,
+        package: "demo", ns: "demo", source_name: .None, pin: .None,
+        files: [], units: [], exports: ["fault", "finalize", "enter_dyn", "c_fault"],
+        modules: ["core"], notices: [], extra: [], support: [], patches: [], layouts: [],
+        oracle: .None, single_threaded_atomics: false, compact_memory: false,
+        prune_unexported: false, step_budget: false, debug_safety: true,
+        alloc_canary: false, alloc_quarantine: 0u32
+    }
+    let model = ScaffoldModel {
+        fns: [
+            ExportedFnSig { c_name: "fault", blood_method: "fault_", params: [], ret_type: .Some("i32"), fails: false, abi_sig: "fn(i32;)", docs: [] },
+            ExportedFnSig { c_name: "finalize", blood_method: "finalize_", params: [], ret_type: .Some("i32"), fails: false, abi_sig: "fn(i32;)", docs: [] },
+            ExportedFnSig { c_name: "enter_dyn", blood_method: "enter_dyn_", params: [], ret_type: .Some("i32"), fails: false, abi_sig: "fn(i32;)", docs: [] },
+            ExportedFnSig { c_name: "c_fault", blood_method: "c_fault", params: [], ret_type: .Some("i32"), fails: false, abi_sig: "fn(i32;)", docs: [] }
+        ],
+        globals: [],
+        layouts: [],
+        constructors: true
+    }
+    let rendered = render_api_scaffold(dummy_recipe, model)
+    // FaultInfo uses Copy-safe numeric fields only (no str field under @derive(Copy)).
+    assert rendered.contains("@derive(Copy, Eq)\npub struct FaultInfo {\n    pub code: u8\n    pub addr: u32\n}")
+    assert rendered.contains("pub fn FaultInfo.name(f: FaultInfo) -> str { demo.mem.fault_name(f.code) }")
+    assert rendered.contains("pub fn FaultInfo.display(f: FaultInfo) -> str")
+    assert rendered.contains("pub fn Context.fault(ctx: Context) -> Option<FaultInfo>")
+    assert rendered.contains("pub fn Context.is_terminal(ctx: Context) -> bool")
+    assert rendered.contains("pub fn Context.finalize(mut ctx: Context) fails { Error }")
+    // Constructor failure snapshot captures FaultInfo + exit_status after host_close_all.
+    assert rendered.contains("pub struct InitFailure {")
+    assert rendered.contains("InitFailed(InitFailure)")
+    assert rendered.contains("demo.mem.host_close_all(mut vm)")
+    // Terminal guard at the top of generated wrapper entrypoints.
+    assert rendered.contains("if ctx.vm.is_terminal() { fail .Runtime }")
+    // Colliding C exports are safely renamed and deduplicated.
+    assert rendered.contains("pub fn Context.c_fault(mut ctx: Context) -> i32 fails { Error }")
+    assert rendered.contains("ctx.vm.fault_()")
+    assert rendered.contains("pub fn Context.c_finalize(mut ctx: Context) -> i32 fails { Error }")
+    assert rendered.contains("ctx.vm.finalize_()")
+    assert rendered.contains("pub fn Context.c_enter_dyn(mut ctx: Context) -> i32 fails { Error }")
+    assert rendered.contains("ctx.vm.enter_dyn_()")
+    assert rendered.contains("pub fn Context.c_fault_2(mut ctx: Context) -> i32 fails { Error }")
+}
+
+test "recipe validates schema 1|2, alloc_canary, alloc_quarantine bounds, and core includes memmap/host_res" {
+    let .Some(core) = runtime_module_files("core") else { assert false; return }
+    assert core.contains("memmap")
+    assert core.contains("host_res")
+
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let dir = make_temp_dir(ws.build, "b1-recipe-")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all(path_join(dir, "src"))?
+        std.sys.write_text(path_join(dir, "src/a.c"), "int ok(void) { return 1; }\n")?
+
+        // Schema 2 enables alloc_canary and alloc_quarantine.
+        let ok_file = path_join(dir, "ok.json")
+        std.sys.write_text(ok_file, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"debug_safety\":true,\"alloc_canary\":true,\"alloc_quarantine\":128}")?
+        let r_ok = load_recipe_at(ws, ok_file.clone(), .None, .Some(ok_file))?
+        assert r_ok.schema == 2u32 && r_ok.debug_safety && r_ok.alloc_canary && r_ok.alloc_quarantine == 128u32
+
+        // Schema 1 (absent or explicit 1) rejects schema-2 fields with E_RECIPE.
+        let v1_reject = path_join(dir, "v1_reject.json")
+        std.sys.write_text(v1_reject, "{\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_canary\":true}")?
+        let got_v1_rej = try { let _ = load_recipe_at(ws, v1_reject.clone(), .None, .Some(v1_reject))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
+        assert got_v1_rej
+
+        let v1_exp_reject = path_join(dir, "v1_exp_reject.json")
+        std.sys.write_text(v1_exp_reject, "{\"schema\":1,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_quarantine\":16}")?
+        let got_v1_exp = try { let _ = load_recipe_at(ws, v1_exp_reject.clone(), .None, .Some(v1_exp_reject))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
+        assert got_v1_exp
+
+        // v0.3 stack_size remains rejected in v0.2 even under schema: 2.
+        let v2_stack = path_join(dir, "v2_stack.json")
+        std.sys.write_text(v2_stack, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"stack_size\":131072}")?
+        let got_stack_rej = try { let _ = load_recipe_at(ws, v2_stack.clone(), .None, .Some(v2_stack))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("unknown keys") }
+        assert got_stack_rej
+
+        // Unsupported schema versions fail closed with E_SCHEMA.
+        let bad_schemas: Vec<str> = ["0", "3", "\"2\"", "2.0", "true"]
+        for i in 0u64..bad_schemas.len() {
+            let bs_file = path_join(dir, "bad_schema_$i.json")
+            std.sys.write_text(bs_file, "{\"schema\":${bad_schemas[i]},\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"]}")?
+            let got_bs = try { let _ = load_recipe_at(ws, bs_file.clone(), .None, .Some(bs_file))?; false } catch { CliError { msg } => msg.contains("E_SCHEMA") }
+            assert got_bs
+        }
+
+        let bad_canary = path_join(dir, "bad_canary.json")
+        std.sys.write_text(bad_canary, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_canary\":1}")?
+        let got_bad_c = try { let _ = load_recipe_at(ws, bad_canary.clone(), .None, .Some(bad_canary))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("alloc_canary must be boolean") }
+        assert got_bad_c
+
+        let bad_q_hi = path_join(dir, "bad_q_hi.json")
+        std.sys.write_text(bad_q_hi, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_quarantine\":4097}")?
+        let got_bad_hi = try { let _ = load_recipe_at(ws, bad_q_hi.clone(), .None, .Some(bad_q_hi))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("0..=4096") }
+        assert got_bad_hi
+
+        let bad_q_neg = path_join(dir, "bad_q_neg.json")
+        std.sys.write_text(bad_q_neg, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_quarantine\":-1}")?
+        let got_bad_neg = try { let _ = load_recipe_at(ws, bad_q_neg.clone(), .None, .Some(bad_q_neg))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("0..=4096") }
+        assert got_bad_neg
+
+        let bad_q_flt = path_join(dir, "bad_q_flt.json")
+        std.sys.write_text(bad_q_flt, "{\"schema\":2,\"package\":\"demo\",\"files\":[\"a.c\"],\"units\":[{\"path\":\"a.c\"}],\"exports\":[\"ok\"],\"runtime\":[\"core\"],\"alloc_quarantine\":1.5}")?
+        let got_bad_flt = try { let _ = load_recipe_at(ws, bad_q_flt.clone(), .None, .Some(bad_q_flt))?; false } catch { CliError { msg } => msg.contains("E_RECIPE") && msg.contains("0..=4096") }
+        assert got_bad_flt
+    }
+}
+
+test "unit dispatch passes original callee id F + k to bad_call" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"helper\",\"storageClass\":\"static\",\"type\":{\"qualType\":\"int (void)\"},\"inner\":[{\"id\":\"0x11\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x12\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x13\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"}]}]}]},")
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"get_cb\",\"type\":{\"qualType\":\"int (*)(void)\"},\"inner\":[{\"id\":\"0x21\",\"kind\":\"CompoundStmt\",\"inner\":[{\"id\":\"0x22\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x23\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"FunctionToPointerDecay\",\"type\":{\"qualType\":\"int (*)(void)\"},\"inner\":[{\"id\":\"0x24\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int (void)\"},\"referencedDecl\":{\"id\":\"0x10\",\"kind\":\"FunctionDecl\",\"name\":\"helper\",\"type\":{\"qualType\":\"int (void)\"}}}]}]}]}]}")
+    json.push("]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.code.contains("_ => c.bad_call(F + k)?")
+    assert !done.code.contains("c.bad_call()?")
+}
+
+test "fn_throw_info ignores identifiers ending in fail while catching Blood fail keyword" {
+    let (t1, c1) = fn_throw_info("    let ld_fail: i32 = 0\n    if ld_fail != 0 { return 1 }\n")
+    assert !t1 && c1.is_empty()
+    let (t2, _) = fn_throw_info("    if cond { fail rt.Thrown {} }\n")
+    assert t2
+    let (t3, _) = fn_throw_info("fail rt.Thrown {}\n")
+    assert t3
 }

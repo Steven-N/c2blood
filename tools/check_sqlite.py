@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import random
 import re
+import selectors
 import shutil
 import sqlite3
 import statistics
@@ -20,23 +21,26 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import BUILD, ENV, PACKAGES, ROOT, Problem, run
+from common import BUILD, ENV, PACKAGES, ROOT, NativeReferenceFailure, Problem, run
+from harness import (
+    C2R2_CHUNK_BYTES,
+    C2R2_MAGIC,
+    C2R2_STDERR_CAP,
+    TAG_OK,
+    decode_c2r2_responses,
+    encode_c2r2_requests,
+    probe_sanitizer_flags,
+    sanitizer_env as _harness_sanitizer_env,
+    terminate_process_group,
+    ubsan_enabled,
+)
 from inputs import Recipe, require
 
 DEFAULT_SLT_PIN = "sqllogictest-742def296e9f18091a675bff78ee3b18b6e831df"
 
 
-def ubsan_enabled(flag: bool = False) -> bool:
-    return bool(flag) or os.getenv("C2BLOOD_UBSAN", "").strip().lower() in ("1", "true", "yes")
-
-
 def sanitizer_env(ubsan: bool) -> dict[str, str] | None:
-    if not ubsan:
-        return None
-    return {
-        "ASAN_OPTIONS": "detect_leaks=0",
-        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-    }
+    return _harness_sanitizer_env(ubsan) if ubsan else None
 
 
 def sqlite_defines(*, disk_native: bool = False) -> list[str]:
@@ -79,12 +83,20 @@ priv fn Rx.read_exact(mut rx: Rx, n: u64) -> Option<Vec<u8>> needs { std.sys.Std
     .Some(out)
 }
 
-priv fn write_reply(rc: i32, payload: [u8]) needs { std.sys.Stdio } {
-    let hdr = std.bytes.Bytes.with_capacity(8u64 + payload.len())
-    hdr.push_u32_le(rc.to_u32())
-    hdr.push_u32_le(payload.len().to_u32())
-    hdr.push_bytes(payload)
-    let _ = try std.sys.Stdio.write_out(hdr.view_of())
+priv fn write_reply(idx: u32, rc: i32, payload: [u8]) needs { std.sys.Stdio } {
+    let plen = 4u64 + payload.len()
+    let frame = std.bytes.Bytes.with_capacity(20u64 + plen)
+    frame.push_str("C2R2")
+    frame.push_u32_le(1u32)
+    frame.push_u32_le(idx)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_u32_le(plen.to_u32())
+    frame.push_u32_le(rc.to_u32())
+    frame.push_bytes(payload)
+    let _ = try std.sys.Stdio.write_out(frame.view_of())
 }
 
 priv fn encode_error(e: sqlite.Error) -> (i32, Vec<u8>) {
@@ -100,12 +112,28 @@ priv fn encode_error(e: sqlite.Error) -> (i32, Vec<u8>) {
 pub fn main() -> u8 needs { std.sys.Stdio } {
     let rx = Rx { buf: std.bytes.Bytes.new(), pos: 0u64 }
     let cur: Option<sqlite.Database> = .None
+    let malformed = false
     while true {
-        let .Some(hdr) = rx.read_exact(8u64) else { break }
-        let op = std.bytes.load_u32_le(hdr.view_of(), 0u64)
-        let len = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+        let .Some(sh) = rx.read_exact(8u64) else { break }
+        if sh[0u64] != 0x43u8 || sh[1u64] != 0x32u8 || sh[2u64] != 0x52u8 || sh[3u64] != 0x32u8 {
+            malformed = true
+            break
+        }
+        let count = std.bytes.load_u32_le(sh.view_of(), 4u64)
+        if count != 1u32 { malformed = true; break }
+        let .Some(rh) = rx.read_exact(12u64) else { malformed = true; break }
+        let idx = std.bytes.load_u32_le(rh.view_of(), 0u64)
+        let plen = std.bytes.load_u32_le(rh.view_of(), 8u64)
+        if idx != 0u32 || rh[4u64] != 0u8 || rh[5u64] != 0u8 || rh[6u64] != 0u8 || rh[7u64] != 0u8 || plen < 12u32 {
+            malformed = true
+            break
+        }
+        let .Some(rq) = rx.read_exact(12u64) else { malformed = true; break }
+        let op = std.bytes.load_u32_le(rq.view_of(), 0u64)
+        let len = std.bytes.load_u32_le(rq.view_of(), 8u64).to_u64()
+        if 12u64 + len != plen.to_u64() { malformed = true; break }
         let body = if len > 0u64 {
-            let .Some(b) = rx.read_exact(len) else { break }
+            let .Some(b) = rx.read_exact(len) else { malformed = true; break }
             move b
         } else { [] }
         if op == 0u32 {
@@ -123,11 +151,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             match opened {
                 .Ok(d) => {
                     cur = .Some(move d)
-                    write_reply(0i32, b"")
+                    write_reply(idx, 0i32, b"")
                 }
                 .Err(e) => {
                     let (code, msg) = encode_error(e)
-                    write_reply(code, msg.view_of())
+                    write_reply(idx, code, msg.view_of())
                 }
             }
         } else if op == 1u32 {
@@ -137,16 +165,16 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     let r = try d.exec(sql)
                     cur = .Some(move d)
                     match r {
-                        .Ok(_) => write_reply(0i32, b"")
+                        .Ok(_) => write_reply(idx, 0i32, b"")
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         } else if op == 2u32 {
@@ -185,17 +213,17 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                                     }
                                 }
                             }
-                            write_reply(0i32, out.view_of())
+                            write_reply(idx, 0i32, out.view_of())
                         }
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         } else if op == 3u32 {
@@ -204,16 +232,16 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     let r = try d.serialize()
                     cur = .Some(move d)
                     match r {
-                        .Ok(bs) => write_reply(0i32, bs.view_of())
+                        .Ok(bs) => write_reply(idx, 0i32, bs.view_of())
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         } else if op == 4u32 {
@@ -226,11 +254,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             match opened {
                 .Ok(d) => {
                     cur = .Some(move d)
-                    write_reply(0i32, b"")
+                    write_reply(idx, 0i32, b"")
                 }
                 .Err(e) => {
                     let (code, msg) = encode_error(e)
-                    write_reply(code, msg.view_of())
+                    write_reply(idx, code, msg.view_of())
                 }
             }
         }
@@ -239,7 +267,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         .Some(d) => { let _ = try d.close() }
         .None => {}
     }
-    0u8
+    if malformed { 2u8 } else { 0u8 }
 }
 '''
 
@@ -294,10 +322,14 @@ static void buf_u64(Buf *b, uint64_t v) {
 }
 
 static void write_reply(int32_t rc, const uint8_t *payload, size_t len) {
-    uint8_t hdr[8];
-    write_u32_le(hdr, (uint32_t)rc);
-    write_u32_le(hdr + 4, (uint32_t)len);
-    fwrite(hdr, 1, 8, stdout);
+    uint8_t hdr[24];
+    memcpy(hdr, "C2R2", 4);
+    write_u32_le(hdr + 4, 1u);
+    write_u32_le(hdr + 8, 0u);
+    hdr[12] = 0u; hdr[13] = 0u; hdr[14] = 0u; hdr[15] = 0u;
+    write_u32_le(hdr + 16, (uint32_t)(4u + len));
+    write_u32_le(hdr + 20, (uint32_t)rc);
+    fwrite(hdr, 1, 24, stdout);
     if (len > 0) fwrite(payload, 1, len, stdout);
     fflush(stdout);
 }
@@ -305,12 +337,21 @@ static void write_reply(int32_t rc, const uint8_t *payload, size_t len) {
 int main(void) {
     sqlite3 *db = NULL;
     Buf out = {NULL, 0, 0};
-    uint8_t hdr[8];
-    while (read_exact(hdr, 8)) {
-        uint32_t op = read_u32_le(hdr);
-        uint32_t len = read_u32_le(hdr + 4);
+    uint8_t sh[8], rh[12], rq[12];
+    int rc_exit = 0;
+    while (read_exact(sh, 8)) {
+        if (memcmp(sh, "C2R2", 4) != 0 || read_u32_le(sh + 4) != 1u) { rc_exit = 2; break; }
+        if (!read_exact(rh, 12)) { rc_exit = 2; break; }
+        uint32_t idx = read_u32_le(rh);
+        uint32_t plen = read_u32_le(rh + 8);
+        if (idx != 0u || rh[4] || rh[5] || rh[6] || rh[7] || plen < 12u || !read_exact(rq, 12)) {
+            rc_exit = 2; break;
+        }
+        uint32_t op = read_u32_le(rq);
+        uint32_t len = read_u32_le(rq + 8);
+        if ((uint64_t)len + 12u != (uint64_t)plen) { rc_exit = 2; break; }
         char *body = (char *)malloc((size_t)len + 1);
-        if (len > 0 && !read_exact(body, len)) { free(body); break; }
+        if (len > 0 && !read_exact(body, len)) { free(body); rc_exit = 2; break; }
         body[len] = '\0';
         out.len = 0;
         if (op == 0) {
@@ -413,42 +454,135 @@ int main(void) {
     }
     if (db) sqlite3_close(db);
     free(out.data);
-    return 0;
+    return rc_exit;
 }
 '''
 
 
 class SqlProcess:
-    def __init__(self, exe: Path, env: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        exe: Path,
+        env: dict[str, str] | None = None,
+        *,
+        role: str = "blood",
+        timeout: float = 120.0,
+    ) -> None:
         self.exe = str(exe)
+        self.role = role
+        self.timeout = timeout
         child_env = dict(os.environ)
         child_env["TZ"] = "UTC"
         if env:
             child_env.update(env)
         self.proc = subprocess.Popen(
-            [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=child_env,
+            [str(exe)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            start_new_session=True,
         )
+        assert self.proc.stdout is not None and self.proc.stderr is not None
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        os.set_blocking(self.proc.stderr.fileno(), False)
+        self._rx = bytearray()
+        self._stderr = bytearray()
         self.elapsed = 0.0
 
-    def _read_exact(self, n: int) -> bytes:
-        assert self.proc.stdout is not None
-        out = bytearray()
-        while len(out) < n:
-            chunk = self.proc.stdout.read(n - len(out))
+    def _raise_failure(self, detail: str) -> None:
+        self._drain_stderr_nowait()
+        err = self._stderr.decode("utf-8", "replace").strip()
+        msg = f"{self.exe} ({self.role}) {detail}" + (f": {err[:1200]}" if err else "")
+        if self.role == "native":
+            raise NativeReferenceFailure(f"native_reference_failure (sqlite): {msg}")
+        raise Problem(msg)
+
+    def _drain_stderr_nowait(self) -> None:
+        if self.proc.stderr is None or self.proc.stderr.closed:
+            return
+        fd = self.proc.stderr.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, C2R2_CHUNK_BYTES)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
             if not chunk:
-                err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
-                raise Problem(f"{self.exe} closed early ({len(out)}/{n}): {err[:400]}")
-            out.extend(chunk)
-        return bytes(out)
+                break
+            avail = C2R2_STDERR_CAP - len(self._stderr)
+            if avail > 0:
+                self._stderr.extend(chunk[:avail])
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self.proc.stdout is not None and self.proc.stderr is not None
+        if len(self._rx) >= n:
+            out = bytes(self._rx[:n])
+            del self._rx[:n]
+            return out
+        sel = selectors.DefaultSelector()
+        sel.register(self.proc.stdout, selectors.EVENT_READ, "stdout")
+        if not self.proc.stderr.closed:
+            sel.register(self.proc.stderr, selectors.EVENT_READ, "stderr")
+        deadline = time.monotonic() + self.timeout
+        try:
+            while len(self._rx) < n:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    terminate_process_group(self.proc)
+                    self._raise_failure(f"timed out after {self.timeout}s waiting for {n} bytes")
+                for key, _ in sel.select(timeout=min(0.1, rem)):
+                    fd = key.fileobj.fileno()
+                    try:
+                        chunk = os.read(fd, C2R2_CHUNK_BYTES)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        if key.data == "stdout":
+                            rc = self.proc.poll()
+                            self._raise_failure(f"closed early ({len(self._rx)}/{n}, rc={rc})")
+                    elif key.data == "stdout":
+                        self._rx.extend(chunk)
+                    else:
+                        avail = C2R2_STDERR_CAP - len(self._stderr)
+                        if avail > 0:
+                            self._stderr.extend(chunk[:avail])
+                if not sel.get_map() and len(self._rx) < n:
+                    self._raise_failure(f"closed early ({len(self._rx)}/{n}, rc={self.proc.poll()})")
+        finally:
+            sel.close()
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
 
     def rpc(self, op: int, payload: bytes = b"") -> tuple[int, bytes]:
         assert self.proc.stdin is not None
         t0 = time.perf_counter()
-        self.proc.stdin.write(struct.pack("<II", op, len(payload)) + payload)
-        self.proc.stdin.flush()
-        rc, rlen = struct.unpack("<iI", self._read_exact(8))
-        body = self._read_exact(rlen) if rlen else b""
+        req = encode_c2r2_requests([(op, 0, payload)])
+        try:
+            self.proc.stdin.write(req)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            self._raise_failure(f"stdin write failed ({exc})")
+        sh = self._read_exact(8)
+        if sh[:4] != C2R2_MAGIC:
+            self._raise_failure(f"bad C2R2 magic {sh[:4]!r}")
+        count = struct.unpack_from("<I", sh, 4)[0]
+        if count != 1:
+            self._raise_failure(f"expected C2R2 count=1, got {count}")
+        rh = self._read_exact(12)
+        plen = struct.unpack_from("<I", rh, 8)[0]
+        raw_payload = self._read_exact(plen) if plen else b""
+        responses, complete = decode_c2r2_responses(sh + rh + raw_payload, expected_count=1, allow_partial=False)
+        if not complete or not responses:
+            self._raise_failure("incomplete C2R2 RPC response")
+        rec = responses[0]
+        if rec["tag"] != TAG_OK or len(rec["payload"]) < 4:
+            self._raise_failure(f"unexpected C2R2 tag={rec['tag']} ({rec.get('message', '')})")
+        rc = struct.unpack_from("<i", rec["payload"], 0)[0]
+        body = rec["payload"][4:]
         self.elapsed += time.perf_counter() - t0
         return rc, body
 
@@ -480,11 +614,23 @@ class SqlProcess:
 
     def close(self) -> None:
         try:
-            if self.proc.stdin:
+            if self.proc.stdin and not self.proc.stdin.closed:
                 self.proc.stdin.close()
         except Exception:
             pass
-        self.proc.wait(timeout=15)
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            terminate_process_group(self.proc)
+        self._drain_stderr_nowait()
+        for st in (self.proc.stdout, self.proc.stderr):
+            try:
+                if st and not st.closed:
+                    st.close()
+            except Exception:
+                pass
+        if self.role == "native" and self.proc.returncode not in (0, None):
+            self._raise_failure(f"exited with status {self.proc.returncode} on shutdown")
 
 
 def decode_rows(payload: bytes) -> tuple[int, list[list[tuple[int, object]]]]:
@@ -541,10 +687,7 @@ def build_runners(src: Path, package: Path, work: Path, *, opt: int = 3, ubsan: 
     vfs = ROOT / "recipes/sqlite/src/vfs.c"
     libm = ["-lm"] if sys.platform.startswith("linux") else []
     if ubsan:
-        cc_flags = [
-            "-O1", "-g", "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        ]
+        cc_flags, _ = probe_sanitizer_flags()
     else:
         cc_flags = ["-O3"]
     run(["clang", *cc_flags, *sqlite_defines(), f"-I{src}", native_src, src / "sqlite3.c", vfs,
@@ -579,12 +722,20 @@ priv fn Rx.read_exact(mut rx: Rx, n: u64) -> Option<Vec<u8>> needs { std.sys.Std
     .Some(out)
 }
 
-priv fn write_reply(rc: i32, payload: [u8]) needs { std.sys.Stdio } {
-    let hdr = std.bytes.Bytes.with_capacity(8u64 + payload.len())
-    hdr.push_u32_le(rc.to_u32())
-    hdr.push_u32_le(payload.len().to_u32())
-    hdr.push_bytes(payload)
-    let _ = try std.sys.Stdio.write_out(hdr.view_of())
+priv fn write_reply(idx: u32, rc: i32, payload: [u8]) needs { std.sys.Stdio } {
+    let plen = 4u64 + payload.len()
+    let frame = std.bytes.Bytes.with_capacity(20u64 + plen)
+    frame.push_str("C2R2")
+    frame.push_u32_le(1u32)
+    frame.push_u32_le(idx)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_byte(0u8)
+    frame.push_u32_le(plen.to_u32())
+    frame.push_u32_le(rc.to_u32())
+    frame.push_bytes(payload)
+    let _ = try std.sys.Stdio.write_out(frame.view_of())
 }
 
 priv fn encode_error(e: sqlite_fs.Error) -> (i32, Vec<u8>) {
@@ -600,12 +751,28 @@ priv fn encode_error(e: sqlite_fs.Error) -> (i32, Vec<u8>) {
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rx = Rx { buf: std.bytes.Bytes.new(), pos: 0u64 }
     let cur: Option<sqlite_fs.Database> = .None
+    let malformed = false
     while true {
-        let .Some(hdr) = rx.read_exact(8u64) else { break }
-        let op = std.bytes.load_u32_le(hdr.view_of(), 0u64)
-        let len = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+        let .Some(sh) = rx.read_exact(8u64) else { break }
+        if sh[0u64] != 0x43u8 || sh[1u64] != 0x32u8 || sh[2u64] != 0x52u8 || sh[3u64] != 0x32u8 {
+            malformed = true
+            break
+        }
+        let count = std.bytes.load_u32_le(sh.view_of(), 4u64)
+        if count != 1u32 { malformed = true; break }
+        let .Some(rh) = rx.read_exact(12u64) else { malformed = true; break }
+        let idx = std.bytes.load_u32_le(rh.view_of(), 0u64)
+        let plen = std.bytes.load_u32_le(rh.view_of(), 8u64)
+        if idx != 0u32 || rh[4u64] != 0u8 || rh[5u64] != 0u8 || rh[6u64] != 0u8 || rh[7u64] != 0u8 || plen < 12u32 {
+            malformed = true
+            break
+        }
+        let .Some(rq) = rx.read_exact(12u64) else { malformed = true; break }
+        let op = std.bytes.load_u32_le(rq.view_of(), 0u64)
+        let len = std.bytes.load_u32_le(rq.view_of(), 8u64).to_u64()
+        if 12u64 + len != plen.to_u64() { malformed = true; break }
         let body = if len > 0u64 {
-            let .Some(b) = rx.read_exact(len) else { break }
+            let .Some(b) = rx.read_exact(len) else { malformed = true; break }
             move b
         } else { [] }
         if op == 0u32 || op == 5u32 {
@@ -623,11 +790,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
             match opened {
                 .Ok(d) => {
                     cur = .Some(move d)
-                    write_reply(0i32, b"")
+                    write_reply(idx, 0i32, b"")
                 }
                 .Err(e) => {
                     let (code, msg) = encode_error(e)
-                    write_reply(code, msg.view_of())
+                    write_reply(idx, code, msg.view_of())
                 }
             }
         } else if op == 6u32 {
@@ -636,16 +803,16 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
                     let r = try d.close()
                     cur = .None
                     match r {
-                        .Ok(_) => write_reply(0i32, b"")
+                        .Ok(_) => write_reply(idx, 0i32, b"")
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(0i32, b"")
+                    write_reply(idx, 0i32, b"")
                 }
             }
         } else if op == 1u32 {
@@ -655,16 +822,16 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
                     let r = try d.exec(sql)
                     cur = .Some(move d)
                     match r {
-                        .Ok(_) => write_reply(0i32, b"")
+                        .Ok(_) => write_reply(idx, 0i32, b"")
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         } else if op == 2u32 {
@@ -703,17 +870,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
                                     }
                                 }
                             }
-                            write_reply(0i32, out.view_of())
+                            write_reply(idx, 0i32, out.view_of())
                         }
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         } else if op == 3u32 {
@@ -722,16 +889,16 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
                     let r = try d.serialize()
                     cur = .Some(move d)
                     match r {
-                        .Ok(bs) => write_reply(0i32, bs.view_of())
+                        .Ok(bs) => write_reply(idx, 0i32, bs.view_of())
                         .Err(e) => {
                             let (code, msg) = encode_error(e)
-                            write_reply(code, msg.view_of())
+                            write_reply(idx, code, msg.view_of())
                         }
                     }
                 }
                 .None => {
                     cur = .None
-                    write_reply(-97i32, b"no database")
+                    write_reply(idx, -97i32, b"no database")
                 }
             }
         }
@@ -740,7 +907,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.S
         .Some(d) => { let _ = try d.close() }
         .None => {}
     }
-    0u8
+    if malformed { 2u8 } else { 0u8 }
 }
 '''
 
@@ -795,10 +962,14 @@ static void buf_u64(Buf *b, uint64_t v) {
 }
 
 static void write_reply(int32_t rc, const uint8_t *payload, size_t len) {
-    uint8_t hdr[8];
-    write_u32_le(hdr, (uint32_t)rc);
-    write_u32_le(hdr + 4, (uint32_t)len);
-    fwrite(hdr, 1, 8, stdout);
+    uint8_t hdr[24];
+    memcpy(hdr, "C2R2", 4);
+    write_u32_le(hdr + 4, 1u);
+    write_u32_le(hdr + 8, 0u);
+    hdr[12] = 0u; hdr[13] = 0u; hdr[14] = 0u; hdr[15] = 0u;
+    write_u32_le(hdr + 16, (uint32_t)(4u + len));
+    write_u32_le(hdr + 20, (uint32_t)rc);
+    fwrite(hdr, 1, 24, stdout);
     if (len > 0) fwrite(payload, 1, len, stdout);
     fflush(stdout);
 }
@@ -806,12 +977,21 @@ static void write_reply(int32_t rc, const uint8_t *payload, size_t len) {
 int main(void) {
     sqlite3 *db = NULL;
     Buf out = {NULL, 0, 0};
-    uint8_t hdr[8];
-    while (read_exact(hdr, 8)) {
-        uint32_t op = read_u32_le(hdr);
-        uint32_t len = read_u32_le(hdr + 4);
+    uint8_t sh[8], rh[12], rq[12];
+    int rc_exit = 0;
+    while (read_exact(sh, 8)) {
+        if (memcmp(sh, "C2R2", 4) != 0 || read_u32_le(sh + 4) != 1u) { rc_exit = 2; break; }
+        if (!read_exact(rh, 12)) { rc_exit = 2; break; }
+        uint32_t idx = read_u32_le(rh);
+        uint32_t plen = read_u32_le(rh + 8);
+        if (idx != 0u || rh[4] || rh[5] || rh[6] || rh[7] || plen < 12u || !read_exact(rq, 12)) {
+            rc_exit = 2; break;
+        }
+        uint32_t op = read_u32_le(rq);
+        uint32_t len = read_u32_le(rq + 8);
+        if ((uint64_t)len + 12u != (uint64_t)plen) { rc_exit = 2; break; }
         char *body = (char *)malloc((size_t)len + 1);
-        if (len > 0 && !read_exact(body, len)) { free(body); break; }
+        if (len > 0 && !read_exact(body, len)) { free(body); rc_exit = 2; break; }
         body[len] = '\0';
         out.len = 0;
         if (op == 0 || op == 5) {
@@ -908,7 +1088,7 @@ int main(void) {
     }
     if (db) sqlite3_close(db);
     free(out.data);
-    return 0;
+    return rc_exit;
 }
 '''
 
@@ -934,10 +1114,7 @@ def build_disk_runners(src: Path, package: Path, work: Path, *, opt: int = 3, ub
     native_exe = work / "native_sql_disk"
     libm = ["-lm"] if sys.platform.startswith("linux") else []
     if ubsan:
-        cc_flags = [
-            "-O1", "-g", "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        ]
+        cc_flags, _ = probe_sanitizer_flags()
     else:
         cc_flags = ["-O3"]
     run(["clang", *cc_flags, *sqlite_defines(disk_native=True), f"-I{src}",
@@ -1180,8 +1357,8 @@ def suite(src: Path, package: Path, full: bool = False, *, ubsan: bool = False) 
     detected_version = ""
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-oracle-") as tmp:
         native_exe, blood_exe = build_runners(src, package, Path(tmp), ubsan=use_ubsan)
-        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
-        blood = SqlProcess(blood_exe)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan), role="native")
+        blood = SqlProcess(blood_exe, role="blood")
         try:
             require(native.open_db() == 0 and blood.open_db() == 0, "sqlite open failed")
             stmts = 0
@@ -1281,8 +1458,8 @@ def suite_disk(src: Path, package: Path | None = None, full: bool = False, *, ub
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-disk-oracle-") as tmp:
         work = Path(tmp)
         native_exe, blood_exe = build_disk_runners(src, pkg, work, ubsan=use_ubsan)
-        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
-        blood = SqlProcess(blood_exe)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan), role="native")
+        blood = SqlProcess(blood_exe, role="blood")
         try:
             native_db = work / "native_modern.db"
             blood_db = work / "blood_modern.db"
@@ -1584,8 +1761,8 @@ def run_slt_files(src: Path, package: Path, files: list[Path], *, ubsan: bool = 
     files = [f for f in files if f.is_file() and f.stat().st_size > 0]
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="sqlite-slt-") as tmp:
         native_exe, blood_exe = build_runners(src, package, Path(tmp), ubsan=use_ubsan)
-        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan))
-        blood = SqlProcess(blood_exe)
+        native = SqlProcess(native_exe, env=sanitizer_env(use_ubsan), role="native")
+        blood = SqlProcess(blood_exe, role="blood")
         totals = dict(files=0, stmts_ok=0, stmts_err=0, queries=0, rows=0, cells=0,
                       bit_exact_diffs=0, slt_hash_checks=0, slt_notes=0, native_s=0.0, blood_s=0.0)
         per_file = []
@@ -1745,8 +1922,8 @@ def run_benchmark(src: Path, package: Path, trials: int = 9) -> dict:
         native_size = native_exe.stat().st_size
         results: dict[str, dict[str, list[float]]] = {k: {"native": [], "blood": []} for k in workloads}
         results["total_e2e"] = {"native": [], "blood": []}
-        native = SqlProcess(native_exe)
-        blood = SqlProcess(blood_exe)
+        native = SqlProcess(native_exe, role="native")
+        blood = SqlProcess(blood_exe, role="blood")
         try:
             for t in range(trials):
                 order = ("native", "blood") if t % 2 == 0 else ("blood", "native")

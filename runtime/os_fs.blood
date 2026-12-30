@@ -270,7 +270,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
     if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
     if count == 0u32 { return 0i32 }
-    if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+    if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
 
     let raw = os_fd_raw(mut c, fd)
     let want = std.num.min(count.to_u64(), 0x7fffffffu64)
@@ -317,7 +317,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     }
     if kind == OS_FD_STDIN {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), OS_RW_CHUNK)
         let tmp = std.bytes.Bytes.with_capacity(want)
@@ -371,7 +371,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), 0x7fffffffu64)
         let start = buf.to_u64()
@@ -576,7 +576,7 @@ pub fn Cx.flock(mut c: Cx, fd: i32, operation: i32) -> i32 needs { std.sys.Fs } 
 // ---------------------------------------------------------------------------
 
 pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
     let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
     match r {
@@ -586,7 +586,7 @@ pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 }
 
 pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
     let r = try { std.sys.Fs.lstat(p)? }
     match r {
@@ -596,7 +596,7 @@ pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 }
 
 @overflow(wrap) pub fn os_fs_fstat_fd(mut c: Cx, fd: i32, out: u32) -> i32 needs { FsCaps } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
     if kind != OS_FD_FILE {
@@ -731,7 +731,7 @@ pub fn Cx.access(mut c: Cx, path: u32, amode: i32) -> i32 needs { std.sys.Fs } {
             c.set_errno(ENAMETOOLONG)
             return 0u32
         }
-        if resolved_path < RT_LO || !fits(c, resolved_path, (len + 1u64).to_u32()) {
+        if resolved_path < RT_LO || !fits(c, resolved_path, (len + 1u64).to_u32()) || !c.write_ok(resolved_path, (len + 1u64).to_u32()) {
             c.set_errno(EFAULT)
             return 0u32
         }

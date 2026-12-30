@@ -248,3 +248,123 @@ pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
 }
 pub fn Cx.frexp(mut c: Cx, x: f64, e: u32) -> f64 { let (m, n) = split(x); c.set_i32(e, n); m }
 pub fn Cx.frexpf(mut c: Cx, x: f32, e: u32) -> f32 { let (m, n) = split(x.to_f64()); c.set_i32(e, n); m.to_f32() }
+
+/// Exact IEEE 754 binary64 remainder `x - n * y` (ties to even `n`).
+pub fn Cx.remainder(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    if x.abs() == INFINITY || y == 0.0 { return std.f64.NAN }
+    if y.abs() == INFINITY { return x }
+    let sx = (x.to_bits() >> 63u64) != 0u64
+    let ax = x.abs()
+    let ay = y.abs()
+    let r = if ay < std.f64.from_bits(0x7fe0000000000000u64) { ax % (2.0 * ay) } else { ax }
+    let res = if r < ay {
+        if r > ay - r { r - ay } else { r }
+    } else {
+        let r1 = r - ay
+        if r1 >= ay - r1 { r1 - ay } else { r1 }
+    }
+    if sx { -res } else { res }
+}
+
+/// Exact IEEE 754 binary32 remainder `x - n * y` (ties to even `n`).
+pub fn Cx.remainderf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x || y != y { return x + y }
+    if x.abs() == std.f32.INFINITY || y == 0.0f32 { return std.f32.NAN }
+    if y.abs() == std.f32.INFINITY { return x }
+    let sx = (x.to_bits() >> 31u32) != 0u32
+    let ax = x.abs()
+    let ay = y.abs()
+    let r = if ay < std.f32.from_bits(0x7f000000u32) { ax % (2.0f32 * ay) } else { ax }
+    let res = if r < ay {
+        if r > ay - r { r - ay } else { r }
+    } else {
+        let r1 = r - ay
+        if r1 >= ay - r1 { r1 - ay } else { r1 }
+    }
+    if sx { -res } else { res }
+}
+
+/// IEEE 754 next representable binary64 value from `x` toward `y`.
+@overflow(wrap) pub fn Cx.nextafter(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    if x == y { return y }
+    if x == 0.0 {
+        return std.f64.from_bits(if y < 0.0 { 0x8000000000000001u64 } else { 1u64 })
+    }
+    let bx = x.to_bits()
+    let next = if (x > 0.0 && y > x) || (x < 0.0 && y < x) { bx + 1u64 } else { bx - 1u64 }
+    std.f64.from_bits(next)
+}
+
+/// IEEE 754 next representable binary32 value from `x` toward `y`.
+@overflow(wrap) pub fn Cx.nextafterf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x || y != y { return x + y }
+    if x == y { return y }
+    if x == 0.0f32 {
+        return std.f32.from_bits(if y < 0.0f32 { 0x80000001u32 } else { 1u32 })
+    }
+    let bx = x.to_bits()
+    let next = if (x > 0.0f32 && y > x) || (x < 0.0f32 && y < x) { bx + 1u32 } else { bx - 1u32 }
+    std.f32.from_bits(next)
+}
+
+@inline pub fn Cx.fma(mut c: Cx, x: f64, y: f64, z: f64) -> f64 { std.f64.fma(x, y, z) }
+@inline pub fn Cx.fmaf(mut c: Cx, x: f32, y: f32, z: f32) -> f32 { std.f32.fma(x, y, z) }
+
+// ---------------------------------------------------------------------------
+// Canonical wasm32-ilp32-ld64-v1 `long double` (*l) binary64 math wrappers
+// ---------------------------------------------------------------------------
+
+@inline pub fn Cx.fabsl(mut c: Cx, x: f64) -> f64 { c.fabs(x) }
+@inline pub fn Cx.floorl(mut c: Cx, x: f64) -> f64 { c.floor(x) }
+@inline pub fn Cx.ceill(mut c: Cx, x: f64) -> f64 { c.ceil(x) }
+@inline pub fn Cx.truncl(mut c: Cx, x: f64) -> f64 { c.trunc(x) }
+@inline pub fn Cx.roundl(mut c: Cx, x: f64) -> f64 { c.round(x) }
+@inline pub fn Cx.rintl(mut c: Cx, x: f64) -> f64 { c.rint(x) }
+@inline pub fn Cx.nearbyintl(mut c: Cx, x: f64) -> f64 { c.nearbyint(x) }
+@inline pub fn Cx.sqrtl(mut c: Cx, x: f64) -> f64 { c.sqrt(x) }
+@inline pub fn Cx.cbrtl(mut c: Cx, x: f64) -> f64 { c.cbrt(x) }
+pub fn Cx.fmodl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmod(x, y) }
+pub fn Cx.remainderl(mut c: Cx, x: f64, y: f64) -> f64 { c.remainder(x, y) }
+pub fn Cx.fminl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmin(x, y) }
+pub fn Cx.fmaxl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmax(x, y) }
+pub fn Cx.sinl(mut c: Cx, x: f64) -> f64 { c.sin(x) }
+pub fn Cx.cosl(mut c: Cx, x: f64) -> f64 { c.cos(x) }
+pub fn Cx.tanl(mut c: Cx, x: f64) -> f64 { c.tan(x) }
+pub fn Cx.asinl(mut c: Cx, x: f64) -> f64 { c.asin(x) }
+pub fn Cx.acosl(mut c: Cx, x: f64) -> f64 { c.acos(x) }
+pub fn Cx.atanl(mut c: Cx, x: f64) -> f64 { c.atan(x) }
+pub fn Cx.atan2l(mut c: Cx, y: f64, x: f64) -> f64 { c.atan2(y, x) }
+pub fn Cx.sinhl(mut c: Cx, x: f64) -> f64 { c.sinh(x) }
+pub fn Cx.coshl(mut c: Cx, x: f64) -> f64 { c.cosh(x) }
+pub fn Cx.tanhl(mut c: Cx, x: f64) -> f64 { c.tanh(x) }
+pub fn Cx.asinhl(mut c: Cx, x: f64) -> f64 { c.asinh(x) }
+pub fn Cx.acoshl(mut c: Cx, x: f64) -> f64 { c.acosh(x) }
+pub fn Cx.atanhl(mut c: Cx, x: f64) -> f64 { c.atanh(x) }
+pub fn Cx.expl(mut c: Cx, x: f64) -> f64 { c.exp(x) }
+pub fn Cx.exp2l(mut c: Cx, x: f64) -> f64 { c.exp2(x) }
+pub fn Cx.expm1l(mut c: Cx, x: f64) -> f64 { c.expm1(x) }
+pub fn Cx.logl(mut c: Cx, x: f64) -> f64 { c.log(x) }
+pub fn Cx.log2l(mut c: Cx, x: f64) -> f64 { c.log2(x) }
+pub fn Cx.log10l(mut c: Cx, x: f64) -> f64 { c.log10(x) }
+pub fn Cx.log1pl(mut c: Cx, x: f64) -> f64 { c.log1p(x) }
+pub fn Cx.logbl(mut c: Cx, x: f64) -> f64 { c.logb(x) }
+pub fn Cx.ilogbl(mut c: Cx, x: f64) -> i32 { c.ilogb(x) }
+pub fn Cx.powl(mut c: Cx, x: f64, n: f64) -> f64 { c.pow(x, n) }
+pub fn Cx.hypotl(mut c: Cx, x: f64, y: f64) -> f64 { c.hypot(x, y) }
+@inline pub fn Cx.copysignl(mut c: Cx, x: f64, y: f64) -> f64 { c.copysign(x, y) }
+pub fn Cx.nextafterl(mut c: Cx, x: f64, y: f64) -> f64 { c.nextafter(x, y) }
+pub fn Cx.erfl(mut c: Cx, x: f64) -> f64 { c.erf(x) }
+pub fn Cx.erfcl(mut c: Cx, x: f64) -> f64 { c.erfc(x) }
+pub fn Cx.fdiml(mut c: Cx, x: f64, y: f64) -> f64 { c.fdim(x, y) }
+pub fn Cx.lroundl(mut c: Cx, x: f64) -> i32 { c.lround(x) }
+pub fn Cx.llroundl(mut c: Cx, x: f64) -> i64 { c.llround(x) }
+pub fn Cx.lrintl(mut c: Cx, x: f64) -> i32 { c.lrint(x) }
+pub fn Cx.llrintl(mut c: Cx, x: f64) -> i64 { c.llrint(x) }
+pub fn Cx.modfl(mut c: Cx, x: f64, iptr: u32) -> f64 { c.modf(x, iptr) }
+pub fn Cx.ldexpl(mut c: Cx, x: f64, n: i32) -> f64 { c.ldexp(x, n) }
+pub fn Cx.scalbnl(mut c: Cx, x: f64, n: i32) -> f64 { c.scalbn(x, n) }
+pub fn Cx.scalblnl(mut c: Cx, x: f64, n: i32) -> f64 { c.scalbln(x, n) }
+pub fn Cx.frexpl(mut c: Cx, x: f64, e: u32) -> f64 { c.frexp(x, e) }
+@inline pub fn Cx.fmal(mut c: Cx, x: f64, y: f64, z: f64) -> f64 { c.fma(x, y, z) }

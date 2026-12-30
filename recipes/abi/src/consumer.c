@@ -5,10 +5,13 @@ _Static_assert(sizeof(long long) == 8 && _Alignof(double) == 8, "wide types");
 _Static_assert(_Alignof(Padded) == 4 && sizeof(Padded) == 12, "record padding");
 _Static_assert(__builtin_offsetof(Padded, count) == 4, "count offset");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "endianness");
-/* A long double field can enforce alignment without any floating-point operation. */
+/* Canonical wasm32-ilp32-ld64-v1: long double is IEEE 754 binary64 (size 8, align 8). */
 union Aligned { long double storage; unsigned char first; };
 struct Envelope { char start; union Aligned item; char end; };
-_Static_assert(sizeof(union Aligned) == 16 && _Alignof(union Aligned) == 16, "wasm32 storage");
+_Static_assert(sizeof(long double) == 8 && _Alignof(long double) == 8, "ld64 scalar");
+_Static_assert(sizeof(union Aligned) == 8 && _Alignof(union Aligned) == 8, "ld64 union");
+_Static_assert(sizeof(struct Envelope) == 24 && __builtin_offsetof(struct Envelope, item) == 8 &&
+               __builtin_offsetof(struct Envelope, end) == 16, "ld64 envelope");
 static uint32_t bias = 8;
 static int *const at = &values[2];
 static uint32_t (*const other)(uint32_t) = invoke;
@@ -22,8 +25,8 @@ static unsigned add(unsigned n, ...) {
 uint32_t probe(void) {
     struct Envelope e;
     e.item.first = 43;
-    if (sizeof(e) != 48 || (char *)&e.item - (char *)&e != 16 ||
-        (char *)&e.end - (char *)&e != 32 || e.item.first != 43) return 7;
+    if (sizeof(e) != 24 || (char *)&e.item - (char *)&e != 8 ||
+        (char *)&e.end - (char *)&e != 16 || e.item.first != 43) return 7;
     Padded p = { .left = 3, .tag = 1, .count = 42 };
     Storage s = { .word = 0x12345678u };
     unsigned char b[4]; memcpy(b, &s, sizeof b);
@@ -63,12 +66,21 @@ int enum_layout(void) {
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <float.h>
 #include <wchar.h>
 #include <math.h>
 #include <fenv.h>
 #include <stdalign.h>
 #include <setjmp.h>
 #include <errno.h>
+
+_Static_assert(_Generic(LDBL_MAX, long double: 1, double: 2) == 1, "LDBL_MAX is long double");
+_Static_assert(_Generic(LDBL_MIN, long double: 1, double: 2) == 1, "LDBL_MIN is long double");
+_Static_assert(_Generic(LDBL_EPSILON, long double: 1, double: 2) == 1, "LDBL_EPSILON is long double");
+_Static_assert(_Generic(LDBL_TRUE_MIN, long double: 1, double: 2) == 1, "LDBL_TRUE_MIN is long double");
+_Static_assert(LDBL_MANT_DIG == 53 && LDBL_DIG == 15 && LDBL_DECIMAL_DIG == 17, "ld64 precision");
+_Static_assert(LDBL_MIN_EXP == -1021 && LDBL_MAX_EXP == 1024 &&
+               LDBL_MIN_10_EXP == -307 && LDBL_MAX_10_EXP == 308, "ld64 exponent range");
 
 struct Cell;
 extern struct Cell *first_cell(void);
@@ -214,6 +226,87 @@ static int check_opt_regressions(void) {
     return 0;
 }
 
+static long double ld_callback(long double a, long double b) {
+    return a * 2.0L + b;
+}
+
+static long double ld_mixed_variadic(int tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    int i = va_arg(ap, int);
+    double d = va_arg(ap, double);
+    long double ld = va_arg(ap, long double);
+    const char *s = va_arg(ap, const char *);
+    struct Envelope env = va_arg(ap, struct Envelope);
+    va_end(ap);
+    return (long double)(tag + i + (int)s[0] + (int)env.start) + (long double)d + ld + env.item.storage;
+}
+
+static int check_long_double_abi(void) {
+    /* Struct/union storage and arithmetic with long double */
+    struct Envelope env;
+    memset(&env, 0, sizeof(env));
+    env.start = 5;
+    env.item.storage = 1.25L;
+    env.end = 9;
+    if (env.item.storage != 1.25L) return 50;
+
+    /* Mixed variadic call with int, double, long double, pointer, and aggregate */
+    long double vsum = ld_mixed_variadic(1, 2, 3.5, 4.25L, "A", env);
+    /* 1 + 2 + 65 + 5 + 3.5 + 4.25 + 1.25 = 82.0 */
+    if (vsum != 82.0L) return 51;
+
+    /* Indirect callback taking and returning long double */
+    long double (*volatile cb)(long double, long double) = ld_callback;
+    if (cb(3.5L, 1.25L) != 8.25L) return 52;
+
+    /* Signed zero, NaN, Inf, float.h bounds */
+    long double nz = -0.0L;
+    long double pz = +0.0L;
+    if (!signbit(nz) || signbit(pz)) return 53;
+    if (LDBL_MAX <= 1.0e308L || LDBL_MIN >= 1.0e-307L || LDBL_TRUE_MIN <= 0.0L) return 54;
+    if (!isnan(sqrtl(-1.0L)) || !isinf(HUGE_VALL)) return 55;
+
+    /* Formatting (%Lf, %Le, %Lg, %La and uppercase) and scanning (%Lf/%Le/%Lg/%La) */
+    char buf[128];
+    if (snprintf(buf, sizeof(buf), "%.2Lf|%.1Le|%Lg|%.1La", 3.25L, 12.5L, 7.5L, 1.5L) <= 0) return 56;
+    if (strcmp(buf, "3.25|1.2e+01|7.5|0x1.8p+0") != 0 && strcmp(buf, "3.25|1.3e+01|7.5|0x1.8p+0") != 0) return 57;
+    if (snprintf(buf, sizeof(buf), "%.2LF|%.1LE|%LG|%.1LA", 3.25L, 10.0L, 7.5L, 1.5L) <= 0) return 58;
+    if (strcmp(buf, "3.25|1.0E+01|7.5|0X1.8P+0") != 0) return 59;
+
+    long double sf = 0.0L, se = 0.0L, sg = 0.0L, sa = 0.0L;
+    if (sscanf("3.25 1.25e+01 7.5 0x1.8p+1", "%Lf %Le %Lg %La", &sf, &se, &sg, &sa) != 4) return 60;
+    if (sf != 3.25L || se != 12.5L || sg != 7.5L || sa != 3.0L) return 61;
+
+    /* strtold */
+    char *end = NULL;
+    long double parsed = strtold("  -12.75xyz", &end);
+    if (parsed != -12.75L || !end || strcmp(end, "xyz") != 0) return 62;
+    if (strtold("0x1.4p+2", NULL) != 5.0L) return 63;
+
+    /* *l math wrappers */
+    if (fabsl(-4.5L) != 4.5L || floorl(2.7L) != 2.0L || ceill(2.2L) != 3.0L) return 64;
+    if (truncl(-2.7L) != -2.0L || roundl(2.5L) != 3.0L || rintl(2.5L) != 2.0L || nearbyintl(3.5L) != 4.0L) return 65;
+    if (sqrtl(9.0L) != 3.0L || fabsl(cbrtl(27.0L) - 3.0L) > 1e-12L || powl(2.0L, 10.0L) != 1024.0L) return 66;
+    if (fabsl(sinl(0.0L)) > 1e-12L || fabsl(cosl(0.0L) - 1.0L) > 1e-12L || fabsl(tanl(0.0L)) > 1e-12L) return 67;
+    if (fabsl(asinl(0.0L)) > 1e-12L || fabsl(acosl(1.0L)) > 1e-12L || fabsl(atanl(0.0L)) > 1e-12L) return 68;
+    if (fabsl(atan2l(0.0L, 1.0L)) > 1e-12L || fabsl(sinhl(0.0L)) > 1e-12L || fabsl(coshl(0.0L) - 1.0L) > 1e-12L || fabsl(tanhl(0.0L)) > 1e-12L) return 69;
+    if (fabsl(expl(0.0L) - 1.0L) > 1e-12L || exp2l(3.0L) != 8.0L || fabsl(expm1l(0.0L)) > 1e-12L) return 70;
+    if (fabsl(logl(1.0L)) > 1e-12L || log2l(8.0L) != 3.0L || log10l(1000.0L) != 3.0L || fabsl(log1pl(0.0L)) > 1e-12L) return 71;
+    if (fmodl(7.5L, 2.0L) != 1.5L || remainderl(3.0L, 2.0L) != -1.0L || remainderl(1.0L, 2.0L) != 1.0L) return 72;
+    if (fminl(2.0L, 5.0L) != 2.0L || fmaxl(2.0L, 5.0L) != 5.0L || fdiml(5.0L, 2.0L) != 3.0L || fdiml(2.0L, 5.0L) != 0.0L) return 73;
+    if (fabsl(hypotl(3.0L, 4.0L) - 5.0L) > 1e-12L || ldexpl(1.5L, 3) != 12.0L || scalbnl(1.5L, 3) != 12.0L) return 74;
+    int exp_out = 0;
+    long double frac_out = frexpl(6.0L, &exp_out);
+    if (frac_out != 0.75L || exp_out != 3) return 75;
+    long double int_part = 0.0L;
+    long double mod_frac = modfl(-3.75L, &int_part);
+    if (int_part != -3.0L || mod_frac != -0.75L) return 76;
+    if (copysignl(2.5L, -1.0L) != -2.5L || nextafterl(1.0L, 2.0L) != 1.0L + LDBL_EPSILON) return 77;
+    if (fmal(2.0L, 3.0L, 4.0L) != 10.0L) return 78;
+    return 0;
+}
+
 int check_regressions(void) {
     /* B01: array & fn-ptr typedefs of unnamed structs */
     typedef struct { int x; } Arr3[3];
@@ -298,7 +391,11 @@ int check_regressions(void) {
     memset(tail_buf, 0x33, sizeof(tail_buf));
     memset(ptr_buf[1], 0x44, sizeof(*ptr_buf));
     if ((unsigned char)tail_buf[7] != 0x33 || (unsigned char)mat_buf[1][7] != 0x44) return 28;
-    return check_opt_regressions();
+    {
+        int rc = check_opt_regressions();
+        if (rc != 0) return rc;
+    }
+    return check_long_double_abi();
 }
 
 static void do_longjmp(jmp_buf env, int v) { longjmp(env, v); }

@@ -1,23 +1,404 @@
 namespace verify
 
-/// Each record is (operation, bound, length, data) in little endian.
-/// Returned records have a length, or 0xffffffff for a defined rejection.
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let data = std.sys.Stdio.read_all_bytes(67108864u64)?
-    let input = std.bytes.Reader.new(data.view_of())
-    let out = std.bytes.Bytes.new()
-    let state = State.new() ?? { return 4 }
-    while input.remaining() > 0 {
-        let op = input.u32_le() ?? { return 2 }
-        let arg = input.u32_le() ?? { return 2 }
-        let n = input.u32_le() ?? { return 2 }
-        let bytes = input.take(n.to_u64()) ?? { return 2 }
-        let reply = state.invoke(op, arg, bytes) catch { _ => { return 3 } }
-        if reply is .Some(value) {
-            out.push_u32_le(value.len().to_u32())
-            out.push_bytes(value)
-        } else { out.push_u32_le(0xffffffffu32) }
+/// C2R2 bidirectional streaming wire protocol constants (§5.1).
+pub const C2R2_TAG_OK: u8 = 0u8
+pub const C2R2_TAG_REJECTED: u8 = 1u8
+pub const C2R2_TAG_GUEST_FAULT: u8 = 2u8
+pub const C2R2_TAG_GUEST_EXCEPTION: u8 = 3u8
+pub const C2R2_TAG_HOST_ERROR: u8 = 4u8
+pub const C2R2_MAX_PAYLOAD: u64 = 67108864u64
+pub const C2R2_FLUSH_THRESHOLD: u64 = 65536u64
+pub const C2R2_EXIT_GROUP: u32 = 0x65786974u32
+pub const C2R2_FAULT_GROUP: u32 = 0x6661756cu32
+
+/// Exact 36-byte little-endian GuestFault / GuestException fixed header (§5.1).
+/// Holds only Copy numeric fields (no `str`, Blood 0.0.26 safe).
+@derive(Copy, Eq)
+pub struct FaultHeader {
+    pub fault_code: u8
+    pub fault_addr: u32
+    pub sp: u32
+    pub brk: u64
+    pub exc_group: u32
+    pub exc_code: u32
+    pub exc_msg: u32
+    pub exc_data: u32
+}
+
+/// Guest execution outcome status paired with a FaultHeader snapshot.
+@derive(Copy, Eq)
+pub enum ExecStatus {
+    Normal
+    Exited(i32)
+    Threw
+}
+
+/// Structured result of one C2R2 request record.
+pub enum StepOutcome {
+    Ok(Vec<u8>)
+    Rejected(Vec<u8>)
+    GuestFault(FaultHeader)
+    GuestException { header: FaultHeader, message: str }
+    HostError(str)
+}
+
+/// Classifies guest Cx register state and operation result into a C2R2 StepOutcome (§5.1).
+/// Emits GuestFault (tag 2) whenever `header.fault_code != 0u8`, including non-unwinding
+/// recorded sentinel faults even when `Thrown` did not unwind.
+/// Emits GuestException (tag 3) only when `header.fault_code == 0u8`; ordinary `exit(status)` /
+/// `_Exit(status)` uses `exc_group = 0x65786974u32`, `exc_code = status.to_u32()`,
+/// and message `"guest_exit"`.
+pub fn classify_cx_outcome(
+    header: FaultHeader,
+    status: ExecStatus,
+    message: str,
+    move reply: Option<Vec<u8>>
+) -> StepOutcome {
+    if header.fault_code != 0u8 {
+        return .GuestFault(header)
     }
-    std.sys.Stdio.write_out(out.view_of())?
-    0
+    match status {
+        .Exited(code) => {
+            .GuestException {
+                header: FaultHeader {
+                    fault_code: 0u8,
+                    fault_addr: 0u32,
+                    sp: header.sp,
+                    brk: header.brk,
+                    exc_group: C2R2_EXIT_GROUP,
+                    exc_code: code.to_u32(),
+                    exc_msg: 0u32,
+                    exc_data: 0u32,
+                },
+                message: "guest_exit",
+            }
+        }
+        .Threw => {
+            let msg = if header.exc_group == C2R2_EXIT_GROUP && message.len() == 0u64 {
+                "guest_exit"
+            } else {
+                message.clone()
+            }
+            .GuestException {
+                header: FaultHeader {
+                    fault_code: 0u8,
+                    fault_addr: header.fault_addr,
+                    sp: header.sp,
+                    brk: header.brk,
+                    exc_group: header.exc_group,
+                    exc_code: header.exc_code,
+                    exc_msg: header.exc_msg,
+                    exc_data: header.exc_data,
+                },
+                message: msg,
+            }
+        }
+        .Normal => {
+            if header.exc_group != 0u32 {
+                let msg = if header.exc_group == C2R2_EXIT_GROUP && message.len() == 0u64 {
+                    "guest_exit"
+                } else {
+                    message.clone()
+                }
+                return .GuestException {
+                    header: FaultHeader {
+                        fault_code: 0u8,
+                        fault_addr: header.fault_addr,
+                        sp: header.sp,
+                        brk: header.brk,
+                        exc_group: header.exc_group,
+                        exc_code: header.exc_code,
+                        exc_msg: header.exc_msg,
+                        exc_data: header.exc_data,
+                    },
+                    message: msg,
+                }
+            }
+            match move reply {
+                .Some(bytes) => .Ok(bytes)
+                .None => .Rejected([])
+            }
+        }
+    }
+}
+
+priv struct Rx {
+    buf: std.bytes.Bytes
+    pos: u64
+    eof: bool
+}
+
+priv fn Rx.fill(mut rx: Rx, need: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while rx.buf.len() - rx.pos < need {
+        if rx.eof { return false }
+        if rx.pos > 0u64 {
+            if rx.pos == rx.buf.len() {
+                rx.buf = std.bytes.Bytes.new()
+                rx.pos = 0u64
+            } else if rx.pos >= C2R2_FLUSH_THRESHOLD {
+                let rem = rx.buf.view_of()[rx.pos..rx.buf.len()].to_vec()
+                rx.buf = std.bytes.Bytes.with_capacity(rem.len() + 4096u64)
+                rx.buf.push_bytes(rem.view_of())
+                rx.pos = 0u64
+            }
+        }
+        let got = std.sys.Stdio.read_in(mut rx.buf)?
+        if got == 0u64 {
+            rx.eof = true
+            return rx.buf.len() - rx.pos >= need
+        }
+    }
+    true
+}
+
+priv fn Rx.read_exact(mut rx: Rx, n: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if n == 0u64 { return .Some([]) }
+    if !rx.fill(n)? { return .None }
+    let out = rx.buf.view_of()[rx.pos..rx.pos + n].to_vec()
+    rx.pos += n
+    if rx.pos == rx.buf.len() && rx.pos >= C2R2_FLUSH_THRESHOLD {
+        rx.buf = std.bytes.Bytes.new()
+        rx.pos = 0u64
+    }
+    .Some(out)
+}
+
+priv fn Rx.has_trailing(mut rx: Rx) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if rx.buf.len() > rx.pos { return true }
+    rx.fill(1u64)?
+}
+
+/// Appends the exact 36-byte little-endian GuestFault/GuestException header (§5.1).
+pub fn push_fault_header(mut out: std.bytes.Bytes, h: FaultHeader) {
+    out.push_byte(h.fault_code)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(h.fault_addr)
+    out.push_u32_le(h.sp)
+    out.push_u64_le(h.brk)
+    out.push_u32_le(h.exc_group)
+    out.push_u32_le(h.exc_code)
+    out.push_u32_le(h.exc_msg)
+    out.push_u32_le(h.exc_data)
+}
+
+priv fn push_record_header(mut out: std.bytes.Bytes, index: u32, tag: u8, payload_len: u32) {
+    out.push_u32_le(index)
+    out.push_byte(tag)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(payload_len)
+}
+
+/// Encodes one C2R2 response record and returns `true` iff the machine entered terminal state.
+pub fn push_c2r2_outcome(mut out: std.bytes.Bytes, index: u32, outcome: StepOutcome) -> bool {
+    match outcome {
+        .Ok(bytes) => {
+            if bytes.len() > C2R2_MAX_PAYLOAD {
+                let msg = "payload_too_large"
+                push_record_header(mut out, index, C2R2_TAG_HOST_ERROR, msg.len().to_u32())
+                out.push_str(msg)
+                return false
+            }
+            push_record_header(mut out, index, C2R2_TAG_OK, bytes.len().to_u32())
+            out.push_bytes(bytes.view_of())
+            false
+        }
+        .Rejected(bytes) => {
+            if bytes.len() > C2R2_MAX_PAYLOAD {
+                let msg = "payload_too_large"
+                push_record_header(mut out, index, C2R2_TAG_HOST_ERROR, msg.len().to_u32())
+                out.push_str(msg)
+                return false
+            }
+            push_record_header(mut out, index, C2R2_TAG_REJECTED, bytes.len().to_u32())
+            out.push_bytes(bytes.view_of())
+            false
+        }
+        .GuestFault(h) => {
+            let code = if h.fault_code == 0u8 { 12u8 } else { h.fault_code }
+            let fixed = FaultHeader {
+                fault_code: code,
+                fault_addr: h.fault_addr,
+                sp: h.sp,
+                brk: h.brk,
+                exc_group: h.exc_group,
+                exc_code: h.exc_code,
+                exc_msg: h.exc_msg,
+                exc_data: h.exc_data,
+            }
+            push_record_header(mut out, index, C2R2_TAG_GUEST_FAULT, 36u32)
+            push_fault_header(mut out, fixed)
+            true
+        }
+        .GuestException { header, message } => {
+            let fixed = FaultHeader {
+                fault_code: 0u8,
+                fault_addr: header.fault_addr,
+                sp: header.sp,
+                brk: header.brk,
+                exc_group: header.exc_group,
+                exc_code: header.exc_code,
+                exc_msg: header.exc_msg,
+                exc_data: header.exc_data,
+            }
+            let msg_len = message.len()
+            if 36u64 + msg_len > C2R2_MAX_PAYLOAD {
+                let trunc = "exception_message_too_large"
+                push_record_header(mut out, index, C2R2_TAG_GUEST_EXCEPTION, (36u64 + trunc.len()).to_u32())
+                push_fault_header(mut out, fixed)
+                out.push_str(trunc)
+                return true
+            }
+            push_record_header(mut out, index, C2R2_TAG_GUEST_EXCEPTION, (36u64 + msg_len).to_u32())
+            push_fault_header(mut out, fixed)
+            out.push_str(message)
+            true
+        }
+        .HostError(message) => {
+            let msg_len = message.len()
+            if msg_len > C2R2_MAX_PAYLOAD {
+                let trunc = "host_error_too_large"
+                push_record_header(mut out, index, C2R2_TAG_HOST_ERROR, trunc.len().to_u32())
+                out.push_str(trunc)
+                return false
+            }
+            push_record_header(mut out, index, C2R2_TAG_HOST_ERROR, msg_len.to_u32())
+            out.push_str(message)
+            false
+        }
+    }
+}
+
+priv fn flush_out(mut out: std.bytes.Bytes, force: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (force && out.len() > 0u64) || out.len() >= C2R2_FLUSH_THRESHOLD {
+        std.sys.Stdio.write_out(out.view_of())?
+        out = std.bytes.Bytes.new()
+    }
+}
+
+priv struct Request {
+    op: u32
+    arg: u32
+    data: Vec<u8>
+}
+
+priv fn read_stream_header(mut rx: Rx) -> Option<u32> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let hdr = rx.read_exact(8u64)? ?? { return .None }
+    if hdr[0u64] != 0x43u8 || hdr[1u64] != 0x32u8 || hdr[2u64] != 0x52u8 || hdr[3u64] != 0x32u8 {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(hdr.view_of(), 4u64))
+}
+
+priv fn read_request(mut rx: Rx, expected_index: u32) -> Option<Request> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rh = rx.read_exact(12u64)? ?? { return .None }
+    let idx = std.bytes.load_u32_le(rh.view_of(), 0u64)
+    let tag = rh[4u64]
+    if idx != expected_index || tag != 0u8 || rh[5u64] != 0u8 || rh[6u64] != 0u8 || rh[7u64] != 0u8 {
+        return .None
+    }
+    let plen = std.bytes.load_u32_le(rh.view_of(), 8u64)
+    if plen < 12u32 || plen.to_u64() > C2R2_MAX_PAYLOAD { return .None }
+    let body_hdr = rx.read_exact(12u64)? ?? { return .None }
+    let op = std.bytes.load_u32_le(body_hdr.view_of(), 0u64)
+    let arg = std.bytes.load_u32_le(body_hdr.view_of(), 4u64)
+    let dlen = std.bytes.load_u32_le(body_hdr.view_of(), 8u64)
+    if 12u64 + dlen.to_u64() != plen.to_u64() { return .None }
+    let data = rx.read_exact(dlen.to_u64())? ?? { return .None }
+    .Some(Request { op, arg, data })
+}
+
+/// Runs a complete C2R2 request/response batch using a custom step dispatcher.
+pub fn run_c2r2_stream(
+    init_err: Option<str>,
+    step: |u32, u32, [u8]| -> StepOutcome
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rx = Rx { buf: std.bytes.Bytes.new(), pos: 0u64, eof: false }
+    let count = read_stream_header(mut rx)? ?? { return 2u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("C2R2")
+    out.push_u32_le(count)
+    let terminal = init_err.is_some()
+    for i in 0u32..count {
+        let req = read_request(mut rx, i)? ?? { return 2u8 }
+        if terminal {
+            let msg = if i == 0u32 {
+                match init_err {
+                    .Some(e) => e.clone()
+                    .None => "state_terminal"
+                }
+            } else {
+                "state_terminal"
+            }
+            let _ = push_c2r2_outcome(mut out, i, .HostError(msg))
+        } else {
+            let outcome = step(req.op, req.arg, req.data.view_of())
+            let tripped = push_c2r2_outcome(mut out, i, outcome)
+            if tripped { terminal = true }
+        }
+        flush_out(mut out, false)?
+    }
+    if rx.has_trailing()? { return 2u8 }
+    flush_out(mut out, true)?
+    0u8
+}
+
+/// Default C2R2 probe entry point bridging standard `State.new()` / `State.invoke()` drivers.
+/// Flushes stdout at complete record boundaries when buffered output reaches 65,536 bytes
+/// and at batch end. Exits 0 after emitting all `record_count` records; non-zero exit is
+/// reserved for malformed request streams or I/O errors.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rx = Rx { buf: std.bytes.Bytes.new(), pos: 0u64, eof: false }
+    let count = read_stream_header(mut rx)? ?? { return 2u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("C2R2")
+    out.push_u32_le(count)
+    let maybe_state = State.new()
+    let init_ok = maybe_state.is_some()
+    let terminal = !init_ok
+    for i in 0u32..count {
+        let req = read_request(mut rx, i)? ?? { return 2u8 }
+        if terminal {
+            let msg = if !init_ok && i == 0u32 { "state_init_failed" } else { "state_terminal" }
+            let _ = push_c2r2_outcome(mut out, i, .HostError(msg))
+        } else {
+            let outcome: StepOutcome = match move maybe_state {
+                .Some(s) => {
+                    let r = try s.invoke(req.op, req.arg, req.data.view_of())
+                    let res = match move r {
+                        .Ok(.Some(bytes)) => StepOutcome.Ok(bytes)
+                        .Ok(.None) => StepOutcome.Rejected([])
+                        .Err(_) => StepOutcome.GuestException {
+                            header: FaultHeader {
+                                fault_code: 0u8,
+                                fault_addr: 0u32,
+                                sp: 0u32,
+                                brk: 0u64,
+                                exc_group: 0u32,
+                                exc_code: 1u32,
+                                exc_msg: 0u32,
+                                exc_data: 0u32,
+                            },
+                            message: "guest_invoke_failed",
+                        }
+                    }
+                    maybe_state = .Some(move s)
+                    res
+                }
+                .None => {
+                    maybe_state = .None
+                    StepOutcome.HostError("state_terminal")
+                }
+            }
+            let tripped = push_c2r2_outcome(mut out, i, outcome)
+            if tripped { terminal = true }
+        }
+        flush_out(mut out, false)?
+    }
+    if rx.has_trailing()? { return 2u8 }
+    flush_out(mut out, true)?
+    0u8
 }

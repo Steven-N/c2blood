@@ -76,12 +76,16 @@ pub fn G.collect(mut g: G, n: u32) {
                 if init != 0u32 { g.globals[v].init = init }
                 if !x.has(F_EXTERN) { g.globals[v].defined = true }
                 // a later declaration may complete `int a[]`
-                if g.y.size(g.t, ty) > 0u32 { g.globals[v].ty = ty }
+                if g.y.size(g.t, ty) > 0u32 {
+                    g.globals[v].ty = ty
+                    g.globals[v].is_const = g.y.is_readonly_object(ty)
+                }
                 return
             }
             let text = g.t.text(x.ty)
             let i = g.globals.len().to_u32()
-            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: false, defined: !x.has(F_EXTERN) || init != 0u32, used: false, placed: false, ro: false, off: 0u32 })
+            let ro_obj = g.y.is_readonly_object(ty)
+            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: ro_obj, defined: !x.has(F_EXTERN) || init != 0u32, used: false, placed: false, ro: false, off: 0u32 })
             g.global_named.insert(name, i)
             g.global_of.insert(x.id, i)
         }
@@ -175,7 +179,8 @@ priv fn G.enum_storage(mut g: G, n: u32) -> u32 {
         if c.kind != .EnumConst { continue }
         count += 1
         let kind = g.type_of(k)
-        if kind == T_I64 || kind == T_U64 { wide = kind }
+        let kq = g.y.at(kind)
+        if kq.shape == .Int && kq.size == 8u32 { wide = if kq.signed { T_I64 } else { T_U64 } }
         if c.child != 0u32 {
             next = g.enum_value(c.child) ?? { g.trouble(k, "unsupported enum initializer"); return T_BAD }
         }
@@ -261,7 +266,7 @@ priv fn G.use_global(mut g: G, k: u32) {
     let size = g.y.size(g.t, ty)
     if size == 0u32 { size = g.size_from(ty, init) } else { size = std.num.max(size, g.open_end(ty, init)) }
     let align = g.y.alignment(g.t, ty)
-    let ro = is_const_text(g.globals[i].text) && !g.globals[i].text.contains("volatile")
+    let ro = g.y.is_readonly_object(ty)
     if size == 0u32 || size > 16777216u32 || align == 0u32 || align > 16u32 {
         g.trouble(init, "${g.globals[i].name}: invalid or oversized static layout")
         return
@@ -306,17 +311,6 @@ priv fn G.open_end(mut g: G, ty: u32, init: u32) -> u32 {
     m.off + g.y.size(g.t, g.type_of(k))
 }
 
-/// Whether a type is constant at its outermost level, from the way it is written.
-fn is_const_text(s: str) -> bool {
-    let cut = s.find("[") catch { NotFound => s.len() }
-    let b = s[0u64..cut].clone()
-    let star: u64 = b.len()
-    let i = b.len()
-    while i > 0u64 { i -= 1u64; if b.byte(i) == '*' { star = i; break } }
-    if star < b.len() { return b[star..b.len()].contains("const") }
-    b.starts_with("const ") || b.contains(" const")
-}
-
 pub fn G.static_local(mut g: G, n: u32) {
     let x = g.t.at(n)
     if g.global_of.contains(x.id) { return }
@@ -330,7 +324,8 @@ pub fn G.static_local(mut g: G, n: u32) {
     g.y.spare = T_BAD
     let i = g.globals.len().to_u32()
     let init = g.initializer(n)
-    g.globals.push(Global { name: own.clone(), ty, text: g.t.text(x.ty), init, is_static: true, is_const: false, defined: true, used: false, placed: false, ro: false, off: 0u32 })
+    let ro_obj = g.y.is_readonly_object(ty)
+    g.globals.push(Global { name: own.clone(), ty, text: g.t.text(x.ty), init, is_static: true, is_const: ro_obj, defined: true, used: false, placed: false, ro: false, off: 0u32 })
     g.global_named.insert(own, i)
     g.global_of.insert(x.id, i)
 }
@@ -678,7 +673,12 @@ fn G.address_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
             let size = g.y.size(g.t, of)
             let k = g.constant(r)
             let a = g.address_constant(l)
-            if k is .Some(v) { if a is .Some(p) { let (kind, name, add) = p; let d = v * size.to_i64(); return .Some((kind, name, if op == b"-" { add.wrapping_sub(d.to_u32()) } else { add.wrapping_add(d.to_u32()) })) } }
+            if k is .Some(v) { if a is .Some(p) {
+                let (kind, name, add) = p
+                let d = v * size.to_i64()
+                if (kind == R_FN || kind == R_OWN) && d != 0i64 { return .None }
+                return .Some((kind, name, if op == b"-" { add.wrapping_sub(d.to_u32()) } else { add.wrapping_add(d.to_u32()) }))
+            } }
             .None
         }
         .Str => g.place_constant(n)
@@ -740,7 +740,7 @@ priv fn G.place_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
             let ty = g.type_of(n)
             let size = g.y.size(g.t, ty)
             let align = g.y.alignment(g.t, ty)
-            let ro = is_const_text(g.t.text(x.ty))
+            let ro = g.y.is_readonly_object(ty)
             let at = if ro { g.place_ro(size, align) } else { g.place_rw(size, align) }
             if !g.fill(ro, at, ty, x.child) { return .None }
             .Some((if ro { R_RO } else { R_RW }, "", at))
@@ -1306,10 +1306,10 @@ pub fn G.function(mut g: G, k: u32) -> str {
         let pt = g.type_of(c)
         let s = g.y.at(pt).shape
         let rec = s == .Rec
-        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty))
+        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty)) || (g.y.object_quals(pt) & Q_VOLATILE) != 0u8
         if rec || g.mem_ids.contains(p.id) || is_vol { param_stores += 1u32 }
     }
-    let fn_hoist = g.fn_hoist_mode(body, param_stores)
+    let fn_hoist = if g.debug_safety { 0u8 } else { g.fn_hoist_mode(body, param_stores) }
     let fn_hoist_var = ""
     if fn_hoist != 0u8 {
         fn_hoist_var = g.fresh_hoist_var()
@@ -1330,7 +1330,7 @@ pub fn G.function(mut g: G, k: u32) -> str {
         p_i += 1u32
         params.push(", $pn: ${g.y.blood(pt)}")
         let rec = s == .Rec
-        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty))
+        let is_vol = is_volatile_type(g.t.text(p.ty)) || is_volatile_type(g.t.text(p.dty)) || (g.y.object_quals(pt) & Q_VOLATILE) != 0u8
         let mem = rec || g.mem_ids.contains(p.id) || is_vol
         if mem {
             let size = g.y.size(g.t, pt)
@@ -1947,8 +1947,6 @@ priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
         x.kind == .Member || x.kind == .Implicit || x.kind == .ImplicitInit {
         let ty = g.t.text(x.ty)
         let raw = g.t.text(x.dty)
-        // A bare long double field may supply alignment. Reject any use as a value.
-        if x.kind == .Field && ty == "long double" { return }
         if unsupported_type_with(g.y, ty, g.single_threaded_atomics) ||
             unsupported_type_with(g.y, raw, g.single_threaded_atomics) ||
             (x.kind == .SizeOf && unsupported_type_with(g.y, g.t.text(x.ty2), g.single_threaded_atomics)) {
@@ -2157,7 +2155,7 @@ priv fn has_invalid_atomic_inner(y: Types, s: str) -> bool {
 }
 
 priv fn unsupported_type_with(y: Types, s: str, allow_atomic: bool) -> bool {
-    if s.contains("long double") || s.contains("_Complex") || s.contains("_BitInt(") ||
+    if s.contains("_Complex") || s.contains("_BitInt(") ||
         s.contains("__vector_size__") || s.contains("ext_vector_type") ||
         s.contains("__int128") || s.contains("_Float16") ||
         s.contains("__fp16") || s.contains("__bf16") || s.contains("__float128") ||
@@ -2171,6 +2169,7 @@ priv fn unsupported_type_with(y: Types, s: str, allow_atomic: bool) -> bool {
 }
 
 pub fn G.run_unit(mut g: G, main: str) -> Done needs { std.sys.Env } {
+    if (std.sys.Env.var("C2BLOOD_DEBUG_SAFETY") ?? "") == "1" { g.debug_safety = true }
     let roots = parse_roots(std.sys.Env.var("C2BLOOD_ROOTS") ?? "")
     g.run_unit_with_roots(main, roots)
 }
@@ -2265,7 +2264,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         if parts > 1u64 {
             o.push_str("    match k / $PART {\n")
             for p in 0u64..parts { o.push_str("        $p => dispatch6_$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
-            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         for p in 0u64..std.num.max(parts, 1u64) {
             if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch6_$p($head6") }
@@ -2276,7 +2275,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
                 let ty = g.funcs[k.to_u64()].ty
                 o.push_str("        ${i}u32 => ${thunk_marked_reg6(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
             }
-            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         o.push_str("\n/// Calls function `k` of this file through a pointer.\n@overflow(wrap)\npub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
         o.push_str("    dispatch6(mut c, k, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n}\n")
@@ -2287,7 +2286,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             // Blood's checks take very long for a `match` with thousands of arms
             o.push_str("    match k / $PART {\n")
             for p in 0u64..parts { o.push_str("        $p => dispatch_$p(mut c, k, a)?\n") }
-            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         for p in 0u64..std.num.max(parts, 1u64) {
             if parts > 1u64 { o.push_str("\n@overflow(wrap)\nfn dispatch_$p($head") }
@@ -2298,41 +2297,46 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
                 let ty = g.funcs[k.to_u64()].ty
                 o.push_str("        ${i}u32 => ${thunk_marked(g.y, ty, "${safe(name)}(mut c", true, "${g.unit}:$name")}\n")
             }
-            o.push_str("        _ => c.bad_call()?\n    }\n}\n")
+            o.push_str("        _ => c.bad_call(F + k)?\n    }\n}\n")
         }
         o.push_str("\n@overflow(wrap)\npub fn dispatch6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { rt.World } fails { rt.Thrown } {\n")
         o.push_str("    dispatch(mut c, k, [a0, a1, a2, a3, a4, a5])?\n}\n")
     }
-    // what the linker has to know
+    // what the linker has to know (strict link-v2 format, docs/production-spec.md §7.1)
     let l = std.bytes.Bytes.new()
-    l.push_str("unit ${g.unit}\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()}\n")
+    l.push_str("version 2\nunit ${g.unit} $TARGET_PROFILE_ID\nsize ${g.ro.len()} ${g.rw.len()} ${g.taken_static.len()} 16 16\n")
     if !roots.is_empty() {
-        let avail_seen = Set.new<str>()
+        let avail_fn_seen = Set.new<str>()
+        let avail_var_seen = Set.new<str>()
         for i in 0u64..g.funcs.len() {
             if g.funcs[i].node == 0u32 || g.funcs[i].is_static || g.funcs[i].is_inline { continue }
-            if avail_seen.insert(g.funcs[i].name.clone()) {
-                l.push_str("avail ${g.funcs[i].name}\n")
+            if avail_fn_seen.insert(g.funcs[i].name.clone()) {
+                l.push_str("avail fn ${g.funcs[i].name} strong\n")
             }
         }
         for i in 0u64..g.globals.len() {
             if !g.globals[i].defined || g.globals[i].is_static { continue }
-            if avail_seen.insert(g.globals[i].name.clone()) {
-                l.push_str("avail ${g.globals[i].name}\n")
+            if avail_var_seen.insert(g.globals[i].name.clone()) {
+                l.push_str("avail var ${g.globals[i].name} strong\n")
             }
         }
         for n in g.children(1u32) {
             let x = g.t.at(n)
             if x.kind == .Function && !x.has(F_STATIC) && (g.has_attr_named(n, b"AliasAttr") || g.has_attr_named(n, b"IFuncAttr")) {
                 let name = g.t.text(x.name)
-                if !name.is_empty() && avail_seen.insert(name.clone()) { l.push_str("avail $name\n") }
+                if !name.is_empty() && avail_fn_seen.insert(name.clone()) { l.push_str("avail fn $name strong\n") }
             } else if x.kind == .Var && !x.has(F_STATIC) && g.has_attr_named(n, b"AliasAttr") {
                 let name = g.t.text(x.name)
-                if !name.is_empty() && avail_seen.insert(name.clone()) { l.push_str("avail $name\n") }
+                if !name.is_empty() && avail_var_seen.insert(name.clone()) { l.push_str("avail var $name strong\n") }
             }
         }
     }
     g.emit_external_data_types(mut l)
-    for i in 0u64..g.globals.len() { if g.globals[i].placed && !g.globals[i].is_static { l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())}\n") } }
+    for i in 0u64..g.globals.len() {
+        if g.globals[i].placed && !g.globals[i].is_static {
+            l.push_str("var ${g.globals[i].name} ${if g.globals[i].ro { "ro" } else { "rw" }} ${g.globals[i].off} ${g.data_name(i.to_u32())} strong default\n")
+        }
+    }
     let bad_ext_types = false
     for i in 0u64..g.funcs.len() {
         if texts.contains(i.to_u32()) && !g.is_ours(i.to_u32()) {
@@ -2340,33 +2344,44 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
             let ty = g.funcs[i].ty
             let (sig, bad) = structural_sig_checked(mut g.y, g.t, ty)
             if bad { bad_ext_types = true }
-            l.push_str("type $name $sig\nfn $name ${thunk_deferred(g.y, ty, "c.${method(name)}(", false)}\n")
+            l.push_str("type $name $sig\nfn $name ${method(name)} strong default ${signature(g.y, ty)}\n")
         }
     }
-    // Conservative effect edges for candidate non-throwing functions (direct-throwing ones are omitted).
+    // Effect edges for functions (`ef <key> <direct_throw:0|1> [callees...]`).
     for i in 0u64..g.funcs.len() {
         if texts.get_view(i.to_u32()) is .Some(body) {
             let (direct_throw, callees) = fn_throw_info(body)
-            if !direct_throw {
-                let key = if g.is_ours(i.to_u32()) { "${g.unit}:${g.funcs[i].name}" } else { g.funcs[i].name.clone() }
-                l.push_str("ef $key")
-                for ce in callees { l.push_byte(' '); l.push_str(ce) }
-                l.push_byte('\n')
-            }
+            let key = if g.is_ours(i.to_u32()) { "${g.unit}:${g.funcs[i].name}" } else { g.funcs[i].name.clone() }
+            l.push_str("ef $key ${if direct_throw { "1" } else { "0" }}")
+            for ce in callees { l.push_byte(' '); l.push_str(ce) }
+            l.push_byte('\n')
         }
     }
-    for w in starts { if g.func_named.lookup(w) is .Some(k) { l.push_str(if g.funcs[k.to_u64()].is_static { "start ${g.funcs[k.to_u64()].slot}\n" } else { "start $w\n" }) } }
+    let ctor_ord: u32 = 0u32
+    for w in starts {
+        if g.func_named.lookup(w) is .Some(k) {
+            let key = if g.funcs[k.to_u64()].is_static { "${g.unit}:_${g.funcs[k.to_u64()].slot}" } else { w.clone() }
+            l.push_str("ctor 65535 $ctor_ord $key\n")
+            ctor_ord += 1u32
+        }
+    }
     let located = Set.new<str>()
     for x in g.t.nodes {
         if x.kind != .Ref || x.to_kind != .Function && x.to_kind != .Var { continue }
         let name = g.t.text(x.name)
-        if located.contains(name) { continue }
+        if name.is_empty() || !is_valid_ident(name) || located.contains(name) { continue }
         located.insert(name.clone())
-        l.push_str("site $name ${g.t.files[x.file.to_u64()]}:${x.line}:${x.col}\n")
+        let loc_file = g.t.files[x.file.to_u64()]
+        let loc = if loc_file.is_empty() { "${g.path}:${x.line}:${x.col}" } else { "$loc_file:${x.line}:${x.col}" }
+        l.push_str("site $name $loc\n")
     }
-    for w in g.wants { l.push_str("want var $w\n") }
-    for w in g.outer.items_view() { l.push_str("want fn $w\n") }
-    for w in g.taken.items_view() { l.push_str("take fn $w\n") }
+    for w in g.wants { l.push_str("want var $w strong\n") }
+    for w in g.outer.items_view() { l.push_str("want fn $w strong\n") }
+    let take_ord: u32 = 0u32
+    for w in g.taken.items_view() {
+        l.push_str("take $take_ord $w strong\n")
+        take_ord += 1u32
+    }
     // the types of outside functions, for those written by hand and those that are missing
     let odd: Vec<str> = []
     for w in g.outer.items_view() { if g.func_named.lookup(w) is .Some(k) { if g.y.at(g.funcs[k.to_u64()].ty).shape != .Fun { odd.push(w.clone()) } } }
@@ -2387,7 +2402,13 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         }
     }
     if bad_ext_types { g.trouble(0u32, "unknown external type") }
-    for r in g.relocs { l.push_str("reloc ${if r.ro { "ro" } else { "rw" }} ${r.off} ${r.kind} ${r.add} ${r.name}\n") }
+    for r in g.relocs {
+        let sec = if r.ro { "ro" } else { "rw" }
+        let is_ext = r.kind == 3u8 || r.kind == 4u8
+        let sym = if is_ext { r.name.clone() } else { "-" }
+        let rst = if is_ext { "strong" } else { "-" }
+        l.push_str("reloc $sec ${r.off} ${r.kind} 4 ${r.add} $sym $rst\n")
+    }
     for w in std.mem.take(mut g.y.odd) { g.troubles.push("${g.path}: $w") }
     Done { code: o.to_str() ?? std.text.from_utf8_lossy(o.view_of()), link: l.to_str() ?? "", ro: std.mem.take(mut g.ro), rw: std.mem.take(mut g.rw), troubles: std.mem.take(mut g.troubles) }
 }
@@ -2432,8 +2453,8 @@ priv fn write_structural_sig(
     mut bad: bool,
     mut out: std.bytes.Bytes
 ) {
-    if ty == T_WIDE_STORAGE {
-        out.push_str("wide16")
+    if y.is_ldouble(ty) {
+        out.push_str("ld64")
         return
     }
     let q = y.at(ty)
@@ -2574,11 +2595,6 @@ pub fn signature(y: Types, ty: u32) -> str {
 /// A call with its arguments from slots and its result as one.
 pub fn thunk(y: Types, ty: u32, start: str, comma: bool) -> str { thunk_of(signature(y, ty), start, comma, true) }
 
-/// Like `thunk`, emitting a single `\x03` marker at the call-result `?` site for the linker to settle.
-pub fn thunk_deferred(y: Types, ty: u32, start: str, comma: bool) -> str {
-    thunk_with(signature(y, ty), start, comma, "\x03", false)
-}
-
 /// Like `thunk`, emitting a `\x03KEY\x04` marker instead of `?` so delivery settles it.
 pub fn thunk_marked(y: Types, ty: u32, start: str, comma: bool, key: str) -> str {
     thunk_with(signature(y, ty), start, comma, "\x03${key}\x04", false)
@@ -2587,6 +2603,11 @@ pub fn thunk_marked(y: Types, ty: u32, start: str, comma: bool, key: str) -> str
 /// Like `thunk_marked`, reading up to 6 arguments directly from registers `a0..a5`.
 pub fn thunk_marked_reg6(y: Types, ty: u32, start: str, comma: bool, key: str) -> str {
     thunk_with(signature(y, ty), start, comma, "\x03${key}\x04", true)
+}
+
+/// Builds a callback thunk from a `link-v2` signature (`sig`) and call prefix (`start`).
+pub fn outer_thunk(sig: str, start: str, fails: bool) -> str {
+    thunk_of(sig, start, false, fails)
 }
 
 priv fn thunk_of(sig: str, start: str, comma: bool, fails: bool) -> str {
@@ -2618,6 +2639,21 @@ priv fn thunk_with(sig: str, start: str, comma: bool, suffix: str, reg6: bool) -
     }
 }
 
+priv fn is_blood_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn has_fail_keyword(code: str) -> bool {
+    let bytes = std.bytes.of_str(code)
+    let pos: u64 = 0u64
+    while true {
+        let idx = code.find_from("fail ", pos) catch { NotFound => { return false } }
+        if idx == 0u64 || !is_blood_ident_byte(bytes[idx - 1u64]) { return true }
+        pos = idx + 1u64
+    }
+    false
+}
+
 /// Inspects an emitted function body for direct throw sources (`?`, `fail`, `c.enter`, `c.call`,
 /// `TRY`/`endtry`/`caught`/`landed`/`may_throw`, `unreachable`, `bad_call`, `except_rethrow`)
 /// and collects deduplicated `\x03KEY\x04` callee keys.
@@ -2628,7 +2664,7 @@ pub fn fn_throw_info(body: str) -> (bool, Vec<str>) {
     for l in body.lines() {
         let cut = l.find("//") catch { NotFound => l.len() }
         let code = l[0u64..cut].clone()
-        if code.contains("?") || code.contains("fail ")
+        if code.contains("?") || has_fail_keyword(code)
             || code.contains("c.enter(") || code.contains("c.enter_va(")
             || code.contains("c.call(") || code.contains("c.call6(") || code.contains("c.unreachable(")
             || code.contains("c.bad_call(") || code.contains("c.endtry(")

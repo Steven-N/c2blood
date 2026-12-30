@@ -151,6 +151,8 @@ pub struct G {
     single_threaded_atomics: bool = false
     /// Opt-in cooperative loop step budget (`c.step()?` at every loop head).
     step_budget: bool = false
+    /// Opt-in debug safety mode: disables hoisted raw-slice fast paths so writes hit Cx barriers.
+    pub debug_safety: bool = false
 }
 
 /// A comment of the C file.
@@ -239,8 +241,8 @@ priv fn trouble_help(what: str, src_line: str, single_threaded_atomics: bool) ->
     if what.contains("thread-local") || what.contains("pthread") || (what.contains("unresolved") && src_line.contains("pthread")) {
         return .Some("c2blood targets a single-threaded guest; disable threading via recipe.json defines (e.g., \"SQLITE_THREADSAFE\": 0)")
     }
-    if what.contains("long double") || (what.contains("unsupported type") && src_line.contains("long double")) {
-        return .Some("long double arithmetic is unsupported; configure the library to use double or patch to double")
+    if what.contains("_Complex") || (what.contains("unsupported type") && src_line.contains("_Complex")) {
+        return .Some("complex floating-point types (_Complex) are unsupported; configure the library to disable complex arithmetic")
     }
     if what.contains("int128") || (what.contains("unsupported type") && src_line.contains("int128")) {
         return .Some("128-bit integers are unsupported (c2blood passes -U__SIZEOF_INT128__); guard 128-bit paths behind #ifdef __SIZEOF_INT128__ or configure a 64-bit fallback")
@@ -502,12 +504,26 @@ pub fn G.constant(mut g: G, n: u32) -> Option<i64> {
 }
 
 fn G.constant_variable(mut g: G, n: u32) -> Option<i64> {
+    if !g.folding { return .None }
     let x = g.t.at(g.bare(n))
     if x.kind != .Ref || x.to_kind != .Var { return .None }
     let k = g.global_of.lookup(x.to)
     if k is .Some(i) {
-        let v = g.globals[i.to_u64()].init
-        if v != 0u32 && is_const_text(g.globals[i.to_u64()].text) { return g.constant(v) }
+        let idx = i.to_u64()
+        if !g.globals[idx].defined { return .None }
+        let ty = g.globals[idx].ty
+        if !g.y.is_readonly_object(ty) { return .None }
+        let q = g.y.at(ty)
+        if q.shape != .Int && q.shape != .Bool { return .None }
+        let v = g.globals[idx].init
+        if v == 0u32 { return .None }
+        g.globals[idx].init = 0u32
+        let res = g.constant(v)
+        g.globals[idx].init = v
+        if res is .Some(val) {
+            if q.shape == .Bool { return .Some(if val != 0i64 { 1i64 } else { 0i64 }) }
+            return .Some(wrap_to(val, q.size, q.signed))
+        }
     }
     .None
 }

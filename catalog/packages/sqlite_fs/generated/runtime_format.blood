@@ -201,19 +201,37 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
 /// length the text has, or -1.
 @overflow(wrap) priv fn format(mut c: Cx, to: u32, room: u32, fmt: u32, args: u32) -> i32 {
     let start = to.to_u64()
+    if DEBUG_SAFETY {
+        if room == 0u32 {
+            let o = Out { at: start, end: start }
+            return format_all(mut c, mut o, fmt, args, false)
+        }
+        let dry_o = Out { at: start, end: start }
+        let dry_n = format_all(mut c, mut dry_o, fmt, args, true)
+        if dry_n < 0i32 { return dry_n }
+        let write_bytes = std.num.min(room.to_u64(), dry_n.to_u64() + 1u64)
+        if !c.write_ok(to, write_bytes.to_u32()) { return dry_n }
+        if start + write_bytes > c.mem_len() { c.trip(FAULT_OOB, to); return dry_n }
+        let end = start + write_bytes - 1u64
+        let o = Out { at: start, end }
+        let n = format_all(mut c, mut o, fmt, args, false)
+        c.set_u8(std.num.min(o.at, end).to_u32(), 0u8)
+        return n
+    }
     let end = start
+    let can_write = false
     if room != 0u32 {
         // Never past the end of the memory, and never in its first bytes.
-        let last = std.num.min(start + room.to_u64(), c.m.len())
-        if to >= RT_LO && last > start { end = last - 1u64 } else { c.fault = true }
+        let last = std.num.min(start + room.to_u64(), c.mem_len())
+        if to >= RT_LO && last > start { end = last - 1u64; can_write = true } else { c.trip(FAULT_OOB, to) }
     }
     let o = Out { at: start, end }
-    let n = format_all(mut c, mut o, fmt, args)
-    if room != 0u32 { c.set_u8(std.num.min(o.at, end).to_u32(), 0u8) }
+    let n = format_all(mut c, mut o, fmt, args, false)
+    if can_write { c.set_u8(std.num.min(o.at, end).to_u32(), 0u8) }
     n
 }
 
-@overflow(wrap) priv fn format_all(mut c: Cx, mut o: Out, fmt: u32, args: u32) -> i32 {
+@overflow(wrap) priv fn format_all(mut c: Cx, mut o: Out, fmt: u32, args: u32, dry: bool) -> i32 {
     let start = o.at
     let f = fmt
     let va = args
@@ -455,7 +473,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
             let p = c.u32(va)
             va = va + 8u32
             let n = o.at - start
-            if p != 0u32 { match s.size { 1u8 => c.set_u8(p, n.to_u8()), 2u8 => c.set_u16(p, n.to_u16()), 4u8 => c.set_u32(p, n.to_u32()), _ => c.set_u64(p, n) } }
+            if !dry && p != 0u32 { match s.size { 1u8 => c.set_u8(p, n.to_u8()), 2u8 => c.set_u16(p, n.to_u16()), 4u8 => c.set_u32(p, n.to_u32()), _ => c.set_u64(p, n) } }
         } else if ch == 0u8 {
             f = f - 1u32
         } else {
@@ -761,4 +779,4 @@ pub fn Cx.vasprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 {
 }
 pub fn Cx.asprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 { c.vasprintf(out, fmt, va) }
 
-priv const THREAD_LOCALE: u32 = 0x119c
+priv const THREAD_LOCALE: u32 = 0x119cu32

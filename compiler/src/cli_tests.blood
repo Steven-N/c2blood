@@ -216,16 +216,75 @@ test "std.cli parser handles subcommands, flags, help, version, and empty option
     }
 }
 
-test "embedded assets match checkout runtime, include, notices, and oracle byte-for-byte" {
+priv fn assert_manifest_parity(
+    disk_entries: Vec<(str, str)>,
+    embedded_names: Vec<str>,
+    lookup: |str| -> Option<str>
+) {
+    assert disk_entries.len() == embedded_names.len()
+    for i in 0u64..disk_entries.len() {
+        let (rel, disk_text) = disk_entries[i]
+        assert rel == embedded_names[i]
+        if i > 0u64 { assert embedded_names[i - 1u64] < embedded_names[i] }
+        let .Some(emb_text) = lookup(rel) else { assert false; return }
+        assert sha256_bytes(std.bytes.of_str(emb_text)) == sha256_bytes(std.bytes.of_str(disk_text))
+        assert emb_text == disk_text
+    }
+}
+
+test "embedded five-file assets match checkout sorted names, SHA-256 manifests, and budgets" {
     provide { std.sys.Host } {
         let root = std.sys.Fs.resolve("..")?
         verify_embedded_assets(root)?
-        assert embedded_runtime_names().len() >= 32u64
-        assert embedded_include_names().len() >= 46u64
-        assert embedded_notice_names().len() == 2u64
-        assert embedded_oracle_names().len() == 5u64
+
+        // Legacy monolithic assets.blood must not exist.
+        assert !path_exists_nofollow(path_join(root, "compiler/src/assets.blood"))
+
+        // Exact sorted-name and SHA-256 manifest parity across all 6 embedded groups (zero hardcoded counts).
+        assert_manifest_parity(collect_runtime_assets(root)?, embedded_runtime_names(), |n| embedded_runtime_file(n))
+        assert_manifest_parity(collect_asset_dir(path_join(root, "include"))?, embedded_include_names(), |n| embedded_include_file(n))
+        assert_manifest_parity(collect_asset_dir(path_join(root, "notices"))?, embedded_notice_names(), |n| embedded_notice_file(n))
+        assert_manifest_parity(collect_libc_assets(root)?, embedded_libc_names(), |n| embedded_libc_file(n))
+        assert_manifest_parity(collect_wrapper_assets(root)?, embedded_wrapper_names(), |n| embedded_wrapper_file(n))
+        assert_manifest_parity(collect_oracle_assets(root)?, embedded_oracle_names(), |n| embedded_oracle_file(n))
         assert embedded_headers_fingerprint()? == fingerprint(hashes(path_join(root, "include"))?)
+
+        // All five split files exist on disk, match rendered output byte-for-byte, and obey 1 MiB / 4 MiB budgets.
+        let rendered = render_all_asset_files(root)?
+        assert rendered.len() == 5u64
+        let total = 0u64
+        for (rel, want) in rendered {
+            let on_disk = std.sys.Fs.read_text(path_join(root, rel))?
+            assert on_disk == want
+            assert on_disk.len() <= ASSET_FILE_MAX_BYTES
+            total += on_disk.len()
+        }
+        assert total <= ASSET_TOTAL_MAX_BYTES
     }
+}
+
+test "emit_asset_group enforces 128 KiB match arm chunking and 256 KiB helper function splitting" {
+    let big_bytes = Vec.filled<u8>(140_000u64, 'a')
+    let big_str = std.text.from_utf8_slice(big_bytes.view_of())?
+    let med_bytes = Vec.filled<u8>(90_000u64, 'b')
+    let med_str = std.text.from_utf8_slice(med_bytes.view_of())?
+
+    let out = std.bytes.Bytes.new()
+    emit_asset_group(mut out, "synth", [
+        ("big.txt", big_str),
+        ("m1.txt", med_str.clone()),
+        ("m2.txt", med_str.clone()),
+        ("m3.txt", med_str.clone())
+    ])
+    let code = out.into_str_lossy()
+    // Oversize > 128 KiB asset is split into chunk helpers.
+    assert code.contains("priv fn embedded_synth_item_0_c0()")
+    assert code.contains("priv fn embedded_synth_item_0_c1()")
+    assert code.contains("priv fn embedded_synth_item_0()")
+    // > 256 KiB total arms split across multiple dispatch part helpers.
+    assert code.contains("priv fn embedded_synth_part_0(")
+    assert code.contains("priv fn embedded_synth_part_1(")
+    assert code.contains("pub fn embedded_synth_file(")
 }
 
 test "embedded oracle harness matches checkout files and extracts cleanly" {
@@ -318,49 +377,258 @@ test "depfile parser handles line continuations, escaped spaces, hashes, and dol
     assert parse_depfile("no colon here").is_none()
 }
 
-test "unit_base_key invalidates on flags, isolate, atomics, staged files, compiler, headers, and runtime" {
-    let default_opts = UnitKeyFlags { isolate: false, single_threaded_atomics: false }
-    let base = unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base == unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", UnitKeyFlags { isolate: true, single_threaded_atomics: false }, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", UnitKeyFlags { isolate: false, single_threaded_atomics: true }, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=c11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp2", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp1", "hdr2",
-        [("cx.blood", "h1")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h2")], ["a.c", "cfg.h"]
-    )
-    assert base != unit_base_key(
-        "unit_a", "a.c", default_opts, ["-std=gnu11"], "clang 17", "comp1", "hdr1",
-        [("cx.blood", "h1")], ["a.c", "cfg.h", "shadow/cfg.h"]
-    )
+test "RuntimeRegistry, service_registry, and RuntimePlan enforce Blood 0.0.26 caps, shareability, deps, conflicts, and stubs" {
+    // Exact 10 Blood 0.0.26 package capability tokens.
+    let caps10 = package_capability_tokens()
+    assert caps10 == [".Fs", ".Net", ".Process", ".Env", ".Stdio", ".Tty", ".Clock", ".Random", ".Db", ".Scheduler"]
+
+    // Explicit shareable allowlist (10) vs verified non-shareable (8) + unknown conservative downgrade.
+    let shareable_svcs: Vec<str> = [
+        "std.sys.Clock", "std.sys.Process", "std.sys.Dns", "std.sys.Fs", "std.sys.Stdio",
+        "std.sys.Net", "std.sys.Poll", "std.sys.Random", "std.sys.Threads", "std.sys.TlsRoots"
+    ]
+    for s in shareable_svcs { assert service_is_shareable(s) }
+    let non_shareable_svcs: Vec<str> = [
+        "std.sys.Env", "std.sys.Unix", "std.sys.Signals", "std.sys.Tty",
+        "std.sys.Caps", "std.sys.VolumeSwap", "std.sys.HostTelemetry", "std.tasks.Tasks"
+    ]
+    for s in non_shareable_svcs { assert !service_is_shareable(s) }
+    assert !service_is_shareable("std.sys.UnknownFutureService")
+    assert services_require_calls_downgrade(["std.sys.Fs", "std.sys.UnknownFutureService"])
+    assert !services_require_calls_downgrade(["std.sys.Fs", "std.sys.Stdio", "std.sys.Clock"])
+
+    // Stub derivation strictly from staged files.
+    let p_core = resolve_runtime_plan(["core"])?
+    assert p_core.stubs == ["host_close_stub.blood", "control_fini_stub.blood"]
+    assert !p_core.downgrade_calls
+
+    let p_ctrl = resolve_runtime_plan(["core", "control"])?
+    assert p_ctrl.stubs == ["host_close_stub.blood"]
+
+    let p_fs = resolve_runtime_plan(["core", "os_fs"])?
+    assert p_fs.stubs == ["os_net_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+    assert p_fs.caps == [".Fs"] && !p_fs.downgrade_calls
+
+    let p_net = resolve_runtime_plan(["core", "os_net"])?
+    assert p_net.stubs == ["os_fs_stub.blood", "host_close_stub.blood", "control_fini_stub.blood"]
+    assert p_net.caps == [".Net"] && p_net.downgrade_calls
+
+    let p_both = resolve_runtime_plan(["core", "control", "os_fs", "os_net"])?
+    assert p_both.stubs == ["host_close_stub.blood"]
+    assert p_both.caps == [".Fs", ".Net"] && p_both.downgrade_calls
+
+    let p_env = resolve_runtime_plan(["core", "os_env"])?
+    assert p_env.downgrade_calls
+
+    // Dependencies: capture, scan, stdio, os_stdio require text.
+    for req_mod in ["capture", "scan", "stdio", "os_stdio"] {
+        let missing_text = try {
+            let _ = resolve_runtime_plan(["core", req_mod.clone()])?
+            false
+        } catch {
+            CliError { msg } => msg.contains("E_RECIPE") && msg.contains("requires text")
+        }
+        assert missing_text
+    }
+
+    // Conflicts: capture vs stdio/os_stdio, stdio vs os_stdio, time vs os_clock.
+    let conflict_pairs: Vec<(str, str)> = [
+        ("capture", "stdio"), ("capture", "os_stdio"), ("stdio", "os_stdio"), ("time", "os_clock")
+    ]
+    for (a, b) in conflict_pairs {
+        let got_conf = try {
+            let _ = resolve_runtime_plan(["core", "text", a.clone(), b.clone()])?
+            false
+        } catch {
+            CliError { msg } => msg.contains("E_RECIPE") && msg.contains("cannot include both")
+        }
+        assert got_conf
+    }
+}
+
+priv fn sample_v2_key_input() -> UnitCacheKeyInput {
+    let f = FeatureSet.default()
+    UnitCacheKeyInput {
+        target_profile: TARGET_PROFILE_ID,
+        target_profile_fp: target_profile_fp(f),
+        frontend_name: "clang",
+        frontend_version: "clang 17",
+        compiler_fp: "comp1",
+        headers_fp: "hdr1",
+        driver_fp: "drv1",
+        runtime_hashes: [("cx.blood", "h1")],
+        libc_unit_hashes: [],
+        generated_hashes: [],
+        private_shim_hashes: [],
+        unit_name: "unit_a",
+        unit_path: "a.c",
+        options: build_unit_cache_options(["-std=gnu11", "-Iinc", "-DFOO=1"], "a.c", f),
+        opts: UnitCacheOpts {
+            isolate: false,
+            single_threaded_atomics: false,
+            debug_safety: false,
+            alloc_canary: false,
+            alloc_quarantine: 0u32,
+            step_budget: false,
+            prune_roots_hash: "off",
+            cross_check: "off",
+            feature_set: f
+        },
+        visible_vfs_files: ["__c2include/stdio.h", "a.c", "cfg.h"]
+    }
+}
+
+test "unit-cache-v2 base key invalidates on every v2 field and restore fails closed before copying" {
+    let base_in = sample_v2_key_input()
+    let base_json = unit_cache_v2_json(base_in)
+    assert base_json.contains("\"schema\": \"unit-cache-v2\"")
+    assert base_json.contains("\"target_profile\": \"wasm32-ilp32-ld64-v1\"")
+    assert base_json.contains("\"driver_fp\": \"drv1\"")
+    assert base_json.contains("\"prune_roots_hash\": \"off\"")
+    assert base_json.contains("\"visible_vfs_files\": [\"__c2include/stdio.h\", \"a.c\", \"cfg.h\"]")
+
+    let base = unit_cache_v2_key(sample_v2_key_input())
+    assert base == unit_cache_v2_key(sample_v2_key_input())
+
+    let k_iso = sample_v2_key_input(); k_iso.opts.isolate = true
+    assert base != unit_cache_v2_key(k_iso)
+    let k_sta = sample_v2_key_input(); k_sta.opts.single_threaded_atomics = true
+    assert base != unit_cache_v2_key(k_sta)
+    let k_dbg = sample_v2_key_input(); k_dbg.opts.debug_safety = true
+    assert base != unit_cache_v2_key(k_dbg)
+    let k_can = sample_v2_key_input(); k_can.opts.alloc_canary = true
+    assert base != unit_cache_v2_key(k_can)
+    let k_q = sample_v2_key_input(); k_q.opts.alloc_quarantine = 16u32
+    assert base != unit_cache_v2_key(k_q)
+    let k_sb = sample_v2_key_input(); k_sb.opts.step_budget = true
+    assert base != unit_cache_v2_key(k_sb)
+    let roots = Set.new<str>(); roots.insert("main")
+    let k_pr = sample_v2_key_input(); k_pr.opts.prune_roots_hash = prune_roots_hash(true, roots)
+    assert base != unit_cache_v2_key(k_pr)
+    let k_drv = sample_v2_key_input(); k_drv.driver_fp = "drv2"
+    assert base != unit_cache_v2_key(k_drv)
+    let k_vfs = sample_v2_key_input(); k_vfs.visible_vfs_files.push("shadow/cfg.h")
+    assert base != unit_cache_v2_key(k_vfs)
+
+    // Fail-closed unit_cache_restore before copying any artifact into objects/.
+    provide { std.sys.Host } {
+        let tmp_base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(tmp_base, "c2blood-cachev2-unit-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let ws = Workspace {
+            root: .None, state: work.clone(), inputs: path_join(work, "inputs"),
+            build: path_join(work, "build"), cache: path_join(work, "cache"),
+            packages: .None, tmp: path_join(work, "tmp"),
+            self_bin: "", blood_bin: "blood", clang_bin: "clang", child_env: []
+        }
+        let src_dir = path_join(work, "src")
+        let obj_dir = path_join(work, "obj")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(obj_dir)?
+
+        let valid_link = "version 2\nunit unit_a wasm32-ilp32-ld64-v1\nsize 0 0 0 16 16\nfn a a strong default i32\n"
+        std.sys.write_text(path_join(obj_dir, "unit_a.blood"), "namespace c2gen.unit_a\n")?
+        std.sys.write_text(path_join(obj_dir, "unit_a.link"), valid_link)?
+        std.sys.Fs.write(path_join(obj_dir, "unit_a.ro"), [])?
+        std.sys.Fs.write(path_join(obj_dir, "unit_a.rw"), [])?
+        let depfile = path_join(obj_dir, "unit_a.d")
+        std.sys.write_text(depfile, "unit: a.c cfg.h\n")?
+
+        let sh = Map.new<str, str>()
+        sh.insert("a.c", "sha_a")
+        sh.insert("cfg.h", "sha_cfg")
+        assert unit_cache_store(ws, UnitCacheStoreReq {
+            base_key: base.clone(),
+            unit_path: "a.c",
+            depfile_path: depfile,
+            src_root: src_dir,
+            obj_prefix: path_join(obj_dir, "unit_a")
+        }, sh)
+        // Verify storage is under `<ws.cache>/units/v2/<base_key>/`.
+        let v2_slot = path_join(ws.cache, "units/v2/$base")
+        assert is_file_nofollow(path_join(v2_slot, "manifest.json"))
+
+        // Restore succeeds into a clean destination.
+        let out_ok = path_join(work, "out_ok")
+        std.sys.Fs.make_dir_all(out_ok)?
+        assert unit_cache_restore(ws, base, "a.c", sh, path_join(out_ok, "unit_a"))
+        assert is_file_nofollow(path_join(out_ok, "unit_a.blood"))
+        assert is_file_nofollow(path_join(out_ok, "unit_a.link"))
+
+        // Missing dep in src_hashes fails closed before copying any artifact.
+        let sh_missing = Map.new<str, str>()
+        sh_missing.insert("a.c", "sha_a")
+        let out_miss = path_join(work, "out_miss")
+        std.sys.Fs.make_dir_all(out_miss)?
+        assert !unit_cache_restore(ws, base, "a.c", sh_missing, path_join(out_miss, "unit_a"))
+        assert !path_exists_nofollow(path_join(out_miss, "unit_a.blood"))
+
+        // Corrupted .link (even with matching manifest SHA!) fails strict parse_link_v2 BEFORE copying.
+        let bad_link = "version 1\nunit unit_a\nsize 0 0 0\n"
+        std.sys.write_text(path_join(v2_slot, "unit.link"), bad_link)?
+        let mf = read_json_file(path_join(v2_slot, "manifest.json"))?
+        let .Some(deps_v) = json_get(mf, "deps") else { assert false; return }
+        let bad_art = json_str_map([
+            ("blood", sha256_file(path_join(v2_slot, "unit.blood"))?),
+            ("link", sha256_bytes(std.bytes.of_str(bad_link))),
+            ("ro", sha256_file(path_join(v2_slot, "unit.ro"))?),
+            ("rw", sha256_file(path_join(v2_slot, "unit.rw"))?)
+        ])
+        save_json(path_join(v2_slot, "manifest.json"), json_obj([
+            ("schema", std.json.Value.Str { value: UNIT_CACHE_SCHEMA }),
+            ("deps", deps_v),
+            ("artifacts", bad_art)
+        ]))?
+        let out_bad = path_join(work, "out_bad")
+        std.sys.Fs.make_dir_all(out_bad)?
+        assert !unit_cache_restore(ws, base, "a.c", sh, path_join(out_bad, "unit_a"))
+        assert !path_exists_nofollow(path_join(out_bad, "unit_a.blood"))
+        assert !path_exists_nofollow(path_join(out_bad, "unit_a.link"))
+    }
 
     let nc = parse_cli(["build", "answer", "--no-cache"])?
     match nc.cmd {
         .Build { no_cache, .. } => { assert no_cache }
         _ => { assert false }
+    }
+}
+
+test "doctor --json exposes schema 1, healthy flag, target_profile, recipe_schema, and error envelopes" {
+    provide { std.sys.Host } {
+        let ws = Workspace.init()?
+        let (healthy, doc, _) = run_doctor(ws)
+        assert healthy
+        assert json_get(doc, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(doc, "healthy") == .Some(std.json.Value.Bool { value: true })
+        let .Some(schema_v) = json_get(doc, "schema") else { assert false; return }
+        assert schema_v.as_i64() == .Some(1i64)
+        let .Some(tp) = json_get(doc, "target_profile") else { assert false; return }
+        assert json_get(tp, "id") == .Some(std.json.Value.Str { value: TARGET_PROFILE_ID })
+        let .Some(rs) = json_get(doc, "recipe_schema") else { assert false; return }
+        let .Some(.List { items: supp }) = json_get(rs, "supported") else { assert false; return }
+        assert supp.len() == 2u64 && supp.get(0u64).as_i64() == .Some(1i64) && supp.get(1u64).as_i64() == .Some(2i64)
+        let .Some(.List { items: rmods }) = json_get(rs, "runtime_modules") else { assert false; return }
+        assert rmods.len() == runtime_registry().len()
+
+        // Unhealthy workspace (missing blood binary) reports healthy=false while ok=true so CLI exits 1.
+        let bad_ws = Workspace { blood_bin: "/nonexistent/blood-missing", ..ws }
+        let (h_bad, doc_bad, _) = run_doctor(bad_ws)
+        assert !h_bad
+        assert json_get(doc_bad, "ok") == .Some(std.json.Value.Bool { value: true })
+        assert json_get(doc_bad, "healthy") == .Some(std.json.Value.Bool { value: false })
+
+        // Error envelope places `details` strictly inside `error`.
+        let (c1, m1) = classify_error("E_SCHEMA: bad version")
+        assert c1 == "E_SCHEMA" && m1 == "bad version"
+        let (c2, _) = classify_error("unsupported compiler flag '-fshort-enums'")
+        assert c2 == "E_UNSUPPORTED_FLAG"
+        let env = error_envelope_json(c1, m1, "use schema 1 or 2", .Some("recipe.json:2"))
+        assert json_get(env, "ok") == .Some(std.json.Value.Bool { value: false })
+        assert json_get(env, "details").is_none()
+        let .Some(err_obj) = json_get(env, "error") else { assert false; return }
+        assert json_get(err_obj, "code") == .Some(std.json.Value.Str { value: "E_SCHEMA" })
+        assert json_get(err_obj, "details").is_some()
+        assert json_get(err_obj, "site") == .Some(std.json.Value.Str { value: "recipe.json:2" })
     }
 }
 
@@ -567,5 +835,95 @@ test "C2BLOOD_STATE override applies in both checkout and standalone modes" {
 
         // Standalone mode WITH C2BLOOD_STATE also honors the override.
         assert resolve_state_dir_with(.None, .Some(custom.clone()))? == custom
+    }
+}
+
+test "unit-cache-v2 end-to-end caches prune_unexported+step_budget+debug_safety and invalidates on shadowing header or corrupt link" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-cachev2-e2e-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let state = path_join(work, "state")
+        let rdir = path_join(work, "recipe")
+        let dest = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc1"))?
+        std.sys.Fs.make_dir_all(path_join(rdir, "src/inc2"))?
+        std.sys.write_text(path_join(rdir, "src/inc1/keep.h"), "/* keep */\n")?
+        std.sys.write_text(path_join(rdir, "src/inc2/cfg.h"), "#define BONUS 1\n")?
+        // u1 defines exported entry() calling helper_u2() in u2 plus an unexported dead_u1().
+        std.sys.write_text(
+            path_join(rdir, "src/u1.c"),
+            "#include \"cfg.h\"\nextern int helper_u2(void);\nint dead_u1(void) { return 999; }\nint entry(void) { return helper_u2() + BONUS; }\n"
+        )?
+        // u2 defines helper_u2() (pulled in by pruning fixpoint pass 1!) plus dead_u2().
+        std.sys.write_text(
+            path_join(rdir, "src/u2.c"),
+            "#include \"cfg.h\"\nint dead_u2(void) { return 888; }\nint helper_u2(void) { return 40 + BONUS; }\n"
+        )?
+        std.sys.write_text(
+            path_join(rdir, "recipe.json"),
+            "{\"schema\":2,\"package\":\"cachev2demo\",\"files\":[\"u1.c\",\"u2.c\",\"inc1/*\",\"inc2/*\"],\"includes\":[\"inc1\",\"inc2\"],\"units\":[{\"path\":\"u1.c\"},{\"path\":\"u2.c\"}],\"exports\":[\"entry\"],\"runtime\":[\"core\"],\"prune_unexported\":true,\"step_budget\":true,\"debug_safety\":true,\"alloc_canary\":true,\"alloc_quarantine\":16}\n"
+        )?
+
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let ws = Workspace.init()?
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        // 1. Cold build: 0 hits, >= 3 misses (Pass 0 u1+u2, Pass 1 u2 after pruning discovers helper_u2).
+        let raw_cold = run_cmd(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--phases"], root, extra_env, 300u64, .None)?
+        let j_cold = parse_json_strict(raw_cold.trim(), "cold")?
+        let .Some(c_cold) = json_get(j_cold, "cache") else { assert false; return }
+        assert json_get(c_cold, "hits") == .Some(std.json.Value.from_i64(0i64))
+        let .Some(misses_cold_v) = json_get(c_cold, "misses") else { assert false; return }
+        assert (misses_cold_v.as_i64() ?? 0i64) >= 3i64
+        let .Some(res_cold) = json_get(j_cold, "result") else { assert false; return }
+        let .Some(.Str { value: cold_tree }) = json_get(res_cold, "tree_sha256") else { assert false; return }
+        // Confirm pruning actually stripped dead functions.
+        let u1_code = std.sys.Fs.read_text(path_join(dest, "generated/code_unit_u1.blood"))?
+        assert u1_code.contains("entry") && !u1_code.contains("dead_u1")
+
+        // 2. Warm build: 100% cache hits (0 misses) even with prune_unexported + step_budget + debug_safety!
+        let raw_warm = run_cmd(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--phases"], root, extra_env, 300u64, .None)?
+        let j_warm = parse_json_strict(raw_warm.trim(), "warm")?
+        let .Some(c_warm) = json_get(j_warm, "cache") else { assert false; return }
+        assert json_get(c_warm, "misses") == .Some(std.json.Value.from_i64(0i64))
+        let .Some(hits_warm_v) = json_get(c_warm, "hits") else { assert false; return }
+        assert (hits_warm_v.as_i64() ?? 0i64) >= 3i64
+        let .Some(res_warm) = json_get(j_warm, "result") else { assert false; return }
+        assert json_get(res_warm, "tree_sha256") == .Some(std.json.Value.Str { value: cold_tree.clone() })
+
+        // 3. Corrupt every cached v2 unit.link -> fail-closed cache miss & exact deterministic recovery.
+        let v2_root = path_join(state, "cache/units/v2")
+        assert is_dir_nofollow(v2_root)
+        let v2_entries = std.sys.Fs.list(v2_root)?
+        assert !v2_entries.is_empty()
+        for e in v2_entries {
+            let lfile = path_join(path_join(v2_root, e.name), "unit.link")
+            if is_file_nofollow(lfile) {
+                std.sys.write_text(lfile, "CORRUPTED LINK\n")?
+            }
+        }
+        let raw_rec = run_cmd(ws, [cli_prog.clone(), "--no-lock", "build", rdir.clone(), "--dest", dest.clone(), "--phases"], root, extra_env, 300u64, .None)?
+        let j_rec = parse_json_strict(raw_rec.trim(), "recover")?
+        let .Some(c_rec) = json_get(j_rec, "cache") else { assert false; return }
+        assert json_get(c_rec, "hits") == .Some(std.json.Value.from_i64(0i64))
+        let .Some(res_rec) = json_get(j_rec, "result") else { assert false; return }
+        assert json_get(res_rec, "tree_sha256") == .Some(std.json.Value.Str { value: cold_tree.clone() })
+
+        // 4. Introduce newly staged shadowing header in earlier `-I` dir `inc1/cfg.h` -> invalidates cache!
+        std.sys.write_text(path_join(rdir, "src/inc1/cfg.h"), "#define BONUS 5\n")?
+        let raw_shd = run_cmd(ws, [cli_prog, "--no-lock", "build", rdir, "--dest", dest, "--phases"], root, extra_env, 300u64, .None)?
+        let j_shd = parse_json_strict(raw_shd.trim(), "shadow")?
+        let .Some(c_shd) = json_get(j_shd, "cache") else { assert false; return }
+        assert json_get(c_shd, "hits") == .Some(std.json.Value.from_i64(0i64))
+        let .Some(res_shd) = json_get(j_shd, "result") else { assert false; return }
+        assert json_get(res_shd, "tree_sha256") != .Some(std.json.Value.Str { value: cold_tree })
     }
 }

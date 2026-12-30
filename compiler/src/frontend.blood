@@ -13,12 +13,60 @@ namespace port
 // these entry points to populate `Tree` (`tree.blood`) directly without
 // spawning a subprocess or serializing JSON.
 
+pub const TARGET_PROFILE_ID: str = "wasm32-ilp32-ld64-v1"
 pub const FRONTEND_TARGET: str = "wasm32-unknown-unknown"
+
+@derive(Copy, Eq)
+pub struct FeatureSet {
+    pub complex: bool = false
+    pub int128: bool = false
+    pub vectors: bool = false
+    pub wasm_simd: bool = false
+    pub computed_goto: bool = false
+}
+
+pub fn FeatureSet.default() -> FeatureSet {
+    FeatureSet { complex: false, int128: false, vectors: false, wasm_simd: false, computed_goto: false }
+}
+
+@derive(Copy, Eq)
+pub enum FrontendPhase {
+    AstDump,
+    Preprocess,
+    PreprocessMacros,
+    EmitLlvm,
+}
+
+pub struct TargetProfile {
+    pub schema: u32
+    pub id: str
+    pub triple: str
+    pub endian: str
+    pub plain_char_signed: bool
+    pub features: FeatureSet
+}
+
+pub fn TargetProfile.canonical(features: FeatureSet) -> TargetProfile {
+    TargetProfile {
+        schema: 1u32,
+        id: TARGET_PROFILE_ID,
+        triple: FRONTEND_TARGET,
+        endian: "little",
+        plain_char_signed: true,
+        features
+    }
+}
+
+pub fn TargetProfile.default() -> TargetProfile {
+    TargetProfile.canonical(FeatureSet.default())
+}
 
 pub struct FrontendInfo {
     pub name: str
     pub version: str
     pub target: str
+    pub profile_id: str
+    pub profile_fp: str
 }
 
 pub struct FrontendUnit {
@@ -29,16 +77,165 @@ pub struct FrontendUnit {
     pub depfile: Option<str>
 }
 
-/// Target and diagnostic flags passed to the C frontend for every translation unit.
-pub fn frontend_base_flags() -> Vec<str> {
-    [
-        "-target", FRONTEND_TARGET, "-x", "c", "-std=gnu11",
-        "-fsyntax-only", "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
+/// Target ABI flags for `wasm32-ilp32-ld64-v1` (ILP32, IEEE 754 binary64 `long double`).
+pub fn target_abi_flags() -> Vec<str> {
+    ["-target", FRONTEND_TARGET, "-Xclang", "-mlong-double-64"]
+}
+
+/// Shared frontend base flags parameterized by enabled target features.
+/// Phase-specific action flags (`-fsyntax-only -Xclang -ast-dump=json`, `-E`, `-E -dM`,
+/// `-emit-llvm -S -O0 -o -`) are appended by `frontend_phase_argv` so every phase observes
+/// identical predefined macros.
+pub fn frontend_base_flags_for(features: FeatureSet) -> Vec<str> {
+    let out = target_abi_flags()
+    let common: Vec<str> = [
+        "-x", "c", "-std=gnu11",
+        "-nostdinc", "-fno-builtin", "-fno-color-diagnostics",
         "-Werror=undefined-internal", "-Werror=unknown-attributes", "-Werror=unsequenced",
         "-Werror=date-time", "-Werror=implicit-function-declaration",
-        "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes",
-        "-Dvisibility(x)=", "-U__SIZEOF_INT128__", "-isystem", "__c2include"
+        "-Werror=incompatible-function-pointer-types", "-Werror=ignored-attributes"
     ]
+    for f in common { out.push(f.clone()) }
+    if !features.int128 {
+        out.push("-U__SIZEOF_INT128__")
+    }
+    out.push("-isystem")
+    out.push("__c2include")
+    out
+}
+
+/// Target and diagnostic flags passed to the C frontend for every translation unit.
+pub fn frontend_base_flags() -> Vec<str> {
+    frontend_base_flags_for(FeatureSet.default())
+}
+
+/// Phase-specific action suffix appended after shared base flags and unit flags.
+pub fn frontend_phase_flags(phase: FrontendPhase) -> Vec<str> {
+    match phase {
+        .AstDump => ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+        .Preprocess => ["-E"]
+        .PreprocessMacros => ["-E", "-dM"]
+        .EmitLlvm => ["-emit-llvm", "-S", "-O0", "-o", "-"]
+    }
+}
+
+/// Single unified phase-parameterized C frontend argv builder.
+pub fn frontend_phase_argv(
+    phase: FrontendPhase,
+    features: FeatureSet,
+    flags: Vec<str>,
+    overlay: Option<str>,
+    depfile: Option<str>,
+    src_path: str
+) -> Vec<str> {
+    let argv: Vec<str> = ["clang"]
+    for f in frontend_base_flags_for(features) { argv.push(f.clone()) }
+    for f in flags { argv.push(f.clone()) }
+    if overlay is .Some(ov) {
+        argv.push("-ivfsoverlay")
+        argv.push(ov.clone())
+    }
+    if depfile is .Some(df) {
+        argv.push("-MD")
+        argv.push("-MF")
+        argv.push(df.clone())
+        argv.push("-MT")
+        argv.push("unit")
+    }
+    for pf in frontend_phase_flags(phase) { argv.push(pf.clone()) }
+    argv.push(src_path.clone())
+    argv
+}
+
+/// Canonical JSON object for `wasm32-ilp32-ld64-v1` parameterized by `features`.
+pub fn target_profile_value(features: FeatureSet) -> std.json.Value {
+    let p = TargetProfile.canonical(features)
+    let have_i128 = if features.int128 { 1i64 } else { 0i64 }
+    json_obj([
+        ("schema", std.json.Value.from_i64(p.schema.to_i64())),
+        ("id", std.json.Value.Str { value: p.id }),
+        ("triple", std.json.Value.Str { value: p.triple }),
+        ("endian", std.json.Value.Str { value: p.endian }),
+        ("plain_char_signed", std.json.Value.Bool { value: p.plain_char_signed }),
+        ("sizes", json_obj([
+            ("bool", std.json.Value.from_i64(1i64)),
+            ("char", std.json.Value.from_i64(1i64)),
+            ("short", std.json.Value.from_i64(2i64)),
+            ("int", std.json.Value.from_i64(4i64)),
+            ("long", std.json.Value.from_i64(4i64)),
+            ("long_long", std.json.Value.from_i64(8i64)),
+            ("pointer", std.json.Value.from_i64(4i64)),
+            ("size_t", std.json.Value.from_i64(4i64)),
+            ("ptrdiff_t", std.json.Value.from_i64(4i64)),
+            ("wchar_t", std.json.Value.from_i64(4i64)),
+            ("wint_t", std.json.Value.from_i64(4i64)),
+            ("enum_default", std.json.Value.from_i64(4i64)),
+            ("float", std.json.Value.from_i64(4i64)),
+            ("double", std.json.Value.from_i64(8i64)),
+            ("long_double", std.json.Value.from_i64(8i64))
+        ])),
+        ("aligns", json_obj([
+            ("long_double", std.json.Value.from_i64(8i64))
+        ])),
+        ("long_double", json_obj([
+            ("format", std.json.Value.Str { value: "ieee754-binary64" }),
+            ("mant_dig", std.json.Value.from_i64(53i64)),
+            ("dig", std.json.Value.from_i64(15i64)),
+            ("min_exp", std.json.Value.from_i64(-1021i64)),
+            ("max_exp", std.json.Value.from_i64(1024i64)),
+            ("min_10_exp", std.json.Value.from_i64(-307i64)),
+            ("max_10_exp", std.json.Value.from_i64(308i64)),
+            ("decimal_dig", std.json.Value.from_i64(17i64))
+        ])),
+        ("features", json_obj([
+            ("complex", std.json.Value.Bool { value: features.complex }),
+            ("int128", std.json.Value.Bool { value: features.int128 }),
+            ("vectors", std.json.Value.Bool { value: features.vectors }),
+            ("wasm_simd", std.json.Value.Bool { value: features.wasm_simd }),
+            ("computed_goto", std.json.Value.Bool { value: features.computed_goto })
+        ])),
+        ("flags", json_obj([
+            ("abi", json_str_list(target_abi_flags())),
+            ("frontend_base", json_str_list(frontend_base_flags_for(features)))
+        ])),
+        ("macro_expectations", json_obj([
+            ("SIZEOF_CHAR", std.json.Value.from_i64(1i64)),
+            ("SIZEOF_SHORT", std.json.Value.from_i64(2i64)),
+            ("SIZEOF_INT", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_LONG", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_LONG_LONG", std.json.Value.from_i64(8i64)),
+            ("SIZEOF_FLOAT", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_DOUBLE", std.json.Value.from_i64(8i64)),
+            ("SIZEOF_LONG_DOUBLE", std.json.Value.from_i64(8i64)),
+            ("SIZEOF_POINTER", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_VOID_P", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_VOIDP", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_SIZE_T", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_PTRDIFF_T", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_WCHAR_T", std.json.Value.from_i64(4i64)),
+            ("SIZEOF_WINT_T", std.json.Value.from_i64(4i64)),
+            ("HAVE_INT128", std.json.Value.from_i64(have_i128)),
+            ("HAVE___INT128", std.json.Value.from_i64(have_i128)),
+            ("HAVE_GCC_INT128", std.json.Value.from_i64(have_i128)),
+            ("HAVE_MMAP", std.json.Value.from_i64(0i64)),
+            ("HAVE_MREMAP", std.json.Value.from_i64(0i64)),
+            ("HAVE_SYS_MMAN_H", std.json.Value.from_i64(0i64)),
+            ("HAVE_FORK", std.json.Value.from_i64(0i64)),
+            ("HAVE_VFORK", std.json.Value.from_i64(0i64)),
+            ("WORDS_BIGENDIAN", std.json.Value.from_i64(0i64)),
+            ("HAVE_LONG_DOUBLE", std.json.Value.from_i64(1i64))
+        ]))
+    ])
+}
+
+/// Canonical sorted-keys compact JSON for `wasm32-ilp32-ld64-v1`.
+pub fn target_profile_json(features: FeatureSet) -> str {
+    json_encode_compact(target_profile_value(features))
+}
+
+/// SHA-256 hex digest of `target_profile_json(features)`.
+pub fn target_profile_fp(features: FeatureSet) -> str {
+    sha256_bytes(std.bytes.of_str(target_profile_json(features)))
 }
 
 /// Probes the configured C frontend and returns its identity, version string, and target triple.
@@ -50,7 +247,14 @@ pub fn frontend_probe(ws: Workspace) -> FrontendInfo needs { std.sys.Fs, std.sys
     if ver.is_empty() {
         fail CliError { msg: "clang --version produced empty output" }
     }
-    FrontendInfo { name: "clang", version: ver, target: FRONTEND_TARGET }
+    let profile = TargetProfile.default()
+    FrontendInfo {
+        name: "clang",
+        version: ver,
+        target: profile.triple,
+        profile_id: profile.id,
+        profile_fp: target_profile_fp(profile.features)
+    }
 }
 
 /// Writes a redirect-only VFS overlay under `work` listing every staged file in `src`,
@@ -77,22 +281,7 @@ pub fn frontend_write_vfs_overlay(src: str, work: str) -> str needs { std.sys.Fs
 }
 
 priv fn clang_ast_argv(flags: Vec<str>, overlay: str, depfile: Option<str>, src_path: str) -> Vec<str> {
-    let argv: Vec<str> = ["clang"]
-    for f in frontend_base_flags() { argv.push(f.clone()) }
-    for f in flags { argv.push(f.clone()) }
-    argv.push("-ivfsoverlay")
-    argv.push(overlay.clone())
-    if depfile is .Some(df) {
-        argv.push("-MD")
-        argv.push("-MF")
-        argv.push(df.clone())
-        argv.push("-MT")
-        argv.push("unit")
-    }
-    argv.push("-Xclang")
-    argv.push("-ast-dump=json")
-    argv.push(src_path.clone())
-    argv
+    frontend_phase_argv(.AstDump, FeatureSet.default(), flags, .Some(overlay.clone()), depfile, src_path)
 }
 
 /// Dumps a single translation unit's normalized AST JSON to `unit.ast_out`, returning elapsed nanoseconds.

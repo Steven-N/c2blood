@@ -83,45 +83,197 @@ pub fn parse_depfile(text: str) -> Option<Vec<str>> {
     .Some(move deps)
 }
 
-@derive(Copy)
-pub struct UnitKeyFlags {
-    pub isolate: bool
-    pub single_threaded_atomics: bool
+pub const UNIT_CACHE_SCHEMA: str = "unit-cache-v2"
+
+pub struct IncludePathSpec {
+    pub kind: str
+    pub path: str
 }
 
-/// Computes the base cache key for a single translation unit from all inputs
-/// outside the dependency file contents themselves. Including `staged_files`
-/// guarantees newly added shadowing headers invalidate the key immediately.
-pub fn unit_base_key(
-    unit_name: str,
-    unit_path: str,
-    opts: UnitKeyFlags,
-    flags: Vec<str>,
-    clang_ver: str,
-    compiler_fp: str,
-    headers_fp: str,
-    runtime_hashes: Vec<(str, str)>,
-    staged_files: Vec<str>
-) -> str {
+pub struct ForcedIncludeSpec {
+    pub kind: str
+    pub path: str
+}
+
+pub struct MacroOpSpec {
+    pub op: str
+    pub name: str
+    pub value: Option<str>
+}
+
+pub struct UnitCacheOptions {
+    pub flags: Vec<str>
+    pub include_paths: Vec<IncludePathSpec>
+    pub forced_includes: Vec<ForcedIncludeSpec>
+    pub macro_ops: Vec<MacroOpSpec>
+    pub effective_argv: Vec<str>
+}
+
+pub struct UnitCacheOpts {
+    pub isolate: bool
+    pub single_threaded_atomics: bool
+    pub debug_safety: bool
+    pub alloc_canary: bool
+    pub alloc_quarantine: u32
+    pub step_budget: bool
+    pub prune_roots_hash: str
+    pub cross_check: str
+    pub feature_set: FeatureSet
+}
+
+pub struct UnitCacheKeyInput {
+    pub target_profile: str
+    pub target_profile_fp: str
+    pub frontend_name: str
+    pub frontend_version: str
+    pub compiler_fp: str
+    pub headers_fp: str
+    pub driver_fp: str
+    pub runtime_hashes: Vec<(str, str)>
+    pub libc_unit_hashes: Vec<(str, str)>
+    pub generated_hashes: Vec<(str, str)>
+    pub private_shim_hashes: Vec<(str, str)>
+    pub unit_name: str
+    pub unit_path: str
+    pub options: UnitCacheOptions
+    pub opts: UnitCacheOpts
+    pub visible_vfs_files: Vec<str>
+}
+
+/// Computes the canonical pruning root hash for `unit-cache-v2`:
+/// `"off"` when pruning is disabled, or SHA-256 of sorted active root keys joined by `"\n"`.
+pub fn prune_roots_hash(enabled: bool, roots: Set<str>) -> str {
+    if !enabled { return "off" }
+    let sorted: Vec<str> = []
+    for r in roots.items_view() { sorted.push(r.clone()) }
+    sorted.sort()
+    sha256_bytes(std.bytes.of_str(std.text.join(sorted, "\n")))
+}
+
+/// Decomposes recipe unit flags (`-std=...`, `-I...`, `-D...`, `-U...`) into structured
+/// `UnitCacheOptions` alongside the exact frontend argv for `unit-cache-v2`.
+pub fn build_unit_cache_options(uflags: Vec<str>, unit_path: str, features: FeatureSet) -> UnitCacheOptions {
+    let flags: Vec<str> = []
+    let include_paths: Vec<IncludePathSpec> = []
+    let forced_includes: Vec<ForcedIncludeSpec> = []
+    let macro_ops: Vec<MacroOpSpec> = []
+    for f in uflags {
+        if f.starts_with("-I") && f.len() > 2u64 {
+            include_paths.push(IncludePathSpec { kind: "i", path: f[2u64..f.len()].clone() })
+        } else if f.starts_with("-D") && f.len() > 2u64 {
+            let eq = f.find_from("=", 2u64) catch { NotFound => f.len() }
+            let name = f[2u64..eq].clone()
+            let val: Option<str> = if eq < f.len() { .Some(f[eq + 1u64..f.len()].clone()) } else { .None }
+            macro_ops.push(MacroOpSpec { op: "define", name, value: val })
+        } else if f.starts_with("-U") && f.len() > 2u64 {
+            macro_ops.push(MacroOpSpec { op: "undefine", name: f[2u64..f.len()].clone(), value: .None })
+        } else {
+            flags.push(f.clone())
+        }
+    }
+    let effective_argv = frontend_phase_argv(.AstDump, features, uflags, .None, .None, unit_path)
+    UnitCacheOptions { flags, include_paths, forced_includes, macro_ops, effective_argv }
+}
+
+priv fn json_hash_pairs(pairs: Vec<(str, str)>) -> std.json.Value {
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let items: Vec<std.json.Value> = []
+    for (k, v) in sorted {
+        items.push(json_str_list([k.clone(), v.clone()]))
+    }
+    json_arr(items)
+}
+
+/// Renders the canonical sorted-keys compact JSON payload for `unit-cache-v2` (§3.4).
+pub fn unit_cache_v2_json(input: UnitCacheKeyInput) -> str {
+    let inc_items: Vec<std.json.Value> = []
+    for inc in input.options.include_paths {
+        inc_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: inc.kind.clone() }),
+            ("path", std.json.Value.Str { value: inc.path.clone() })
+        ]))
+    }
+    let fi_items: Vec<std.json.Value> = []
+    for fi in input.options.forced_includes {
+        fi_items.push(json_obj([
+            ("kind", std.json.Value.Str { value: fi.kind.clone() }),
+            ("path", std.json.Value.Str { value: fi.path.clone() })
+        ]))
+    }
+    let mac_items: Vec<std.json.Value> = []
+    for m in input.options.macro_ops {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("op", std.json.Value.Str { value: m.op.clone() }),
+            ("name", std.json.Value.Str { value: m.name.clone() })
+        ]
+        if m.value is .Some(v) {
+            fields.push(("value", std.json.Value.Str { value: v.clone() }))
+        }
+        mac_items.push(json_obj(fields))
+    }
+    let vfs_sorted = input.visible_vfs_files.clone()
+    vfs_sorted.sort()
+    let fs = input.opts.feature_set
     let payload = json_obj([
-        ("schema", std.json.Value.Str { value: "unit-cache-v1" }),
-        ("unit_name", std.json.Value.Str { value: unit_name.clone() }),
-        ("unit_path", std.json.Value.Str { value: unit_path.clone() }),
-        ("isolate", std.json.Value.Bool { value: opts.isolate }),
-        ("single_threaded_atomics", std.json.Value.Bool { value: opts.single_threaded_atomics }),
-        ("flags", json_str_list(flags)),
-        ("clang", std.json.Value.Str { value: clang_ver.clone() }),
-        ("compiler", std.json.Value.Str { value: compiler_fp.clone() }),
-        ("headers", std.json.Value.Str { value: headers_fp.clone() }),
-        ("runtime", json_str_map(runtime_hashes)),
-        ("staged_files", json_str_list(staged_files))
+        ("schema", std.json.Value.Str { value: UNIT_CACHE_SCHEMA }),
+        ("target_profile", std.json.Value.Str { value: input.target_profile.clone() }),
+        ("target_profile_fp", std.json.Value.Str { value: input.target_profile_fp.clone() }),
+        ("frontend", json_obj([
+            ("name", std.json.Value.Str { value: input.frontend_name.clone() }),
+            ("version", std.json.Value.Str { value: input.frontend_version.clone() })
+        ])),
+        ("compiler_fp", std.json.Value.Str { value: input.compiler_fp.clone() }),
+        ("headers_fp", std.json.Value.Str { value: input.headers_fp.clone() }),
+        ("driver_fp", std.json.Value.Str { value: input.driver_fp.clone() }),
+        ("runtime_hashes", json_hash_pairs(input.runtime_hashes)),
+        ("libc_unit_hashes", json_hash_pairs(input.libc_unit_hashes)),
+        ("generated_hashes", json_hash_pairs(input.generated_hashes)),
+        ("private_shim_hashes", json_hash_pairs(input.private_shim_hashes)),
+        ("unit_name", std.json.Value.Str { value: input.unit_name.clone() }),
+        ("unit_path", std.json.Value.Str { value: input.unit_path.clone() }),
+        ("options", json_obj([
+            ("flags", json_str_list(input.options.flags)),
+            ("include_paths", json_arr(inc_items)),
+            ("forced_includes", json_arr(fi_items)),
+            ("macro_ops", json_arr(mac_items)),
+            ("effective_argv", json_str_list(input.options.effective_argv))
+        ])),
+        ("opts", json_obj([
+            ("isolate", std.json.Value.Bool { value: input.opts.isolate }),
+            ("single_threaded_atomics", std.json.Value.Bool { value: input.opts.single_threaded_atomics }),
+            ("debug_safety", std.json.Value.Bool { value: input.opts.debug_safety }),
+            ("alloc_canary", std.json.Value.Bool { value: input.opts.alloc_canary }),
+            ("alloc_quarantine", std.json.Value.from_i64(input.opts.alloc_quarantine.to_i64())),
+            ("step_budget", std.json.Value.Bool { value: input.opts.step_budget }),
+            ("prune_roots_hash", std.json.Value.Str { value: input.opts.prune_roots_hash.clone() }),
+            ("cross_check", std.json.Value.Str { value: input.opts.cross_check.clone() }),
+            ("feature_set", json_obj([
+                ("complex", std.json.Value.Bool { value: fs.complex }),
+                ("int128", std.json.Value.Bool { value: fs.int128 }),
+                ("vectors", std.json.Value.Bool { value: fs.vectors }),
+                ("wasm_simd", std.json.Value.Bool { value: fs.wasm_simd }),
+                ("computed_goto", std.json.Value.Bool { value: fs.computed_goto })
+            ]))
+        ])),
+        ("visible_vfs_files", json_str_list(vfs_sorted))
     ])
-    sha256_bytes(std.bytes.of_str(json_encode_compact(payload)))
+    json_encode_compact(payload)
+}
+
+/// Computes the SHA-256 base cache key for `unit-cache-v2` (§3.4).
+pub fn unit_cache_v2_key(input: UnitCacheKeyInput) -> str {
+    sha256_bytes(std.bytes.of_str(unit_cache_v2_json(input)))
 }
 
 priv fn unit_cache_dir(ws: Workspace, base_key: str) -> str needs { std.sys.Fs } fails { CliError } {
     let units_root = checked_in(ws.cache, "units")?
-    checked_in(units_root, base_key)?
+    let v2_root = checked_in(units_root, "v2")?
+    checked_in(v2_root, base_key)?
 }
 
 priv fn normalize_dep_rel(raw: str, src_root: str) -> str {
@@ -135,11 +287,13 @@ priv fn normalize_dep_rel(raw: str, src_root: str) -> str {
 }
 
 /// Attempts to restore a unit's four lowered outputs (`.blood`, `.link`, `.ro`, `.rw`)
-/// from `<ws.cache>/units/<base_key>/` after verifying every dependency hash and
-/// every cached artifact's SHA-256. Any missing, stale, or corrupted entry returns `false`.
+/// from `<ws.cache>/units/v2/<base_key>/` after verifying schema, mandatory TU source and all
+/// depfile dependency hashes, all four artifact SHA-256s, AND strict `parse_link_v2` validation
+/// BEFORE copying any artifact into `objects/`.
 pub fn unit_cache_restore(
     ws: Workspace,
     base_key: str,
+    unit_path: str,
     src_hashes: Map<str, str>,
     dest_prefix: str
 ) -> bool needs { std.sys.Fs } {
@@ -148,26 +302,32 @@ pub fn unit_cache_restore(
     if !is_file_nofollow(manifest_path) { return false }
     let manifest = read_json_file(manifest_path) catch { CliError { .. } => { return false } }
 
-    // Verify every recorded source/header dependency matches the current staged bytes.
+    let .Some(.Str { value: schema }) = json_get(manifest, "schema") else { return false }
+    if schema != UNIT_CACHE_SCHEMA { return false }
+
+    // Verify mandatory TU source and every recorded dependency matches the current staged bytes.
     let .Some(.Object { keys: dk, values: dv }) = json_get(manifest, "deps") else { return false }
     let dn = std.num.min<u64>(dk.len(), dv.len())
     if dn == 0u64 { return false }
+    let saw_unit_path = false
     for i in 0u64..dn {
         let dep = dk.get(i)
         let .Str { value: want_sha } = dv.get(i) else { return false }
         let .Some(cur_sha) = src_hashes.get_view(dep) else { return false }
         if cur_sha != want_sha { return false }
+        if dep == unit_path { saw_unit_path = true }
     }
+    if !saw_unit_path { return false }
 
     // Verify all four cached artifact files exist and match their recorded SHA-256s.
     let .Some(.Object { keys: ak, values: av }) = json_get(manifest, "artifacts") else { return false }
-    let exts = ["blood", "link", "ro", "rw"]
     let want_art = Map.new<str, str>()
     let an = std.num.min<u64>(ak.len(), av.len())
     for i in 0u64..an {
         let .Str { value: sha } = av.get(i) else { return false }
         want_art.insert(ak.get(i).clone(), sha.clone())
     }
+    let exts = ["blood", "link", "ro", "rw"]
     let blobs: Vec<(str, Vec<u8>)> = []
     for ext in exts {
         let .Some(want_sha) = want_art.get_view(ext) else { return false }
@@ -177,6 +337,15 @@ pub fn unit_cache_restore(
         if sha256_bytes(data.view_of()) != want_sha { return false }
         blobs.push((ext.clone(), move data))
     }
+
+    // Strict link-v2 validation of the cached `.link` artifact and section sizes BEFORE copying anything.
+    let parsed_link = parse_link_v2_bytes(blobs[1].1.view_of(), "cache:unit.link") catch {
+        LinkError { .. } => { return false }
+    }
+    if parsed_link.ro_len.to_u64() != blobs[2].1.len() || parsed_link.rw_len.to_u64() != blobs[3].1.len() {
+        return false
+    }
+
     for (ext, data) in move blobs {
         write_scratch("$dest_prefix.$ext", data.view_of()) catch {
             std.sys.IoError { .. } => { return false }
@@ -185,48 +354,69 @@ pub fn unit_cache_restore(
     true
 }
 
+pub struct UnitCacheStoreReq {
+    pub base_key: str
+    pub unit_path: str
+    pub depfile_path: str
+    pub src_root: str
+    pub obj_prefix: str
+}
+
 /// Stores a freshly lowered unit's four artifacts and depfile-derived dependency hashes
-/// atomically into `<ws.cache>/units/<base_key>/`. Returns `false` (leaving cache clean)
-/// if any dependency path is outside the staged source tree or freestanding headers.
+/// atomically into `<ws.cache>/units/v2/<base_key>/`. Returns `false` (leaving cache clean)
+/// if any dependency path is missing/outside `src_hashes` or if `.link` fails strict `parse_link_v2`.
 pub fn unit_cache_store(
     ws: Workspace,
-    base_key: str,
-    depfile_path: str,
-    src_root: str,
-    src_hashes: Map<str, str>,
-    obj_prefix: str
+    req: UnitCacheStoreReq,
+    src_hashes: Map<str, str>
 ) -> bool needs { std.sys.Fs } {
-    let dep_text = std.sys.Fs.read_text(depfile_path) catch {
+    let dep_text = std.sys.Fs.read_text(req.depfile_path) catch {
         std.sys.IoError { .. } | std.Malformed { .. } => { return false }
     }
     let .Some(raw_deps) = parse_depfile(dep_text) else { return false }
     let deps_seen = Set.new<str>()
     let dep_pairs: Vec<(str, str)> = []
     for raw in raw_deps {
-        let rel = normalize_dep_rel(raw, src_root)
-        if rel == "__c2include" || rel.starts_with("__c2include/") { continue }
+        let rel = normalize_dep_rel(raw, req.src_root)
         let .Some(sha) = src_hashes.get_cloned(rel) else { return false }
         if deps_seen.insert(rel.clone()) {
             dep_pairs.push((rel, sha))
         }
     }
+    if !deps_seen.contains(req.unit_path) {
+        let .Some(sha) = src_hashes.get_cloned(req.unit_path) else { return false }
+        deps_seen.insert(req.unit_path.clone())
+        dep_pairs.push((req.unit_path.clone(), sha))
+    }
     if dep_pairs.is_empty() { return false }
 
-    let dir = unit_cache_dir(ws, base_key) catch { CliError { .. } => { return false } }
+    let exts = ["blood", "link", "ro", "rw"]
+    let blobs: Vec<(str, Vec<u8>)> = []
+    for ext in exts {
+        let data = std.sys.Fs.read("${req.obj_prefix}.$ext") catch { std.sys.IoError { .. } => { return false } }
+        blobs.push((ext.clone(), move data))
+    }
+    let parsed_link = parse_link_v2_bytes(blobs[1].1.view_of(), "${req.obj_prefix}.link") catch {
+        LinkError { .. } => { return false }
+    }
+    if parsed_link.ro_len.to_u64() != blobs[2].1.len() || parsed_link.rw_len.to_u64() != blobs[3].1.len() {
+        return false
+    }
+
+    let dir = unit_cache_dir(ws, req.base_key) catch { CliError { .. } => { return false } }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return false } }
 
-    let exts = ["blood", "link", "ro", "rw"]
     let art_pairs: Vec<(str, str)> = []
-    for ext in exts {
-        let data = std.sys.Fs.read("$obj_prefix.$ext") catch { std.sys.IoError { .. } => { return false } }
+    for (ext, data) in move blobs {
         let sha = sha256_bytes(data.view_of())
         std.sys.Fs.write_atomic(path_join(dir, "unit.$ext"), data.view_of()) catch {
             std.sys.IoError { .. } => { return false }
         }
-        art_pairs.push((ext.clone(), sha))
+        art_pairs.push((ext, sha))
     }
 
     let manifest = json_obj([
+        ("schema", std.json.Value.Str { value: UNIT_CACHE_SCHEMA }),
         ("deps", json_str_map(dep_pairs)),
         ("artifacts", json_str_map(art_pairs))
     ])

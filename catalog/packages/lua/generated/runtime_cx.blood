@@ -12,7 +12,6 @@ namespace lua.mem
 //   0x010000  the shadow stack, growing up
 //   0x810000  static data of the C sources, then the heap
 
-pub const RT_LO: u32 = 0x1000u32
 pub const STACK_LO: u32 = 0x10000u32
 pub const STACK_HI: u32 = 0x810000u32
 pub const DATA_LO: u32 = 0x810000u32
@@ -56,6 +55,33 @@ pub const FAULT_DOUBLE_FREE: u8 = 5u8
 pub const FAULT_HEAP: u8 = 6u8
 pub const FAULT_STEP_LIMIT: u8 = 7u8
 pub const FAULT_NULL_DEREF: u8 = 8u8
+pub const FAULT_RO_WRITE: u8 = 9u8
+pub const FAULT_CANARY: u8 = 10u8
+pub const FAULT_BAD_JMP: u8 = 11u8
+pub const FAULT_UNREACHABLE: u8 = 12u8
+
+/// Exception group identifying fatal unwinding guest faults (`"faul"`).
+pub const FAULT_GROUP: u32 = 0x6661756cu32
+
+/// Canonical symbolic name for a structured guest fault code (`0..12`).
+pub fn fault_name(code: u8) -> str {
+    match code {
+        0u8 => "FAULT_NONE"
+        1u8 => "FAULT_OOB"
+        2u8 => "FAULT_STACK"
+        3u8 => "FAULT_CALL"
+        4u8 => "FAULT_BAD_FREE"
+        5u8 => "FAULT_DOUBLE_FREE"
+        6u8 => "FAULT_HEAP"
+        7u8 => "FAULT_STEP_LIMIT"
+        8u8 => "FAULT_NULL_DEREF"
+        9u8 => "FAULT_RO_WRITE"
+        10u8 => "FAULT_CANARY"
+        11u8 => "FAULT_BAD_JMP"
+        12u8 => "FAULT_UNREACHABLE"
+        _ => "FAULT_UNKNOWN"
+    }
+}
 
 pub struct Cx {
     pub host: Host = Host.new()
@@ -72,7 +98,7 @@ pub struct Cx {
     pub sp: u32
     /// Monotonic counter identifying each dynamic setjmp invocation.
     pub jump_seq: u32
-    /// Something read or wrote outside memory.
+    /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
     /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
     pub fault_code: u8
@@ -82,15 +108,65 @@ pub struct Cx {
     pub exc_code: u32
     pub exc_msg: u32
     pub exc_data: u32
+    /// Host-controlled terminal and lifecycle state (never read back from guest memory).
+    pub finalized: bool = false
+    pub finalizing: u8 = 0u8
+    pub exited: bool = false
+    pub exit_status: i32 = 0i32
+    pub ctor_state: u8 = 0u8
+    pub jump_target_seq: u64 = 0u64
+    /// Read-only static data bounds `[ro_lo, ro_hi)`; empty when `ro_lo == ro_hi`.
+    pub ro_lo: u32 = 0u32
+    pub ro_hi: u32 = 0u32
+    /// Authoritative allocator metadata and FIFO quarantine queue (active when canaries/quarantine enabled).
+    pub alloc_meta: Map<u32, AllocMeta> = Map.new<u32, AllocMeta>()
+    pub quarantine: Vec<u32> = []
+    /// Host-owned resource tables (non-linear; expanded in v1.0).
+    pub res: HostResources = HostResources.new()
 }
 
 /// Records a machine fault, preserving the first fault code and address.
 @cold pub fn Cx.trip(mut c: Cx, code: u8, addr: u32) {
-    c.fault = true
-    if c.fault_code == FAULT_NONE {
+    if !c.fault {
+        c.fault = true
         c.fault_code = code
         c.fault_addr = addr
     }
+}
+
+/// Returns true once the machine has faulted, finalized, or exited and must not run further guest code.
+@inline pub fn Cx.is_terminal(c: Cx) -> bool {
+    c.fault || c.finalized || c.exited
+}
+
+/// Idempotently runs guest teardown (`atexit` handlers and destructors when `control` is staged)
+/// and unconditionally closes unborrowed host resources even if guest teardown throws.
+pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
+    if c.finalized || c.finalizing != 0u8 { return }
+    defer {
+        c.finalized = true
+        c.finalizing = 0u8
+        host_close_all(mut c)
+    }
+    control_run_atexit_and_dtors(mut c)?
+}
+
+/// Centralized write barrier preflighting null-page, read-only static bounds, and dynamic backing bounds.
+@inline pub fn Cx.write_ok(mut c: Cx, p: u32, width: u32) -> bool {
+    if width == 0u32 { return true }
+    let p64 = p.to_u64()
+    let end64 = p64 + width.to_u64()
+    if DEBUG_SAFETY {
+        if p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return false }
+        if c.ro_lo < c.ro_hi && p64 < c.ro_hi.to_u64() && end64 > c.ro_lo.to_u64() {
+            c.trip(FAULT_RO_WRITE, p)
+            return false
+        }
+    }
+    if DYN_MEM || std.os.target() is .Windows {
+        if end64 > c.m.len() { c.trip(FAULT_OOB, p); return false }
+    }
+    true
 }
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
@@ -110,7 +186,7 @@ pub struct Cx {
 
 @cold priv fn Cx.step_exhausted(mut c: Cx) fails { Thrown } {
     c.trip(FAULT_STEP_LIMIT, 0u32)
-    c.exc_group = 1u32
+    c.exc_group = FAULT_GROUP
     c.exc_code = FAULT_STEP_LIMIT.to_u32()
     c.exc_msg = 0u32
     c.exc_data = 0u32
@@ -182,41 +258,37 @@ pub struct Cx {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 1u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        put_u8(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 2u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u16_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 4u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u32_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 8u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u64_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -345,8 +417,9 @@ pub struct Cx {
 /// Report shadow stack exhaustion to the embedding caller.
 @cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
     c.trip(FAULT_STACK, c.sp)
-    c.exc_group = 1u32
-    c.exc_code = 6u32
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_STACK.to_u32()
     c.exc_msg = 0u32
+    c.exc_data = c.sp
     fail Thrown {}
 }

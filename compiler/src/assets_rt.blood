@@ -11,13 +11,17 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "calls.blood",
         "capture.blood",
         "control.blood",
+        "control_fini_stub.blood",
         "ctype.blood",
         "cx.blood",
         "errno.blood",
         "format.blood",
         "host.blood",
+        "host_close_stub.blood",
+        "host_res.blood",
         "marshal.blood",
         "math.blood",
+        "memmap.blood",
         "number.blood",
         "ops.blood",
         "os_clock.blood",
@@ -41,7 +45,7 @@ pub fn embedded_runtime_names() -> Vec<str> {
     ]
 }
 
-pub fn embedded_runtime_file(name: str) -> Option<str> {
+priv fn embedded_runtime_part_0(name: str) -> Option<str> {
     match name {
         "alloc.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -63,6 +67,97 @@ namespace rt
 //   -4  the distance to the next block, a multiple of 16; bit 0: free, bit 1: the block before is free
 // A free block holds the next and previous free blocks of its list in its first 8 bytes.
 // The last block of all has distance 0. The slabs are such blocks too, of exactly 64 KB.
+
+/// Opt-in compile-time allocator safety flags specialized by `driver.blood:emit_generated`.
+/// Constant-folded completely away when disabled (`false` / `0u32`).
+pub const ALLOC_CANARY: bool = false
+pub const ALLOC_QUARANTINE: u32 = 0u32
+
+@derive(Copy, Eq)
+pub enum AllocState { Live, Quarantined }
+
+@derive(Copy)
+pub struct AllocMeta {
+    pub requested: u32
+    pub extent: u32
+    pub state: AllocState
+}
+
+priv const CANARY_TRAILER_LEN: u32 = 24u32
+
+@inline(always) priv fn track_alloc() -> bool { ALLOC_CANARY || ALLOC_QUARANTINE > 0u32 }
+
+@inline @overflow(wrap) priv fn mix64(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic 24-byte canary trailer for allocation `(p, n)`:
+///   +0..7   8B redzone bytes derived from SplitMix64
+///   +8..15  8B LE guard word
+///   +16..19 4B LE requested length `n`
+///   +20..23 4B LE magic `(0xCA35EED0 ^ p ^ (n * 0x9E3779B1))`
+@overflow(wrap) priv fn canary_trailer_bytes(p: u32, n: u32) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let seed = (p.to_u64() << 32u64) | n.to_u64()
+    for i in 0u64..8u64 {
+        let w = mix64(seed ^ ((i + 1u64) * 0x9e3779b97f4a7c15u64))
+        out[i] = ((w >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    let guard = mix64(seed ^ 0xa5a5a5a5a5a5a5a5u64)
+    for j in 0u64..8u64 {
+        out[8u64 + j] = ((guard >> (j * 8u64)) & 0xffu64).to_u8()
+    }
+    for j in 0u64..4u64 {
+        out[16u64 + j] = ((n >> (j.to_u32() * 8u32)) & 0xffu32).to_u8()
+    }
+    let magic = 0xca35eed0u32 ^ p ^ (n * 0x9e3779b1u32)
+    for j in 0u64..4u64 {
+        out[20u64 + j] = ((magic >> (j.to_u32() * 8u32)) & 0xffu32).to_u8()
+    }
+    out
+}
+
+@overflow(wrap) priv fn write_canary_trailer(mut c: Cx, p: u32, n: u32) {
+    let tr = canary_trailer_bytes(p, n)
+    let base = p.to_u64() + n.to_u64()
+    let m = c.all_mut()
+    for i in 0u64..24u64 {
+        m[base + i] = tr[i]
+    }
+}
+
+/// Validates `[p, p + requested + 24)` inside logical heap bounds and backing length,
+/// then compares all 24 trailer bytes in strictly ascending order `+0..+23`.
+/// On mismatch, trips `FAULT_CANARY` at the exact first corrupted byte address.
+@cold @overflow(wrap) priv fn check_canary_trailer(mut c: Cx, p: u32, meta: AllocMeta) -> bool {
+    let heap_lo = c.u32(HEAP_READY).to_u64()
+    let p64 = p.to_u64()
+    let end64 = p64 + meta.requested.to_u64() + CANARY_TRAILER_LEN.to_u64()
+    if p64 < heap_lo || end64 > c.brk || end64 > c.mem_len() {
+        c.trip(FAULT_CANARY, p)
+        return false
+    }
+    let expected = canary_trailer_bytes(p, meta.requested)
+    let base = p64 + meta.requested.to_u64()
+    let bad_off = 24u64
+    {
+        let m = c.all()
+        for i in 0u64..24u64 {
+            if m[base + i] != expected[i] {
+                bad_off = i
+                break
+            }
+        }
+    }
+    if bad_off < 24u64 {
+        c.trip(FAULT_CANARY, (base + bad_off).to_u32())
+        return false
+    }
+    true
+}
 
 priv const HEAP_READY: u32 = 0x1400u32
 priv const FL_MAP: u32 = 0x1404u32
@@ -385,8 +480,7 @@ priv const S_KEY: u32 = 28u32
     false
 }
 
-@inline @overflow(wrap)
-pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
+@inline @overflow(wrap) priv fn malloc_untracked(mut c: Cx, n: u32) -> u32 {
     if n > SMALL_MAX {
         let p = alloc_block(mut c, n)
         if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
@@ -420,6 +514,28 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     p
 }
 
+@inline @overflow(wrap)
+pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
+    if ALLOC_CANARY {
+        let need64 = n.to_u64() + CANARY_TRAILER_LEN.to_u64()
+        if need64 > MAX_REQUEST || (c.limit != 0u64 && need64 > c.limit) {
+            return no_memory(mut c)
+        }
+        let extent = need64.to_u32()
+        let p = alloc_block(mut c, extent)
+        if p == 0u32 { return 0u32 }
+        if DEBUG_SAFETY && n > 0u32 { fill(mut c, p, 0xCDu8, n) }
+        write_canary_trailer(mut c, p, n)
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent, state: .Live })
+        return p
+    }
+    let p = malloc_untracked(mut c, n)
+    if ALLOC_QUARANTINE > 0u32 && p != 0u32 {
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent: n, state: .Live })
+    }
+    p
+}
+
 @inline @overflow(wrap) priv fn slab_slot_misaligned(p: u32, start: u32, slot_sz: u32) -> bool {
     slot_sz > 16u32 && (if (slot_sz & (slot_sz - 1u32)) == 0u32 {
         ((p - start) & (slot_sz - 1u32)) != 0u32
@@ -428,9 +544,7 @@ pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
     })
 }
 
-@inline @overflow(wrap)
-pub fn Cx.free(mut c: Cx, p: u32) {
-    if p == 0u32 { return }
+@inline @overflow(wrap) priv fn free_backing(mut c: Cx, p: u32, poison: bool) {
     if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return }
     let small = false
     let slab = 0u32
@@ -459,19 +573,75 @@ pub fn Cx.free(mut c: Cx, p: u32) {
                     std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), key)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
                     std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
-                    if DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
+                    if poison && DEBUG_SAFETY && slot_sz > 8u32 { poison_len = slot_sz - 8u32 }
                     slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
                 }
             }
         }
     }
     if fault_kind != FAULT_NONE { c.trip(fault_kind, p); return }
-    if !small { free_block(mut c, p); return }
-    if DEBUG_SAFETY && poison_len > 0u32 { fill(mut c, p + 8u32, 0xDDu8, poison_len) }
+    if !small { free_block(mut c, p, poison); return }
+    if poison && DEBUG_SAFETY && poison_len > 0u32 { fill(mut c, p + 8u32, 0xDDu8, poison_len) }
     if slow { free_small_slow(mut c, slab, used) }
 }
 
-@cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
+@cold priv fn evict_quarantine(mut c: Cx) {
+    while c.quarantine.len() > ALLOC_QUARANTINE.to_u64() {
+        let q = c.quarantine[0u64]
+        let qlen = c.quarantine.len()
+        let i = 1u64
+        while i < qlen {
+            c.quarantine[i - 1u64] = c.quarantine[i]
+            i += 1u64
+        }
+        c.quarantine.truncate(qlen - 1u64)
+        let .Some(qmeta) = c.alloc_meta.lookup(q) else { continue }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, q, qmeta) {
+                // Corrupted while quarantined: FAULT_CANARY recorded; keep quarantined forever,
+                // never releasing this block back to the allocator.
+                continue
+            }
+        }
+        let _ = c.alloc_meta.remove(q)
+        free_backing(mut c, q, false)
+    }
+}
+
+@inline @overflow(wrap)
+pub fn Cx.free(mut c: Cx, p: u32) {
+    if p == 0u32 { return }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return }
+        }
+        if ALLOC_QUARANTINE > 0u32 {
+            c.alloc_meta.insert(p, AllocMeta { requested: meta.requested, extent: meta.extent, state: .Quarantined })
+            if DEBUG_SAFETY && meta.requested > 0u32 {
+                fill(mut c, p, 0xDDu8, meta.requested)
+            }
+            c.quarantine.push(p)
+            if c.quarantine.len() > ALLOC_QUARANTINE.to_u64() {
+                evict_quarantine(mut c)
+            }
+            return
+        }
+        let _ = c.alloc_meta.remove(p)
+        free_backing(mut c, p, true)
+        return
+    }
+    free_backing(mut c, p, true)
+}
+
+@cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32, poison: bool) {
     let heap_lo = c.u32(HEAP_READY).to_u64()
     if (p & 15u32) != 0u32 || p.to_u64() < heap_lo || p.to_u64() >= c.brk { c.trip(FAULT_BAD_FREE, p); return }
     let tag = c.u32(p - 4u32)
@@ -481,7 +651,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     let sz = tag & ~15u32
     if p.to_u64() + sz.to_u64() > c.brk { c.trip(FAULT_HEAP, p); return }
     if (c.u32(p + sz - 4u32) & 2u32) != 0u32 { c.trip(FAULT_DOUBLE_FREE, p); return }
-    if DEBUG_SAFETY && sz > 8u32 { fill(mut c, p, 0xDDu8, sz - 8u32) }
+    if poison && DEBUG_SAFETY && sz > 8u32 { fill(mut c, p, 0xDDu8, sz - 8u32) }
     release_block(mut c, p, sz, (tag & 2u32) != 0u32)
 }
 
@@ -489,7 +659,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
     if n > MAX_REQUEST || (c.limit != 0u64 && n > c.limit) { return no_memory(mut c) }
     let k = n.to_u32()
     let p = c.malloc(k)
-    if p != 0u32 {
+    if p != 0u32 && k > 0u32 {
         if k > 128u32 { fill_long(mut c, p, 0u8, k) } else { fill(mut c, p, 0u8, k) }
     }
     p
@@ -498,7 +668,7 @@ pub fn Cx.free(mut c: Cx, p: u32) {
 @inline @overflow(wrap)
 pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
     let n = count.to_u64() * size.to_u64()
-    if n > SMALL_MAX.to_u64() { return calloc_slow(mut c, n) }
+    if track_alloc() || n > SMALL_MAX.to_u64() { return calloc_slow(mut c, n) }
     let k = n.to_u32()
     let class = if k == 0u32 { 1u32 } else { (k + 15u32) >> 4u32 }
     let got = 0u32
@@ -525,7 +695,21 @@ pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
     if p == 0u32 { return 0u32 }
-    if p < DATA_LO { c.trip(FAULT_HEAP, p); return 0u32 }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return 0u32
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return 0u32 }
+        }
+        return meta.requested
+    }
+    if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     let sz = 0u32
     let ok = false
     {
@@ -550,7 +734,7 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
             }
         }
     }
-    if !ok { c.trip(FAULT_HEAP, p); return 0u32 }
+    if !ok { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     sz
 }
 
@@ -604,6 +788,29 @@ pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
 @inline @overflow(wrap)
 pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
     if p == 0u32 { return c.malloc(n) }
+    if track_alloc() {
+        let meta = match c.alloc_meta.lookup(p) {
+            .Some(m) => m
+            .None => { c.trip(FAULT_BAD_FREE, p); return 0u32 }
+        }
+        if meta.state == .Quarantined {
+            c.trip(FAULT_DOUBLE_FREE, p)
+            return 0u32
+        }
+        if ALLOC_CANARY {
+            if !check_canary_trailer(mut c, p, meta) { return 0u32 }
+        }
+        if n == 0u32 {
+            c.free(p)
+            return c.malloc(0u32)
+        }
+        let q = c.malloc(n)
+        if q == 0u32 { return 0u32 }
+        let to_copy = std.num.min(meta.requested, n)
+        if to_copy > 0u32 { copy(mut c, q, p, to_copy) }
+        c.free(p)
+        return q
+    }
     if p < DATA_LO { c.trip(FAULT_BAD_FREE, p); return 0u32 }
     if n == 0u32 { c.free(p); return c.malloc(0u32) }
     let small = false
@@ -634,7 +841,7 @@ pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
 
 pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
     let q = c.realloc(p, n)
-    if q == 0u32 && n != 0u32 { c.free(p) }
+    if q == 0u32 && n != 0u32 && !c.fault { c.free(p) }
     q
 }
 
@@ -642,8 +849,24 @@ pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
 pub fn Cx.aligned_alloc(mut c: Cx, align: u32, n: u32) -> u32 {
     if align == 0u32 || (align & (align - 1u32)) != 0u32 { c.set_errno(EINVAL); return 0u32 }
     if align <= 16u32 { return c.malloc(n) }
+    if ALLOC_CANARY {
+        let need64 = n.to_u64() + CANARY_TRAILER_LEN.to_u64()
+        if align > 0x40000000u32 || need64 + align.to_u64() > MAX_REQUEST || (c.limit != 0u64 && need64 > c.limit) {
+            return no_memory(mut c)
+        }
+        let extent = need64.to_u32()
+        let p = alloc_aligned(mut c, align, extent)
+        if p == 0u32 { return 0u32 }
+        if DEBUG_SAFETY && n > 0u32 { fill(mut c, p, 0xCDu8, n) }
+        write_canary_trailer(mut c, p, n)
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent, state: .Live })
+        return p
+    }
     let p = alloc_aligned(mut c, align, n)
     if DEBUG_SAFETY && p != 0u32 { fill(mut c, p, 0xCDu8, n) }
+    if ALLOC_QUARANTINE > 0u32 && p != 0u32 {
+        c.alloc_meta.insert(p, AllocMeta { requested: n, extent: n, state: .Live })
+    }
     p
 }
 pub fn Cx.memalign(mut c: Cx, align: u32, n: u32) -> u32 { c.aligned_alloc(align, n) }
@@ -701,7 +924,12 @@ priv fn empty_machine_sized(win_min: u64) -> Cx {
     Cx {
         m: Vec.zeroed_u8(size), brk: 0u64, limit: 0u64, fuel: 0u64, sp: STACK_LO, jump_seq: 0u32,
         fault: false, fault_code: FAULT_NONE, fault_addr: 0u32,
-        exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32
+        exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32,
+        finalized: false, finalizing: 0u8, exited: false, exit_status: 0i32,
+        ctor_state: 0u8, jump_target_seq: 0u64,
+        ro_lo: 0u32, ro_hi: 0u32,
+        alloc_meta: Map.new<u32, AllocMeta>(), quarantine: [],
+        res: HostResources.new()
     }
 }
 "#)
@@ -721,6 +949,7 @@ namespace rt
     false
 }
 @overflow(wrap) priv fn writable(mut c: Cx, p: u32, n: u32) -> bool {
+    if !c.write_ok(p, n) { return false }
     if p >= RT_LO && p.to_u64() + n.to_u64() <= c.brk { return true }
     c.trip(FAULT_OOB, p)
     false
@@ -767,12 +996,15 @@ namespace rt
 /// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
 @inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
     if n == 0u32 { return }
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
+    if !c.write_ok(p, n) { return }
+    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     if n > 128u32 { fill_long(mut c, p, v, n); return }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
 }
 @cold @overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
+    if n == 0u32 { return }
+    if !c.write_ok(p, n) { return }
     if !fits(c, p, n) { c.trip(FAULT_OOB, p); return }
     let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
     std.slice.fill(mut s, v)
@@ -821,15 +1053,16 @@ namespace rt
 /// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
 @inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
     if n == 0u32 { return }
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
-        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
-    }
+    if !c.write_ok(to, n) { return }
+    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
+    if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     if n > 64u32 { copy_long(mut c, to, from, n); return }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
 }
 @cold @overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
+    if n == 0u32 { return }
+    if !c.write_ok(to, n) { return }
     if !fits(c, to, n) { c.trip(FAULT_OOB, to); return }
     if !fits(c, from, n) { c.trip(FAULT_OOB, from); return }
     c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
@@ -852,60 +1085,49 @@ namespace rt
 
 /// Fixed-width overlap-safe copies and fills for constant-size memcpy/memmove/memset.
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy1(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 1u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 1u32) { return to }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 1u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m[from.to_u64()]
     m[to.to_u64()] = v
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy2(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 2u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 2u32) { return to }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 2u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u16_le(from.to_u64())
     std.bytes.store_u16_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy4(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 4u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 4u32) { return to }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 4u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u32_le(from.to_u64())
     std.bytes.store_u32_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy8(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 8u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 8u32) { return to }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 8u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let v = m.load_u64_le(from.to_u64())
     std.bytes.store_u64_le_slice(mut m, to.to_u64(), v)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy16(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 16u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 16u32) { return to }
+    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, from, 16u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     std.simd.u8x16.store(a, mut m, to.to_u64())
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy32(mut c: Cx, to: u32, from: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
-    }
+    if !c.write_ok(to, 32u32) { return to }
+    if !fits(c, to, 32u32) { c.trip(FAULT_OOB, to); return to }
+    if !fits(c, from, 32u32) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     let a = std.simd.u8x16.load(m, from.to_u64())
     let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
@@ -914,41 +1136,42 @@ namespace rt
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill1(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 1u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 1u32) { return p }
     let m = c.all_mut()
     m[p.to_u64()] = v
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill2(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 2u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 2u32) { return p }
     let m = c.all_mut()
     let w = (v.to_u16() << 8u16) | v.to_u16()
     std.bytes.store_u16_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill4(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 4u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 4u32) { return p }
     let m = c.all_mut()
     let w = v.to_u32() * 0x01010101u32
     std.bytes.store_u32_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill8(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 8u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 8u32) { return p }
     let m = c.all_mut()
     let w = v.to_u64() * 0x0101010101010101u64
     std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill16(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 16u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 16u32) { return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill32(mut c: Cx, p: u32, v: u8) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
+    if !c.write_ok(p, 32u32) { return p }
+    if !fits(c, p, 32u32) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     let q = std.simd.u8x16.splat(v)
     std.simd.u8x16.store(q, mut m, p.to_u64())
@@ -1034,16 +1257,18 @@ namespace rt
     p
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_copy_const(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
-    if DYN_MEM || std.os.target() is .Windows {
-        if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
-        if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
-    }
+    if n == 0u32 { return to }
+    if !c.write_ok(to, n) { return to }
+    if !fits(c, to, n) { c.trip(FAULT_OOB, to); return to }
+    if !fits(c, from, n) { c.trip(FAULT_OOB, from); return to }
     let m = c.all_mut()
     c2_copy_in(mut m, to, from, n)
     to
 }
 @inline(always) @overflow(wrap) pub fn Cx.c2_fill_const(mut c: Cx, p: u32, v: u8, n: u32) -> u32 {
-    if (DYN_MEM || std.os.target() is .Windows) && !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
+    if n == 0u32 { return p }
+    if !c.write_ok(p, n) { return p }
+    if !fits(c, p, n) { c.trip(FAULT_OOB, p); return p }
     let m = c.all_mut()
     c2_fill_in(mut m, p, v, n)
     p
@@ -1198,26 +1423,34 @@ pub shareable service Calls {
     fn call(mut c: Cx, f: u32, a: [u64]) -> u64 fails { Thrown }
     fn call6(mut c: Cx, f: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { Thrown }
 }
-@cold pub fn Cx.bad_call(mut c: Cx) -> u64 fails { Thrown } {
-    c.trip(FAULT_CALL, 0u32)
+@cold pub fn Cx.bad_call(mut c: Cx, f: u32) -> u64 fails { Thrown } {
+    c.trip(FAULT_CALL, f)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_CALL.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = f
     fail Thrown {}
 }
 @cold pub fn Cx.unreachable(mut c: Cx) fails { Thrown } {
-    c.trip(FAULT_CALL, 0u32)
+    c.trip(FAULT_UNREACHABLE, 0u32)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_UNREACHABLE.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
     fail Thrown {}
 }
 "#)
         "capture.blood" => .Some(r#"namespace rt
 
 // Optional test support. Guest stdout never leaves the address space.
-priv const RESULT_BASE: u32 = 0x1050
-priv const RESULT_N: u32 = 0x1054
-priv const RESULT_CAP: u32 = 1048576
+priv const RESULT_BASE: u32 = 0x1050u32
+priv const RESULT_N: u32 = 0x1054u32
+priv const RESULT_CAP: u32 = 1048576u32
 
 priv fn reserve_output(mut c: Cx) -> u32 {
     if c.u32(RESULT_BASE) == 0 {
         let p = c.malloc(RESULT_CAP + 1)
-        if p == 0 { c.fault = true; return 0 }
+        if p == 0 { c.trip(FAULT_HEAP, 0u32); return 0 }
         c.set_u32(RESULT_BASE, p)
     }
     c.u32(RESULT_BASE) + c.u32(RESULT_N)
@@ -1233,7 +1466,7 @@ pub fn Cx.vprintf(mut c: Cx, fmt: u32, va: u32) -> i32 {
     let used = c.u32(RESULT_N)
     if at == 0 { return -1 }
     let n = c.vsnprintf(at, RESULT_CAP - used + 1, fmt, va)
-    if n < 0 || n.to_u32() > RESULT_CAP - used { c.fault = true; return -1 }
+    if n < 0 || n.to_u32() > RESULT_CAP - used { c.trip(FAULT_OOB, at); return -1 }
     c.set_u32(RESULT_N, used + n.to_u32())
     n
 }
@@ -1241,7 +1474,7 @@ pub fn Cx.printf(mut c: Cx, fmt: u32, va: u32) -> i32 { c.vprintf(fmt, va) }
 pub fn Cx.putchar(mut c: Cx, ch: i32) -> i32 {
     let at = reserve_output(mut c)
     let used = c.u32(RESULT_N)
-    if at == 0 || used == RESULT_CAP { c.fault = true; return -1 }
+    if at == 0 || used == RESULT_CAP { c.trip(FAULT_OOB, at); return -1 }
     c.set_u8(at, ch.to_u8())
     c.set_u32(RESULT_N, used + 1)
     ch.to_u8().to_i32()
@@ -1262,13 +1495,18 @@ pub const JUMP_GROUP: u32 = 0x6a756d70u32
 /// A clean process exit (`exit` / `_Exit`) is a typed failure caught by the host caller.
 pub const EXIT_GROUP: u32 = 0x65786974u32
 
-// RT_LO 0x9000..0x91ff: process exit and atexit state.
+// RT_CONTROL 0x9000..0x910f: process exit and atexit state.
 priv const ATEXIT_COUNT: u32 = 0x9000u32
 priv const ATEXIT_RUNNING: u32 = 0x9004u32
 priv const EXIT_STATUS: u32 = 0x9008u32
 priv const EXIT_CALLED: u32 = 0x900cu32
 priv const ATEXIT_TABLE: u32 = 0x9010u32
 priv const ATEXIT_MAX: u32 = 64u32
+
+// RT_LIFECYCLE 0x9110..0x911f: guest-readable mirror words (authoritative state lives on host Cx).
+priv const LIFE_FINALIZING: u32 = 0x9110u32
+priv const LIFE_FINALIZED: u32 = 0x9114u32
+priv const LIFE_CTOR_STATE: u32 = 0x9118u32
 
 @derive(Copy)
 pub struct Mark { sp: u32, seq: u32 }
@@ -1289,23 +1527,45 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     c.exc_data = 0u32
     c.exc_msg = 0u32
     c.exc_code = 0u32
+    c.jump_target_seq = 0u64
 }
 
+/// Type-level throw witness for `try` regions whose body may not syntactically throw.
+/// Never promotes recorded non-unwinding sentinel faults (`FAULT_OOB`, `FAULT_RO_WRITE`, etc.) into `Thrown`.
 @inline pub fn Cx.may_throw(c: Cx) fails { Thrown } {
-    if c.fault { fail Thrown {} }
+    let _ = c
+}
+
+@cold priv fn fail_bad_jmp(mut c: Cx, env: u32) fails { Thrown } {
+    c.trip(FAULT_BAD_JMP, env)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_BAD_JMP.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = env
+    fail Thrown {}
 }
 
 @cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
+    if c.finalizing != 0u8 || c.finalized || env < RT_LO || env.to_u64() + 4u64 > c.brk || !fits(c, env, 4u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let seq = c.u32(env)
+    if seq == 0u32 { fail_bad_jmp(mut c, env)? }
     c.exc_group = JUMP_GROUP
     c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
     c.exc_data = env
-    c.exc_msg = if env >= RT_LO { c.u32(env) } else { 0u32 }
+    c.exc_msg = seq
+    c.jump_target_seq = seq.to_u64()
     fail Thrown {}
 }
 @cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 @cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 @overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
+    if c.finalizing == 2u8 || c.finalized || c.exited {
+        c.set_errno(EPERM)
+        return -1i32
+    }
     if f == 0u32 { c.set_errno(EINVAL); return -1i32 }
     let n = c.u32(ATEXIT_COUNT)
     if n >= ATEXIT_MAX { c.set_errno(ENOMEM); return -1i32 }
@@ -1314,25 +1574,55 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
     0i32
 }
 
-@cold @overflow(wrap) pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
-    if c.u32(ATEXIT_RUNNING) == 0u32 {
-        c.set_u32(ATEXIT_RUNNING, 1u32)
-        while c.u32(ATEXIT_COUNT) > 0u32 {
-            let n = c.u32(ATEXIT_COUNT) - 1u32
-            c.set_u32(ATEXIT_COUNT, n)
-            let f = c.u32(ATEXIT_TABLE + n * 4u32)
-            if f != 0u32 {
-                let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
-            }
-        }
+/// Runs registered LIFO `atexit` handlers (capped at 64 total invocations), then destructors.
+/// Mirrors lifecycle state into `RT_LIFECYCLE` while host-controlled `Cx` fields remain authoritative.
+@overflow(wrap) pub fn control_run_atexit_and_dtors(mut c: Cx) needs { World } fails { Thrown } {
+    defer {
         c.set_u32(ATEXIT_RUNNING, 0u32)
+        c.set_u32(LIFE_FINALIZING, 0u32)
+        c.set_u32(LIFE_FINALIZED, 1u32)
+        c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    }
+    c.finalizing = 1u8
+    c.set_u32(ATEXIT_RUNNING, 1u32)
+    c.set_u32(LIFE_FINALIZING, 1u32)
+    c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    let ran = 0u32
+    while ran < ATEXIT_MAX {
+        let cnt = c.u32(ATEXIT_COUNT)
+        if cnt == 0u32 { break }
+        if cnt > ATEXIT_MAX { cnt = ATEXIT_MAX }
+        let n = cnt - 1u32
+        c.set_u32(ATEXIT_COUNT, n)
+        let f = c.u32(ATEXIT_TABLE + n * 4u32)
+        ran = ran + 1u32
+        if f != 0u32 {
+            let _ = c.call6(f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+        }
+    }
+    c.finalizing = 2u8
+    c.set_u32(ATEXIT_RUNNING, 0u32)
+    c.set_u32(LIFE_FINALIZING, 2u32)
+}
+
+@cold pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
+    if !c.finalized && c.finalizing == 0u8 {
+        c.finalize()?
     }
     c._Exit(status)?
 }
 
 @cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } {
+    c.exited = true
+    c.exit_status = status
+    c.finalized = true
+    c.finalizing = 0u8
     c.set_i32(EXIT_STATUS, status)
     c.set_u32(EXIT_CALLED, 1u32)
+    c.set_u32(LIFE_FINALIZING, 0u32)
+    c.set_u32(LIFE_FINALIZED, 1u32)
+    c.set_u32(LIFE_CTOR_STATE, c.ctor_state.to_u32())
+    host_close_all(mut c)
     c.exc_group = EXIT_GROUP
     c.exc_code = status.to_u32()
     c.exc_msg = 0u32
@@ -1342,8 +1632,9 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
 @cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { c._Exit(status)? }
 
 /// Returns the exit status if guest code terminated via `exit` or `_Exit`.
+/// Authoritatively reads host-controlled `Cx` fields rather than guest-writable memory.
 pub fn Cx.c2_exit_status(c: Cx) -> Option<i32> {
-    if c.u32(EXIT_CALLED) != 0u32 { .Some(c.i32(EXIT_STATUS)) } else { .None }
+    if c.exited { .Some(c.exit_status) } else { .None }
 }
 
 @cold pub fn Cx.abort(mut c: Cx) fails { Thrown } { c.unreachable()? }
@@ -1353,6 +1644,16 @@ pub fn Cx.c2_exit_status(c: Cx) -> Option<i32> {
     let _ = line
     let _ = condition
     c.unreachable()?
+}
+"#)
+        "control_fini_stub.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+/// Default guest teardown hook staged when optional `control` is absent.
+pub fn control_run_atexit_and_dtors(mut c: Cx) needs { World } fails { Thrown } {
+    let _ = c
 }
 "#)
         "ctype.blood" => .Some(r#"// c2blood
@@ -1513,7 +1814,6 @@ namespace rt
 //   0x010000  the shadow stack, growing up
 //   0x810000  static data of the C sources, then the heap
 
-pub const RT_LO: u32 = 0x1000u32
 pub const STACK_LO: u32 = 0x10000u32
 pub const STACK_HI: u32 = 0x810000u32
 pub const DATA_LO: u32 = 0x810000u32
@@ -1557,6 +1857,33 @@ pub const FAULT_DOUBLE_FREE: u8 = 5u8
 pub const FAULT_HEAP: u8 = 6u8
 pub const FAULT_STEP_LIMIT: u8 = 7u8
 pub const FAULT_NULL_DEREF: u8 = 8u8
+pub const FAULT_RO_WRITE: u8 = 9u8
+pub const FAULT_CANARY: u8 = 10u8
+pub const FAULT_BAD_JMP: u8 = 11u8
+pub const FAULT_UNREACHABLE: u8 = 12u8
+
+/// Exception group identifying fatal unwinding guest faults (`"faul"`).
+pub const FAULT_GROUP: u32 = 0x6661756cu32
+
+/// Canonical symbolic name for a structured guest fault code (`0..12`).
+pub fn fault_name(code: u8) -> str {
+    match code {
+        0u8 => "FAULT_NONE"
+        1u8 => "FAULT_OOB"
+        2u8 => "FAULT_STACK"
+        3u8 => "FAULT_CALL"
+        4u8 => "FAULT_BAD_FREE"
+        5u8 => "FAULT_DOUBLE_FREE"
+        6u8 => "FAULT_HEAP"
+        7u8 => "FAULT_STEP_LIMIT"
+        8u8 => "FAULT_NULL_DEREF"
+        9u8 => "FAULT_RO_WRITE"
+        10u8 => "FAULT_CANARY"
+        11u8 => "FAULT_BAD_JMP"
+        12u8 => "FAULT_UNREACHABLE"
+        _ => "FAULT_UNKNOWN"
+    }
+}
 
 pub struct Cx {
     pub host: Host = Host.new()
@@ -1573,7 +1900,7 @@ pub struct Cx {
     pub sp: u32
     /// Monotonic counter identifying each dynamic setjmp invocation.
     pub jump_seq: u32
-    /// Something read or wrote outside memory.
+    /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
     /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
     pub fault_code: u8
@@ -1583,15 +1910,65 @@ pub struct Cx {
     pub exc_code: u32
     pub exc_msg: u32
     pub exc_data: u32
+    /// Host-controlled terminal and lifecycle state (never read back from guest memory).
+    pub finalized: bool = false
+    pub finalizing: u8 = 0u8
+    pub exited: bool = false
+    pub exit_status: i32 = 0i32
+    pub ctor_state: u8 = 0u8
+    pub jump_target_seq: u64 = 0u64
+    /// Read-only static data bounds `[ro_lo, ro_hi)`; empty when `ro_lo == ro_hi`.
+    pub ro_lo: u32 = 0u32
+    pub ro_hi: u32 = 0u32
+    /// Authoritative allocator metadata and FIFO quarantine queue (active when canaries/quarantine enabled).
+    pub alloc_meta: Map<u32, AllocMeta> = Map.new<u32, AllocMeta>()
+    pub quarantine: Vec<u32> = []
+    /// Host-owned resource tables (non-linear; expanded in v1.0).
+    pub res: HostResources = HostResources.new()
 }
 
 /// Records a machine fault, preserving the first fault code and address.
 @cold pub fn Cx.trip(mut c: Cx, code: u8, addr: u32) {
-    c.fault = true
-    if c.fault_code == FAULT_NONE {
+    if !c.fault {
+        c.fault = true
         c.fault_code = code
         c.fault_addr = addr
     }
+}
+
+/// Returns true once the machine has faulted, finalized, or exited and must not run further guest code.
+@inline pub fn Cx.is_terminal(c: Cx) -> bool {
+    c.fault || c.finalized || c.exited
+}
+
+/// Idempotently runs guest teardown (`atexit` handlers and destructors when `control` is staged)
+/// and unconditionally closes unborrowed host resources even if guest teardown throws.
+pub fn Cx.finalize(mut c: Cx) needs { World } fails { Thrown } {
+    if c.finalized || c.finalizing != 0u8 { return }
+    defer {
+        c.finalized = true
+        c.finalizing = 0u8
+        host_close_all(mut c)
+    }
+    control_run_atexit_and_dtors(mut c)?
+}
+
+/// Centralized write barrier preflighting null-page, read-only static bounds, and dynamic backing bounds.
+@inline pub fn Cx.write_ok(mut c: Cx, p: u32, width: u32) -> bool {
+    if width == 0u32 { return true }
+    let p64 = p.to_u64()
+    let end64 = p64 + width.to_u64()
+    if DEBUG_SAFETY {
+        if p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return false }
+        if c.ro_lo < c.ro_hi && p64 < c.ro_hi.to_u64() && end64 > c.ro_lo.to_u64() {
+            c.trip(FAULT_RO_WRITE, p)
+            return false
+        }
+    }
+    if DYN_MEM || std.os.target() is .Windows {
+        if end64 > c.m.len() { c.trip(FAULT_OOB, p); return false }
+    }
+    true
 }
 
 /// Sets an optional logical heap byte limit (0 removes the cap).
@@ -1611,7 +1988,7 @@ pub struct Cx {
 
 @cold priv fn Cx.step_exhausted(mut c: Cx) fails { Thrown } {
     c.trip(FAULT_STEP_LIMIT, 0u32)
-    c.exc_group = 1u32
+    c.exc_group = FAULT_GROUP
     c.exc_code = FAULT_STEP_LIMIT.to_u32()
     c.exc_msg = 0u32
     c.exc_data = 0u32
@@ -1683,41 +2060,37 @@ pub struct Cx {
 
 @inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
 @inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 1u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        put_u8(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 2u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u16_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 4u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u32_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
 @inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
-    if DEBUG_SAFETY && p < RT_LO { c.trip(FAULT_NULL_DEREF, p); return }
+    if !c.write_ok(p, 8u32) { return }
     if DYN_MEM || std.os.target() is .Windows {
-        let i = p.to_u64()
         let n = c.m.len()
-        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
+        std.bytes.store_u64_le_slice(mut c.m[0u64..n], p.to_u64(), v)
         return
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
@@ -1846,9 +2219,10 @@ pub struct Cx {
 /// Report shadow stack exhaustion to the embedding caller.
 @cold fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
     c.trip(FAULT_STACK, c.sp)
-    c.exc_group = 1u32
-    c.exc_code = 6u32
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_STACK.to_u32()
     c.exc_msg = 0u32
+    c.exc_data = c.sp
     fail Thrown {}
 }
 "#)
@@ -2217,19 +2591,37 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
 /// length the text has, or -1.
 @overflow(wrap) priv fn format(mut c: Cx, to: u32, room: u32, fmt: u32, args: u32) -> i32 {
     let start = to.to_u64()
+    if DEBUG_SAFETY {
+        if room == 0u32 {
+            let o = Out { at: start, end: start }
+            return format_all(mut c, mut o, fmt, args, false)
+        }
+        let dry_o = Out { at: start, end: start }
+        let dry_n = format_all(mut c, mut dry_o, fmt, args, true)
+        if dry_n < 0i32 { return dry_n }
+        let write_bytes = std.num.min(room.to_u64(), dry_n.to_u64() + 1u64)
+        if !c.write_ok(to, write_bytes.to_u32()) { return dry_n }
+        if start + write_bytes > c.mem_len() { c.trip(FAULT_OOB, to); return dry_n }
+        let end = start + write_bytes - 1u64
+        let o = Out { at: start, end }
+        let n = format_all(mut c, mut o, fmt, args, false)
+        c.set_u8(std.num.min(o.at, end).to_u32(), 0u8)
+        return n
+    }
     let end = start
+    let can_write = false
     if room != 0u32 {
         // Never past the end of the memory, and never in its first bytes.
-        let last = std.num.min(start + room.to_u64(), c.m.len())
-        if to >= RT_LO && last > start { end = last - 1u64 } else { c.fault = true }
+        let last = std.num.min(start + room.to_u64(), c.mem_len())
+        if to >= RT_LO && last > start { end = last - 1u64; can_write = true } else { c.trip(FAULT_OOB, to) }
     }
     let o = Out { at: start, end }
-    let n = format_all(mut c, mut o, fmt, args)
-    if room != 0u32 { c.set_u8(std.num.min(o.at, end).to_u32(), 0u8) }
+    let n = format_all(mut c, mut o, fmt, args, false)
+    if can_write { c.set_u8(std.num.min(o.at, end).to_u32(), 0u8) }
     n
 }
 
-@overflow(wrap) priv fn format_all(mut c: Cx, mut o: Out, fmt: u32, args: u32) -> i32 {
+@overflow(wrap) priv fn format_all(mut c: Cx, mut o: Out, fmt: u32, args: u32, dry: bool) -> i32 {
     let start = o.at
     let f = fmt
     let va = args
@@ -2471,7 +2863,7 @@ priv fn hex_pairs(upper: bool) -> [u16; 256] {
             let p = c.u32(va)
             va = va + 8u32
             let n = o.at - start
-            if p != 0u32 { match s.size { 1u8 => c.set_u8(p, n.to_u8()), 2u8 => c.set_u16(p, n.to_u16()), 4u8 => c.set_u32(p, n.to_u32()), _ => c.set_u64(p, n) } }
+            if !dry && p != 0u32 { match s.size { 1u8 => c.set_u8(p, n.to_u8()), 2u8 => c.set_u16(p, n.to_u16()), 4u8 => c.set_u32(p, n.to_u32()), _ => c.set_u64(p, n) } }
         } else if ch == 0u8 {
             f = f - 1u32
         } else {
@@ -2777,7 +3169,7 @@ pub fn Cx.vasprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 {
 }
 pub fn Cx.asprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 { c.vasprintf(out, fmt, va) }
 
-priv const THREAD_LOCALE: u32 = 0x119c
+priv const THREAD_LOCALE: u32 = 0x119cu32
 "#)
         "host.blood" => .Some(r#"namespace rt
 
@@ -2785,6 +3177,36 @@ priv const THREAD_LOCALE: u32 = 0x119c
 /// Every machine owns its callback state. No host addresses enter guest memory.
 pub struct Host {}
 pub fn Host.new() -> Host { Host {} }
+"#)
+        "host_close_stub.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+/// Default idempotent host-resource teardown hook (no-op when no OS handle
+/// modules own host descriptors on `Cx.res`).
+pub fn host_close_all(mut c: Cx) {
+    let _ = c
+}
+"#)
+        "host_res.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Host-owned resource container stored directly on `Cx` (non-linear)
+// ============================================================================
+//
+// Expanded in v1.0 to own per-FD slots, shared Open File Descriptions, and
+// socket state independently from guest-writable `RT_LO` memory. Must never
+// contain `linear` fields so `Cx` stays non-linear.
+
+pub struct HostResources {
+    pub ready: bool = false
+}
+
+pub fn HostResources.new() -> HostResources { HostResources {} }
 "#)
         "marshal.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -2809,9 +3231,11 @@ priv const ADDR_SPACE: u64 = 0x100000000u64
 /// or `addr + data.len()` exceeds guest memory.
 pub fn put_bytes(mut c: Cx, addr: u32, data: [u8]) -> bool {
     if data.is_empty() { return true }
+    let n = data.len()
+    if n > 0xffffffffu64 { return false }
+    if !c.write_ok(addr, n.to_u32()) { return false }
     if addr < RT_LO { return false }
     let start = addr.to_u64()
-    let n = data.len()
     let cap = guest_bound(c)
     if n > cap || start > cap - n { return false }
     c.m.copy_from_slice(start, data, 0u64, n)
@@ -2904,9 +3328,9 @@ pub fn read_cstr(c: Cx, addr: u32, max_len: u64) -> Option<str> {
     .Some(std.text.from_utf8_lossy(c.m[addr.to_u64()..nul]))
 }
 
-/// Returns `true` when the machine has not faulted and its shadow stack pointer equals `expected_sp`.
+/// Returns `true` when the machine is not terminal and its shadow stack pointer equals `expected_sp`.
 @inline pub fn is_healthy(c: Cx, expected_sp: u32) -> bool {
-    !c.fault && c.sp == expected_sp
+    !c.is_terminal() && c.sp == expected_sp
 }
 "#)
         "math.blood" => .Some(r#"// c2blood
@@ -3159,6 +3583,270 @@ pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
 }
 pub fn Cx.frexp(mut c: Cx, x: f64, e: u32) -> f64 { let (m, n) = split(x); c.set_i32(e, n); m }
 pub fn Cx.frexpf(mut c: Cx, x: f32, e: u32) -> f32 { let (m, n) = split(x.to_f64()); c.set_i32(e, n); m.to_f32() }
+
+/// Exact IEEE 754 binary64 remainder `x - n * y` (ties to even `n`).
+pub fn Cx.remainder(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    if x.abs() == INFINITY || y == 0.0 { return std.f64.NAN }
+    if y.abs() == INFINITY { return x }
+    let sx = (x.to_bits() >> 63u64) != 0u64
+    let ax = x.abs()
+    let ay = y.abs()
+    let r = if ay < std.f64.from_bits(0x7fe0000000000000u64) { ax % (2.0 * ay) } else { ax }
+    let res = if r < ay {
+        if r > ay - r { r - ay } else { r }
+    } else {
+        let r1 = r - ay
+        if r1 >= ay - r1 { r1 - ay } else { r1 }
+    }
+    if sx { -res } else { res }
+}
+
+/// Exact IEEE 754 binary32 remainder `x - n * y` (ties to even `n`).
+pub fn Cx.remainderf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x || y != y { return x + y }
+    if x.abs() == std.f32.INFINITY || y == 0.0f32 { return std.f32.NAN }
+    if y.abs() == std.f32.INFINITY { return x }
+    let sx = (x.to_bits() >> 31u32) != 0u32
+    let ax = x.abs()
+    let ay = y.abs()
+    let r = if ay < std.f32.from_bits(0x7f000000u32) { ax % (2.0f32 * ay) } else { ax }
+    let res = if r < ay {
+        if r > ay - r { r - ay } else { r }
+    } else {
+        let r1 = r - ay
+        if r1 >= ay - r1 { r1 - ay } else { r1 }
+    }
+    if sx { -res } else { res }
+}
+
+/// IEEE 754 next representable binary64 value from `x` toward `y`.
+@overflow(wrap) pub fn Cx.nextafter(mut c: Cx, x: f64, y: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    if x == y { return y }
+    if x == 0.0 {
+        return std.f64.from_bits(if y < 0.0 { 0x8000000000000001u64 } else { 1u64 })
+    }
+    let bx = x.to_bits()
+    let next = if (x > 0.0 && y > x) || (x < 0.0 && y < x) { bx + 1u64 } else { bx - 1u64 }
+    std.f64.from_bits(next)
+}
+
+/// IEEE 754 next representable binary32 value from `x` toward `y`.
+@overflow(wrap) pub fn Cx.nextafterf(mut c: Cx, x: f32, y: f32) -> f32 {
+    if x != x || y != y { return x + y }
+    if x == y { return y }
+    if x == 0.0f32 {
+        return std.f32.from_bits(if y < 0.0f32 { 0x80000001u32 } else { 1u32 })
+    }
+    let bx = x.to_bits()
+    let next = if (x > 0.0f32 && y > x) || (x < 0.0f32 && y < x) { bx + 1u32 } else { bx - 1u32 }
+    std.f32.from_bits(next)
+}
+
+@inline pub fn Cx.fma(mut c: Cx, x: f64, y: f64, z: f64) -> f64 { std.f64.fma(x, y, z) }
+@inline pub fn Cx.fmaf(mut c: Cx, x: f32, y: f32, z: f32) -> f32 { std.f32.fma(x, y, z) }
+
+// ---------------------------------------------------------------------------
+// Canonical wasm32-ilp32-ld64-v1 `long double` (*l) binary64 math wrappers
+// ---------------------------------------------------------------------------
+
+@inline pub fn Cx.fabsl(mut c: Cx, x: f64) -> f64 { c.fabs(x) }
+@inline pub fn Cx.floorl(mut c: Cx, x: f64) -> f64 { c.floor(x) }
+@inline pub fn Cx.ceill(mut c: Cx, x: f64) -> f64 { c.ceil(x) }
+@inline pub fn Cx.truncl(mut c: Cx, x: f64) -> f64 { c.trunc(x) }
+@inline pub fn Cx.roundl(mut c: Cx, x: f64) -> f64 { c.round(x) }
+@inline pub fn Cx.rintl(mut c: Cx, x: f64) -> f64 { c.rint(x) }
+@inline pub fn Cx.nearbyintl(mut c: Cx, x: f64) -> f64 { c.nearbyint(x) }
+@inline pub fn Cx.sqrtl(mut c: Cx, x: f64) -> f64 { c.sqrt(x) }
+@inline pub fn Cx.cbrtl(mut c: Cx, x: f64) -> f64 { c.cbrt(x) }
+pub fn Cx.fmodl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmod(x, y) }
+pub fn Cx.remainderl(mut c: Cx, x: f64, y: f64) -> f64 { c.remainder(x, y) }
+pub fn Cx.fminl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmin(x, y) }
+pub fn Cx.fmaxl(mut c: Cx, x: f64, y: f64) -> f64 { c.fmax(x, y) }
+pub fn Cx.sinl(mut c: Cx, x: f64) -> f64 { c.sin(x) }
+pub fn Cx.cosl(mut c: Cx, x: f64) -> f64 { c.cos(x) }
+pub fn Cx.tanl(mut c: Cx, x: f64) -> f64 { c.tan(x) }
+pub fn Cx.asinl(mut c: Cx, x: f64) -> f64 { c.asin(x) }
+pub fn Cx.acosl(mut c: Cx, x: f64) -> f64 { c.acos(x) }
+pub fn Cx.atanl(mut c: Cx, x: f64) -> f64 { c.atan(x) }
+pub fn Cx.atan2l(mut c: Cx, y: f64, x: f64) -> f64 { c.atan2(y, x) }
+pub fn Cx.sinhl(mut c: Cx, x: f64) -> f64 { c.sinh(x) }
+pub fn Cx.coshl(mut c: Cx, x: f64) -> f64 { c.cosh(x) }
+pub fn Cx.tanhl(mut c: Cx, x: f64) -> f64 { c.tanh(x) }
+pub fn Cx.asinhl(mut c: Cx, x: f64) -> f64 { c.asinh(x) }
+pub fn Cx.acoshl(mut c: Cx, x: f64) -> f64 { c.acosh(x) }
+pub fn Cx.atanhl(mut c: Cx, x: f64) -> f64 { c.atanh(x) }
+pub fn Cx.expl(mut c: Cx, x: f64) -> f64 { c.exp(x) }
+pub fn Cx.exp2l(mut c: Cx, x: f64) -> f64 { c.exp2(x) }
+pub fn Cx.expm1l(mut c: Cx, x: f64) -> f64 { c.expm1(x) }
+pub fn Cx.logl(mut c: Cx, x: f64) -> f64 { c.log(x) }
+pub fn Cx.log2l(mut c: Cx, x: f64) -> f64 { c.log2(x) }
+pub fn Cx.log10l(mut c: Cx, x: f64) -> f64 { c.log10(x) }
+pub fn Cx.log1pl(mut c: Cx, x: f64) -> f64 { c.log1p(x) }
+pub fn Cx.logbl(mut c: Cx, x: f64) -> f64 { c.logb(x) }
+pub fn Cx.ilogbl(mut c: Cx, x: f64) -> i32 { c.ilogb(x) }
+pub fn Cx.powl(mut c: Cx, x: f64, n: f64) -> f64 { c.pow(x, n) }
+pub fn Cx.hypotl(mut c: Cx, x: f64, y: f64) -> f64 { c.hypot(x, y) }
+@inline pub fn Cx.copysignl(mut c: Cx, x: f64, y: f64) -> f64 { c.copysign(x, y) }
+pub fn Cx.nextafterl(mut c: Cx, x: f64, y: f64) -> f64 { c.nextafter(x, y) }
+pub fn Cx.erfl(mut c: Cx, x: f64) -> f64 { c.erf(x) }
+pub fn Cx.erfcl(mut c: Cx, x: f64) -> f64 { c.erfc(x) }
+pub fn Cx.fdiml(mut c: Cx, x: f64, y: f64) -> f64 { c.fdim(x, y) }
+pub fn Cx.lroundl(mut c: Cx, x: f64) -> i32 { c.lround(x) }
+pub fn Cx.llroundl(mut c: Cx, x: f64) -> i64 { c.llround(x) }
+pub fn Cx.lrintl(mut c: Cx, x: f64) -> i32 { c.lrint(x) }
+pub fn Cx.llrintl(mut c: Cx, x: f64) -> i64 { c.llrint(x) }
+pub fn Cx.modfl(mut c: Cx, x: f64, iptr: u32) -> f64 { c.modf(x, iptr) }
+pub fn Cx.ldexpl(mut c: Cx, x: f64, n: i32) -> f64 { c.ldexp(x, n) }
+pub fn Cx.scalbnl(mut c: Cx, x: f64, n: i32) -> f64 { c.scalbn(x, n) }
+pub fn Cx.scalblnl(mut c: Cx, x: f64, n: i32) -> f64 { c.scalbln(x, n) }
+pub fn Cx.frexpl(mut c: Cx, x: f64, e: u32) -> f64 { c.frexp(x, e) }
+@inline pub fn Cx.fmal(mut c: Cx, x: f64, y: f64, z: f64) -> f64 { c.fma(x, y, z) }
+"#)
+        "memmap.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// ============================================================================
+// Guest fixed-memory partition table: contiguous half-open [RT_LO, RT_HI)
+// ============================================================================
+//
+// This module contains ONLY `pub const RT_*: u32` declarations partitioning
+// [0x1000, 0x10000) (61,440 bytes) into disjoint half-open [LO, HI) zones.
+// Do not define methods or runtime variable address exports in this file.
+
+pub const RT_LO: u32 = 0x1000u32
+pub const RT_HI: u32 = 0x10000u32
+
+// errno (16 bytes)
+pub const RT_ERRNO_LO: u32 = 0x1000u32
+pub const RT_ERRNO_HI: u32 = 0x1010u32
+
+// strings (16 bytes)
+pub const RT_STRINGS_LO: u32 = 0x1010u32
+pub const RT_STRINGS_HI: u32 = 0x1020u32
+
+// ctype / wchar / format / scan locale words (16 bytes)
+pub const RT_LOCALE_LO: u32 = 0x1020u32
+pub const RT_LOCALE_HI: u32 = 0x1030u32
+
+// reserved (32 bytes)
+pub const RT_RES_1030_LO: u32 = 0x1030u32
+pub const RT_RES_1030_HI: u32 = 0x1050u32
+
+// capture (8 bytes)
+pub const RT_CAPTURE_LO: u32 = 0x1050u32
+pub const RT_CAPTURE_HI: u32 = 0x1058u32
+
+// reserved (316 bytes)
+pub const RT_RES_1058_LO: u32 = 0x1058u32
+pub const RT_RES_1058_HI: u32 = 0x1194u32
+
+// math / format floating-point and thread-locale words (12 bytes)
+pub const RT_FP_LO: u32 = 0x1194u32
+pub const RT_FP_HI: u32 = 0x11a0u32
+
+// reserved (96 bytes)
+pub const RT_RES_11A0_LO: u32 = 0x11a0u32
+pub const RT_RES_11A0_HI: u32 = 0x1200u32
+
+// ctype static struct lconv (128 bytes)
+pub const RT_LCONV_LO: u32 = 0x1200u32
+pub const RT_LCONV_HI: u32 = 0x1280u32
+
+// reserved (384 bytes)
+pub const RT_RES_1280_LO: u32 = 0x1280u32
+pub const RT_RES_1280_HI: u32 = 0x1400u32
+
+// alloc heap bins and slab metadata (11,264 bytes)
+pub const RT_ALLOC_LO: u32 = 0x1400u32
+pub const RT_ALLOC_HI: u32 = 0x4000u32
+
+// real_text decimal formatting scratch buffer (4,096 bytes)
+pub const RT_DIGITS_LO: u32 = 0x4000u32
+pub const RT_DIGITS_HI: u32 = 0x5000u32
+
+// os_net socket table and DNS scratch (8,192 bytes)
+pub const RT_NET_LO: u32 = 0x5000u32
+pub const RT_NET_HI: u32 = 0x7000u32
+
+// reserved (4,096 bytes)
+pub const RT_RES_7000_LO: u32 = 0x7000u32
+pub const RT_RES_7000_HI: u32 = 0x8000u32
+
+// scan scratch buffer (1,024 bytes)
+pub const RT_SCAN_LO: u32 = 0x8000u32
+pub const RT_SCAN_HI: u32 = 0x8400u32
+
+// reserved (3,072 bytes)
+pub const RT_RES_8400_LO: u32 = 0x8400u32
+pub const RT_RES_8400_HI: u32 = 0x9000u32
+
+// control atexit / exit state (272 bytes)
+pub const RT_CONTROL_LO: u32 = 0x9000u32
+pub const RT_CONTROL_HI: u32 = 0x9110u32
+
+// control lifecycle guest mirror words (16 bytes)
+pub const RT_LIFECYCLE_LO: u32 = 0x9110u32
+pub const RT_LIFECYCLE_HI: u32 = 0x9120u32
+
+// reserved (224 bytes)
+pub const RT_RES_9120_LO: u32 = 0x9120u32
+pub const RT_RES_9120_HI: u32 = 0x9200u32
+
+// stdio pure in-memory FILE state (1,024 bytes)
+pub const RT_STDIO_LO: u32 = 0x9200u32
+pub const RT_STDIO_HI: u32 = 0x9600u32
+
+// time deterministic UTC calendar state (512 bytes)
+pub const RT_TIME_LO: u32 = 0x9600u32
+pub const RT_TIME_HI: u32 = 0x9800u32
+
+// wchar mbstate_t slots (256 bytes)
+pub const RT_WCHAR_LO: u32 = 0x9800u32
+pub const RT_WCHAR_HI: u32 = 0x9900u32
+
+// os_clock host clock and tm state (256 bytes)
+pub const RT_OS_CLOCK_LO: u32 = 0x9900u32
+pub const RT_OS_CLOCK_HI: u32 = 0x9a00u32
+
+// os_env getenv ring buffer (8,192 bytes)
+pub const RT_OS_ENV_LO: u32 = 0x9a00u32
+pub const RT_OS_ENV_HI: u32 = 0xba00u32
+
+// os_fd guest descriptor table (2,560 bytes)
+pub const RT_OS_FD_LO: u32 = 0xba00u32
+pub const RT_OS_FD_HI: u32 = 0xc400u32
+
+// os_fs reserved zone (3,072 bytes)
+pub const RT_OS_FS_LO: u32 = 0xc400u32
+pub const RT_OS_FS_HI: u32 = 0xd000u32
+
+// os_stdio host-backed FILE state (4,096 bytes)
+pub const RT_OS_STDIO_LO: u32 = 0xd000u32
+pub const RT_OS_STDIO_HI: u32 = 0xe000u32
+
+// st_pthread single-threaded key slots (1,024 bytes)
+pub const RT_ST_PTHREAD_LO: u32 = 0xe000u32
+pub const RT_ST_PTHREAD_HI: u32 = 0xe400u32
+
+// os_process reservation (1,024 bytes)
+pub const RT_OS_PROCESS_LO: u32 = 0xe400u32
+pub const RT_OS_PROCESS_HI: u32 = 0xe800u32
+
+// os_signal reserved (1,024 bytes)
+pub const RT_OS_SIGNAL_LO: u32 = 0xe800u32
+pub const RT_OS_SIGNAL_HI: u32 = 0xec00u32
+
+// dl static registry error buffer and counters (1,024 bytes)
+pub const RT_DL_LO: u32 = 0xec00u32
+pub const RT_DL_HI: u32 = 0xf000u32
+
+// reserved for future Tier 3 only (4,096 bytes)
+pub const RT_RES_F000_LO: u32 = 0xf000u32
+pub const RT_RES_F000_HI: u32 = 0x10000u32
 "#)
         "number.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
@@ -3491,6 +4179,7 @@ pub fn Cx.strtod(mut c: Cx, s: u32, end: u32) -> f64 {
     if r.range { c.set_errno(ERANGE) }
     r.v
 }
+pub fn Cx.strtold(mut c: Cx, s: u32, end: u32) -> f64 { c.strtod(s, end) }
 pub fn Cx.strtod_l(mut c: Cx, s: u32, end: u32, loc: u32) -> f64 {
     let old = c.i32(THREAD_LOCALE)
     c.set_i32(THREAD_LOCALE, if loc == 0u32 { 1i32 } else { loc.to_i32() })
@@ -3659,9 +4348,11 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
 }
 @inline @overflow(wrap) pub fn Cx.set_bits(mut c: Cx, p: u32, size: u32, bit: u32, width: u32, v: u64) {
     let _ = size
+    if width == 0u32 { return }
     let base = p + (bit >> 3u32)
     let span = ((bit & 7u32) + width + 7u32) >> 3u32
-    if (DYN_MEM || std.os.target() is .Windows) && (base.to_u64() + span.to_u64() > c.m.len()) { c.trip(FAULT_OOB, base); return }
+    if !c.write_ok(base, span) { return }
+    if !fits(c, base, span) { c.trip(FAULT_OOB, base); return }
     let m = c.all_mut()
     write_bits_in(mut m, p, bit, width, v)
 }
@@ -3680,10 +4371,9 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 8u32 { let _ = c.c2_copy8(to, from); return }
     if n == 16u32 { let _ = c.c2_copy16(to, from); return }
     if n == 24u32 {
-        if DYN_MEM || std.os.target() is .Windows {
-            if to.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, to); return }
-            if from.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, from); return }
-        }
+        if !c.write_ok(to, 24u32) { return }
+        if !fits(c, to, 24u32) { c.trip(FAULT_OOB, to); return }
+        if !fits(c, from, 24u32) { c.trip(FAULT_OOB, from); return }
         let m = c.all_mut()
         let (a, b, d) = (m.load_u64_le(from.to_u64()), m.load_u64_le((from + 8u32).to_u64()), m.load_u64_le((from + 16u32).to_u64()))
         std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
@@ -3701,7 +4391,8 @@ pub fn less_or_greater(a: f64, b: f64) -> bool { a < b || a > b }
     if n == 8u32 { let _ = c.c2_fill8(p, 0u8); return }
     if n == 16u32 { let _ = c.c2_fill16(p, 0u8); return }
     if n == 24u32 {
-        if (DYN_MEM || std.os.target() is .Windows) && p.to_u64() + 24u64 > c.m.len() { c.trip(FAULT_OOB, p); return }
+        if !c.write_ok(p, 24u32) { return }
+        if !fits(c, p, 24u32) { c.trip(FAULT_OOB, p); return }
         let m = c.all_mut()
         std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
         std.bytes.store_u64_le_slice(mut m, (p + 8u32).to_u64(), 0u64)
@@ -4495,6 +5186,8 @@ pub fn Cx.time(mut c: Cx, tloc: u32) -> i64 needs { std.sys.Clock } {
 
 pub fn Cx.gettimeofday(mut c: Cx, tv: u32, tz: u32) -> i32 needs { std.sys.Clock } {
     let (sec, nsec) = os_wall_sec_nsec()
+    if tv != 0u32 && !c.write_ok(tv, 12u32) { c.set_errno(EFAULT); return -1i32 }
+    if tz != 0u32 && !c.write_ok(tz, 8u32) { c.set_errno(EFAULT); return -1i32 }
     if tv != 0u32 {
         c.set_i64(tv, sec)
         c.set_i32(tv + 8u32, nsec / 1000i32)
@@ -4514,6 +5207,7 @@ priv fn os_valid_clock(clk: i32) -> bool {
 
 @overflow(wrap) pub fn Cx.clock_gettime(mut c: Cx, clk: i32, ts: u32) -> i32 needs { std.sys.Clock } {
     if ts == 0u32 || !os_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if !c.write_ok(ts, 12u32) { c.set_errno(EFAULT); return -1i32 }
     if clk == OS_CLK_REALTIME {
         let (sec, nsec) = os_wall_sec_nsec()
         c.set_i64(ts, sec)
@@ -4529,6 +5223,7 @@ priv fn os_valid_clock(clk: i32) -> bool {
 pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
     if !os_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
     if ts != 0u32 {
+        if !c.write_ok(ts, 12u32) { c.set_errno(EFAULT); return -1i32 }
         c.set_i64(ts, 0i64)
         c.set_i32(ts + 8u32, 1000i32)
     }
@@ -4537,6 +5232,7 @@ pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
 
 pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 needs { std.sys.Clock } {
     if ts == 0u32 || base != 1i32 { return 0i32 }
+    if !c.write_ok(ts, 12u32) { return 0i32 }
     let (sec, nsec) = os_wall_sec_nsec()
     c.set_i64(ts, sec)
     c.set_i32(ts + 8u32, nsec)
@@ -4796,7 +5492,7 @@ pub fn os_fd_clear(mut c: Cx, fd: i32) {
 }
 
 /// Borrows a host `std.os.Fd` from a raw descriptor stored in the guest fd table.
-/// Caller MUST return it via `os_fd_release` (or close it via `std.sys.Fs.close` / `std.sys.Net.close_quiet`).
+/// Caller MUST return it via `os_fd_release` (or close it via the owning filesystem or network module).
 @inline pub fn os_fd_borrow(raw: i32) -> std.os.Fd { std.os.from_raw(raw) }
 
 /// Releases a borrowed `std.os.Fd` back to its raw descriptor without closing it.
@@ -4847,7 +5543,7 @@ pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { FsCaps, SockCaps } {
 }
 
 @overflow(wrap) pub fn Cx.fstat(mut c: Cx, fd: i32, out: u32) -> i32 needs { FsCaps, SockCaps } {
-    if out < RT_LO || !fits(c, out, 96u32) {
+    if out < RT_LO || !fits(c, out, 96u32) || !c.write_ok(out, 96u32) {
         c.set_errno(EFAULT)
         return -1i32
     }
@@ -5193,7 +5889,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind != OS_FD_FILE { c.set_errno(ESPIPE); return -1i32 }
     if (os_fd_flags(mut c, fd) & OS_O_ACCMODE) == OS_O_WRONLY { c.set_errno(EBADF); return -1i32 }
     if count == 0u32 { return 0i32 }
-    if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+    if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
 
     let raw = os_fd_raw(mut c, fd)
     let want = std.num.min(count.to_u64(), 0x7fffffffu64)
@@ -5240,7 +5936,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     }
     if kind == OS_FD_STDIN {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), OS_RW_CHUNK)
         let tmp = std.bytes.Bytes.with_capacity(want)
@@ -5294,7 +5990,7 @@ pub fn os_fs_close_fd(mut c: Cx, fd: i32) -> i32 needs { FsCaps } {
     if kind == OS_FD_NONE || kind == OS_FD_STDIN { c.set_errno(EBADF); return -1i32 }
     if kind == OS_FD_STDOUT || kind == OS_FD_STDERR {
         if count == 0u32 { return 0i32 }
-        if buf < RT_LO || !fits(c, buf, count) { c.set_errno(EFAULT); return -1i32 }
+        if buf < RT_LO || !fits(c, buf, count) || !c.write_ok(buf, count) { c.set_errno(EFAULT); return -1i32 }
         let raw = os_fd_raw(mut c, fd)
         let want = std.num.min(count.to_u64(), 0x7fffffffu64)
         let start = buf.to_u64()
@@ -5499,7 +6195,7 @@ pub fn Cx.flock(mut c: Cx, fd: i32, operation: i32) -> i32 needs { std.sys.Fs } 
 // ---------------------------------------------------------------------------
 
 pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
     let r = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
     match r {
@@ -5509,7 +6205,7 @@ pub fn Cx.stat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 }
 
 pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let .Some(p) = os_fs_read_path(mut c, path) else { return -1i32 }
     let r = try { std.sys.Fs.lstat(p)? }
     match r {
@@ -5519,7 +6215,7 @@ pub fn Cx.lstat(mut c: Cx, path: u32, out: u32) -> i32 needs { std.sys.Fs } {
 }
 
 @overflow(wrap) pub fn os_fs_fstat_fd(mut c: Cx, fd: i32, out: u32) -> i32 needs { FsCaps } {
-    if out < RT_LO || !fits(c, out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
+    if out < RT_LO || !fits(c, out, ST_TOTAL) || !c.write_ok(out, ST_TOTAL) { c.set_errno(EFAULT); return -1i32 }
     let kind = os_fd_kind(mut c, fd)
     if kind == OS_FD_NONE { c.set_errno(EBADF); return -1i32 }
     if kind != OS_FD_FILE {
@@ -5654,7 +6350,7 @@ pub fn Cx.access(mut c: Cx, path: u32, amode: i32) -> i32 needs { std.sys.Fs } {
             c.set_errno(ENAMETOOLONG)
             return 0u32
         }
-        if resolved_path < RT_LO || !fits(c, resolved_path, (len + 1u64).to_u32()) {
+        if resolved_path < RT_LO || !fits(c, resolved_path, (len + 1u64).to_u32()) || !c.write_ok(resolved_path, (len + 1u64).to_u32()) {
             c.set_errno(EFAULT)
             return 0u32
         }
@@ -5823,6 +6519,12 @@ pub fn os_fs_write_fd(mut c: Cx, fd: i32, buf: u32, count: u32) -> i32 needs { F
     -1i32
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_1(name: str) -> Option<str> {
+    match name {
         "os_net.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -7028,7 +7730,7 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
     }
     let fam = c.i32(slot + SK_FAMILY)
     let .Some(target) = os_decode_ip_sockaddr(mut c, fam, dest_addr, addrlen) else { return -1i32 }
-    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len)) {
+    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len) || !c.write_ok(buf, len)) {
         c.set_errno(EFAULT)
         return -1i32
     }
@@ -7084,7 +7786,7 @@ pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { std.sys.Net } {
         c.set_errno(if err != 0i32 { err } else { ECONNREFUSED })
         return -1i32
     }
-    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len)) {
+    if len > 0u32 && (buf < RT_LO || !fits(c, buf, len) || !c.write_ok(buf, len)) {
         c.set_errno(EFAULT)
         return -1i32
     }
@@ -7315,7 +8017,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
     }
     let .Some(s) = os_net_read_cstr_opt(mut c, src, 256u64) else { return 0i32 }
     if af == OS_AF_INET {
-        if !fits(c, dst, 4u32) { c.set_errno(EFAULT); return -1i32 }
+        if !fits(c, dst, 4u32) || !c.write_ok(dst, 4u32) { c.set_errno(EFAULT); return -1i32 }
         let parsed = try { std.sys.Ipv4Addr.parse(s)? }
         return match parsed {
             .Ok(ip) => {
@@ -7326,7 +8028,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
             .Err(_) => 0i32
         }
     }
-    if !fits(c, dst, 16u32) { c.set_errno(EFAULT); return -1i32 }
+    if !fits(c, dst, 16u32) || !c.write_ok(dst, 16u32) { c.set_errno(EFAULT); return -1i32 }
     let parsed = try { std.sys.Ipv6Addr.parse(s)? }
     match parsed {
         .Ok(ip) => {
@@ -7363,7 +8065,7 @@ pub fn Cx.getpeername(mut c: Cx, fd: i32, addr: u32, addrlen: u32) -> i32 {
         c.set_errno(ENOSPC)
         return 0u32
     }
-    if !fits(c, dst, len + 1u32) {
+    if !fits(c, dst, len + 1u32) || !c.write_ok(dst, len + 1u32) {
         c.set_errno(EFAULT)
         return 0u32
     }
@@ -8297,7 +8999,7 @@ priv const OS_GRND_VALID_MASK: u32 = 7u32
 
 @overflow(wrap) priv fn os_random_fill(mut c: Cx, buf: u32, len: u32) -> bool needs { std.sys.Random } {
     if len == 0u32 { return true }
-    if buf < RT_LO || !fits(c, buf, len) {
+    if buf < RT_LO || !fits(c, buf, len) || !c.write_ok(buf, len) {
         c.set_errno(EFAULT)
         return false
     }
@@ -8789,7 +9491,7 @@ priv fn os_stream_write_byte(mut c: Cx, fp: u32, b: u8) -> i32 needs { std.sys.F
         return 0u32
     }
     if n == 0u32 { return 0u32 }
-    if dst < RT_LO || !fits(c, dst, n) {
+    if dst < RT_LO || !fits(c, dst, n) || !c.write_ok(dst, n) {
         c.set_u32(f + OF_FLAGS, flags | OSF_ERR)
         c.set_errno(EFAULT)
         return 0u32
@@ -9325,6 +10027,7 @@ pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 needs { std.sys.Fs, std.sys.Stdio, 
 
 @overflow(wrap) pub fn Cx.fgets(mut c: Cx, buf: u32, n: i32, fp: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, SockCaps } {
     if buf == 0u32 || n <= 0i32 { return 0u32 }
+    if !c.write_ok(buf, n.to_u32()) { c.set_errno(EFAULT); return 0u32 }
     let f = os_resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return 0u32 }
     let flags = c.u32(f + OF_FLAGS)
@@ -9789,6 +10492,8 @@ priv fn pairs() -> [u16; 100] {
 
 /// The last `n` digits of `v`, with zeros in front if it has fewer.
 @inline @overflow(wrap) priv fn put_digits(mut c: Cx, p: u32, v: u64, n: u32) {
+    if n == 0u32 { return }
+    if !c.write_ok(p, n) { return }
     let at = p.to_u64() + n.to_u64()
     if at > c.mem_len() || p < RT_LO { c.trip(FAULT_OOB, p); return }
     let from = p.to_u64()
@@ -9836,8 +10541,8 @@ namespace rt
 //
 // The scanner works on in-memory text. Wide string conversions are unsupported.
 
-priv const SCAN_TEXT: u32 = 0x8000
-priv const SCAN_ROOM: u32 = 513
+priv const SCAN_TEXT: u32 = 0x8000u32
+priv const SCAN_ROOM: u32 = 513u32
 
 priv struct Scan {
     p: u32
@@ -10001,15 +10706,19 @@ priv struct Scan {
 
 /// Copies a piece of the text to where it can end with a zero.
 @overflow(wrap) priv fn piece(mut c: Cx, from: u32, n: u32) -> u32 {
-    let to = if n < 2048 { SCAN_TEXT } else { c.malloc(n + 1) }
+    let to = if n < SCAN_ROOM { SCAN_TEXT } else { c.malloc(n + 1u32) }
+    if to == 0u32 { return 0u32 }
     copy(mut c, to, from, n)
-    c.set_u8(to + n, 0)
+    c.set_u8(to + n, 0u8)
     to
 }
 
 /// Stores a whole number in a variable of `size` bytes.
 @inline priv fn store_whole(mut c: Cx, p: u32, v: u64, size: u32) {
-    if p == 0 { c.fault = true; return }
+    if p == 0u32 {
+        c.trip(if DEBUG_SAFETY { FAULT_NULL_DEREF } else { FAULT_OOB }, 0u32)
+        return
+    }
     match size {
         1u32 => c.set_u8(p, v.to_u8())
         2u32 => c.set_u16(p, v.to_u16())
@@ -10099,6 +10808,7 @@ priv struct Scan {
                 if !quiet {
                     let to = c.u32(va)
                     va = va + 8u32
+                    if !c.write_ok(to, got * 4u32) { return count }
                     let q = start_p
                     let out_i = 0u32
                     while out_i < got {
@@ -10126,7 +10836,7 @@ priv struct Scan {
             skip_space(mut c, mut s)
             if !has(mut s) { return ended(count) }
         }
-        if width == 0 && (ch == '[' || ch == 's' || ch == 'S') { width = 0xffffffff }
+        if width == 0 && (ch == '[' || ch == 's' || ch == 'S') { width = 0xffffffffu32 }
         match ch {
             '[' | 's' | 'S' => {
                 let from = s.p
@@ -10143,18 +10853,28 @@ priv struct Scan {
                     va = va + 8
                     if wide {
                         let q = from
+                        let wcount = 0u32
+                        while q < s.p {
+                            let (_, adv) = scan_wide_char(c, q, s.p)
+                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
+                            q = q + adv
+                            wcount = wcount + 1u32
+                        }
+                        if !c.write_ok(to, (wcount + 1u32) * 4u32) { return count }
+                        q = from
                         let out_i = 0u32
                         while q < s.p {
                             let (cp, adv) = scan_wide_char(c, q, s.p)
-                            if adv == 0u32 { c.set_errno(EILSEQ); return count }
                             c.set_u32(to + out_i * 4u32, cp)
                             q = q + adv
                             out_i = out_i + 1u32
                         }
                         c.set_u32(to + out_i * 4u32, 0u32)
                     } else {
-                        copy(mut c, to, from, s.p - from)
-                        c.set_u8(to + (s.p - from), 0)
+                        let slen = s.p - from
+                        if !c.write_ok(to, slen + 1u32) { return count }
+                        copy(mut c, to, from, slen)
+                        c.set_u8(to + slen, 0)
                     }
                     count = count + 1
                 }
@@ -10167,6 +10887,7 @@ priv struct Scan {
                 if s.hit && s.more { return count }
                 if !quiet {
                     let at = piece(mut c, from, n)
+                    if at == 0u32 { return count }
                     let to = c.u32(va)
                     va = va + 8
                     if long || size == 8 { let v = c.strtod(at, 0); c.set_f64(to, v) } else { let v = c.strtof(at, 0); c.set_f32(to, v) }
@@ -10183,7 +10904,9 @@ priv struct Scan {
                 if s.hit && s.more { return count }
                 if !quiet {
                     let at = piece(mut c, from, n)
+                    if at == 0u32 { return count }
                     let v = if ch == 'd' || ch == 'i' { c.strtoll(at, 0, base.to_i32()).to_u64() } else { c.strtoull(at, 0, base.to_i32()) }
+                    if at != SCAN_TEXT { c.free(at) }
                     store_whole(mut c, c.u32(va), v, if ch == 'p' { 4u32 } else { size })
                     va = va + 8
                     count = count + 1
@@ -11556,6 +12279,7 @@ pub fn Cx.getchar_unlocked(mut c: Cx) -> i32 { c.getchar() }
 
 @overflow(wrap) pub fn Cx.fgets(mut c: Cx, buf: u32, n: i32, fp: u32) -> u32 {
     if buf == 0u32 || n <= 0i32 { return 0u32 }
+    if !c.write_ok(buf, n.to_u32()) { c.set_errno(EFAULT); return 0u32 }
     let f = resolve_file(mut c, fp)
     if f == 0u32 { c.set_errno(EBADF); return 0u32 }
     let flags = c.u32(f + F_FLAGS)
@@ -12551,6 +13275,8 @@ pub fn Cx.time(mut c: Cx, tloc: u32) -> i64 {
 }
 
 pub fn Cx.gettimeofday(mut c: Cx, tv: u32, tz: u32) -> i32 {
+    if tv != 0u32 && !c.write_ok(tv, 12u32) { c.set_errno(EFAULT); return -1i32 }
+    if tz != 0u32 && !c.write_ok(tz, 8u32) { c.set_errno(EFAULT); return -1i32 }
     if tv != 0u32 {
         let (sec, nsec) = current_epoch(c)
         c.set_i64(tv, sec)
@@ -12570,6 +13296,7 @@ priv fn is_valid_clock(clk: i32) -> bool {
 
 @overflow(wrap) pub fn Cx.clock_gettime(mut c: Cx, clk: i32, ts: u32) -> i32 {
     if ts == 0u32 || !is_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
+    if !c.write_ok(ts, 12u32) { c.set_errno(EFAULT); return -1i32 }
     if clk == CLK_REALTIME {
         let (sec, nsec) = current_epoch(c)
         c.set_i64(ts, sec)
@@ -12586,6 +13313,7 @@ priv fn is_valid_clock(clk: i32) -> bool {
 pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
     if !is_valid_clock(clk) { c.set_errno(EINVAL); return -1i32 }
     if ts != 0u32 {
+        if !c.write_ok(ts, 12u32) { c.set_errno(EFAULT); return -1i32 }
         c.set_i64(ts, 0i64)
         c.set_i32(ts + 8u32, 1000i32)
     }
@@ -12594,6 +13322,7 @@ pub fn Cx.clock_getres(mut c: Cx, clk: i32, ts: u32) -> i32 {
 
 pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 {
     if ts == 0u32 || base != 1i32 { return 0i32 }
+    if !c.write_ok(ts, 12u32) { return 0i32 }
     let (sec, nsec) = current_epoch(c)
     c.set_i64(ts, sec)
     c.set_i32(ts + 8u32, nsec)
@@ -12617,6 +13346,12 @@ pub fn Cx.timespec_get(mut c: Cx, ts: u32, base: i32) -> i32 {
     0i32
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_2(name: str) -> Option<str> {
+    match name {
         "wchar.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -12841,6 +13576,10 @@ pub fn Cx.iswctype(mut c: Cx, wc: i32, desc: u32) -> i32 {
 }
 
 @overflow(wrap) pub fn Cx.wcscpy(mut c: Cx, dst: u32, src: u32) -> u32 {
+    let n = c.wcslen(src)
+    let bytes64 = (n.to_u64() + 1u64) * 4u64
+    if bytes64 > 0xffffffffu64 { c.trip(FAULT_OOB, dst); return dst }
+    if !c.write_ok(dst, bytes64.to_u32()) { return dst }
     let i = 0u32
     while true {
         let w = c.u32(src + i * 4u32)
@@ -12852,6 +13591,10 @@ pub fn Cx.iswctype(mut c: Cx, wc: i32, desc: u32) -> i32 {
 }
 
 @overflow(wrap) pub fn Cx.wcsncpy(mut c: Cx, dst: u32, src: u32, n: u32) -> u32 {
+    if n == 0u32 { return dst }
+    let bytes64 = n.to_u64() * 4u64
+    if bytes64 > 0xffffffffu64 { c.trip(FAULT_OOB, dst); return dst }
+    if !c.write_ok(dst, bytes64.to_u32()) { return dst }
     let i = 0u32
     while i < n {
         let w = c.u32(src + i * 4u32)
@@ -12920,6 +13663,10 @@ pub fn Cx.iswctype(mut c: Cx, wc: i32, desc: u32) -> i32 {
 }
 
 @overflow(wrap) pub fn Cx.wmemset(mut c: Cx, dst: u32, wc: i32, n: u32) -> u32 {
+    if n == 0u32 { return dst }
+    let bytes64 = n.to_u64() * 4u64
+    if bytes64 > 0xffffffffu64 { c.trip(FAULT_OOB, dst); return dst }
+    if !c.write_ok(dst, bytes64.to_u32()) { return dst }
     let v = wc.to_u32()
     for i in 0u32..n { c.set_u32(dst + i * 4u32, v) }
     dst
@@ -13305,2020 +14052,10 @@ pub fn Cx.world_init(mut c: Cx) {
     }
 }
 
-pub fn embedded_include_names() -> Vec<str> {
-    [
-        "_types.h",
-        "alloca.h",
-        "arpa/inet.h",
-        "assert.h",
-        "byteswap.h",
-        "ctype.h",
-        "dirent.h",
-        "endian.h",
-        "errno.h",
-        "fcntl.h",
-        "fenv.h",
-        "float.h",
-        "inttypes.h",
-        "limits.h",
-        "locale.h",
-        "machine/endian.h",
-        "malloc.h",
-        "math.h",
-        "memory.h",
-        "netdb.h",
-        "netinet/in.h",
-        "poll.h",
-        "pthread.h",
-        "setjmp.h",
-        "stdalign.h",
-        "stdarg.h",
-        "stdatomic.h",
-        "stdbool.h",
-        "stddef.h",
-        "stdint.h",
-        "stdio.h",
-        "stdlib.h",
-        "string.h",
-        "strings.h",
-        "sys/file.h",
-        "sys/ioctl.h",
-        "sys/random.h",
-        "sys/select.h",
-        "sys/socket.h",
-        "sys/stat.h",
-        "sys/time.h",
-        "sys/types.h",
-        "sys/un.h",
-        "time.h",
-        "unistd.h",
-        "wchar.h",
-        "wctype.h"
-    ]
-}
-
-pub fn embedded_include_file(name: str) -> Option<str> {
-    match name {
-        "_types.h" => .Some(r#"/* cenv/include/_types.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-typedef __SIZE_TYPE__ size_t;
-typedef long ssize_t;
-typedef __WCHAR_TYPE__ wchar_t;
-typedef __WINT_TYPE__ wint_t;
-typedef long long off_t;
-typedef long long time_t;
-typedef unsigned long clock_t;
-typedef int pid_t;
-typedef unsigned int uid_t;
-typedef unsigned int gid_t;
-typedef unsigned short mode_t;
-typedef int dev_t;
-typedef unsigned long long ino_t;
-typedef unsigned short nlink_t;
-typedef long long blkcnt_t;
-typedef int blksize_t;
-typedef unsigned int id_t;
-typedef int suseconds_t;
-typedef unsigned int useconds_t;
-typedef int key_t;
-typedef unsigned int socklen_t;
-typedef unsigned char u_char;
-typedef unsigned short u_short;
-typedef unsigned int u_int;
-typedef unsigned long u_long;
-typedef unsigned short ushort;
-typedef unsigned int uint;
-typedef unsigned long ulong;
-typedef int clockid_t;
-typedef struct _xlocale *locale_t;
-typedef char *caddr_t;
-typedef int errno_t;
-typedef size_t rsize_t;
-struct timespec { time_t tv_sec; long tv_nsec; };
-struct timeval { time_t tv_sec; suseconds_t tv_usec; };
-#ifndef NULL
-#define NULL ((void *)0)
-#endif
-"#)
-        "alloca.h" => .Some(r#"/* cenv/include/alloca.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <stdlib.h>
-"#)
-        "arpa/inet.h" => .Some(r#"/* cenv/include/arpa/inet.h: written by hand for the 32-bit target of the port. */
-#pragma once
-#include <netinet/in.h>
-
-in_addr_t inet_addr(const char *);
-int inet_aton(const char *, struct in_addr *);
-char *inet_ntoa(struct in_addr);
-int inet_pton(int, const char *, void *);
-const char *inet_ntop(int, const void *, char *, socklen_t);
-"#)
-        "assert.h" => .Some(r#"/* cenv/include/assert.h: like macOS's. It can be read more than once, so it has no guard. */
-#undef assert
-#undef static_assert
-#define static_assert _Static_assert
-#ifdef NDEBUG
-#define assert(e) ((void)0)
-#else
-__attribute__((noreturn)) void __assert_rtn(const char *, const char *, int, const char *);
-#define assert(e) (__builtin_expect(!(e), 0) ? __assert_rtn(__func__, __FILE__, __LINE__, #e) : (void)0)
-#endif
-"#)
-        "byteswap.h" => .Some(r#"/* cenv/include/byteswap.h: written by hand for the 32-bit target of the port. */
-#pragma once
-#include <stdint.h>
-#define bswap_16(x) __builtin_bswap16((uint16_t)(x))
-#define bswap_32(x) __builtin_bswap32((uint32_t)(x))
-#define bswap_64(x) __builtin_bswap64((uint64_t)(x))
-#define __bswap_16(x) bswap_16(x)
-#define __bswap_32(x) bswap_32(x)
-#define __bswap_64(x) bswap_64(x)
-"#)
-        "ctype.h" => .Some(r#"/* cenv/include/ctype.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-int isalnum(int);
-int isalpha(int);
-int isascii(int);
-int isblank(int);
-int iscntrl(int);
-int isdigit(int);
-int isgraph(int);
-int islower(int);
-int isprint(int);
-int ispunct(int);
-int isspace(int);
-int isupper(int);
-int isxdigit(int);
-int toascii(int);
-int tolower(int);
-int toupper(int);
-"#)
-        "dirent.h" => .Some(r#"/* cenv/include/dirent.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-
-#define DT_UNKNOWN 0
-#define DT_FIFO    1
-#define DT_CHR     2
-#define DT_DIR     4
-#define DT_BLK     6
-#define DT_REG     8
-#define DT_LNK     10
-#define DT_SOCK    12
-#define DT_WHT     14
-
-typedef struct __c2_DIR DIR;
-
-struct dirent {
-    ino_t          d_ino;
-    unsigned short d_reclen;
-    unsigned char  d_type;
-    unsigned char  d_namlen;
-    char           d_name[256];
-};
-
-DIR *opendir(const char *);
-struct dirent *readdir(DIR *);
-int closedir(DIR *);
-void rewinddir(DIR *);
-"#)
-        "endian.h" => .Some(r#"/* cenv/include/endian.h: written by hand for the 32-bit little-endian target of the port. */
-#pragma once
-#include <stdint.h>
-#include <byteswap.h>
-#define __LITTLE_ENDIAN 1234
-#define __BIG_ENDIAN 4321
-#define __PDP_ENDIAN 3412
-#define __BYTE_ORDER __LITTLE_ENDIAN
-#define LITTLE_ENDIAN __LITTLE_ENDIAN
-#define BIG_ENDIAN __BIG_ENDIAN
-#define PDP_ENDIAN __PDP_ENDIAN
-#define BYTE_ORDER __BYTE_ORDER
-#define htobe16(x) bswap_16(x)
-#define htole16(x) ((uint16_t)(x))
-#define be16toh(x) bswap_16(x)
-#define le16toh(x) ((uint16_t)(x))
-#define htobe32(x) bswap_32(x)
-#define htole32(x) ((uint32_t)(x))
-#define be32toh(x) bswap_32(x)
-#define le32toh(x) ((uint32_t)(x))
-#define htobe64(x) bswap_64(x)
-#define htole64(x) ((uint64_t)(x))
-#define be64toh(x) bswap_64(x)
-#define le64toh(x) ((uint64_t)(x))
-"#)
-        "errno.h" => .Some(r#"/* cenv/include/errno.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-int *__error(void);
-#define errno (*__error())
-#define EPERM 1
-#define ENOENT 2
-#define ESRCH 3
-#define EINTR 4
-#define EIO 5
-#define ENXIO 6
-#define E2BIG 7
-#define ENOEXEC 8
-#define EBADF 9
-#define ECHILD 10
-#define EDEADLK 11
-#define ENOMEM 12
-#define EACCES 13
-#define EFAULT 14
-#define ENOTBLK 15
-#define EBUSY 16
-#define EEXIST 17
-#define EXDEV 18
-#define ENODEV 19
-#define ENOTDIR 20
-#define EISDIR 21
-#define EINVAL 22
-#define ENFILE 23
-#define EMFILE 24
-#define ENOTTY 25
-#define ETXTBSY 26
-#define EFBIG 27
-#define ENOSPC 28
-#define ESPIPE 29
-#define EROFS 30
-#define EMLINK 31
-#define EPIPE 32
-#define EDOM 33
-#define ERANGE 34
-#define EAGAIN 35
-#define EWOULDBLOCK EAGAIN
-#define EINPROGRESS 36
-#define EALREADY 37
-#define ENOTSOCK 38
-#define EDESTADDRREQ 39
-#define EMSGSIZE 40
-#define EPROTOTYPE 41
-#define ENOPROTOOPT 42
-#define EPROTONOSUPPORT 43
-#define ESOCKTNOSUPPORT 44
-#define ENOTSUP 45
-#define EPFNOSUPPORT 46
-#define EAFNOSUPPORT 47
-#define EADDRINUSE 48
-#define EADDRNOTAVAIL 49
-#define ENETDOWN 50
-#define ENETUNREACH 51
-#define ENETRESET 52
-#define ECONNABORTED 53
-#define ECONNRESET 54
-#define ENOBUFS 55
-#define EISCONN 56
-#define ENOTCONN 57
-#define ESHUTDOWN 58
-#define ETOOMANYREFS 59
-#define ETIMEDOUT 60
-#define ECONNREFUSED 61
-#define ELOOP 62
-#define ENAMETOOLONG 63
-#define EHOSTDOWN 64
-#define EHOSTUNREACH 65
-#define ENOTEMPTY 66
-#define EPROCLIM 67
-#define EUSERS 68
-#define EDQUOT 69
-#define ESTALE 70
-#define EREMOTE 71
-#define EBADRPC 72
-#define ERPCMISMATCH 73
-#define EPROGUNAVAIL 74
-#define EPROGMISMATCH 75
-#define EPROCUNAVAIL 76
-#define ENOLCK 77
-#define ENOSYS 78
-#define EFTYPE 79
-#define EAUTH 80
-#define ENEEDAUTH 81
-#define EPWROFF 82
-#define EDEVERR 83
-#define EOVERFLOW 84
-#define EBADEXEC 85
-#define EBADARCH 86
-#define ESHLIBVERS 87
-#define EBADMACHO 88
-#define ECANCELED 89
-#define EIDRM 90
-#define ENOMSG 91
-#define EILSEQ 92
-#define ENOATTR 93
-#define EBADMSG 94
-#define EMULTIHOP 95
-#define ENODATA 96
-#define ENOLINK 97
-#define ENOSR 98
-#define ENOSTR 99
-#define EPROTO 100
-#define ETIME 101
-#define EOPNOTSUPP 102
-#define ENOPOLICY 103
-#define ENOTRECOVERABLE 104
-#define EOWNERDEAD 105
-#define EQFULL 106
-#define ELAST 106
-typedef int errno_t;
-"#)
-        "fcntl.h" => .Some(r#"/* cenv/include/fcntl.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-
-#define O_RDONLY    0x0000
-#define O_WRONLY    0x0001
-#define O_RDWR      0x0002
-#define O_ACCMODE   0x0003
-#define O_NONBLOCK  0x0004
-#define O_NDELAY    O_NONBLOCK
-#define O_APPEND    0x0008
-#define O_SHLOCK    0x0010
-#define O_EXLOCK    0x0020
-#define O_SYNC      0x0080
-#define O_NOFOLLOW  0x0100
-#define O_CREAT     0x0200
-#define O_TRUNC     0x0400
-#define O_EXCL      0x0800
-#define O_NOCTTY    0x20000
-#define O_DIRECTORY 0x100000
-#define O_CLOEXEC   0x1000000
-
-#define F_DUPFD   0
-#define F_GETFD   1
-#define F_SETFD   2
-#define F_GETFL   3
-#define F_SETFL   4
-#define F_GETLK   7
-#define F_SETLK   8
-#define F_SETLKW  9
-#define F_DUPFD_CLOEXEC 67
-
-#define FD_CLOEXEC 1
-
-#define F_RDLCK 1
-#define F_UNLCK 2
-#define F_WRLCK 3
-
-#define AT_FDCWD            (-2)
-#define AT_SYMLINK_NOFOLLOW 0x0020
-#define AT_REMOVEDIR        0x0080
-
-#ifndef SEEK_SET
-#define SEEK_SET 0
-#define SEEK_CUR 1
-#define SEEK_END 2
-#endif
-
-struct flock {
-    off_t l_start;
-    off_t l_len;
-    pid_t l_pid;
-    short l_type;
-    short l_whence;
-};
-
-int open(const char *, int, ...);
-int creat(const char *, mode_t);
-int fcntl(int, int, ...);
-"#)
-        "fenv.h" => .Some(r#"/* cenv/include/fenv.h: minimal C99 floating-point environment header (round-to-nearest). */
-#pragma once
-typedef unsigned int fenv_t;
-typedef unsigned int fexcept_t;
-#define FE_INVALID 0x01
-#define FE_DIVBYZERO 0x02
-#define FE_OVERFLOW 0x04
-#define FE_UNDERFLOW 0x08
-#define FE_INEXACT 0x10
-#define FE_ALL_EXCEPT 0x1f
-#define FE_TONEAREST 0
-#define FE_DOWNWARD 1
-#define FE_UPWARD 2
-#define FE_TOWARDZERO 3
-int feclearexcept(int);
-int fetestexcept(int);
-int fegetround(void);
-int fesetround(int);
-"#)
-        "float.h" => .Some(r#"/* cenv/include/float.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#define FLT_RADIX 2
-#define FLT_ROUNDS 1
-#define FLT_EVAL_METHOD 0
-#define DECIMAL_DIG 17
-#define FLT_MANT_DIG __FLT_MANT_DIG__
-#define FLT_DIG __FLT_DIG__
-#define FLT_MIN_EXP __FLT_MIN_EXP__
-#define FLT_MIN_10_EXP __FLT_MIN_10_EXP__
-#define FLT_MAX_EXP __FLT_MAX_EXP__
-#define FLT_MAX_10_EXP __FLT_MAX_10_EXP__
-#define FLT_MAX __FLT_MAX__
-#define FLT_MIN __FLT_MIN__
-#define FLT_EPSILON __FLT_EPSILON__
-#define FLT_TRUE_MIN __FLT_DENORM_MIN__
-#define DBL_MANT_DIG __DBL_MANT_DIG__
-#define DBL_DIG __DBL_DIG__
-#define DBL_MIN_EXP __DBL_MIN_EXP__
-#define DBL_MIN_10_EXP __DBL_MIN_10_EXP__
-#define DBL_MAX_EXP __DBL_MAX_EXP__
-#define DBL_MAX_10_EXP __DBL_MAX_10_EXP__
-#define DBL_MAX __DBL_MAX__
-#define DBL_MIN __DBL_MIN__
-#define DBL_EPSILON __DBL_EPSILON__
-#define DBL_TRUE_MIN __DBL_DENORM_MIN__
-/* On Apple silicon long double is double. */
-#define LDBL_MANT_DIG DBL_MANT_DIG
-#define LDBL_DIG DBL_DIG
-#define LDBL_MIN_EXP DBL_MIN_EXP
-#define LDBL_MIN_10_EXP DBL_MIN_10_EXP
-#define LDBL_MAX_EXP DBL_MAX_EXP
-#define LDBL_MAX_10_EXP DBL_MAX_10_EXP
-#define LDBL_MAX DBL_MAX
-#define LDBL_MIN DBL_MIN
-#define LDBL_EPSILON DBL_EPSILON
-#define FLT_DECIMAL_DIG __FLT_DECIMAL_DIG__
-#define DBL_DECIMAL_DIG __DBL_DECIMAL_DIG__
-#define LDBL_DECIMAL_DIG DBL_DECIMAL_DIG
-"#)
-        "inttypes.h" => .Some(r#"/* cenv/include/inttypes.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <stdint.h>
-#define PRId8 "hhd"
-#define PRIi8 "hhi"
-#define PRIo8 "hho"
-#define PRIu8 "hhu"
-#define PRIx8 "hhx"
-#define PRIX8 "hhX"
-#define SCNd8 "hhd"
-#define SCNi8 "hhi"
-#define SCNo8 "hho"
-#define SCNu8 "hhu"
-#define SCNx8 "hhx"
-#define PRIdLEAST8 "hhd"
-#define PRIiLEAST8 "hhi"
-#define PRIoLEAST8 "hho"
-#define PRIuLEAST8 "hhu"
-#define PRIxLEAST8 "hhx"
-#define PRIXLEAST8 "hhX"
-#define SCNdLEAST8 "hhd"
-#define SCNiLEAST8 "hhi"
-#define SCNoLEAST8 "hho"
-#define SCNuLEAST8 "hhu"
-#define SCNxLEAST8 "hhx"
-#define PRIdFAST8 "hhd"
-#define PRIiFAST8 "hhi"
-#define PRIoFAST8 "hho"
-#define PRIuFAST8 "hhu"
-#define PRIxFAST8 "hhx"
-#define PRIXFAST8 "hhX"
-#define SCNdFAST8 "hhd"
-#define SCNiFAST8 "hhi"
-#define SCNoFAST8 "hho"
-#define SCNuFAST8 "hhu"
-#define SCNxFAST8 "hhx"
-#define PRId16 "hd"
-#define PRIi16 "hi"
-#define PRIo16 "ho"
-#define PRIu16 "hu"
-#define PRIx16 "hx"
-#define PRIX16 "hX"
-#define SCNd16 "hd"
-#define SCNi16 "hi"
-#define SCNo16 "ho"
-#define SCNu16 "hu"
-#define SCNx16 "hx"
-#define PRIdLEAST16 "hd"
-#define PRIiLEAST16 "hi"
-#define PRIoLEAST16 "ho"
-#define PRIuLEAST16 "hu"
-#define PRIxLEAST16 "hx"
-#define PRIXLEAST16 "hX"
-#define SCNdLEAST16 "hd"
-#define SCNiLEAST16 "hi"
-#define SCNoLEAST16 "ho"
-#define SCNuLEAST16 "hu"
-#define SCNxLEAST16 "hx"
-#define PRIdFAST16 "hd"
-#define PRIiFAST16 "hi"
-#define PRIoFAST16 "ho"
-#define PRIuFAST16 "hu"
-#define PRIxFAST16 "hx"
-#define PRIXFAST16 "hX"
-#define SCNdFAST16 "hd"
-#define SCNiFAST16 "hi"
-#define SCNoFAST16 "ho"
-#define SCNuFAST16 "hu"
-#define SCNxFAST16 "hx"
-#define PRId32 "d"
-#define PRIi32 "i"
-#define PRIo32 "o"
-#define PRIu32 "u"
-#define PRIx32 "x"
-#define PRIX32 "X"
-#define SCNd32 "d"
-#define SCNi32 "i"
-#define SCNo32 "o"
-#define SCNu32 "u"
-#define SCNx32 "x"
-#define PRIdLEAST32 "d"
-#define PRIiLEAST32 "i"
-#define PRIoLEAST32 "o"
-#define PRIuLEAST32 "u"
-#define PRIxLEAST32 "x"
-#define PRIXLEAST32 "X"
-#define SCNdLEAST32 "d"
-#define SCNiLEAST32 "i"
-#define SCNoLEAST32 "o"
-#define SCNuLEAST32 "u"
-#define SCNxLEAST32 "x"
-#define PRIdFAST32 "d"
-#define PRIiFAST32 "i"
-#define PRIoFAST32 "o"
-#define PRIuFAST32 "u"
-#define PRIxFAST32 "x"
-#define PRIXFAST32 "X"
-#define SCNdFAST32 "d"
-#define SCNiFAST32 "i"
-#define SCNoFAST32 "o"
-#define SCNuFAST32 "u"
-#define SCNxFAST32 "x"
-#define PRId64 "lld"
-#define PRIi64 "lli"
-#define PRIo64 "llo"
-#define PRIu64 "llu"
-#define PRIx64 "llx"
-#define PRIX64 "llX"
-#define SCNd64 "lld"
-#define SCNi64 "lli"
-#define SCNo64 "llo"
-#define SCNu64 "llu"
-#define SCNx64 "llx"
-#define PRIdLEAST64 "lld"
-#define PRIiLEAST64 "lli"
-#define PRIoLEAST64 "llo"
-#define PRIuLEAST64 "llu"
-#define PRIxLEAST64 "llx"
-#define PRIXLEAST64 "llX"
-#define SCNdLEAST64 "lld"
-#define SCNiLEAST64 "lli"
-#define SCNoLEAST64 "llo"
-#define SCNuLEAST64 "llu"
-#define SCNxLEAST64 "llx"
-#define PRIdFAST64 "lld"
-#define PRIiFAST64 "lli"
-#define PRIoFAST64 "llo"
-#define PRIuFAST64 "llu"
-#define PRIxFAST64 "llx"
-#define PRIXFAST64 "llX"
-#define SCNdFAST64 "lld"
-#define SCNiFAST64 "lli"
-#define SCNoFAST64 "llo"
-#define SCNuFAST64 "llu"
-#define SCNxFAST64 "llx"
-#define PRIdMAX "jd"
-#define PRIiMAX "ji"
-#define PRIoMAX "jo"
-#define PRIuMAX "ju"
-#define PRIxMAX "jx"
-#define PRIXMAX "jX"
-#define SCNdMAX "jd"
-#define SCNiMAX "ji"
-#define SCNoMAX "jo"
-#define SCNuMAX "ju"
-#define SCNxMAX "jx"
-#define PRIdPTR "ld"
-#define PRIiPTR "li"
-#define PRIoPTR "lo"
-#define PRIuPTR "lu"
-#define PRIxPTR "lx"
-#define PRIXPTR "lX"
-#define SCNdPTR "ld"
-#define SCNiPTR "li"
-#define SCNoPTR "lo"
-#define SCNuPTR "lu"
-#define SCNxPTR "lx"
-typedef struct { intmax_t quot; intmax_t rem; } imaxdiv_t;
-intmax_t imaxabs(intmax_t);
-imaxdiv_t imaxdiv(intmax_t, intmax_t);
-intmax_t strtoimax(const char *, char **, int);
-uintmax_t strtoumax(const char *, char **, int);
-"#)
-        "limits.h" => .Some(r#"/* cenv/include/limits.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#define CHAR_BIT 8
-#define SCHAR_MIN (-128)
-#define SCHAR_MAX 127
-#define UCHAR_MAX 255
-#define CHAR_MIN (-128)
-#define CHAR_MAX 127
-#define MB_LEN_MAX 6
-#define SHRT_MIN (-32768)
-#define SHRT_MAX 32767
-#define USHRT_MAX 65535
-#define INT_MAX 2147483647
-#define INT_MIN (-INT_MAX - 1)
-#define UINT_MAX 0xffffffff
-#define LONG_MAX 2147483647L
-#define LONG_MIN (-LONG_MAX - 1L)
-#define ULONG_MAX 4294967295UL
-#define LLONG_MAX 9223372036854775807LL
-#define LLONG_MIN (-LLONG_MAX - 1LL)
-#define ULLONG_MAX 18446744073709551615ULL
-#define LONG_LONG_MAX LLONG_MAX
-#define LONG_LONG_MIN LLONG_MIN
-#define ULONG_LONG_MAX ULLONG_MAX
-#define UQUAD_MAX ULLONG_MAX
-#define QUAD_MAX LLONG_MAX
-#define SSIZE_MAX LONG_MAX
-#define SIZE_T_MAX ULONG_MAX
-#define PATH_MAX 1024
-#define NAME_MAX 255
-#define OPEN_MAX 10240
-#define ARG_MAX (1024 * 1024)
-#define PIPE_BUF 512
-#define IOV_MAX 1024
-#define _POSIX_PATH_MAX 256
-#define NGROUPS_MAX 16
-#define PTHREAD_KEYS_MAX 512
-#define PTHREAD_STACK_MIN 16384
-#define PTHREAD_DESTRUCTOR_ITERATIONS 4
-#define _POSIX_THREAD_KEYS_MAX 128
-#define _POSIX_THREAD_DESTRUCTOR_ITERATIONS 4
-#define _POSIX_HOST_NAME_MAX 255
-"#)
-        "locale.h" => .Some(r#"/* cenv/include/locale.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-#define LC_ALL 0
-#define LC_COLLATE 1
-#define LC_CTYPE 2
-#define LC_MONETARY 3
-#define LC_NUMERIC 4
-#define LC_TIME 5
-#define LC_MESSAGES 6
-struct lconv { char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point, *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign; char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space, p_sign_posn, n_sign_posn, int_p_cs_precedes, int_n_cs_precedes, int_p_sep_by_space, int_n_sep_by_space, int_p_sign_posn, int_n_sign_posn; };
-struct lconv *localeconv(void);
-char *setlocale(int, const char *);
-#define LC_ALL_MASK 0x3f
-#define LC_CTYPE_MASK 0x02
-#define LC_NUMERIC_MASK 0x10
-#define LC_TIME_MASK 0x20
-#define LC_GLOBAL_LOCALE ((locale_t)-1)
-locale_t newlocale(int, const char *, locale_t);
-locale_t uselocale(locale_t);
-void freelocale(locale_t);
-"#)
-        "machine/endian.h" => .Some(r#"#pragma once
-#include <endian.h>
-"#)
-        "malloc.h" => .Some(r#"/* cenv/include/malloc.h: written by hand for the 32-bit target of the port. */
-#pragma once
-#include <stdlib.h>
-size_t malloc_usable_size(void *);
-void *memalign(size_t, size_t);
-void *valloc(size_t);
-"#)
-        "math.h" => .Some(r#"/* cenv/include/math.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-typedef float float_t;
-typedef double double_t;
-#define HUGE_VAL __builtin_huge_val()
-#define HUGE_VALF __builtin_huge_valf()
-#define INFINITY __builtin_inff()
-#define NAN __builtin_nanf("")
-#define FP_NAN 1
-#define FP_INFINITE 2
-#define FP_ZERO 3
-#define FP_NORMAL 4
-#define FP_SUBNORMAL 5
-#define MATH_ERRNO 1
-#define MATH_ERREXCEPT 2
-#define math_errhandling 0
-#define FP_ILOGB0 (-2147483647 - 1)
-#define FP_ILOGBNAN (-2147483647 - 1)
-/* Every float is also a double with the same class and sign, so one function each is enough. */
-int __fpclassifyd(double); int __isfinited(double); int __isinfd(double); int __isnand(double); int __isnormald(double); int __signbitd(double);
-#define fpclassify(x) __fpclassifyd((double)(x))
-#define isfinite(x) __isfinited((double)(x))
-#define isinf(x) __isinfd((double)(x))
-#define isnan(x) __isnand((double)(x))
-#define isnormal(x) __isnormald((double)(x))
-#define signbit(x) __signbitd((double)(x))
-#define isgreater(x, y) ((x) > (y))
-#define isless(x, y) ((x) < (y))
-#define isunordered(x, y) (isnan(x) || isnan(y))
-#define M_E 2.71828182845904523536028747135266250
-#define M_LOG2E 1.44269504088896340735992468100189214
-#define M_LOG10E 0.434294481903251827651128918916605082
-#define M_LN2 0.693147180559945309417232121458176568
-#define M_LN10 2.30258509299404568401799145468436421
-#define M_PI 3.14159265358979323846264338327950288
-#define M_PI_2 1.57079632679489661923132169163975144
-#define M_PI_4 0.785398163397448309615660845819875721
-#define M_1_PI 0.318309886183790671537767526745028724
-#define M_2_PI 0.636619772367581343075535053490057448
-#define M_2_SQRTPI 1.12837916709551257389615890312154517
-#define M_SQRT2 1.41421356237309504880168872420969808
-#define M_SQRT1_2 0.707106781186547524400844362104849039
-#define MAXFLOAT 0x1.fffffep+127f
-double acos(double); float acosf(float);
-double asin(double); float asinf(float);
-double atan(double); float atanf(float);
-double cos(double); float cosf(float);
-double sin(double); float sinf(float);
-double tan(double); float tanf(float);
-double cosh(double); float coshf(float);
-double sinh(double); float sinhf(float);
-double tanh(double); float tanhf(float);
-double acosh(double); float acoshf(float);
-double asinh(double); float asinhf(float);
-double atanh(double); float atanhf(float);
-double exp(double); float expf(float);
-double exp2(double); float exp2f(float);
-double expm1(double); float expm1f(float);
-double log(double); float logf(float);
-double log10(double); float log10f(float);
-double log2(double); float log2f(float);
-double log1p(double); float log1pf(float);
-double logb(double); float logbf(float);
-double sqrt(double); float sqrtf(float);
-double cbrt(double); float cbrtf(float);
-double fabs(double); float fabsf(float);
-double erf(double); float erff(float);
-double erfc(double); float erfcf(float);
-double lgamma(double); float lgammaf(float);
-double tgamma(double); float tgammaf(float);
-double ceil(double); float ceilf(float);
-double floor(double); float floorf(float);
-double nearbyint(double); float nearbyintf(float);
-double rint(double); float rintf(float);
-double round(double); float roundf(float);
-double trunc(double); float truncf(float);
-double atan2(double, double); float atan2f(float, float);
-double pow(double, double); float powf(float, float);
-double hypot(double, double); float hypotf(float, float);
-double fmod(double, double); float fmodf(float, float);
-double remainder(double, double); float remainderf(float, float);
-double copysign(double, double); float copysignf(float, float);
-double nextafter(double, double); float nextafterf(float, float);
-double fdim(double, double); float fdimf(float, float);
-double fmax(double, double); float fmaxf(float, float);
-double fmin(double, double); float fminf(float, float);
-double frexp(double, int *); float frexpf(float, int *);
-double ldexp(double, int); float ldexpf(float, int);
-double scalbn(double, int); float scalbnf(float, int);
-double scalbln(double, long);
-double modf(double, double *); float modff(float, float *);
-int ilogb(double); int ilogbf(float);
-long lrint(double); long lrintf(float); long long llrint(double); long long llrintf(float);
-long lround(double); long lroundf(float); long long llround(double); long long llroundf(float);
-double fma(double, double, double); float fmaf(float, float, float);
-double nan(const char *); float nanf(const char *);
-double j0(double); double j1(double); double y0(double); double y1(double);
-extern int signgam;
-/* On Apple silicon long double is double: treat these as the double functions, and the type as an 8-byte double. */
-long double floorl(long double); long double ceill(long double); long double fabsl(long double); long double fmodl(long double, long double);
-long double powl(long double, long double); long double frexpl(long double, int *); long double ldexpl(long double, int); long double sqrtl(long double);
-long double modfl(long double, long double *); long double roundl(long double); long double truncl(long double); long double log10l(long double);
-"#)
-        "memory.h" => .Some(r#"/* cenv/include/memory.h: written by hand for the 32-bit target of the port. */
-#pragma once
-#include <string.h>
-"#)
-        "netdb.h" => .Some(r#"/* cenv/include/netdb.h: written by hand for the 32-bit target of the port. Constants follow macOS. */
-#pragma once
-#include <stdint.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-
-#define AI_PASSIVE     0x00000001
-#define AI_CANONNAME   0x00000002
-#define AI_NUMERICHOST 0x00000004
-#define AI_ALL         0x00000100
-#define AI_ADDRCONFIG  0x00000400
-#define AI_V4MAPPED    0x00000800
-#define AI_NUMERICSERV 0x00001000
-
-#define NI_MAXHOST     1025
-#define NI_MAXSERV     32
-#define NI_NOFQDN      0x00000001
-#define NI_NUMERICHOST 0x00000002
-#define NI_NAMEREQD    0x00000004
-#define NI_NUMERICSERV 0x00000008
-#define NI_DGRAM       0x00000010
-
-#define EAI_ADDRFAMILY 1
-#define EAI_AGAIN      2
-#define EAI_BADFLAGS   3
-#define EAI_FAIL       4
-#define EAI_FAMILY     5
-#define EAI_MEMORY     6
-#define EAI_NODATA     7
-#define EAI_NONAME     8
-#define EAI_SERVICE    9
-#define EAI_SOCKTYPE   10
-#define EAI_SYSTEM     11
-#define EAI_BADHINTS   12
-#define EAI_PROTOCOL   13
-#define EAI_OVERFLOW   14
-
-struct addrinfo {
-    int              ai_flags;
-    int              ai_family;
-    int              ai_socktype;
-    int              ai_protocol;
-    socklen_t        ai_addrlen;
-    char            *ai_canonname;
-    struct sockaddr *ai_addr;
-    struct addrinfo *ai_next;
-};
-
-int getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
-void freeaddrinfo(struct addrinfo *);
-const char *gai_strerror(int);
-int getnameinfo(const struct sockaddr *, socklen_t, char *, socklen_t, char *, socklen_t, int);
-"#)
-        "netinet/in.h" => .Some(r#"/* cenv/include/netinet/in.h: written by hand for the 32-bit target of the port. Constants follow macOS. */
-#pragma once
-#include <stdint.h>
-#include <sys/socket.h>
-
-typedef uint16_t in_port_t;
-typedef uint32_t in_addr_t;
-
-#define IPPROTO_IP   0
-#define IPPROTO_ICMP 1
-#define IPPROTO_TCP  6
-#define IPPROTO_UDP  17
-#define IPPROTO_IPV6 41
-#define IPPROTO_RAW  255
-
-#define INADDR_ANY       ((in_addr_t)0x00000000U)
-#define INADDR_LOOPBACK  ((in_addr_t)0x7f000001U)
-#define INADDR_BROADCAST ((in_addr_t)0xffffffffU)
-#define INADDR_NONE      ((in_addr_t)0xffffffffU)
-
-#define INET_ADDRSTRLEN  16
-#define INET6_ADDRSTRLEN 46
-
-struct in_addr {
-    in_addr_t s_addr;
-};
-
-struct sockaddr_in {
-    sa_family_t    sin_family;
-    in_port_t      sin_port;
-    struct in_addr sin_addr;
-    char           sin_zero[8];
-};
-
-struct in6_addr {
-    union {
-        uint8_t  __u6_addr8[16];
-        uint16_t __u6_addr16[8];
-        uint32_t __u6_addr32[4];
-    } __u6_addr;
-};
-#define s6_addr __u6_addr.__u6_addr8
-
-struct sockaddr_in6 {
-    sa_family_t     sin6_family;
-    in_port_t       sin6_port;
-    uint32_t        sin6_flowinfo;
-    struct in6_addr sin6_addr;
-    uint32_t        sin6_scope_id;
-};
-
-#define IN6ADDR_ANY_INIT      {{{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }}}
-#define IN6ADDR_LOOPBACK_INIT {{{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }}}
-
-#define IN6_IS_ADDR_UNSPECIFIED(a) \
-    (((const uint32_t *)(a))[0] == 0 && ((const uint32_t *)(a))[1] == 0 && \
-     ((const uint32_t *)(a))[2] == 0 && ((const uint32_t *)(a))[3] == 0)
-
-#define IN6_IS_ADDR_LOOPBACK(a) \
-    (((const uint32_t *)(a))[0] == 0 && ((const uint32_t *)(a))[1] == 0 && \
-     ((const uint32_t *)(a))[2] == 0 && ((const uint32_t *)(a))[3] == htonl(1U))
-
-#define IN6_IS_ADDR_MULTICAST(a) (((const uint8_t *)(a))[0] == 0xff)
-
-#define IN6_IS_ADDR_V4MAPPED(a) \
-    (((const uint32_t *)(a))[0] == 0 && ((const uint32_t *)(a))[1] == 0 && \
-     ((const uint32_t *)(a))[2] == htonl(0x0000ffffU))
-
-/* IP / IPv6 / TCP socket options (macOS values) */
-#define IP_TTL             4
-#define IP_MULTICAST_IF    9
-#define IP_MULTICAST_TTL   10
-#define IP_MULTICAST_LOOP  11
-#define IP_ADD_MEMBERSHIP  12
-#define IP_DROP_MEMBERSHIP 13
-
-#define IPV6_UNICAST_HOPS   4
-#define IPV6_MULTICAST_IF   9
-#define IPV6_MULTICAST_HOPS 10
-#define IPV6_MULTICAST_LOOP 11
-#define IPV6_JOIN_GROUP     12
-#define IPV6_LEAVE_GROUP    13
-#define IPV6_V6ONLY         27
-
-#define TCP_NODELAY           1
-#define TCP_MAXSEG            2
-#define TCP_KEEPALIVE         0x10
-#define TCP_CONNECTIONTIMEOUT 0x20
-
-struct ip_mreq {
-    struct in_addr imr_multiaddr;
-    struct in_addr imr_interface;
-};
-
-struct ipv6_mreq {
-    struct in6_addr ipv6mr_multiaddr;
-    unsigned int    ipv6mr_interface;
-};
-
-uint16_t htons(uint16_t);
-uint16_t ntohs(uint16_t);
-uint32_t htonl(uint32_t);
-uint32_t ntohl(uint32_t);
-"#)
-        "poll.h" => .Some(r#"/* cenv/include/poll.h: written by hand for the 32-bit target of the port. Constants follow macOS. */
-#pragma once
-
-typedef unsigned int nfds_t;
-
-#define POLLIN     0x0001
-#define POLLPRI    0x0002
-#define POLLOUT    0x0004
-#define POLLERR    0x0008
-#define POLLHUP    0x0010
-#define POLLNVAL   0x0020
-#define POLLRDNORM 0x0040
-#define POLLWRNORM POLLOUT
-#define POLLRDBAND 0x0080
-#define POLLWRBAND 0x0100
-
-struct pollfd {
-    int   fd;
-    short events;
-    short revents;
-};
-
-int poll(struct pollfd *, nfds_t, int);
-"#)
-        "pthread.h" => .Some(r#"/* cenv/include/pthread.h: minimal single-threaded pthread declarations for c2blood. */
-#pragma once
-#include <_types.h>
-
-typedef unsigned int pthread_t;
-typedef struct { int _detach; size_t _stack; } pthread_attr_t;
-typedef struct { int _type; } pthread_mutexattr_t;
-typedef struct { int _type; int _count; } pthread_mutex_t;
-typedef struct { int _pshared; } pthread_rwlockattr_t;
-typedef struct { int _state; } pthread_rwlock_t;
-typedef struct { int _clock; } pthread_condattr_t;
-typedef struct { int _state; } pthread_cond_t;
-typedef struct { int _done; } pthread_once_t;
-typedef unsigned int pthread_key_t;
-
-#define PTHREAD_MUTEX_NORMAL 0
-#define PTHREAD_MUTEX_ERRORCHECK 1
-#define PTHREAD_MUTEX_RECURSIVE 2
-#define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
-
-#define PTHREAD_CREATE_JOINABLE 0
-#define PTHREAD_CREATE_DETACHED 1
-#define PTHREAD_KEYS_MAX 64
-
-#define PTHREAD_MUTEX_INITIALIZER { 0, 0 }
-#define PTHREAD_RWLOCK_INITIALIZER { 0 }
-#define PTHREAD_COND_INITIALIZER { 0 }
-#define PTHREAD_ONCE_INIT { 0 }
-
-int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-int pthread_join(pthread_t, void **);
-int pthread_detach(pthread_t);
-pthread_t pthread_self(void);
-int pthread_equal(pthread_t, pthread_t);
-
-int pthread_attr_init(pthread_attr_t *);
-int pthread_attr_destroy(pthread_attr_t *);
-int pthread_attr_setdetachstate(pthread_attr_t *, int);
-int pthread_attr_getdetachstate(const pthread_attr_t *, int *);
-
-int pthread_mutexattr_init(pthread_mutexattr_t *);
-int pthread_mutexattr_destroy(pthread_mutexattr_t *);
-int pthread_mutexattr_settype(pthread_mutexattr_t *, int);
-int pthread_mutexattr_gettype(const pthread_mutexattr_t *, int *);
-
-int pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);
-int pthread_mutex_destroy(pthread_mutex_t *);
-int pthread_mutex_lock(pthread_mutex_t *);
-int pthread_mutex_trylock(pthread_mutex_t *);
-int pthread_mutex_unlock(pthread_mutex_t *);
-
-int pthread_rwlockattr_init(pthread_rwlockattr_t *);
-int pthread_rwlockattr_destroy(pthread_rwlockattr_t *);
-int pthread_rwlock_init(pthread_rwlock_t *, const pthread_rwlockattr_t *);
-int pthread_rwlock_destroy(pthread_rwlock_t *);
-int pthread_rwlock_rdlock(pthread_rwlock_t *);
-int pthread_rwlock_tryrdlock(pthread_rwlock_t *);
-int pthread_rwlock_wrlock(pthread_rwlock_t *);
-int pthread_rwlock_trywrlock(pthread_rwlock_t *);
-int pthread_rwlock_unlock(pthread_rwlock_t *);
-
-int pthread_condattr_init(pthread_condattr_t *);
-int pthread_condattr_destroy(pthread_condattr_t *);
-int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);
-int pthread_cond_destroy(pthread_cond_t *);
-int pthread_cond_signal(pthread_cond_t *);
-int pthread_cond_broadcast(pthread_cond_t *);
-int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
-int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
-
-int pthread_once(pthread_once_t *, void (*)(void));
-
-int pthread_key_create(pthread_key_t *, void (*)(void *));
-int pthread_key_delete(pthread_key_t);
-void *pthread_getspecific(pthread_key_t);
-int pthread_setspecific(pthread_key_t, const void *);
-"#)
-        "setjmp.h" => .Some(r#"/* cenv/include/setjmp.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-/* c2blood supports structured if (setjmp(env)) landing pads. */
-typedef int jmp_buf[48];
-typedef int sigjmp_buf[49];
-int setjmp(jmp_buf) __attribute__((returns_twice));
-__attribute__((noreturn)) void longjmp(jmp_buf, int);
-int _setjmp(jmp_buf) __attribute__((returns_twice));
-__attribute__((noreturn)) void _longjmp(jmp_buf, int);
-int sigsetjmp(sigjmp_buf, int) __attribute__((returns_twice));
-__attribute__((noreturn)) void siglongjmp(sigjmp_buf, int);
-"#)
-        "stdalign.h" => .Some(r#"/* cenv/include/stdalign.h: minimal C11 alignment header for the 32-bit target. */
-#pragma once
-#define alignas _Alignas
-#define alignof _Alignof
-#define __alignas_is_defined 1
-#define __alignof_is_defined 1
-"#)
-        "stdarg.h" => .Some(r#"/* cenv/include/stdarg.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-typedef __builtin_va_list va_list;
-typedef __builtin_va_list __gnuc_va_list;
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
-#define va_start(ap, ...) __builtin_va_start(ap, 0)
-#else
-#define va_start(ap, last) __builtin_va_start(ap, last)
-#endif
-#define va_end(ap) __builtin_va_end(ap)
-#define va_arg(ap, type) __builtin_va_arg(ap, type)
-#define va_copy(d, s) __builtin_va_copy(d, s)
-#define __va_copy(d, s) __builtin_va_copy(d, s)
-"#)
-        "stdatomic.h" => .Some(r#"/* cenv/include/stdatomic.h: minimal freestanding C11 atomics for c2blood single-threaded mode. */
-#pragma once
-#include <stddef.h>
-#include <stdint.h>
-
-typedef enum memory_order {
-    memory_order_relaxed = 0,
-    memory_order_consume = 1,
-    memory_order_acquire = 2,
-    memory_order_release = 3,
-    memory_order_acq_rel = 4,
-    memory_order_seq_cst = 5
-} memory_order;
-
-typedef _Atomic(_Bool) atomic_bool;
-typedef _Atomic(char) atomic_char;
-typedef _Atomic(signed char) atomic_schar;
-typedef _Atomic(unsigned char) atomic_uchar;
-typedef _Atomic(short) atomic_short;
-typedef _Atomic(unsigned short) atomic_ushort;
-typedef _Atomic(int) atomic_int;
-typedef _Atomic(unsigned int) atomic_uint;
-typedef _Atomic(long) atomic_long;
-typedef _Atomic(unsigned long) atomic_ulong;
-typedef _Atomic(long long) atomic_llong;
-typedef _Atomic(unsigned long long) atomic_ullong;
-typedef _Atomic(intptr_t) atomic_intptr_t;
-typedef _Atomic(uintptr_t) atomic_uintptr_t;
-typedef _Atomic(size_t) atomic_size_t;
-typedef _Atomic(ptrdiff_t) atomic_ptrdiff_t;
-
-typedef struct atomic_flag { _Atomic unsigned char _v; } atomic_flag;
-
-#define ATOMIC_FLAG_INIT { 0 }
-#define ATOMIC_VAR_INIT(v) (v)
-
-#define atomic_init(p, v) __c11_atomic_init((p), (v))
-#define atomic_load(p) __c11_atomic_load((p), memory_order_seq_cst)
-#define atomic_load_explicit(p, o) __c11_atomic_load((p), (o))
-#define atomic_store(p, v) __c11_atomic_store((p), (v), memory_order_seq_cst)
-#define atomic_store_explicit(p, v, o) __c11_atomic_store((p), (v), (o))
-#define atomic_exchange(p, v) __c11_atomic_exchange((p), (v), memory_order_seq_cst)
-#define atomic_exchange_explicit(p, v, o) __c11_atomic_exchange((p), (v), (o))
-#define atomic_compare_exchange_strong(p, e, d) __c11_atomic_compare_exchange_strong((p), (e), (d), memory_order_seq_cst, memory_order_seq_cst)
-#define atomic_compare_exchange_strong_explicit(p, e, d, s, f) __c11_atomic_compare_exchange_strong((p), (e), (d), (s), (f))
-#define atomic_compare_exchange_weak(p, e, d) __c11_atomic_compare_exchange_weak((p), (e), (d), memory_order_seq_cst, memory_order_seq_cst)
-#define atomic_compare_exchange_weak_explicit(p, e, d, s, f) __c11_atomic_compare_exchange_weak((p), (e), (d), (s), (f))
-#define atomic_fetch_add(p, v) __c11_atomic_fetch_add((p), (v), memory_order_seq_cst)
-#define atomic_fetch_add_explicit(p, v, o) __c11_atomic_fetch_add((p), (v), (o))
-#define atomic_fetch_sub(p, v) __c11_atomic_fetch_sub((p), (v), memory_order_seq_cst)
-#define atomic_fetch_sub_explicit(p, v, o) __c11_atomic_fetch_sub((p), (v), (o))
-#define atomic_fetch_or(p, v) __c11_atomic_fetch_or((p), (v), memory_order_seq_cst)
-#define atomic_fetch_or_explicit(p, v, o) __c11_atomic_fetch_or((p), (v), (o))
-#define atomic_fetch_xor(p, v) __c11_atomic_fetch_xor((p), (v), memory_order_seq_cst)
-#define atomic_fetch_xor_explicit(p, v, o) __c11_atomic_fetch_xor((p), (v), (o))
-#define atomic_fetch_and(p, v) __c11_atomic_fetch_and((p), (v), memory_order_seq_cst)
-#define atomic_fetch_and_explicit(p, v, o) __c11_atomic_fetch_and((p), (v), (o))
-#define atomic_thread_fence(o) __c11_atomic_thread_fence((o))
-#define atomic_signal_fence(o) __c11_atomic_signal_fence((o))
-#define atomic_is_lock_free(p) __c11_atomic_is_lock_free(sizeof(*(p)))
-#define atomic_flag_test_and_set(p) ((_Bool)(__c11_atomic_exchange(&(p)->_v, 1, memory_order_seq_cst) != 0))
-#define atomic_flag_test_and_set_explicit(p, o) ((_Bool)(__c11_atomic_exchange(&(p)->_v, 1, (o)) != 0))
-#define atomic_flag_clear(p) __c11_atomic_store(&(p)->_v, 0, memory_order_seq_cst)
-#define atomic_flag_clear_explicit(p, o) __c11_atomic_store(&(p)->_v, 0, (o))
-"#)
-        "stdbool.h" => .Some(r#"/* cenv/include/stdbool.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#define bool _Bool
-#define true 1
-#define false 0
-#define __bool_true_false_are_defined 1
-"#)
-        "stddef.h" => .Some(r#"/* cenv/include/stddef.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-/* clang's JSON tree does not say which member an OffsetOfExpr names, so offsetof is plain address arithmetic here. */
-#include "_types.h"
-typedef __PTRDIFF_TYPE__ ptrdiff_t;
-typedef union { long long ll; double d; } max_align_t;
-#undef offsetof
-#define offsetof(t, m) ((size_t)&((t *)0)->m)
-"#)
-        "stdint.h" => .Some(r#"/* cenv/include/stdint.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-typedef signed char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long long int64_t;
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long long uint64_t;
-typedef int8_t int_least8_t; typedef int16_t int_least16_t; typedef int32_t int_least32_t; typedef int64_t int_least64_t;
-typedef uint8_t uint_least8_t; typedef uint16_t uint_least16_t; typedef uint32_t uint_least32_t; typedef uint64_t uint_least64_t;
-typedef int8_t int_fast8_t; typedef int16_t int_fast16_t; typedef int32_t int_fast32_t; typedef int64_t int_fast64_t;
-typedef uint8_t uint_fast8_t; typedef uint16_t uint_fast16_t; typedef uint32_t uint_fast32_t; typedef uint64_t uint_fast64_t;
-typedef long intptr_t;
-typedef unsigned long uintptr_t;
-typedef long long intmax_t;
-typedef unsigned long long uintmax_t;
-#define INT8_MIN (-128)
-#define INT8_MAX 127
-#define UINT8_MAX 255
-#define INT16_MIN (-32768)
-#define INT16_MAX 32767
-#define UINT16_MAX 65535
-#define INT32_MIN (-INT32_MAX - 1)
-#define INT32_MAX 2147483647
-#define UINT32_MAX 4294967295U
-#define INT64_MIN (-INT64_MAX - 1)
-#define INT64_MAX 9223372036854775807LL
-#define UINT64_MAX 18446744073709551615ULL
-#define INT_LEAST8_MIN INT8_MIN
-#define INT_LEAST8_MAX INT8_MAX
-#define UINT_LEAST8_MAX UINT8_MAX
-#define INT_LEAST16_MIN INT16_MIN
-#define INT_LEAST16_MAX INT16_MAX
-#define UINT_LEAST16_MAX UINT16_MAX
-#define INT_LEAST32_MIN INT32_MIN
-#define INT_LEAST32_MAX INT32_MAX
-#define UINT_LEAST32_MAX UINT32_MAX
-#define INT_LEAST64_MIN INT64_MIN
-#define INT_LEAST64_MAX INT64_MAX
-#define UINT_LEAST64_MAX UINT64_MAX
-#define INT_FAST8_MIN INT8_MIN
-#define INT_FAST8_MAX INT8_MAX
-#define UINT_FAST8_MAX UINT8_MAX
-#define INT_FAST16_MIN INT16_MIN
-#define INT_FAST16_MAX INT16_MAX
-#define UINT_FAST16_MAX UINT16_MAX
-#define INT_FAST32_MIN INT32_MIN
-#define INT_FAST32_MAX INT32_MAX
-#define UINT_FAST32_MAX UINT32_MAX
-#define INT_FAST64_MIN INT64_MIN
-#define INT_FAST64_MAX INT64_MAX
-#define UINT_FAST64_MAX UINT64_MAX
-#define INTPTR_MAX 2147483647L
-#define INTPTR_MIN (-INTPTR_MAX - 1L)
-#define UINTPTR_MAX 4294967295UL
-#define PTRDIFF_MAX INTPTR_MAX
-#define PTRDIFF_MIN INTPTR_MIN
-#define SIZE_MAX 4294967295UL
-#define RSIZE_MAX (SIZE_MAX >> 1)
-#define INTMAX_MIN INT64_MIN
-#define INTMAX_MAX INT64_MAX
-#define UINTMAX_MAX UINT64_MAX
-#define SIG_ATOMIC_MIN INT32_MIN
-#define SIG_ATOMIC_MAX INT32_MAX
-#define WCHAR_MAX INT32_MAX
-#define WCHAR_MIN INT32_MIN
-#define WINT_MIN INT32_MIN
-#define WINT_MAX INT32_MAX
-#define INT8_C(v) (v)
-#define INT16_C(v) (v)
-#define INT32_C(v) (v)
-#define INT64_C(v) v##LL
-#define UINT8_C(v) (v)
-#define UINT16_C(v) (v)
-#define UINT32_C(v) v##U
-#define UINT64_C(v) v##ULL
-#define INTMAX_C(v) v##LL
-#define UINTMAX_C(v) v##ULL
-"#)
-        "stdio.h" => .Some(r#"/* cenv/include/stdio.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-#include <stdarg.h>
-typedef struct __sFILE FILE;
-typedef off_t fpos_t;
-extern FILE __c2_stdin;
-extern FILE __c2_stdout;
-extern FILE __c2_stderr;
-#define stdin (&__c2_stdin)
-#define stdout (&__c2_stdout)
-#define stderr (&__c2_stderr)
-#define EOF (-1)
-#define BUFSIZ 1024
-#define FILENAME_MAX 1024
-#define FOPEN_MAX 20
-#define L_tmpnam 1024
-#define TMP_MAX 308915776
-#define P_tmpdir "/var/tmp/"
-#define _IOFBF 0
-#define _IOLBF 1
-#define _IONBF 2
-#define SEEK_SET 0
-#define SEEK_CUR 1
-#define SEEK_END 2
-void clearerr(FILE *);
-int fclose(FILE *);
-int feof(FILE *);
-int ferror(FILE *);
-int fflush(FILE *);
-int fgetc(FILE *);
-int fgetpos(FILE *, fpos_t *);
-char *fgets(char *, int, FILE *);
-FILE *fopen(const char *, const char *);
-FILE *fdopen(int, const char *);
-FILE *freopen(const char *, const char *, FILE *);
-FILE *fmemopen(void *, size_t, const char *);
-FILE *open_memstream(char **, size_t *);
-int fileno(FILE *);
-int fprintf(FILE *, const char *, ...) __attribute__((format(printf, 2, 3)));
-int fputc(int, FILE *);
-int fputs(const char *, FILE *);
-size_t fread(void *, size_t, size_t, FILE *);
-int fscanf(FILE *, const char *, ...) __attribute__((format(scanf, 2, 3)));
-int fseek(FILE *, long, int);
-int fseeko(FILE *, off_t, int);
-int fsetpos(FILE *, const fpos_t *);
-long ftell(FILE *);
-off_t ftello(FILE *);
-size_t fwrite(const void *, size_t, size_t, FILE *);
-int getc(FILE *);
-int getchar(void);
-int getc_unlocked(FILE *);
-int getchar_unlocked(void);
-int putc_unlocked(int, FILE *);
-int putchar_unlocked(int);
-void flockfile(FILE *);
-int ftrylockfile(FILE *);
-void funlockfile(FILE *);
-ssize_t getline(char **, size_t *, FILE *);
-ssize_t getdelim(char **, size_t *, int, FILE *);
-void perror(const char *);
-int printf(const char *, ...) __attribute__((format(printf, 1, 2)));
-int putc(int, FILE *);
-int putchar(int);
-int puts(const char *);
-int remove(const char *);
-int rename(const char *, const char *);
-void rewind(FILE *);
-int scanf(const char *, ...) __attribute__((format(scanf, 1, 2)));
-void setbuf(FILE *, char *);
-int setvbuf(FILE *, char *, int, size_t);
-void setlinebuf(FILE *);
-int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
-int snprintf_l(char *, size_t, locale_t, const char *, ...) __attribute__((format(printf, 4, 5)));
-int sprintf(char *, const char *, ...) __attribute__((format(printf, 2, 3)));
-int sscanf(const char *, const char *, ...) __attribute__((format(scanf, 2, 3)));
-FILE *tmpfile(void);
-char *tmpnam(char *);
-char *tempnam(const char *, const char *);
-int ungetc(int, FILE *);
-int vfprintf(FILE *, const char *, va_list);
-int vprintf(const char *, va_list);
-int vsnprintf(char *, size_t, const char *, va_list);
-int vsprintf(char *, const char *, va_list);
-int vsscanf(const char *, const char *, va_list);
-int vfscanf(FILE *, const char *, va_list);
-int asprintf(char **, const char *, ...) __attribute__((format(printf, 2, 3)));
-int vasprintf(char **, const char *, va_list);
-int dprintf(int, const char *, ...) __attribute__((format(printf, 2, 3)));
-int vdprintf(int, const char *, va_list);
-FILE *popen(const char *, const char *);
-int pclose(FILE *);
-char *ctermid(char *);
-"#)
-        "stdlib.h" => .Some(r#"/* cenv/include/stdlib.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-#define EXIT_FAILURE 1
-#define EXIT_SUCCESS 0
-#define RAND_MAX 0x7fffffff
-#define MB_CUR_MAX __mb_cur_max()
-size_t __mb_cur_max(void);
-typedef struct { int quot; int rem; } div_t;
-typedef struct { long quot; long rem; } ldiv_t;
-typedef struct { long long quot; long long rem; } lldiv_t;
-void *malloc(size_t);
-void *calloc(size_t, size_t);
-void *realloc(void *, size_t);
-void *reallocf(void *, size_t);
-void free(void *);
-int posix_memalign(void **, size_t, size_t);
-void *aligned_alloc(size_t, size_t);
-void *valloc(size_t);
-#ifndef alloca
-#define alloca(n) __builtin_alloca(n)
-#endif
-__attribute__((noreturn)) void abort(void);
-int atexit(void (*)(void));
-__attribute__((noreturn)) void exit(int);
-__attribute__((noreturn)) void _Exit(int);
-int abs(int);
-long labs(long);
-long long llabs(long long);
-div_t div(int, int);
-ldiv_t ldiv(long, long);
-lldiv_t lldiv(long long, long long);
-double atof(const char *);
-int atoi(const char *);
-long atol(const char *);
-long long atoll(const char *);
-double strtod(const char *, char **);
-double strtod_l(const char *, char **, locale_t);
-float strtof(const char *, char **);
-long double strtold(const char *, char **);
-long strtol(const char *, char **, int);
-unsigned long strtoul(const char *, char **, int);
-long long strtoll(const char *, char **, int);
-long long strtoll_l(const char *, char **, int, locale_t);
-unsigned long long strtoull(const char *, char **, int);
-unsigned long long strtoull_l(const char *, char **, int, locale_t);
-long long strtoq(const char *, char **, int);
-unsigned long long strtouq(const char *, char **, int);
-void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));
-void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
-void qsort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
-int heapsort(void *, size_t, size_t, int (*)(const void *, const void *));
-int mergesort(void *, size_t, size_t, int (*)(const void *, const void *));
-char *getenv(const char *);
-int setenv(const char *, const char *, int);
-int unsetenv(const char *);
-int putenv(char *);
-int system(const char *);
-int rand(void);
-int rand_r(unsigned *);
-void srand(unsigned);
-long random(void);
-void srandom(unsigned);
-unsigned int arc4random(void);
-void arc4random_buf(void *, size_t);
-unsigned int arc4random_uniform(unsigned int);
-double drand48(void);
-void srand48(long);
-int mblen(const char *, size_t);
-size_t mbstowcs(wchar_t *, const char *, size_t);
-int mbtowc(wchar_t *, const char *, size_t);
-size_t wcstombs(char *, const wchar_t *, size_t);
-int wctomb(char *, wchar_t);
-char *mktemp(char *);
-int mkstemp(char *);
-int mkstemps(char *, int);
-char *mkdtemp(char *);
-char *realpath(const char *, char *);
-const char *getprogname(void);
-void setprogname(const char *);
-long a64l(const char *);
-int getsubopt(char **, char *const *, char **);
-int posix_openpt(int);
-int grantpt(int);
-int unlockpt(int);
-char *ptsname(int);
-"#)
-        "string.h" => .Some(r#"/* cenv/include/string.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-#include <strings.h>
-void *memchr(const void *, int, size_t);
-void *memrchr(const void *, int, size_t);
-int memcmp(const void *, const void *, size_t);
-void *memcpy(void *, const void *, size_t);
-void *mempcpy(void *, const void *, size_t);
-void *memmove(void *, const void *, size_t);
-void *memset(void *, int, size_t);
-void *memccpy(void *, const void *, int, size_t);
-void *memmem(const void *, size_t, const void *, size_t);
-errno_t memset_s(void *, rsize_t, int, rsize_t);
-char *strcat(char *, const char *);
-char *strchr(const char *, int);
-char *strchrnul(const char *, int);
-int strcmp(const char *, const char *);
-int strcoll(const char *, const char *);
-char *strcpy(char *, const char *);
-size_t strcspn(const char *, const char *);
-char *strerror(int);
-int strerror_r(int, char *, size_t);
-size_t strlen(const char *);
-char *strncat(char *, const char *, size_t);
-int strncmp(const char *, const char *, size_t);
-char *strncpy(char *, const char *, size_t);
-char *strpbrk(const char *, const char *);
-char *strrchr(const char *, int);
-size_t strspn(const char *, const char *);
-char *strstr(const char *, const char *);
-char *strcasestr(const char *, const char *);
-char *strnstr(const char *, const char *, size_t);
-char *strtok(char *, const char *);
-char *strtok_r(char *, const char *, char **);
-size_t strxfrm(char *, const char *, size_t);
-char *strdup(const char *);
-char *strndup(const char *, size_t);
-size_t strnlen(const char *, size_t);
-char *stpcpy(char *, const char *);
-char *stpncpy(char *, const char *, size_t);
-char *strsep(char **, const char *);
-char *strsignal(int);
-size_t strlcpy(char *, const char *, size_t);
-size_t strlcat(char *, const char *, size_t);
-"#)
-        "strings.h" => .Some(r#"/* cenv/include/strings.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-int bcmp(const void *, const void *, size_t);
-void bcopy(const void *, void *, size_t);
-void bzero(void *, size_t);
-void explicit_bzero(void *, size_t);
-int ffs(int);
-int ffsl(long);
-int ffsll(long long);
-char *index(const char *, int);
-char *rindex(const char *, int);
-int strcasecmp(const char *, const char *);
-int strncasecmp(const char *, const char *, size_t);
-"#)
-        "sys/file.h" => .Some(r#"/* cenv/include/sys/file.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <fcntl.h>
-
-#define LOCK_SH 1
-#define LOCK_EX 2
-#define LOCK_NB 4
-#define LOCK_UN 8
-
-int flock(int, int);
-"#)
-        "sys/ioctl.h" => .Some(r#"/* cenv/include/sys/ioctl.h: written by hand for the 32-bit target of the port. Constants follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-
-#define IOCPARM_MASK 0x1fffUL
-#define IOC_VOID     0x20000000UL
-#define IOC_OUT      0x40000000UL
-#define IOC_IN       0x80000000UL
-#define IOC_INOUT    (IOC_IN | IOC_OUT)
-
-#define _IOC(inout, group, num, len) \
-    ((unsigned long)((inout) | (((unsigned long)(len) & IOCPARM_MASK) << 16) | \
-                     ((unsigned long)(group) << 8) | (unsigned long)(num)))
-#define _IO(g, n)      _IOC(IOC_VOID, (g), (n), 0)
-#define _IOR(g, n, t)  _IOC(IOC_OUT, (g), (n), sizeof(t))
-#define _IOW(g, n, t)  _IOC(IOC_IN, (g), (n), sizeof(t))
-#define _IOWR(g, n, t) _IOC(IOC_INOUT, (g), (n), sizeof(t))
-
-#define FIOCLEX  _IO('f', 1)
-#define FIONCLEX _IO('f', 2)
-#define FIONREAD _IOR('f', 127, int)
-#define FIONBIO  _IOW('f', 126, int)
-
-int ioctl(int, unsigned long, ...);
-"#)
-        "sys/random.h" => .Some(r#"/* cenv/include/sys/random.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-
-#define GRND_NONBLOCK 0x0001u
-#define GRND_RANDOM   0x0002u
-#define GRND_INSECURE 0x0004u
-
-int getentropy(void *, size_t);
-ssize_t getrandom(void *, size_t, unsigned int);
-"#)
-        "sys/select.h" => .Some(r#"/* cenv/include/sys/select.h: written by hand for the 32-bit target of the port. Constants follow macOS. */
-#pragma once
-#include <_types.h>
-#include <stdint.h>
-#include <sys/types.h>
-#include <sys/time.h>
-
-#define FD_SETSIZE 1024
-
-typedef struct fd_set {
-    int32_t fds_bits[32];
-} fd_set;
-
-#define FD_ZERO(p) ((void)__builtin_memset((p), 0, sizeof(*(p))))
-#define FD_SET(fd, p) \
-    ((void)((p)->fds_bits[(unsigned int)(fd) >> 5] |= (int32_t)(1U << ((unsigned int)(fd) & 31U))))
-#define FD_CLR(fd, p) \
-    ((void)((p)->fds_bits[(unsigned int)(fd) >> 5] &= ~(int32_t)(1U << ((unsigned int)(fd) & 31U))))
-#define FD_ISSET(fd, p) \
-    ((((p)->fds_bits[(unsigned int)(fd) >> 5] & (int32_t)(1U << ((unsigned int)(fd) & 31U))) != 0))
-#define FD_COPY(src, dst) ((void)__builtin_memcpy((dst), (src), sizeof(*(dst))))
-
-int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);
-"#)
-        "sys/socket.h" => .Some(r#"/* cenv/include/sys/socket.h: written by hand for the 32-bit target of the port. Constants follow macOS; sockaddr uses POSIX sa_family_t at offset 0. */
-#pragma once
-#include <_types.h>
-#include <stdint.h>
-#include <sys/types.h>
-
-typedef uint16_t sa_family_t;
-
-/* Address families (macOS values) */
-#define AF_UNSPEC 0
-#define AF_UNIX   1
-#define AF_LOCAL  AF_UNIX
-#define AF_INET   2
-#define AF_INET6  30
-
-#define PF_UNSPEC AF_UNSPEC
-#define PF_UNIX   AF_UNIX
-#define PF_LOCAL  AF_LOCAL
-#define PF_INET   AF_INET
-#define PF_INET6  AF_INET6
-
-/* Socket types */
-#define SOCK_STREAM    1
-#define SOCK_DGRAM     2
-#define SOCK_RAW       3
-#define SOCK_RDM       4
-#define SOCK_SEQPACKET 5
-
-/* Optional flags for socket()/socketpair()/accept4() */
-#define SOCK_NONBLOCK  0x20000000
-#define SOCK_CLOEXEC   0x40000000
-
-/* Socket option levels and SOL_SOCKET options (macOS values) */
-#define SOL_SOCKET     0xffff
-#define SO_DEBUG       0x0001
-#define SO_ACCEPTCONN  0x0002
-#define SO_REUSEADDR   0x0004
-#define SO_KEEPALIVE   0x0008
-#define SO_DONTROUTE   0x0010
-#define SO_BROADCAST   0x0020
-#define SO_LINGER      0x0080
-#define SO_OOBINLINE   0x0100
-#define SO_REUSEPORT   0x0200
-#define SO_SNDBUF      0x1001
-#define SO_RCVBUF      0x1002
-#define SO_SNDLOWAT    0x1003
-#define SO_RCVLOWAT    0x1004
-#define SO_SNDTIMEO    0x1005
-#define SO_RCVTIMEO    0x1006
-#define SO_ERROR       0x1007
-#define SO_TYPE        0x1008
-#define SO_NOSIGPIPE   0x1022
-#define SO_DOMAIN      0x1023
-#define SO_PROTOCOL    0x1024
-
-/* Message flags (macOS values) */
-#define MSG_OOB        0x1
-#define MSG_PEEK       0x2
-#define MSG_DONTROUTE  0x4
-#define MSG_EOR        0x8
-#define MSG_TRUNC      0x10
-#define MSG_CTRUNC     0x20
-#define MSG_WAITALL    0x40
-#define MSG_DONTWAIT   0x80
-#define MSG_EOF        0x100
-#define MSG_NOSIGNAL   0x80000
-
-/* Shutdown modes */
-#define SHUT_RD   0
-#define SHUT_WR   1
-#define SHUT_RDWR 2
-
-#define SOMAXCONN 128
-
-struct sockaddr {
-    sa_family_t sa_family;
-    char        sa_data[14];
-};
-
-struct sockaddr_storage {
-    sa_family_t ss_family;
-    char        __ss_pad1[6];
-    int64_t     __ss_align;
-    char        __ss_pad2[112];
-};
-
-struct linger {
-    int l_onoff;
-    int l_linger;
-};
-
-#ifndef _C2BLOOD_STRUCT_IOVEC
-#define _C2BLOOD_STRUCT_IOVEC
-struct iovec {
-    void  *iov_base;
-    size_t iov_len;
-};
-#endif
-
-struct msghdr {
-    void         *msg_name;
-    socklen_t     msg_namelen;
-    struct iovec *msg_iov;
-    int           msg_iovlen;
-    void         *msg_control;
-    socklen_t     msg_controllen;
-    int           msg_flags;
-};
-
-struct cmsghdr {
-    socklen_t cmsg_len;
-    int       cmsg_level;
-    int       cmsg_type;
-};
-
-int socket(int, int, int);
-int socketpair(int, int, int, int[2]);
-int bind(int, const struct sockaddr *, socklen_t);
-int listen(int, int);
-int accept(int, struct sockaddr *, socklen_t *);
-int accept4(int, struct sockaddr *, socklen_t *, int);
-int connect(int, const struct sockaddr *, socklen_t);
-int shutdown(int, int);
-ssize_t send(int, const void *, size_t, int);
-ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
-ssize_t sendmsg(int, const struct msghdr *, int);
-ssize_t recv(int, void *, size_t, int);
-ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);
-ssize_t recvmsg(int, struct msghdr *, int);
-int getsockname(int, struct sockaddr *, socklen_t *);
-int getpeername(int, struct sockaddr *, socklen_t *);
-int getsockopt(int, int, int, void *, socklen_t *);
-int setsockopt(int, int, int, const void *, socklen_t);
-"#)
-        "sys/stat.h" => .Some(r#"/* cenv/include/sys/stat.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-
-#define S_IFMT   0170000
-#define S_IFIFO  0010000
-#define S_IFCHR  0020000
-#define S_IFDIR  0040000
-#define S_IFBLK  0060000
-#define S_IFREG  0100000
-#define S_IFLNK  0120000
-#define S_IFSOCK 0140000
-
-#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
-#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
-#define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
-#define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
-#define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
-#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
-#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
-
-#define S_ISUID 0004000
-#define S_ISGID 0002000
-#define S_ISVTX 0001000
-
-#define S_IRWXU 0000700
-#define S_IRUSR 0000400
-#define S_IWUSR 0000200
-#define S_IXUSR 0000100
-#define S_IRWXG 0000070
-#define S_IRGRP 0000040
-#define S_IWGRP 0000020
-#define S_IXGRP 0000010
-#define S_IRWXO 0000007
-#define S_IROTH 0000004
-#define S_IWOTH 0000002
-#define S_IXOTH 0000001
-
-#define ACCESSPERMS 0000777
-#define ALLPERMS    0007777
-#define DEFFILEMODE 0000666
-
-struct stat {
-    dev_t           st_dev;
-    mode_t          st_mode;
-    nlink_t         st_nlink;
-    ino_t           st_ino;
-    uid_t           st_uid;
-    gid_t           st_gid;
-    dev_t           st_rdev;
-    blksize_t       st_blksize;
-    off_t           st_size;
-    blkcnt_t        st_blocks;
-    struct timespec st_atim;
-    struct timespec st_mtim;
-    struct timespec st_ctim;
-};
-
-#define st_atime     st_atim.tv_sec
-#define st_mtime     st_mtim.tv_sec
-#define st_ctime     st_ctim.tv_sec
-#define st_atimespec st_atim
-#define st_mtimespec st_mtim
-#define st_ctimespec st_ctim
-
-int stat(const char *, struct stat *);
-int fstat(int, struct stat *);
-int lstat(const char *, struct stat *);
-int mkdir(const char *, mode_t);
-int chmod(const char *, mode_t);
-int fchmod(int, mode_t);
-mode_t umask(mode_t);
-"#)
-        "sys/time.h" => .Some(r#"/* cenv/include/sys/time.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-struct timezone {
-    int tz_minuteswest;
-    int tz_dsttime;
-};
-int gettimeofday(struct timeval *, void *);
-#define timerclear(tvp) ((tvp)->tv_sec = (tvp)->tv_usec = 0)
-#define timerisset(tvp) ((tvp)->tv_sec || (tvp)->tv_usec)
-#define timercmp(a, b, cmp) (((a)->tv_sec == (b)->tv_sec) ? ((a)->tv_usec cmp (b)->tv_usec) : ((a)->tv_sec cmp (b)->tv_sec))
-#define timeradd(a, b, res) do { \
-    (res)->tv_sec = (a)->tv_sec + (b)->tv_sec; \
-    (res)->tv_usec = (a)->tv_usec + (b)->tv_usec; \
-    if ((res)->tv_usec >= 1000000) { (res)->tv_sec++; (res)->tv_usec -= 1000000; } \
-} while (0)
-#define timersub(a, b, res) do { \
-    (res)->tv_sec = (a)->tv_sec - (b)->tv_sec; \
-    (res)->tv_usec = (a)->tv_usec - (b)->tv_usec; \
-    if ((res)->tv_usec < 0) { (res)->tv_sec--; (res)->tv_usec += 1000000; } \
-} while (0)
-"#)
-        "sys/types.h" => .Some(r#"/* cenv/include/sys/types.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-"#)
-        "sys/un.h" => .Some(r#"/* cenv/include/sys/un.h: written by hand for the 32-bit target of the port. */
-#pragma once
-#include <sys/socket.h>
-
-struct sockaddr_un {
-    sa_family_t sun_family;
-    char        sun_path[108];
-};
-
-#define SUN_LEN(su) (__builtin_offsetof(struct sockaddr_un, sun_path) + __builtin_strlen((su)->sun_path))
-"#)
-        "time.h" => .Some(r#"/* cenv/include/time.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; char *tm_zone; };
-#define CLOCKS_PER_SEC 1000000UL
-#define TIME_UTC 1
-#define CLOCK_REALTIME 0
-#define CLOCK_MONOTONIC 6
-#define CLOCK_MONOTONIC_RAW 4
-#define CLOCK_UPTIME_RAW 8
-#define CLOCK_PROCESS_CPUTIME_ID 12
-#define CLOCK_THREAD_CPUTIME_ID 16
-extern char *tzname[2];
-extern long timezone;
-extern int daylight;
-char *asctime(const struct tm *);
-char *asctime_r(const struct tm *, char *);
-clock_t clock(void);
-char *ctime(const time_t *);
-char *ctime_r(const time_t *, char *);
-double difftime(time_t, time_t);
-struct tm *gmtime(const time_t *);
-struct tm *gmtime_r(const time_t *, struct tm *);
-struct tm *localtime(const time_t *);
-struct tm *localtime_r(const time_t *, struct tm *);
-time_t mktime(struct tm *);
-time_t timegm(struct tm *);
-time_t timelocal(struct tm *);
-size_t strftime(char *, size_t, const char *, const struct tm *);
-char *strptime(const char *, const char *, struct tm *);
-time_t time(time_t *);
-void tzset(void);
-int nanosleep(const struct timespec *, struct timespec *);
-int clock_gettime(clockid_t, struct timespec *);
-int clock_getres(clockid_t, struct timespec *);
-int clock_settime(clockid_t, const struct timespec *);
-int timespec_get(struct timespec *, int);
-"#)
-        "unistd.h" => .Some(r#"/* cenv/include/unistd.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include <_types.h>
-#include <sys/types.h>
-#define STDIN_FILENO 0
-#define STDOUT_FILENO 1
-#define STDERR_FILENO 2
-#ifndef SEEK_SET
-#define SEEK_SET 0
-#define SEEK_CUR 1
-#define SEEK_END 2
-#endif
-#define F_OK 0
-#define X_OK 1
-#define W_OK 2
-#define R_OK 4
-#define _POSIX_VERSION 200809L
-#define _SC_PAGESIZE 29
-#define _SC_PAGE_SIZE _SC_PAGESIZE
-#define _SC_NPROCESSORS_ONLN 58
-ssize_t read(int, void *, size_t);
-ssize_t write(int, const void *, size_t);
-ssize_t pread(int, void *, size_t, off_t);
-ssize_t pwrite(int, const void *, size_t, off_t);
-int close(int);
-off_t lseek(int, off_t, int);
-int access(const char *, int);
-int unlink(const char *);
-int rmdir(const char *);
-int isatty(int);
-int dup(int);
-int dup2(int, int);
-int pipe(int[2]);
-int ftruncate(int, off_t);
-int truncate(const char *, off_t);
-int fsync(int);
-int fdatasync(int);
-int getentropy(void *, size_t);
-char *getcwd(char *, size_t);
-int chdir(const char *);
-pid_t getpid(void);
-pid_t getppid(void);
-uid_t getuid(void);
-uid_t geteuid(void);
-gid_t getgid(void);
-gid_t getegid(void);
-unsigned int sleep(unsigned int);
-int usleep(useconds_t);
-long sysconf(int);
-int getpagesize(void);
-int getopt(int, char *const *, const char *);
-extern char *optarg;
-extern int optind, opterr, optopt;
-__attribute__((noreturn)) void _exit(int);
-"#)
-        "wchar.h" => .Some(r#"/* cenv/include/wchar.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-#include <stdarg.h>
-#include <wctype.h>
-#include <stdio.h>
-#include <time.h>
-typedef struct { unsigned int __state[4]; } mbstate_t;
-size_t mbrlen(const char *, size_t, mbstate_t *);
-size_t mbrtowc(wchar_t *, const char *, size_t, mbstate_t *);
-int mbsinit(const mbstate_t *);
-size_t mbsrtowcs(wchar_t *, const char **, size_t, mbstate_t *);
-size_t wcrtomb(char *, wchar_t, mbstate_t *);
-size_t wcsrtombs(char *, const wchar_t **, size_t, mbstate_t *);
-wint_t btowc(int);
-int wctob(wint_t);
-size_t wcslen(const wchar_t *);
-size_t wcsnlen(const wchar_t *, size_t);
-int wcscmp(const wchar_t *, const wchar_t *);
-int wcsncmp(const wchar_t *, const wchar_t *, size_t);
-wchar_t *wcscpy(wchar_t *, const wchar_t *);
-wchar_t *wcsncpy(wchar_t *, const wchar_t *, size_t);
-wchar_t *wcscat(wchar_t *, const wchar_t *);
-wchar_t *wcschr(const wchar_t *, wchar_t);
-wchar_t *wcsrchr(const wchar_t *, wchar_t);
-wchar_t *wcsstr(const wchar_t *, const wchar_t *);
-int wcscoll(const wchar_t *, const wchar_t *);
-size_t wcsxfrm(wchar_t *, const wchar_t *, size_t);
-long wcstol(const wchar_t *, wchar_t **, int);
-unsigned long wcstoul(const wchar_t *, wchar_t **, int);
-double wcstod(const wchar_t *, wchar_t **);
-int wcwidth(wchar_t);
-int wcswidth(const wchar_t *, size_t);
-wchar_t *wmemchr(const wchar_t *, wchar_t, size_t);
-int wmemcmp(const wchar_t *, const wchar_t *, size_t);
-wchar_t *wmemcpy(wchar_t *, const wchar_t *, size_t);
-wchar_t *wmemmove(wchar_t *, const wchar_t *, size_t);
-wchar_t *wmemset(wchar_t *, wchar_t, size_t);
-size_t wcsftime(wchar_t *, size_t, const wchar_t *, const struct tm *);
-int swprintf(wchar_t *, size_t, const wchar_t *, ...);
-"#)
-        "wctype.h" => .Some(r#"/* cenv/include/wctype.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
-#pragma once
-#include "_types.h"
-typedef unsigned int wctype_t;
-typedef int wctrans_t;
-#ifndef WEOF
-#define WEOF ((wint_t)-1)
-#endif
-int iswalnum(wint_t); int iswalpha(wint_t); int iswblank(wint_t); int iswcntrl(wint_t); int iswdigit(wint_t);
-int iswgraph(wint_t); int iswlower(wint_t); int iswprint(wint_t); int iswpunct(wint_t); int iswspace(wint_t);
-int iswupper(wint_t); int iswxdigit(wint_t); int iswctype(wint_t, wctype_t);
-wint_t towlower(wint_t);
-wint_t towupper(wint_t);
-wctype_t wctype(const char *);
-"#)
-        _ => .None
-    }
-}
-
-pub fn embedded_notice_names() -> Vec<str> {
-    [
-        "BSD-3-Clause-UCB.txt",
-        "MIT.txt"
-    ]
-}
-
-pub fn embedded_notice_file(name: str) -> Option<str> {
-    match name {
-        "BSD-3-Clause-UCB.txt" => .Some(r#"The runtime `sort` (qsort, heapsort, bsearch) and `scan` (sscanf) modules follow
-Apple's Libc, which derives them from BSD:
-
-Copyright (c) 1990, 1991, 1992, 1993
-    The Regents of the University of California. All rights reserved.
-
-The scanner is derived from software contributed to Berkeley by Chris Torek.
-
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met:
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-3. Neither the name of the University nor the names of its contributors may be
-   used to endorse or promote products derived from this software without
-   specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS "AS IS" AND ANY
-EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE FOR ANY
-DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-"#)
-        "MIT.txt" => .Some(r#"MIT License
-
-Copyright (c) 2026 Steven Neville
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-"#)
-        _ => .None
-    }
+pub fn embedded_runtime_file(name: str) -> Option<str> {
+    if embedded_runtime_part_0(name) is .Some(v) { return .Some(v) }
+    if embedded_runtime_part_1(name) is .Some(v) { return .Some(v) }
+    if embedded_runtime_part_2(name) is .Some(v) { return .Some(v) }
+    .None
 }
 

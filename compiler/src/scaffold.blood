@@ -356,9 +356,19 @@ priv fn sanitize_param_name(name: str) -> str {
     }
 }
 
+pub fn is_reserved_scaffold_method(name: str) -> bool {
+    match name {
+        "new" | "fault" | "finalize" | "is_terminal"
+        | "enter_dyn" | "release_dyn" | "enter_frame" | "leave_frame"
+        | "mark" | "mark_floor" | "release_marks" | "landed"
+        | "write_ok" | "bad_call" | "unreachable" | "fault_name" => true
+        _ => false
+    }
+}
+
 priv fn sanitize_wrapper_method(c_name: str) -> str {
     let m = safe(c_name)
-    if m == "new" { "c_new" } else { m }
+    if is_reserved_scaffold_method(m) { "c_$m" } else { m }
 }
 
 /// Renders a clean, non-overwriting `api.scaffold.blood` starter wrapper file.
@@ -368,6 +378,8 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     let layouts = model.layouts
     let constructors = model.constructors
     let ns = recipe.ns
+    let world_svcs = recipe_world_services(recipe.modules)
+    let world_needs = if world_svcs.is_empty() { "" } else { " needs { ${std.text.join(world_svcs, ", ")} }" }
     let layout_names = Set.new<str>()
     for lc in layouts { layout_names.insert(lc.name.clone()) }
 
@@ -376,14 +388,44 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("// Rename to `api.blood` (or merge into your existing wrapper) and replace the TODOs.\n")
     out.push_str("// Note: Remove or rename this file before `blood check` if `api.blood` already defines `Error`/`Context` in `$ns`.\n\n")
     out.push_str("namespace $ns\n\n")
+
+    out.push_str("/// Structured first guest fault captured on a `Context`.\n")
+    out.push_str("@derive(Copy, Eq)\n")
+    out.push_str("pub struct FaultInfo {\n")
+    out.push_str("    pub code: u8\n")
+    out.push_str("    pub addr: u32\n")
+    out.push_str("}\n\n")
+    out.push_str("pub fn FaultInfo.name(f: FaultInfo) -> str { $ns.mem.fault_name(f.code) }\n\n")
+    out.push_str("pub fn FaultInfo.display(f: FaultInfo) -> str {\n")
+    out.push_str("    let hex = \"0123456789abcdef\"\n")
+    out.push_str("    let buf = std.bytes.Bytes.with_capacity(32u64)\n")
+    out.push_str("    buf.push_str(f.name())\n")
+    out.push_str("    buf.push_str(\"@0x\")\n")
+    out.push_str("    let shift = 28u32\n")
+    out.push_str("    for _ in 0u32..8u32 {\n")
+    out.push_str("        let nib = ((f.addr >> shift) & 0xfu32).to_u64()\n")
+    out.push_str("        buf.push_byte(hex.byte(nib))\n")
+    out.push_str("        if shift >= 4u32 { shift -= 4u32 }\n")
+    out.push_str("    }\n")
+    out.push_str("    buf.into_str_lossy()\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Structured failure snapshot captured if C constructors fault or exit during `Context.new()`.\n")
+    out.push_str("@derive(Copy, Eq)\n")
+    out.push_str("pub struct InitFailure {\n")
+    out.push_str("    pub fault: Option<FaultInfo>\n")
+    out.push_str("    pub exit_status: Option<i32>\n")
+    out.push_str("}\n\n")
+
     out.push_str("/// Domain error type for `$ns` wrappers.\n")
     out.push_str("// TODO(error): tailor variants to upstream C library error codes.\n")
-    out.push_str("@derive(Copy, Eq, Show)\n")
+    out.push_str("@derive(Copy, Eq)\n")
     out.push_str("pub enum Error {\n")
     out.push_str("    InvalidInput\n")
     out.push_str("    TooLarge\n")
     out.push_str("    NoMemory\n")
     out.push_str("    Runtime\n")
+    out.push_str("    InitFailed(InitFailure)\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Reusable guest VM context. Reuse one instance across calls to amortize allocation.\n")
@@ -392,9 +434,41 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
     out.push_str("}\n\n")
 
     if constructors {
-        out.push_str("pub fn Context.new() -> Context fails { Error } {\n")
-        out.push_str("    let vm = machine() catch {\n")
-        out.push_str("        $ns.mem.Thrown { .. } => { fail .Runtime }\n")
+        out.push_str("pub fn Context.new() -> Context$world_needs fails { Error } {\n")
+        out.push_str("    let vm = machine_raw()\n")
+        out.push_str("    provide { $ns.code.call.All } {\n")
+        out.push_str("        vm.run_constructors() catch {\n")
+        out.push_str("            $ns.mem.Thrown { .. } => {\n")
+        out.push_str("                vm.finalized = true\n")
+        out.push_str("                $ns.mem.host_close_all(mut vm)\n")
+        out.push_str("                let fault: Option<FaultInfo> = if vm.fault {\n")
+        out.push_str("                    .Some(FaultInfo { code: vm.fault_code, addr: vm.fault_addr })\n")
+        out.push_str("                } else {\n")
+        out.push_str("                    .None\n")
+        out.push_str("                }\n")
+        out.push_str("                let exit_status: Option<i32> = if vm.exited {\n")
+        out.push_str("                    .Some(vm.exit_status)\n")
+        out.push_str("                } else {\n")
+        out.push_str("                    .None\n")
+        out.push_str("                }\n")
+        out.push_str("                fail .InitFailed(InitFailure { fault, exit_status })\n")
+        out.push_str("            }\n")
+        out.push_str("        }\n")
+        out.push_str("    }\n")
+        out.push_str("    if vm.fault || vm.exited {\n")
+        out.push_str("        vm.finalized = true\n")
+        out.push_str("        $ns.mem.host_close_all(mut vm)\n")
+        out.push_str("        let fault: Option<FaultInfo> = if vm.fault {\n")
+        out.push_str("            .Some(FaultInfo { code: vm.fault_code, addr: vm.fault_addr })\n")
+        out.push_str("        } else {\n")
+        out.push_str("            .None\n")
+        out.push_str("        }\n")
+        out.push_str("        let exit_status: Option<i32> = if vm.exited {\n")
+        out.push_str("            .Some(vm.exit_status)\n")
+        out.push_str("        } else {\n")
+        out.push_str("            .None\n")
+        out.push_str("        }\n")
+        out.push_str("        fail .InitFailed(InitFailure { fault, exit_status })\n")
         out.push_str("    }\n")
         out.push_str("    Context { vm }\n")
         out.push_str("}\n\n")
@@ -404,10 +478,39 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
         out.push_str("}\n\n")
     }
 
+    out.push_str("/// Returns structured details of the first recorded guest fault, if any.\n")
+    out.push_str("pub fn Context.fault(ctx: Context) -> Option<FaultInfo> {\n")
+    out.push_str("    if ctx.vm.fault {\n")
+    out.push_str("        .Some(FaultInfo { code: ctx.vm.fault_code, addr: ctx.vm.fault_addr })\n")
+    out.push_str("    } else {\n")
+    out.push_str("        .None\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Returns true once the context has faulted, finalized, or exited.\n")
+    out.push_str("pub fn Context.is_terminal(ctx: Context) -> bool {\n")
+    out.push_str("    ctx.vm.is_terminal()\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Idempotently runs guest teardown (`atexit`/destructors) and closes unborrowed host handles.\n")
+    out.push_str("pub fn Context.finalize(mut ctx: Context)$world_needs fails { Error } {\n")
+    out.push_str("    provide { $ns.code.call.All } {\n")
+    out.push_str("        ctx.vm.finalize() catch {\n")
+    out.push_str("            $ns.mem.Thrown { .. } => { fail .Runtime }\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
     out.push_str("// Marshaling checklist:\n")
     out.push_str("// - Use `marshal` helpers (or `vm.malloc`/`vm.free` + `vm.m.copy_from_slice`) to move `str` and `[u8]` across guest memory.\n")
-    out.push_str("// - Validate guest pointers and byte ranges against `vm.brk` and check `vm.fault` after every C call.\n")
+    out.push_str("// - Validate guest pointers and byte ranges against `vm.brk` and inspect `ctx.fault()` on runtime failure.\n")
     out.push_str("// - Save `vm.sp` with `defer vm.leave(sp)` so shadow-stack frames unwind on early errors.\n\n")
+
+    let used_methods = Set.new<str>()
+    used_methods.insert("new")
+    used_methods.insert("fault")
+    used_methods.insert("finalize")
+    used_methods.insert("is_terminal")
 
     for f in fns {
         let def_tags = Map.new<str, str>()
@@ -471,7 +574,13 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
             out.push_str("// TODO(error): review return value and guest fault handling for `${f.c_name}`.\n")
         }
 
-        let wrapper_name = sanitize_wrapper_method(f.c_name)
+        let base_wrapper = sanitize_wrapper_method(f.c_name)
+        let wrapper_name = base_wrapper.clone()
+        let w_suffix = 2u64
+        while !used_methods.insert(wrapper_name.clone()) {
+            wrapper_name = "${base_wrapper}_$w_suffix"
+            w_suffix += 1u64
+        }
         let sig_params: Vec<str> = ["mut ctx: Context"]
         let call_args: Vec<str> = []
         for (pn, pt) in safe_params {
@@ -482,7 +591,8 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
             .Some(rt) => " -> $rt"
             .None => ""
         }
-        out.push_str("pub fn Context.$wrapper_name(${std.text.join(sig_params, ", ")})$ret_clause fails { Error } {\n")
+        out.push_str("pub fn Context.$wrapper_name(${std.text.join(sig_params, ", ")})$ret_clause$world_needs fails { Error } {\n")
+        out.push_str("    if ctx.vm.is_terminal() { fail .Runtime }\n")
         out.push_str("    provide { $ns.code.call.All } {\n")
         out.push_str("        let sp = ctx.vm.sp\n")
         out.push_str("        defer ctx.vm.leave(sp)\n")
@@ -496,7 +606,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
                 } else {
                     out.push_str("        let out = $call_expr\n")
                 }
-                out.push_str("        if ctx.vm.fault { fail .Runtime }\n")
+                out.push_str("        if ctx.vm.is_terminal() { fail .Runtime }\n")
                 out.push_str("        out\n")
             }
             .None => {
@@ -507,7 +617,7 @@ pub fn render_api_scaffold(recipe: Recipe, model: ScaffoldModel) -> str {
                 } else {
                     out.push_str("        $call_expr\n")
                 }
-                out.push_str("        if ctx.vm.fault { fail .Runtime }\n")
+                out.push_str("        if ctx.vm.is_terminal() { fail .Runtime }\n")
             }
         }
         out.push_str("    }\n")

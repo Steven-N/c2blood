@@ -17,6 +17,15 @@ class Problem(Exception):
     pass
 
 
+class NativeReferenceFailure(Problem):
+    """Raised when an isolated native C reference probe traps (ASan/UBSan/signal/crash)."""
+    classification = "native_reference_failure"
+
+    def __init__(self, message, *, outcome=None):
+        super().__init__(message)
+        self.outcome = outcome
+
+
 def _resolve_external_state(raw):
     if not isinstance(raw, str) or not raw or "\0" in raw or "\\" in raw:
         raise Problem(f"unsafe state path {raw!r}")

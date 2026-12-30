@@ -1,24 +1,64 @@
-"""Exact native coordinates and an independent bounds/overlap check."""
-import ctypes as ct
+"""Exact native coordinates and an independent bounds/overlap check via isolated C2R2 probes."""
 import random
 import struct
-from harness import Driver, native, signature, compare
+from harness import (
+    Driver,
+    NativeC2R2Driver,
+    compare,
+    compare_c2r2_batches,
+    ubsan_enabled,
+)
 
 SEED = 0xA71A5
 PAIR = struct.Struct("<II")
 
+_ATLAS_NATIVE_C = r'''#include "c2r2_native.h"
+#define STB_RECT_PACK_IMPLEMENTATION 1
+#include "stb_rect_pack.h"
 
-class Rect(ct.Structure):
-    _fields_ = [(s, ct.c_int) for s in ("id", "w", "h", "x", "y", "packed")]
+static void handle(C2R2Out *out, uint32_t idx, uint32_t op, uint32_t arg,
+                   const uint8_t *data, uint32_t dlen, void *ud) {
+    (void)arg; (void)ud;
+    if (dlen < 8 || ((dlen - 8) % 8) != 0) {
+        c2r2_reply_host_error(out, idx, "invalid atlas input length");
+        return;
+    }
+    int w = (int)c2r2_get_u32_le(data);
+    int h = (int)c2r2_get_u32_le(data + 4);
+    size_t n = (size_t)(dlen - 8) / 8u;
+    stbrp_context ctx;
+    stbrp_node *nodes = (stbrp_node *)calloc(w > 0 ? (size_t)w : 1u, sizeof(stbrp_node));
+    stbrp_rect *rects = (stbrp_rect *)calloc(n > 0 ? n : 1u, sizeof(stbrp_rect));
+    if (!nodes || !rects) { free(nodes); free(rects); c2r2_reply_host_error(out, idx, "oom"); return; }
+    stbrp_init_target(&ctx, w, h, nodes, w);
+    stbrp_setup_heuristic(&ctx, (int)op);
+    for (size_t j = 0; j < n; j++) {
+        rects[j].id = (int)j;
+        rects[j].w = (stbrp_coord)c2r2_get_u32_le(data + 8 + j * 8);
+        rects[j].h = (stbrp_coord)c2r2_get_u32_le(data + 12 + j * 8);
+    }
+    int ok = stbrp_pack_rects(&ctx, rects, (int)n);
+    size_t rlen = 1u + n * 8u;
+    uint8_t *res = (uint8_t *)malloc(rlen);
+    if (!res) { free(nodes); free(rects); c2r2_reply_host_error(out, idx, "oom"); return; }
+    res[0] = (uint8_t)(ok & 0xff);
+    for (size_t j = 0; j < n; j++) {
+        if (rects[j].was_packed) {
+            c2r2_put_u32_le(res + 1 + j * 8, (uint32_t)rects[j].x);
+            c2r2_put_u32_le(res + 5 + j * 8, (uint32_t)rects[j].y);
+        } else {
+            c2r2_put_u32_le(res + 1 + j * 8, 0xffffffffu);
+            c2r2_put_u32_le(res + 5 + j * 8, 0xffffffffu);
+        }
+    }
+    c2r2_reply_ok(out, idx, res, rlen);
+    free(res);
+    free(nodes);
+    free(rects);
+}
 
-
-class Node(ct.Structure):
-    _fields_ = [("x", ct.c_int), ("y", ct.c_int), ("next", ct.c_void_p)]
-
-
-class Context(ct.Structure):
-    _fields_ = [(s, ct.c_int) for s in ("w", "h", "align", "init", "mode", "count")] + [
-        ("active", ct.c_void_p), ("free", ct.c_void_p), ("extra", Node * 2)]
+int main(void) { return c2r2_run(handle, NULL, 1, NULL); }
+'''
 
 
 def case(idx):
@@ -47,8 +87,8 @@ def validate(label, w, h, sizes, result, payload):
         if x == y == 0xffffffff:
             complete = False
         elif a and b:
-            compare("atlas-bounds", label, payload, True, x+a <= w and y+b <= h)
-            placed.append((x, y, x+a, y+b))
+            compare("atlas-bounds", label, payload, True, x + a <= w and y + b <= h)
+            placed.append((x, y, x + a, y + b))
         else:
             compare("atlas-empty", label, payload, (0, 0), (x, y))
     active = []
@@ -62,34 +102,28 @@ def validate(label, w, h, sizes, result, payload):
 
 
 def suite(src, package, full):
-    lib = native("atlas", [src / "stb_rect_pack.h"], ["-x", "c", "-DSTB_RECT_PACK_IMPLEMENTATION=1"])
-    ctx, i = ct.POINTER(Context), ct.c_int
-    init = signature(lib, "stbrp_init_target", None, ctx, i, i, ct.POINTER(Node), i)
-    heuristic = signature(lib, "stbrp_setup_heuristic", None, ctx, i)
-    pack = signature(lib, "stbrp_pack_rects", i, ctx, ct.POINTER(Rect), i)
+    use_san = ubsan_enabled()
     count = 1280 if full else 40
-    inputs, expected = [], []
+    inputs = []
     for idx in range(count):
         w, h, sizes = case(idx)
-        data = PAIR.pack(w, h) + b''.join(PAIR.pack(*v) for v in sizes)
+        data = PAIR.pack(w, h) + b"".join(PAIR.pack(*v) for v in sizes)
         for mode in (0, 1):
-            context = Context()
-            nodes = (Node * w)()
-            init(ct.byref(context), w, h, nodes, w)
-            heuristic(ct.byref(context), mode)
-            rects = (Rect * max(len(sizes), 1))()
-            for j, (width, height) in enumerate(sizes):
-                rects[j] = Rect(j, width, height, 0, 0, 0)
-            ok = pack(ct.byref(context), rects, len(sizes))
-            coords = b''.join(PAIR.pack(r.x, r.y) if r.packed else b'\xff' * 8
-                              for r in rects[:len(sizes)])
             inputs.append((mode, 0, data))
-            expected.append(bytes([ok]) + coords)
-    results = Driver("atlas", package)(inputs)
-    complete = 0
-    for n, (record, want, got) in enumerate(zip(inputs, expected, results)):
-        label = f"{SEED+n//2}-{n%2}"
-        compare("atlas", label, record[2], want, got)
-        complete += validate(label, *case(n//2), got, record[2])
-    return dict(layouts=dict(seed=SEED, targets=count, modes=2, complete=complete,
-                            partial=2*count-complete, comparisons=len(results), mismatches=0))
+
+    with NativeC2R2Driver("atlas", _ATLAS_NATIVE_C, (), [f"-I{src}"], ubsan=use_san) as ref:
+        driver = Driver("atlas", package)
+        _, blood_out = compare_c2r2_batches(
+            "atlas", inputs,
+            native_runner=ref.run_batch, blood_runner=driver.run_batch,
+            package="atlas", opt=driver.opt, repro_meta=driver.repro_metadata(),
+        )
+        complete = 0
+        for n, (record, rec) in enumerate(zip(inputs, blood_out.responses)):
+            label = f"{SEED + n // 2}-{n % 2}"
+            complete += validate(label, *case(n // 2), rec["payload"], record[2])
+        layouts = dict(seed=SEED, targets=count, modes=2, complete=complete,
+                       partial=2 * count - complete, comparisons=len(blood_out.responses), mismatches=0)
+        if use_san:
+            layouts["native_sanitizer"] = ref.sanitizer_mode
+        return dict(layouts=layouts)

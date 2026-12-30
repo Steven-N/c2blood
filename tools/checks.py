@@ -20,7 +20,7 @@ def _preconfigure_state_from_argv(argv):
 if __name__ == "__main__":
     _preconfigure_state_from_argv(sys.argv[1:])
 
-from common import BUILD, PACKAGES, ROOT, Problem, checked, checked_in, run
+from common import BUILD, PACKAGES, ROOT, NativeReferenceFailure, Problem, checked, checked_in, run
 from inputs import external_path, require
 
 # Single source for the checked catalog and the fresh-release rehearsal.
@@ -52,16 +52,25 @@ def _run_oracle(recipe, script, package, full, *, build_dir=None):
     with tempfile.TemporaryDirectory(dir=base_dir) as tmp:
         src = recipe.stage(Path(tmp) / "reference", translated=False)
         prev_recipe_dir = os.environ.get("C2BLOOD_RECIPE_DIR")
+        prev_recipe_file = os.environ.get("C2BLOOD_RECIPE_FILE")
+        prev_pkg_name = os.environ.get("C2BLOOD_ORACLE_PACKAGE")
         os.environ["C2BLOOD_RECIPE_DIR"] = str(recipe.path)
+        os.environ["C2BLOOD_RECIPE_FILE"] = str(recipe.file)
+        os.environ["C2BLOOD_ORACLE_PACKAGE"] = str(recipe.package)
         try:
             suite = runpy.run_path(str(script)).get("suite")
             require(callable(suite), f"{script.name} must define suite(src, package, full)")
             fields = suite(src, Path(package), full)
         finally:
-            if prev_recipe_dir is None:
-                os.environ.pop("C2BLOOD_RECIPE_DIR", None)
-            else:
-                os.environ["C2BLOOD_RECIPE_DIR"] = prev_recipe_dir
+            for key, prev in (
+                ("C2BLOOD_RECIPE_DIR", prev_recipe_dir),
+                ("C2BLOOD_RECIPE_FILE", prev_recipe_file),
+                ("C2BLOOD_ORACLE_PACKAGE", prev_pkg_name),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
         require(isinstance(fields, dict) and fields,
                 f"{script.name} must return a nonempty dict of test results")
         try:
@@ -99,7 +108,10 @@ if __name__ == "__main__":
     ap.add_argument("--state")
     ap.add_argument("--source")
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--ubsan", action="store_true")
     ns = ap.parse_args()
+    if ns.ubsan:
+        os.environ["C2BLOOD_UBSAN"] = "1"
     try:
         recipe = Recipe(ns.oracle, ns.source, manifest_path=ns.recipe)
         if ns.recipe is not None:
@@ -109,6 +121,9 @@ if __name__ == "__main__":
         require(script is not None, f"missing oracle script for {recipe.package}")
         fields = _run_oracle(recipe, script, Path(ns.package_dir), ns.full)
         print(json.dumps(fields, sort_keys=True, allow_nan=False))
+    except NativeReferenceFailure as err:
+        print(f"c2blood oracle [native_reference_failure]: {err}", file=sys.stderr)
+        sys.exit(1)
     except Problem as err:
         print(f"c2blood oracle: {err}", file=sys.stderr)
         sys.exit(1)

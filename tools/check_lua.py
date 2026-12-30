@@ -1,10 +1,14 @@
-"""Trusted, bounded Lua programs. No I/O libraries or externally supplied scripts."""
-import ctypes as ct
+"""Trusted, bounded Lua programs via isolated C2R2 probes. No I/O or external scripts."""
 import random
-import struct
 import tarfile
 from common import ROOT, Problem
-from harness import Driver, compare, native, signature
+from harness import (
+    Driver,
+    NativeC2R2Driver,
+    compare,
+    compare_c2r2_batches,
+    ubsan_enabled,
+)
 from inputs import Recipe, Source
 
 SEED = 0x51A55
@@ -24,6 +28,85 @@ UPSTREAM = {
     "locals": [(13, 19), (24, 35)]
 }
 
+_LUA_NATIVE_C = r'''#include "c2r2_native.h"
+#include "lua.h"
+
+extern lua_State *embed_open(void);
+extern int embed_eval(lua_State *L, const char *s, size_t n);
+extern int embed_start(lua_State *L, const char *s, size_t n);
+extern int embed_resume(lua_State *L, lua_Integer input);
+extern int embed_tag(lua_State *L);
+extern lua_Integer embed_integer(lua_State *L);
+extern lua_Number embed_number(lua_State *L);
+extern const char *embed_string(lua_State *L, unsigned *len);
+
+typedef struct { lua_State *L; } LuaCtx;
+
+static void handle(C2R2Out *out, uint32_t idx, uint32_t op, uint32_t arg,
+                   const uint8_t *data, uint32_t dlen, void *ud) {
+    LuaCtx *ctx = (LuaCtx *)ud;
+    if (op == 3 || op == 4) {
+        if (ctx->L) { lua_close(ctx->L); ctx->L = NULL; }
+        if (op == 3) {
+            ctx->L = embed_open();
+            if (!ctx->L) { c2r2_reply_host_error(out, idx, "native Lua setup failed"); return; }
+        }
+        c2r2_reply_ok(out, idx, NULL, 0);
+        return;
+    }
+    if (!ctx->L) { c2r2_reply_host_error(out, idx, "native Lua state closed"); return; }
+    int status = 0;
+    if (op == 2) status = embed_resume(ctx->L, (lua_Integer)(uint64_t)arg);
+    else if (op == 1) status = embed_start(ctx->L, (const char *)data, (size_t)dlen);
+    else status = embed_eval(ctx->L, (const char *)data, (size_t)dlen);
+    int tag = embed_tag(ctx->L);
+    if (status != 0 && status != 1 && tag != 4) {
+        const char *msg = "non-string Lua error";
+        uint8_t buf[2 + 32];
+        buf[0] = (uint8_t)status; buf[1] = 4;
+        size_t mlen = strlen(msg);
+        memcpy(buf + 2, msg, mlen);
+        c2r2_reply_ok(out, idx, buf, 2 + mlen);
+        return;
+    }
+    if (tag == 0) {
+        uint8_t buf[2] = {(uint8_t)status, 0};
+        c2r2_reply_ok(out, idx, buf, 2);
+    } else if (tag == 1) {
+        uint8_t buf[3] = {(uint8_t)status, 1, (uint8_t)embed_integer(ctx->L)};
+        c2r2_reply_ok(out, idx, buf, 3);
+    } else if (tag == 9) {
+        uint8_t buf[10]; buf[0] = (uint8_t)status; buf[1] = 9;
+        c2r2_put_u64_le(buf + 2, (uint64_t)embed_integer(ctx->L));
+        c2r2_reply_ok(out, idx, buf, 10);
+    } else if (tag == 3) {
+        uint8_t buf[10]; buf[0] = (uint8_t)status; buf[1] = 3;
+        double d = (double)embed_number(ctx->L);
+        uint64_t bits = 0; memcpy(&bits, &d, 8);
+        c2r2_put_u64_le(buf + 2, bits);
+        c2r2_reply_ok(out, idx, buf, 10);
+    } else if (tag == 4) {
+        unsigned slen = 0;
+        const char *sp = embed_string(ctx->L, &slen);
+        uint8_t *buf = (uint8_t *)malloc(2 + (size_t)slen);
+        if (!buf) { c2r2_reply_host_error(out, idx, "oom"); return; }
+        buf[0] = (uint8_t)status; buf[1] = 4;
+        if (slen > 0 && sp) memcpy(buf + 2, sp, slen);
+        c2r2_reply_ok(out, idx, buf, 2 + (size_t)slen);
+        free(buf);
+    } else {
+        c2r2_reply_host_error(out, idx, "unexpected reference type");
+    }
+}
+
+int main(void) {
+    LuaCtx ctx = {embed_open()};
+    int rc = c2r2_run(handle, &ctx, ctx.L != NULL, "native Lua setup failed");
+    if (ctx.L) lua_close(ctx.L);
+    return rc;
+}
+'''
+
 
 def upstream():
     tests = Source(TEST_PIN)
@@ -41,68 +124,6 @@ def upstream():
                 prefix = lines[3] if context else b""
                 label = "4+" if context else ""
                 yield f"{name}.lua:{label}{lo}-{hi}", prefix + b"".join(lines[lo - 1:hi])
-
-
-class Reference:
-    """Original core units with the same portable configuration and embedding API."""
-    def __init__(self, src):
-        recipe = Recipe("lua")
-        units = [src / name for _, name, _, _ in recipe.units if name.startswith("src/")]
-        lib = native("lua", [*units, recipe.path / "src/embed.c", ROOT / "tests/native/lua_host.c"],
-                     ["-I" + str(src / "src"), "-Dl_signalT=int", "-DLUA_USE_JUMPTABLE=0",
-                      "-ffp-contract=off"])
-        ptr, i, ll = ct.c_void_p, ct.c_int, ct.c_longlong
-        self.open = signature(lib, 'embed_open', ptr)
-        self.close = signature(lib, 'lua_close', None, ptr)
-        self.eval = signature(lib, 'embed_eval', i, ptr, ct.c_char_p, ct.c_size_t)
-        self.start = signature(lib, 'embed_start', i, ptr, ct.c_char_p, ct.c_size_t)
-        self.resume = signature(lib, 'embed_resume', i, ptr, ll)
-        self.tag = signature(lib, 'embed_tag', i, ptr)
-        self.integer = signature(lib, 'embed_integer', ll, ptr)
-        self.number = signature(lib, 'embed_number', ct.c_double, ptr)
-        self.string = signature(lib, 'embed_string', ptr, ptr, ct.POINTER(ct.c_uint))
-        self.state = self.create()
-
-    def create(self):
-        state = self.open()
-        if not state:
-            raise Problem("native Lua setup failed")
-        return state
-
-    def finish(self):
-        if self.state:
-            self.close(self.state)
-            self.state = None
-
-    def __call__(self, op, arg, data):
-        if op in (3, 4):
-            self.finish()
-            if op == 3:
-                self.state = self.create()
-            return b''
-        L = self.state
-        if op == 2:
-            status = self.resume(L, arg)
-        else:
-            status = (self.start if op == 1 else self.eval)(L, data, len(data))
-        tag = self.tag(L)
-        if status not in (0, 1) and tag != 4:
-            return bytes((status, 4)) + b'non-string Lua error'
-        if tag == 0:
-            value = b''
-        elif tag == 1:
-            value = bytes((self.integer(L),))
-        elif tag == 9:
-            value = struct.pack("<q", self.integer(L))
-        elif tag == 3:
-            value = struct.pack("<d", self.number(L))
-        elif tag == 4:
-            n = ct.c_uint()
-            p = self.string(L, ct.byref(n))
-            value = ct.string_at(p, n.value)
-        else:
-            raise Problem(f"unexpected reference type {tag}")
-        return bytes((status, tag)) + value
 
 
 def programs(n):
@@ -132,42 +153,61 @@ def programs(n):
 
 
 def check(src, count=96, package=None):
-    ref = Reference(src)
-    records, expected, names = [], [], []
+    use_san = ubsan_enabled()
+    recipe = Recipe("lua")
+    units = [src / name for _, name, _, _ in recipe.units if name.startswith("src/")]
+    records, wants, names = [], [], []
+
     def add(name, request, want):
-        actual = ref(*request)
-        status = actual[0] if actual else 0
-        if status != want:
-            compare("lua-reference", name, request[2], want, actual)
         records.append(request)
-        expected.append(actual)
+        wants.append(want)
         names.append(name)
+
     cases = []
     invalid = 0
     threads = count // 16
-    try:
-        for name, text in upstream():
-            cases.append(name)
-            add("reset", (3, 0, b""), 0)
-            add(name, (0, 0, text), 0)
+    for name, text in upstream():
+        cases.append(name)
         add("reset", (3, 0, b""), 0)
-        for i, (code, status) in enumerate(programs(count)):
-            add(f"{SEED}-{i}", (0, 0, code), status)
-            invalid += int(status != 0)
-        for i in range(threads):
-            code = f"local x=yield(host({i})); local y=yield(x+{i}); return x+host(y)".encode()
-            add(f"start-{i}", (1, 0, code), 1)
-            add(f"resume-{i}", (2, i+1, b""), 1)
-            add(f"done-{i}", (2, i+2, b""), 0)
-        add("close", (4, 0, b""), 0)
-    finally:
-        ref.finish()
-    replies = Driver("lua", package)(records)
-    for label, request, want, actual in zip(names, records, expected, replies):
-        compare("lua", label, request, want, actual)
-    return dict(seed=SEED, generated_valid=count-invalid, errors=invalid, coroutines=threads,
-                upstream=cases, records=len(records), mismatches=0,
-                comparison="result tag, integer or double bits, strings and error text")
+        add(name, (0, 0, text), 0)
+    add("reset", (3, 0, b""), 0)
+    for i, (code, status) in enumerate(programs(count)):
+        add(f"{SEED}-{i}", (0, 0, code), status)
+        invalid += int(status != 0)
+    for i in range(threads):
+        code = f"local x=yield(host({i})); local y=yield(x+{i}); return x+host(y)".encode()
+        add(f"start-{i}", (1, 0, code), 1)
+        add(f"resume-{i}", (2, i + 1, b""), 1)
+        add(f"done-{i}", (2, i + 2, b""), 0)
+    add("close", (4, 0, b""), 0)
+
+    with NativeC2R2Driver(
+        "lua",
+        _LUA_NATIVE_C,
+        [*units, recipe.path / "src/embed.c", ROOT / "tests/native/lua_host.c"],
+        ["-I" + str(src / "src"), "-Dl_signalT=int", "-DLUA_USE_JUMPTABLE=0", "-ffp-contract=off"],
+        ubsan=use_san,
+        link_math=True,
+    ) as ref:
+        driver = Driver("lua", package)
+        nat_out, _ = compare_c2r2_batches(
+            "lua", records,
+            native_runner=ref.run_batch, blood_runner=driver.run_batch,
+            package="lua", opt=driver.opt, repro_meta=driver.repro_metadata(),
+        )
+        for label, request, want, rec in zip(names, records, wants, nat_out.responses):
+            actual = rec["payload"]
+            status = actual[0] if actual else 0
+            if status != want:
+                compare("lua-reference", label, request[2], want, actual)
+        result = dict(
+            seed=SEED, generated_valid=count - invalid, errors=invalid, coroutines=threads,
+            upstream=cases, records=len(records), mismatches=0,
+            comparison="result tag, integer or double bits, strings and error text",
+        )
+        if use_san:
+            result["native_sanitizer"] = ref.sanitizer_mode
+        return result
 
 
 def suite(src, package, full):

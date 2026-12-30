@@ -21,8 +21,8 @@ CASES = [
     ("tls", "_Thread_local int x; int answer(int i){return x+i;}", "thread-local"),
     ("pragma", "#pragma pack(2)\nstruct X{char a; int b;}; int answer(int x){return sizeof(struct X);}", "pragma pack"),
     ("aligned", "int x __attribute__((aligned(64))); int answer(int i){return i;}", "alignment"),
-    ("extended", "int answer(int i){long double x=i;return x;}", "unsupported type"),
-    ("extended-read", "union U{long double x;}; int answer(union U *p){return p->x;}", "unsupported type"),
+    ("complex-ldouble", "int answer(int i){_Complex long double x=i;return (int)__real__ x;}", "unsupported type"),
+    ("atomic-ldouble-off", "int answer(int i){_Atomic(long double) x=i;return (int)x;}", "unsupported type"),
     ("jump-status", "#include <setjmp.h>\nint answer(int i){jmp_buf b;if(setjmp(b)!=2)return 2;return i;}", "not alone in an if"),
     ("vector", "typedef int v4 __attribute__((vector_size(16))); int answer(int i){return sizeof(v4);}", "unsupported type"),
     ("vla-effect", "int answer(int n){int a[n++];a[0]=1;return a[0]+n;}", "variable array bound"),
@@ -47,6 +47,43 @@ CASES = [
     ("missing-export", "int other(int i){return i;}", "missing declared exports"),
     ("bad-wrapper", "int answer(int x, int y){return x+y;}", "api.blood"),
 ]
+
+# Malformed `pub const var_*` runtime address literals that strict `link` parsing
+# (§3.1 `parse_var_address`) must reject fail-closed with `E_LINK_SYNTAX`, never `0u32`.
+INVALID_VAR_ADDR_CASES = [
+    ("var-addr-symbolic", "namespace rt\npub const var_bad: u32 = rt.RT_ERRNO_LO\n"),
+    ("var-addr-empty-hex", "namespace rt\npub const var_bad: u32 = 0x\n"),
+    ("var-addr-decimal", "namespace rt\npub const var_bad: u32 = 12\n"),
+    ("var-addr-above-range", "namespace rt\npub const var_bad: u32 = 0x10000u32\n"),
+    ("var-addr-below-range", "namespace rt\npub const var_bad: u32 = 0x0fffu32\n"),
+    ("var-addr-missing-suffix", "namespace rt\npub const var_bad: u32 = 0x1000\n"),
+]
+
+
+def check_invalid_var_addresses(cli, work_dir, env, passes):
+    """Verify `c2blood link` rejects malformed `pub const var_*` addresses with E_LINK_SYNTAX."""
+    link_dir = work_dir / "link-var-check"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    units_file = link_dir / "units.txt"
+    units_file.write_text("")
+    rt_dir = link_dir / "rt"
+    rt_dir.mkdir(exist_ok=True)
+    bad_rt = rt_dir / "bad_var.blood"
+    for name, content in INVALID_VAR_ADDR_CASES:
+        bad_rt.write_text(content)
+        child = subprocess.run(
+            [cli, "link", str(link_dir), str(units_file)],
+            cwd=BUILD,
+            env={**env, "C2BLOOD_RUNTIME": str(rt_dir)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        require(
+            child.returncode > 0 and "E_LINK_SYNTAX" in child.stderr and "Traceback" not in child.stderr,
+            f"{name} expected link failure containing 'E_LINK_SYNTAX': {child.returncode} {child.stderr[:700]}",
+        )
+        passes.append(name)
 
 
 def check():
@@ -183,22 +220,32 @@ def check():
         api.write_text(api.read_text().replace("== 42", "== 49"))
         run(["blood", "--db", p / ".local/patch-db", "test", "."], cwd=copy,
             env={"BLOOD_NO_VERDICT_CACHE": "1"})
-        # Explicit opt-in single_threaded_atomics lowers scalar C11/_Atomic/RMW/CAS while still rejecting non-scalar and 16-byte _Atomic.
+        # Explicit opt-in single_threaded_atomics lowers 1/2/4/8-byte scalar C11/_Atomic/RMW/CAS
+        # (including binary64 `_Atomic(long double)`) while still rejecting non-scalar and _Complex _Atomic.
         save_json(manifest, dict(m, single_threaded_atomics=True))
         for name, invalid, diagnostic in [
                 ("sta-atomic-struct", "struct P { int a, b; }; int answer(int i){ _Atomic(struct P) x; (void)x; return i; }", "unsupported type"),
-                ("sta-atomic-ldouble", "int answer(int i){ _Atomic(long double) x = i; return i; }", "unsupported type")]:
+                ("sta-atomic-complex-ldouble", "int answer(int i){ _Atomic(_Complex long double) x = i; (void)x; return i; }", "unsupported type")]:
             source.write_text(invalid)
             bad(name, diagnostic)
         source.write_text(
             "#include <stdatomic.h>\n"
             "static atomic_int st_cell = ATOMIC_VAR_INIT(0);\n"
             "static int st_exp = 0;\n"
+            "static _Atomic(long double) st_ld = ATOMIC_VAR_INIT(0.0L);\n"
+            "static long double st_ld_exp = 0.0L;\n"
             "int answer(int i){\n"
             "  atomic_store(&st_cell, i);\n"
             "  int prev = atomic_fetch_add(&st_cell, 5);\n"
             "  st_exp = i + 5;\n"
             "  int ok = atomic_compare_exchange_strong(&st_cell, &st_exp, i + 10);\n"
+            "  atomic_store(&st_ld, (long double)i + 0.5L);\n"
+            "  long double ld_prev = atomic_exchange(&st_ld, (long double)i + 3.5L);\n"
+            "  st_ld_exp = (long double)i + 1.0L;\n"
+            "  int ld_fail = atomic_compare_exchange_strong(&st_ld, &st_ld_exp, (long double)i + 99.5L);\n"
+            "  int ld_ok = atomic_compare_exchange_strong(&st_ld, &st_ld_exp, (long double)i + 10.5L);\n"
+            "  long double ld_now = atomic_load(&st_ld);\n"
+            "  if (ld_fail || !ld_ok || ld_prev != (long double)i + 0.5L || ld_now != (long double)i + 10.5L) return -200;\n"
             "  return prev + (ok ? atomic_load(&st_cell) : -100);\n"
             "}\n"
         )
@@ -211,8 +258,12 @@ def check():
         run(["blood", "--db", p / ".local/sta-db", "test", "."], cwd=sta_copy,
             env={"BLOOD_NO_VERDICT_CACHE": "1"})
         passes.append("single-threaded-atomics")
+        passes.append("sta-atomic-ldouble")
         source.write_text(text)
         manifest.write_bytes(original_manifest)
+        # Strict `link` parser rejects malformed `pub const var_*` literal addresses fail-closed (§3.1).
+        check_invalid_var_addresses(cli, p / ".local/tmp", env, passes)
+        require(hashes(pkg) == good, "link var_* address checks modified package")
         bad("nested-output", "inside a package", ("build", "answer", "--out", "patched copy/nested"))
         bad("wrong-output-owner", "different package", ("build", "lz4", "--out", "patched copy"))
         (exports / "stray").mkdir()
@@ -452,7 +503,7 @@ def check():
         return {"passed": len(passes), "cases": passes, "failed": 0, "post_failure_test": "passed",
                 "isolated_patch_test": "passed", "nested_wildcard_test": "passed",
                 "external_init_test": "passed", "standalone_binary_test": "passed",
-                "unit_cache_test": "passed"}
+                "unit_cache_test": "passed", "link_var_addr_test": "passed"}
 
 
 if __name__ == "__main__":

@@ -24,16 +24,17 @@
 #define DBL_MIN __DBL_MIN__
 #define DBL_EPSILON __DBL_EPSILON__
 #define DBL_TRUE_MIN __DBL_DENORM_MIN__
-/* On Apple silicon long double is double. */
-#define LDBL_MANT_DIG DBL_MANT_DIG
-#define LDBL_DIG DBL_DIG
-#define LDBL_MIN_EXP DBL_MIN_EXP
-#define LDBL_MIN_10_EXP DBL_MIN_10_EXP
-#define LDBL_MAX_EXP DBL_MAX_EXP
-#define LDBL_MAX_10_EXP DBL_MAX_10_EXP
-#define LDBL_MAX DBL_MAX
-#define LDBL_MIN DBL_MIN
-#define LDBL_EPSILON DBL_EPSILON
+/* Canonical wasm32-ilp32-ld64-v1 binary64 long double constants with explicit L-suffixed literals. */
+#define LDBL_MANT_DIG 53
+#define LDBL_DIG 15
+#define LDBL_MIN_EXP (-1021)
+#define LDBL_MIN_10_EXP (-307)
+#define LDBL_MAX_EXP 1024
+#define LDBL_MAX_10_EXP 308
+#define LDBL_MAX 1.7976931348623157e+308L
+#define LDBL_MIN 2.2250738585072014e-308L
+#define LDBL_EPSILON 2.2204460492503131e-16L
+#define LDBL_TRUE_MIN 4.9406564584124654e-324L
 #define FLT_DECIMAL_DIG __FLT_DECIMAL_DIG__
 #define DBL_DECIMAL_DIG __DBL_DECIMAL_DIG__
-#define LDBL_DECIMAL_DIG DBL_DECIMAL_DIG
+#define LDBL_DECIMAL_DIG 17

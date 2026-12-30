@@ -11,11 +11,67 @@ namespace port
 
 priv struct Unit { name: str, ro_len: u32, rw_len: u32, taken: u32, ro: u32, rw: u32, slot: u32 }
 priv struct Var { unit: u64, ro: bool, off: u32, name: str }
+priv struct FnDef { mangled: str, sig: str }
+
+pub struct LinkError {
+    pub code: str
+    pub msg: str
+}
+
+@derive(Copy, Eq)
+pub enum LinkStrength { Strong, Weak }
+
+@derive(Copy, Eq)
+pub enum LinkVis { Default, Hidden }
+
+@derive(Copy, Eq)
+pub enum LinkSymKind { Fn, Var }
+
+@derive(Copy, Eq)
+pub enum LinkRootKind { Export, Ctor, Dtor, Dl }
+
+pub struct LinkAvail { pub kind: LinkSymKind, pub name: str, pub strength: LinkStrength }
+pub struct LinkVar { pub name: str, pub ro: bool, pub off: u32, pub mangled: str, pub strength: LinkStrength, pub vis: LinkVis }
+pub struct LinkFn { pub key: str, pub mangled: str, pub strength: LinkStrength, pub vis: LinkVis, pub sig: str }
+pub struct LinkAlias { pub alias_key: str, pub target_key: str, pub strength: LinkStrength, pub kind: LinkSymKind }
+pub struct LinkWant { pub kind: LinkSymKind, pub name: str, pub strength: LinkStrength }
+pub struct LinkTake { pub ordinal: u32, pub name: str, pub strength: LinkStrength }
+pub struct LinkCtor { pub priority: u32, pub ordinal: u32, pub key: str }
+pub struct LinkReloc { pub ro: bool, pub off: u32, pub kind: u8, pub width: u8, pub add: u32, pub sym: str, pub ref_strength: Option<LinkStrength> }
+pub struct LinkRoot { pub kind: LinkRootKind, pub key: str }
+pub struct LinkEf { pub key: str, pub direct_throw: bool, pub callees: Vec<str> }
+pub struct LinkEfCatch { pub key: str, pub region_id: u32, pub callees: Vec<str> }
+
+pub struct ParsedLink {
+    pub version: u32
+    pub unit: str
+    pub abi_profile: str
+    pub ro_len: u32
+    pub rw_len: u32
+    pub local_cb_count: u32
+    pub ro_align: u32
+    pub rw_align: u32
+    pub avails: Vec<LinkAvail>
+    pub vars: Vec<LinkVar>
+    pub fns: Vec<LinkFn>
+    pub aliases: Vec<LinkAlias>
+    pub wants: Vec<LinkWant>
+    pub takes: Vec<LinkTake>
+    pub ctors: Vec<LinkCtor>
+    pub dtors: Vec<LinkCtor>
+    pub relocs: Vec<LinkReloc>
+    pub roots: Vec<LinkRoot>
+    pub efs: Vec<LinkEf>
+    pub ef_catches: Vec<LinkEfCatch>
+    pub sigs: Vec<(str, str)>
+    pub types: Vec<(str, str)>
+    pub sites: Vec<(str, str)>
+}
 
 pub struct Linker {
     units: Vec<Unit>
     vars: Map<str, Var>
-    fns: Map<str, str>
+    fns: Map<str, FnDef>
     owner: Map<str, str>
     want_var: Set<str>
     want_fn: Set<str>
@@ -25,9 +81,12 @@ pub struct Linker {
     types: Map<str, Vec<(str, str)>>
     signatures: Map<str, str>
     double: Vec<str>
-    /// Functions that run before `main`: the unit and the number there.
+    type_errors: Vec<str>
+    /// Functions that run before `main`: the unit and the constructor key.
     starts: Vec<(u64, str)>
     image: Vec<u8>
+    ro_lo: u32
+    ro_hi: u32
     /// Candidate non-throwing function keys (`NAME` or `unit:NAME`) to their callees.
     ef: Map<str, Vec<str>>
     ef_dup: Set<str>
@@ -37,9 +96,11 @@ pub struct Linker {
 
 pub fn Linker.new() -> Linker {
     Linker {
-        units: [], vars: Map.new<str, Var>(), fns: Map.new<str, str>(), owner: Map.new<str, str>(),
+        units: [], vars: Map.new<str, Var>(), fns: Map.new<str, FnDef>(), owner: Map.new<str, str>(),
         want_var: Set.new<str>(), want_fn: Set.new<str>(), take_fn: [], take_seen: Map.new<str, u32>(),
-        sites: Map.new<str, str>(), types: Map.new<str, Vec<(str, str)>>(), signatures: Map.new<str, str>(), double: [], starts: [], image: [],
+        sites: Map.new<str, str>(), types: Map.new<str, Vec<(str, str)>>(), signatures: Map.new<str, str>(),
+        double: [], type_errors: [], starts: [], image: [],
+        ro_lo: DATA, ro_hi: DATA,
         ef: Map.new<str, Vec<str>>(), ef_dup: Set.new<str>(), pinned_failing: Set.new<str>(),
     }
 }
@@ -83,14 +144,21 @@ fn link(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
 }
 
 pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    // port link DIR UNITS [PACKAGE]: DIR has the parts of each unit, UNITS lists their names
+    let rt_dir = std.sys.Env.var("C2BLOOD_RUNTIME") ?? "runtime"
+    link_with_needs_rt(args, extra_needs, rt_dir)?
+}
+
+pub fn link_with_needs_rt(args: Vec<str>, extra_needs: Vec<str>, rt_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // port link DIR UNITS [PACKAGE]: DIR has the parts of each unit, UNITS lists their names.
+    // Validate ALL inputs strictly BEFORE creating `linked/` or writing any output file.
     let dir = args[1].clone()
     let linked_dir = "$dir/linked"
-    std.sys.Fs.make_dir_all(linked_dir)?
     let list = std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?)
-    let rt_dir = std.sys.Env.var("C2BLOOD_RUNTIME") ?? "runtime"
     let natives = read_natives(rt_dir)?
-    let native_vars = read_native_vars(rt_dir)?
+    let native_vars = read_native_vars_checked(rt_dir) catch {
+        LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
+        e => { fail e }
+    }
     let rt_texts = native_texts(rt_dir)?
     let requested_units: Vec<str> = []
     for name in list.lines() {
@@ -98,49 +166,91 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
         if !trimmed.is_empty() { requested_units.push(trimmed) }
     }
     let k = Linker.new()
-    let texts: Vec<str> = []
+    let parsed_units: Vec<ParsedLink> = []
     for name in requested_units {
-        let got = std.sys.Fs.read("$dir/$name.link")?
-        if got.is_empty() { std.sys.Stdio.eprintln("no unit $name"); return 1u8 }
-        let text = std.text.from_utf8_lossy(got)
-        k.read(text)
-        texts.push(move text)
+        let link_path = "$dir/$name.link"
+        let got = std.sys.Fs.read(link_path)?
+        if got.is_empty() { say("E_LINK_SYNTAX: $link_path: empty link metadata"); return 1u8 }
+        let parsed = parse_link_v2_bytes(got.view_of(), link_path) catch {
+            LinkError { code, msg } => { say("$code: $msg"); return 1u8 }
+        }
+        if parsed.unit != name {
+            say("E_LINK_SYNTAX: $link_path:2: unit name '${parsed.unit}' does not match requested unit '$name'")
+            return 1u8
+        }
+        k.read_parsed(parsed)
+        parsed_units.push(move parsed)
     }
     for text in rt_texts { k.read_own(text) }
     let non_throwing = compute_non_throwing(k.ef, k.ef_dup, natives, k.pinned_failing)
     let invalid = false
     for w in k.want_var.items_view() {
-        if !k.vars.contains(w) && !native_vars.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved global $w"); invalid = true }
+        if !k.vars.contains(w) && !native_vars.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved global $w"); invalid = true }
     }
     for w in k.want_fn.items_view() {
-        if !k.fns.contains(w) && !natives.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved function $w"); invalid = true }
+        if !k.fns.contains(w) && !natives.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved function $w"); invalid = true }
     }
     for w in k.take_fn {
-        if !k.fns.contains(w) && !natives.contains(w) { say("${k.sites.lookup(w) ?? "link"}: unresolved callback $w"); invalid = true }
+        if !k.fns.contains(w) && !natives.contains(w) { say("E_LINK_UNRESOLVED: ${k.sites.lookup(w) ?? "link"}: unresolved callback $w"); invalid = true }
     }
     for w in k.fns.keys() {
-        if k.vars.contains(w) || natives.contains(w) { say("conflicting definition $w"); invalid = true }
+        if k.vars.contains(w) || natives.contains(w) { say("E_LINK_DUPLICATE: conflicting definition $w"); invalid = true }
     }
     for w in k.double {
-        say(if w.starts_with("incompatible") { w.clone() } else { "duplicate definition $w" })
+        say("E_LINK_DUPLICATE: duplicate definition $w")
         invalid = true
+    }
+    for w in k.type_errors {
+        say("E_LINK_TYPE: $w")
+        invalid = true
+    }
+    // Validate constructor targets before creating any outputs.
+    for (u_idx, ckey) in k.starts {
+        if !validate_ctor_target(k, u_idx, ckey, natives) {
+            invalid = true
+        }
+    }
+    // Pre-build outer callback bodies before writing anything so missing signatures fail closed.
+    let outer_bodies: Vec<str> = []
+    let outer_reg6 = true
+    if !invalid {
+        for i in 0u64..k.take_fn.len() {
+            let w = k.take_fn[i].clone()
+            let body = if natives.lookup(w) is .Some(native) {
+                if k.signatures.lookup(w) is .Some(sig) { outer_thunk(sig, "c.${w}(", native.fails) }
+                else { say("E_LINK_TYPE: missing callback signature for $w"); invalid = true; "" }
+            } else if k.fns.get_view(w) is .Some(fdef) {
+                outer_thunk(fdef.sig, "c.${fdef.mangled}(", !non_throwing.contains(w))
+            } else { say("E_LINK_UNRESOLVED: unresolved callback $w"); invalid = true; "" }
+            if !thunk_fits_reg6(body) { outer_reg6 = false }
+            outer_bodies.push(move body)
+        }
     }
     if invalid { return 1u8 }
     if !k.place() { return 1u8 }
-    // the image: data of all units, then the relocations
+    // Lay out static data of all units and apply all relocations in memory before creating outputs.
     for i in 0u64..k.units.len() {
         let u = k.units[i].name.clone()
         let ro = std.sys.Fs.read("$dir/$u.ro")?
         let rw = std.sys.Fs.read("$dir/$u.rw")?
-        if ro.len() != k.units[i].ro_len.to_u64() || rw.len() != k.units[i].rw_len.to_u64() { say("$u: static data length mismatch"); return 1u8 }
+        if ro.len() != k.units[i].ro_len.to_u64() || rw.len() != k.units[i].rw_len.to_u64() {
+            say("E_LINK_SYNTAX: $u: static data length mismatch")
+            return 1u8
+        }
         k.lay(k.units[i].ro, ro)
         k.lay(k.units[i].rw, rw)
     }
-    for i in 0u64..texts.len() { if !k.relocate(i, texts[i], native_vars) { return 1u8 } }
+    for i in 0u64..parsed_units.len() {
+        if !k.relocate_parsed(i, parsed_units[i].relocs, native_vars) { return 1u8 }
+    }
+
+    // All validation, placement, and relocations succeeded: create outputs now.
+    std.sys.Fs.make_dir_all(linked_dir)?
     write_scratch("$linked_dir/image.bin", k.image.view_of())?
 
     let o = std.bytes.Bytes.new()
     o.push_str("$NOTICE\n/// Where the static data of each unit is, and the numbers of its functions.\nnamespace c2gen.at\n\n")
+    o.push_str("pub const RO_LO: u32 = ${k.ro_lo}u32\npub const RO_HI: u32 = ${k.ro_hi}u32\n")
     for u in k.units { o.push_str("pub const ${u.name}_ro: u32 = ${u.ro}\npub const ${u.name}_rw: u32 = ${u.rw}\npub const ${u.name}_fn: u32 = ${FN_BASE + u.slot * PER_SLOT}\n") }
     write_scratch("$linked_dir/at.blood", o.view_of())?
 
@@ -158,20 +268,6 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
     f.push_str("$NOTICE\n/// The numbers of functions that several C files point to.\nnamespace c2gen.f\n\n")
     for i in 0u64..k.take_fn.len() { f.push_str("pub const ${safe(k.take_fn[i])}: u32 = ${FN_BASE + i.to_u32()}\n") }
     write_scratch("$linked_dir/f.blood", f.view_of())?
-    // Pre-build outer callback bodies and check whether all fit in 6 register args.
-    let outer_bodies: Vec<str> = []
-    let outer_reg6 = true
-    for i in 0u64..k.take_fn.len() {
-        let w = k.take_fn[i].clone()
-        let body = if natives.lookup(w) is .Some(native) {
-            if k.signatures.lookup(w) is .Some(sig) { thunk_of(sig, "c.${w}(", false, native.fails) }
-            else { say("missing callback signature for $w"); return 1u8 }
-        } else if k.fns.lookup(w) is .Some(t) {
-            settle_thunk(t, !non_throwing.contains(w))
-        } else { say("unresolved callback $w"); return 1u8 }
-        if !thunk_fits_reg6(body) { outer_reg6 = false }
-        outer_bodies.push(move body)
-    }
 
     let layer_needs = layer_needs_clause(extra_needs)
     let world_needs = world_needs_clause(extra_needs)
@@ -188,28 +284,30 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
         else { call.push_str("        $s => outer(mut c, d, [a0, a1, a2, a3, a4, a5])?\n") }
     }
     for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch6(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a0, a1, a2, a3, a4, a5)?\n") } } }
-    call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
     call.push_str("\n@overflow(wrap)\nfn table(mut c: rt.Cx, f: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    let d = f - 4026531840u32\n    let k = d & 16383u32\n    match d >> 14 {\n")
     for s in 0u32..slots {
         if outer_reg6 { call.push_str("        $s => outer6(mut c, d, rt.arg(a, 0), rt.arg(a, 1), rt.arg(a, 2), rt.arg(a, 3), rt.arg(a, 4), rt.arg(a, 5))?\n") }
         else { call.push_str("        $s => outer(mut c, d, a)?\n") }
     }
     for u in k.units { if u.taken > 0u32 { for s in 0u32..(u.taken + PER_SLOT - 1u32) / PER_SLOT { call.push_str("        ${u.slot + s} => c2gen.${u.name}.dispatch(mut c, k${if s == 0u32 { "" } else { " + ${s * PER_SLOT}" }}, a)?\n") } } }
-    call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+    call.push_str("        _ => c.bad_call(f)?\n    }\n}\n")
     if outer_reg6 {
         call.push_str("\npriv fn outer6(mut c: rt.Cx, k: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
         for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a0, a1, a2, a3, a4, a5)?\n") }
-        call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
     } else {
         call.push_str("\npriv fn outer(mut c: rt.Cx, k: u32, a: [u64]) -> u64 ${world_needs} fails { rt.Thrown } {\n    match k / 1000 {\n")
         for p in 0u64..parts { call.push_str("        $p => outer$p(mut c, k, a)?\n") }
-        call.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        call.push_str("        _ => c.bad_call(k.wrapping_add(4026531840u32))?\n    }\n}\n")
     }
-    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n")
-    for s in k.starts {
-        let (u, i) = s
-        let own = i.byte(0u64) >= '0' && i.byte(0u64) <= '9'
-        call.push_str(if own { "    let _ = c.call6(c2gen.at.${k.units[u].name}_fn + $i, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n" } else { "    let _ = c.call6(c2gen.f.$i, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n" })
+    call.push_str("\n/// What C runs before `main`.\npub fn rt.Cx.run_constructors(mut c: rt.Cx) ${world_needs} fails { rt.Thrown } {\n    if c.ctor_state != 0u8 { return }\n    c.ctor_state = 1u8\n    defer { c.ctor_state = 2u8 }\n")
+    for (u_idx, ckey) in k.starts {
+        if parse_local_ctor_slot(ckey, k.units[u_idx].name) is .Some(slot) {
+            call.push_str("    let _ = c.call6(c2gen.at.${k.units[u_idx].name}_fn + $slot, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+        } else {
+            call.push_str("    let _ = c.call6(c2gen.f.${safe(ckey)}, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?\n")
+        }
     }
     call.push_str("}\n")
     write_scratch("$linked_dir/call.blood", call.view_of())?
@@ -225,7 +323,7 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
             let body = if outer_reg6 { thunk_to_reg6(outer_bodies[i]) } else { outer_bodies[i].clone() }
             b.push_str("        $i => $body\n")
         }
-        b.push_str("        _ => c.bad_call()?\n    }\n}\n")
+        b.push_str("        _ => c.bad_call(k + 4026531840u32)?\n    }\n}\n")
         let cname = "call$p.blood"
         write_scratch("$linked_dir/$cname", b.view_of())?
     }
@@ -238,76 +336,715 @@ pub fn link_with_needs(args: Vec<str>, extra_needs: Vec<str>) -> u8 needs { std.
     0u8
 }
 
+priv fn parse_local_ctor_slot(ckey: str, unit_name: str) -> Option<u32> {
+    let prefix = "$unit_name:_"
+    if !ckey.starts_with(prefix) { return .None }
+    parse_strict_u32(ckey[prefix.len()..ckey.len()])
+}
+
+priv fn validate_ctor_target(k: Linker, u_idx: u64, ckey: str, natives: Map<str, Native>) -> bool needs { std.sys.Stdio } {
+    let unit_name = k.units[u_idx].name
+    if ckey.contains(":") {
+        let .Some(slot) = parse_local_ctor_slot(ckey, unit_name) else {
+            say("E_LINK_UNRESOLVED: unresolved local constructor $ckey")
+            return false
+        }
+        if slot >= k.units[u_idx].taken {
+            say("E_LINK_RELOC: constructor callback slot $slot out of range for $unit_name (count ${k.units[u_idx].taken})")
+            return false
+        }
+        return true
+    }
+    if !k.fns.contains(ckey) && !natives.contains(ckey) {
+        say("E_LINK_UNRESOLVED: ${k.sites.lookup(ckey) ?? "link"}: unresolved constructor $ckey")
+        return false
+    }
+    if !k.take_seen.contains(ckey) {
+        say("E_LINK_UNRESOLVED: ${k.sites.lookup(ckey) ?? "link"}: unresolved constructor callback $ckey")
+        return false
+    }
+    true
+}
+
 const NOTICE: str = "// Support generated by c2blood. Do not edit.\n// SPDX-License-Identifier: MIT"
 
-fn read_native_vars(dir: str) -> Map<str, u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Strictly parses a `pub const var_*` literal RHS (`0x<lowercase-hex>u32` in `[0x1000, 0xffff]`).
+/// Rejects spaces, uppercase hex, decimal literals, symbolic expressions, missing `u32`, and out-of-range values.
+pub fn parse_var_address(rhs: str) -> Option<u32> {
+    if rhs.len() < 6u64 { return .None }
+    if !rhs.starts_with("0x") || !rhs.ends_with("u32") { return .None }
+    let hex_part = rhs[2u64..rhs.len() - 3u64]
+    if hex_part.is_empty() || hex_part.len() > 8u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..hex_part.len() {
+        let b = hex_part.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+        if v > 0xffffu64 { return .None }
+    }
+    if v < 0x1000u64 || v > 0xffffu64 { return .None }
+    .Some(v.to_u32())
+}
+
+/// Strictly parses every `pub const var_<NAME>: u32 = 0x<hex>u32` line in one runtime source file,
+/// aborting with `E_LINK_SYNTAX` on malformed declarations and `E_LINK_DUPLICATE` on duplicate names.
+pub fn parse_native_vars_text(
+    text: str,
+    file_label: str,
+    mut m: Map<str, u32>,
+    mut sites: Map<str, str>
+) fails { LinkError } {
+    let line_no: u64 = 0u64
+    for raw_line in text.lines() {
+        line_no += 1u64
+        let l = raw_line
+        if !l.trim().starts_with("pub const var_") { continue }
+        if !l.starts_with("pub const var_") {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$file_label:$line_no: malformed runtime variable declaration '$l'" }
+        }
+        let colon = l.find(": u32 = ") catch {
+            NotFound => {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$file_label:$line_no: expected 'pub const var_<NAME>: u32 = 0x<hex>u32' in '$l'" }
+            }
+        }
+        if colon <= 14u64 {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$file_label:$line_no: empty runtime variable name in '$l'" }
+        }
+        let name = l[14u64..colon].clone()
+        if !is_valid_ident(name) {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$file_label:$line_no: invalid runtime variable name '$name'" }
+        }
+        let rhs = l[colon + 8u64..l.len()]
+        let .Some(addr) = parse_var_address(rhs) else {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$file_label:$line_no: invalid var_$name address literal '$rhs' (expected lowercase 0x1000u32..=0xffffu32)" }
+        }
+        if m.contains(name) {
+            let prev = sites.lookup(name) ?? "runtime"
+            fail LinkError { code: "E_LINK_DUPLICATE", msg: "$file_label:$line_no: duplicate runtime variable var_$name (previously defined at $prev)" }
+        }
+        m.insert(name.clone(), addr)
+        sites.insert(name, "$file_label:$line_no")
+    }
+}
+
+pub fn read_native_vars_checked(dirs: str) -> Map<str, u32> needs { std.sys.Fs } fails { std.sys.IoError, LinkError } {
     let m = Map.new<str, u32>()
-    for text in native_texts(dir)? {
-        for l in text.lines() {
-            // `pub const var_NAME: u32 = 0x1234u32`
-            if !l.starts_with("pub const var_") { continue }
-            let colon = l.find(":") catch { NotFound => { continue } }
-            let eq = l.find("= ") catch { NotFound => { continue } }
-            m.insert(l[14u64..colon].clone(), address_in(l[eq + 2u64..l.len()].clone()))
+    let sites = Map.new<str, str>()
+    for dir in dirs.split(":") {
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? {
+            if e.name.ends_with(".blood") { names.push(e.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            let path = "$dir/$name"
+            let raw = std.sys.Fs.read(path)?
+            let text = std.text.from_utf8_slice(raw.view_of()) catch {
+                std.Malformed { .. } => {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$path:1: invalid UTF-8 in runtime file" }
+                }
+            }
+            parse_native_vars_text(text, path, mut m, mut sites)?
         }
     }
     m
 }
 
-pub fn Linker.read(mut k: Linker, text: str) {
-    let me = k.units.len()
-    let unit = ""
-    for l in text.lines() {
+priv fn parse_strict_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+        if v > 4294967295u64 { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_link_align(s: str) -> Option<u32> {
+    match s {
+        "1" => .Some(1u32)
+        "2" => .Some(2u32)
+        "4" => .Some(4u32)
+        "8" => .Some(8u32)
+        "16" => .Some(16u32)
+        _ => .None
+    }
+}
+
+priv fn parse_link_strength(s: str) -> Option<LinkStrength> {
+    match s {
+        "strong" => .Some(.Strong)
+        "weak" => .Some(.Weak)
+        _ => .None
+    }
+}
+
+priv fn parse_link_vis(s: str) -> Option<LinkVis> {
+    match s {
+        "default" => .Some(.Default)
+        "hidden" => .Some(.Hidden)
+        _ => .None
+    }
+}
+
+priv fn parse_link_sym_kind(s: str) -> Option<LinkSymKind> {
+    match s {
+        "fn" => .Some(.Fn)
+        "var" => .Some(.Var)
+        _ => .None
+    }
+}
+
+priv fn parse_link_root_kind(s: str) -> Option<LinkRootKind> {
+    match s {
+        "export" => .Some(.Export)
+        "ctor" => .Some(.Ctor)
+        "dtor" => .Some(.Dtor)
+        "dl" => .Some(.Dl)
+        _ => .None
+    }
+}
+
+priv fn is_valid_link_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    let colon = s.find(":") catch { NotFound => s.len() }
+    if colon == s.len() { return is_valid_ident(s) }
+    let lhs = s[0u64..colon]
+    let rhs = s[colon + 1u64..s.len()]
+    if rhs.contains(":") { return false }
+    is_valid_ident(lhs) && is_valid_ident(rhs)
+}
+
+priv fn is_valid_sig_atom(s: str, is_ret: bool, is_last: bool) -> bool {
+    match s {
+        "()" => is_ret
+        "*" => !is_ret && is_last
+        "bool" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_enc_sig(s: str) -> bool {
+    if s.is_empty() || s.contains(" ") { return false }
+    let parts = s.split(",")
+    if parts.is_empty() { return false }
+    for i in 0u64..parts.len() {
+        if !is_valid_sig_atom(parts[i], i == 0u64, i + 1u64 == parts.len()) { return false }
+    }
+    true
+}
+
+priv fn is_valid_enc_type(s: str) -> bool {
+    if s.is_empty() || s.contains(" ") { return false }
+    parse_sig(s).is_some()
+}
+
+/// Single shared strict `link-v2` parser (§7.1) used by `link.blood`, `driver.blood`,
+/// `cache.blood`, and `suggest.blood`. Rejects BOM, CR, tabs, blank lines, trailing/leading/
+/// double spaces, non-LF termination, unknown versions (`E_LINK_VERSION`), ABI mismatches
+/// (`E_LINK_ABI`), bad relocations (`E_LINK_RELOC`), and unknown/malformed records (`E_LINK_SYNTAX`).
+pub fn parse_link_v2_bytes(raw: [u8], label: str) -> ParsedLink fails { LinkError } {
+    if raw.len() == 0u64 {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:1: empty link file" }
+    }
+    if raw.len() >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:1: UTF-8 BOM is forbidden in link-v2" }
+    }
+    let scan_line: u64 = 1u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\r' {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$scan_line: carriage return (CR) is forbidden in link-v2" }
+        }
+        if b == '\t' {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$scan_line: tab character is forbidden in link-v2" }
+        }
+        if b == 0u8 {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$scan_line: NUL byte is forbidden in link-v2" }
+        }
+        if b == '\n' { scan_line += 1u64 }
+    }
+    if raw[raw.len() - 1u64] != '\n' {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$scan_line: link-v2 file must end with LF" }
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:1: invalid UTF-8 in link-v2" }
+        }
+    }
+    // Strip the validated final LF before splitting into exact lines.
+    let body = text[0u64..text.len() - 1u64].clone()
+    let lines = body.split("\n")
+    if lines.len() < 3u64 {
+        if !lines.is_empty() && lines[0] != "version 2" {
+            fail LinkError { code: "E_LINK_VERSION", msg: "$label:1: expected 'version 2' header, got '${lines[0]}'" }
+        }
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:1: truncated link-v2 header (expected version, unit, and size lines)" }
+    }
+
+    // Line 1: "version 2"
+    let l1 = lines[0]
+    if l1.is_empty() {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:1: blank line is forbidden in link-v2" }
+    }
+    if l1 != "version 2" {
+        if l1.starts_with("version ") || l1.starts_with("unit ") || l1 == "version" {
+            fail LinkError { code: "E_LINK_VERSION", msg: "$label:1: unsupported link version header '$l1' (expected 'version 2')" }
+        }
+        fail LinkError { code: "E_LINK_VERSION", msg: "$label:1: missing or unsupported link version header '$l1' (expected 'version 2')" }
+    }
+
+    // Line 2: "unit" SP ident SP abi_profile
+    let l2 = lines[1]
+    if l2.is_empty() || l2.starts_with(" ") || l2.ends_with(" ") || l2.contains("  ") {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:2: malformed unit header '$l2'" }
+    }
+    let u_toks = l2.split(" ")
+    if u_toks.len() != 3u64 || u_toks[0] != "unit" || !is_valid_ident(u_toks[1]) {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:2: expected 'unit <ident> <abi_profile>', got '$l2'" }
+    }
+    if u_toks[2] != TARGET_PROFILE_ID {
+        fail LinkError { code: "E_LINK_ABI", msg: "$label:2: unsupported ABI profile '${u_toks[2]}' (expected '$TARGET_PROFILE_ID')" }
+    }
+    let unit_name = u_toks[1].clone()
+    let abi_profile = u_toks[2].clone()
+
+    // Line 3: "size" SP u32 SP u32 SP u32 SP align SP align
+    let l3 = lines[2]
+    if l3.is_empty() || l3.starts_with(" ") || l3.ends_with(" ") || l3.contains("  ") {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: malformed size record '$l3'" }
+    }
+    let s_toks = l3.split(" ")
+    if s_toks.len() != 6u64 || s_toks[0] != "size" {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: expected 'size <ro> <rw> <local_cb> <ro_align> <rw_align>', got '$l3'" }
+    }
+    let .Some(ro_len) = parse_strict_u32(s_toks[1]) else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: invalid ro_len '${s_toks[1]}'" }
+    }
+    let .Some(rw_len) = parse_strict_u32(s_toks[2]) else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: invalid rw_len '${s_toks[2]}'" }
+    }
+    let .Some(local_cb_count) = parse_strict_u32(s_toks[3]) else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: invalid local_cb_count '${s_toks[3]}'" }
+    }
+    let .Some(ro_align) = parse_link_align(s_toks[4]) else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: invalid ro_align '${s_toks[4]}' (expected 1|2|4|8|16)" }
+    }
+    let .Some(rw_align) = parse_link_align(s_toks[5]) else {
+        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:3: invalid rw_align '${s_toks[5]}' (expected 1|2|4|8|16)" }
+    }
+
+    let avails: Vec<LinkAvail> = []
+    let vars: Vec<LinkVar> = []
+    let fns: Vec<LinkFn> = []
+    let aliases: Vec<LinkAlias> = []
+    let wants: Vec<LinkWant> = []
+    let takes: Vec<LinkTake> = []
+    let ctors: Vec<LinkCtor> = []
+    let dtors: Vec<LinkCtor> = []
+    let relocs: Vec<LinkReloc> = []
+    let roots: Vec<LinkRoot> = []
+    let efs: Vec<LinkEf> = []
+    let ef_catches: Vec<LinkEfCatch> = []
+    let sigs: Vec<(str, str)> = []
+    let types: Vec<(str, str)> = []
+    let sites: Vec<(str, str)> = []
+
+    for idx in 3u64..lines.len() {
+        let line_no = idx + 1u64
+        let l = lines[idx]
+        if l.is_empty() {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: blank line is forbidden in link-v2" }
+        }
+        if l.starts_with(" ") || l.ends_with(" ") {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: leading or trailing space is forbidden in link-v2" }
+        }
+        // Handle `site <key> <source_loc>` first since source paths may contain spaces.
+        if l.starts_with("site ") {
+            let sp = l.find_from(" ", 5u64) catch {
+                NotFound => {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed site record '$l'" }
+                }
+            }
+            let key = l[5u64..sp]
+            let loc = l[sp + 1u64..l.len()]
+            if !is_valid_link_key(key) || loc.is_empty() || loc.byte(0u64) == ' ' {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed site record '$l'" }
+            }
+            for bi in 0u64..loc.len() {
+                if loc.byte(bi) < 0x20u8 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: control character in site record" }
+                }
+            }
+            sites.push((key.clone(), loc.clone()))
+            continue
+        }
+        if l.contains("  ") {
+            fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: repeated spaces are forbidden in link-v2" }
+        }
         let w = l.split(" ")
         match w[0] {
-            "unit" => { unit = w[1].clone(); k.units.push(Unit { name: w[1].clone(), ro_len: 0u32, rw_len: 0u32, taken: 0u32, ro: 0u32, rw: 0u32, slot: 0u32 }) }
-            "size" => { k.units[me].ro_len = num(w[1]); k.units[me].rw_len = num(w[2]); k.units[me].taken = num(w[3]) }
-            "var" => { if k.vars.contains(w[1]) { k.double.push("var ${w[1]} $unit") } else { k.vars.insert(w[1].clone(), Var { unit: me, ro: w[2] == "ro", off: num(w[3]), name: w[4].clone() }) } }
+            "avail" => {
+                if w.len() != 4u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed avail record '$l'" }
+                }
+                let .Some(kind) = parse_link_sym_kind(w[1]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid avail kind '${w[1]}'" }
+                }
+                if !is_valid_ident(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid avail symbol '${w[2]}'" }
+                }
+                let .Some(strength) = parse_link_strength(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid avail strength '${w[3]}'" }
+                }
+                avails.push(LinkAvail { kind, name: w[2].clone(), strength })
+            }
+            "var" => {
+                if w.len() != 7u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed var record '$l'" }
+                }
+                if !is_valid_ident(w[1]) || (w[2] != "ro" && w[2] != "rw") || !is_valid_ident(w[4]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid var fields in '$l'" }
+                }
+                let .Some(off) = parse_strict_u32(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid var offset '${w[3]}'" }
+                }
+                let .Some(strength) = parse_link_strength(w[5]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid var strength '${w[5]}'" }
+                }
+                let .Some(vis) = parse_link_vis(w[6]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid var visibility '${w[6]}'" }
+                }
+                let is_ro = w[2] == "ro"
+                let sec_len = if is_ro { ro_len } else { rw_len }
+                if off > sec_len {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: var offset $off exceeds section length $sec_len" }
+                }
+                vars.push(LinkVar { name: w[1].clone(), ro: is_ro, off, mangled: w[4].clone(), strength, vis })
+            }
             "fn" => {
-                let name = w[1].clone()
-                if k.fns.contains(name) { k.double.push("fn $name $unit ${k.owner.lookup(name) ?? ""}"); continue }
-                let cut = 4u64 + name.len()
-                k.owner.insert(name.clone(), unit.clone())
-                k.fns.insert(name, l[cut..l.len()].clone())
+                if w.len() != 6u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed fn record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) || !is_valid_ident(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fn key/mangled name in '$l'" }
+                }
+                let .Some(strength) = parse_link_strength(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fn strength '${w[3]}'" }
+                }
+                let .Some(vis) = parse_link_vis(w[4]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fn visibility '${w[4]}'" }
+                }
+                if !is_valid_enc_sig(w[5]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid fn signature '${w[5]}'" }
+                }
+                fns.push(LinkFn { key: w[1].clone(), mangled: w[2].clone(), strength, vis, sig: w[5].clone() })
             }
-            "want" => { if w[1] == "var" { k.want_var.insert(w[2].clone()) } else { k.want_fn.insert(w[2].clone()) } }
-            "take" => k.take(w[2])
-            "start" => k.starts.push((me, w[1].clone()))
-            "site" => { if !k.sites.contains(w[1]) { k.sites.insert(w[1].clone(), l[6u64 + w[1].len()..l.len()].clone()) } }
-            "type" => {
-                let sym = w[1].clone()
-                let ty = l[6u64 + sym.len()..l.len()].clone()
-                let list = k.types.remove(sym) ?? Vec.new<(str, str)>()
-                let exact = false
-                let ok = true
-                for (prev, old) in list {
-                    if old == ty { exact = true; break }
-                    if !sig_compatible(old, ty) {
-                        k.double.push("incompatible signatures for $sym in $prev and $unit ($old vs $ty)")
-                        ok = false
-                        break
+            "alias" => {
+                if w.len() != 5u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed alias record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) || !is_valid_link_key(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid alias key in '$l'" }
+                }
+                let .Some(strength) = parse_link_strength(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid alias strength '${w[3]}'" }
+                }
+                let .Some(kind) = parse_link_sym_kind(w[4]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid alias kind '${w[4]}'" }
+                }
+                aliases.push(LinkAlias { alias_key: w[1].clone(), target_key: w[2].clone(), strength, kind })
+            }
+            "want" => {
+                if w.len() != 4u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed want record '$l'" }
+                }
+                let .Some(kind) = parse_link_sym_kind(w[1]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid want kind '${w[1]}'" }
+                }
+                if !is_valid_ident(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid want symbol '${w[2]}'" }
+                }
+                let .Some(strength) = parse_link_strength(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid want strength '${w[3]}'" }
+                }
+                wants.push(LinkWant { kind, name: w[2].clone(), strength })
+            }
+            "take" => {
+                if w.len() != 4u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed take record '$l'" }
+                }
+                let .Some(ordinal) = parse_strict_u32(w[1]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid take ordinal '${w[1]}'" }
+                }
+                if !is_valid_ident(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid take symbol '${w[2]}'" }
+                }
+                let .Some(strength) = parse_link_strength(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid take strength '${w[3]}'" }
+                }
+                takes.push(LinkTake { ordinal, name: w[2].clone(), strength })
+            }
+            "ctor" | "dtor" => {
+                if w.len() != 4u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed ${w[0]} record '$l'" }
+                }
+                let .Some(priority) = parse_strict_u32(w[1]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ${w[0]} priority '${w[1]}'" }
+                }
+                if priority > 65535u32 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: ${w[0]} priority $priority exceeds 65535" }
+                }
+                let .Some(ordinal) = parse_strict_u32(w[2]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ${w[0]} ordinal '${w[2]}'" }
+                }
+                if !is_valid_link_key(w[3]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ${w[0]} key '${w[3]}'" }
+                }
+                let rec = LinkCtor { priority, ordinal, key: w[3].clone() }
+                if w[0] == "ctor" { ctors.push(move rec) } else { dtors.push(move rec) }
+            }
+            "reloc" => {
+                if w.len() != 8u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed reloc record '$l'" }
+                }
+                if w[1] != "ro" && w[1] != "rw" {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid reloc section '${w[1]}'" }
+                }
+                let is_ro = w[1] == "ro"
+                let .Some(off) = parse_strict_u32(w[2]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid reloc offset '${w[2]}'" }
+                }
+                let .Some(kind_u32) = parse_strict_u32(w[3]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid reloc kind '${w[3]}'" }
+                }
+                if kind_u32 < 1u32 || kind_u32 > 5u32 {
+                    fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: unknown relocation kind $kind_u32" }
+                }
+                let kind = kind_u32.to_u8()
+                let width: u8 = if w[4] == "4" {
+                    4u8
+                } else if w[4] == "8" {
+                    fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: 8-byte relocation width is unsupported under ILP32" }
+                } else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid relocation width '${w[4]}'" }
+                }
+                let .Some(add) = parse_strict_u32(w[5]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid reloc addend '${w[5]}'" }
+                }
+                let sec_len = if is_ro { ro_len } else { rw_len }
+                if off.to_u64() + width.to_u64() > sec_len.to_u64() {
+                    fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: relocation at $off+$width outside ${w[1]} section of length $sec_len" }
+                }
+                let sym = w[6].clone()
+                let ref_strength: Option<LinkStrength> = if kind == 3u8 || kind == 4u8 {
+                    if sym == "-" || !is_valid_ident(sym) {
+                        fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: external relocation kind $kind requires valid symbol name, got '$sym'" }
                     }
+                    let .Some(rs) = parse_link_strength(w[7]) else {
+                        fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: external relocation kind $kind requires strong|weak strength, got '${w[7]}'" }
+                    }
+                    if kind == 4u8 && add != 0u32 {
+                        fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: nonzero addend $add on function-pointer relocation (kind 4)" }
+                    }
+                    .Some(rs)
+                } else {
+                    if sym != "-" || w[7] != "-" {
+                        fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: local relocation kind $kind must use '-' for sym_ref and ref_strength" }
+                    }
+                    if kind == 5u8 && add >= local_cb_count {
+                        fail LinkError { code: "E_LINK_RELOC", msg: "$label:$line_no: local callback slot $add out of range (local_cb_count=$local_cb_count)" }
+                    }
+                    .None
                 }
-                if ok && !exact {
-                    list.push((unit.clone(), move ty))
-                }
-                k.types.insert(move sym, move list)
+                relocs.push(LinkReloc { ro: is_ro, off, kind, width, add, sym, ref_strength })
             }
-            "sig" => { k.signatures.insert(w[1].clone(), w[2].clone()) }
-            "reloc" => { if w[3] == "4" { k.take(w[5]) } else if w[3] == "3" { k.want_var.insert(w[5].clone()) } }
+            "root" => {
+                if w.len() != 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed root record '$l'" }
+                }
+                let .Some(rkind) = parse_link_root_kind(w[1]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid root kind '${w[1]}'" }
+                }
+                if !is_valid_link_key(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid root key '${w[2]}'" }
+                }
+                roots.push(LinkRoot { kind: rkind, key: w[2].clone() })
+            }
             "ef" => {
-                if w.len() >= 2u64 {
-                    let key = w[1].clone()
-                    if k.ef.contains(key) {
-                        k.ef_dup.insert(key)
-                    } else {
-                        let cs: Vec<str> = []
-                        for j in 2u64..w.len() { if !w[j].is_empty() { cs.push(w[j].clone()) } }
-                        k.ef.insert(key, cs)
-                    }
+                if w.len() < 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed ef record '$l'" }
                 }
+                if !is_valid_link_key(w[1]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef key '${w[1]}'" }
+                }
+                let direct_throw = if w[2] == "0" { false } else if w[2] == "1" { true } else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef direct_throw flag '${w[2]}' (expected 0|1)" }
+                }
+                let callees: Vec<str> = []
+                for j in 3u64..w.len() {
+                    if !is_valid_link_key(w[j]) {
+                        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef callee key '${w[j]}'" }
+                    }
+                    callees.push(w[j].clone())
+                }
+                efs.push(LinkEf { key: w[1].clone(), direct_throw, callees })
             }
-            _ => {}
+            "ef_catch" => {
+                if w.len() < 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed ef_catch record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef_catch key '${w[1]}'" }
+                }
+                let .Some(region_id) = parse_strict_u32(w[2]) else {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef_catch region_id '${w[2]}'" }
+                }
+                let callees: Vec<str> = []
+                for j in 3u64..w.len() {
+                    if !is_valid_link_key(w[j]) {
+                        fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid ef_catch callee key '${w[j]}'" }
+                    }
+                    callees.push(w[j].clone())
+                }
+                ef_catches.push(LinkEfCatch { key: w[1].clone(), region_id, callees })
+            }
+            "sig" => {
+                if w.len() != 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed sig record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) || !is_valid_enc_sig(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid sig record '$l'" }
+                }
+                sigs.push((w[1].clone(), w[2].clone()))
+            }
+            "type" => {
+                if w.len() != 3u64 {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: malformed type record '$l'" }
+                }
+                if !is_valid_link_key(w[1]) || !is_valid_enc_type(w[2]) {
+                    fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: invalid type record '$l'" }
+                }
+                types.push((w[1].clone(), w[2].clone()))
+            }
+            _ => {
+                fail LinkError { code: "E_LINK_SYNTAX", msg: "$label:$line_no: unknown or misplaced link-v2 record '${w[0]}'" }
+            }
+        }
+    }
+
+    ParsedLink {
+        version: 2u32,
+        unit: unit_name,
+        abi_profile,
+        ro_len,
+        rw_len,
+        local_cb_count,
+        ro_align,
+        rw_align,
+        avails,
+        vars,
+        fns,
+        aliases,
+        wants,
+        takes,
+        ctors,
+        dtors,
+        relocs,
+        roots,
+        efs,
+        ef_catches,
+        sigs,
+        types,
+        sites
+    }
+}
+
+pub fn parse_link_v2(text: str, label: str) -> ParsedLink fails { LinkError } {
+    parse_link_v2_bytes(std.bytes.of_str(text), label)?
+}
+
+pub fn Linker.read_parsed(mut k: Linker, parsed: ParsedLink) {
+    let me = k.units.len()
+    let unit = parsed.unit.clone()
+    k.units.push(Unit {
+        name: unit.clone(),
+        ro_len: parsed.ro_len,
+        rw_len: parsed.rw_len,
+        taken: parsed.local_cb_count,
+        ro: 0u32,
+        rw: 0u32,
+        slot: 0u32
+    })
+    for v in parsed.vars {
+        if k.vars.contains(v.name) {
+            k.double.push("var ${v.name} $unit")
+        } else {
+            k.vars.insert(v.name.clone(), Var { unit: me, ro: v.ro, off: v.off, name: v.mangled.clone() })
+        }
+    }
+    for f in parsed.fns {
+        if k.fns.contains(f.key) {
+            k.double.push("fn ${f.key} $unit ${k.owner.lookup(f.key) ?? ""}")
+            continue
+        }
+        k.owner.insert(f.key.clone(), unit.clone())
+        k.fns.insert(f.key.clone(), FnDef { mangled: f.mangled.clone(), sig: f.sig.clone() })
+    }
+    for w in parsed.wants {
+        match w.kind {
+            .Var => { k.want_var.insert(w.name.clone()) }
+            .Fn => { k.want_fn.insert(w.name.clone()) }
+        }
+    }
+    for tk in parsed.takes {
+        k.take(tk.name)
+    }
+    for ct in parsed.ctors {
+        k.starts.push((me, ct.key.clone()))
+    }
+    for (sym, loc) in parsed.sites {
+        if !k.sites.contains(sym) { k.sites.insert(sym.clone(), loc.clone()) }
+    }
+    for (sym, ty) in parsed.types {
+        let list = k.types.remove(sym) ?? Vec.new<(str, str)>()
+        let exact = false
+        let ok = true
+        for (prev, old) in list {
+            if old == ty { exact = true; break }
+            if !sig_compatible(old, ty) {
+                k.type_errors.push("incompatible signatures for $sym in $prev and $unit ($old vs $ty)")
+                ok = false
+                break
+            }
+        }
+        if ok && !exact {
+            list.push((unit.clone(), ty.clone()))
+        }
+        k.types.insert(sym.clone(), move list)
+    }
+    for (sym, sig) in parsed.sigs {
+        k.signatures.insert(sym.clone(), sig.clone())
+    }
+    for rel in parsed.relocs {
+        if rel.kind == 4u8 { k.take(rel.sym) }
+        else if rel.kind == 3u8 { k.want_var.insert(rel.sym.clone()) }
+    }
+    for ef in parsed.efs {
+        if ef.direct_throw {
+            k.ef_dup.insert(ef.key.clone())
+        } else if k.ef.contains(ef.key) {
+            k.ef_dup.insert(ef.key.clone())
+        } else {
+            k.ef.insert(ef.key.clone(), ef.callees.clone())
         }
     }
 }
@@ -588,28 +1325,6 @@ pub fn sig_compatible(a: str, b: str) -> bool {
     sig_nodes_compat(ta, ra, tb, rb, mut seen)
 }
 
-/// Settles the call-result `?` marker (`\x03`) or trailing call-result `?` suffix on a generated
-/// callback thunk, avoiding brittle global substring replacement.
-pub fn settle_thunk(t: str, fails: bool) -> str {
-    let mark = t.find("\x03") catch { NotFound => t.len() }
-    if mark < t.len() {
-        let rep = if fails { "?" } else { "" }
-        return "${t[0u64..mark]}$rep${t[mark + 1u64..t.len()]}"
-    }
-    if fails { return t.clone() }
-    thunk_strip_suffix_qmark(t)
-}
-
-priv fn thunk_strip_suffix_qmark(t: str) -> str {
-    if t.ends_with("?; 0u64 }") { return "${t[0u64..t.len() - 9u64]}; 0u64 }" }
-    if t.ends_with("?).to_u64()") { return "${t[0u64..t.len() - 11u64]}).to_u64()" }
-    if t.ends_with("?.to_f64())") { return "${t[0u64..t.len() - 11u64]}.to_f64())" }
-    if t.ends_with("?.to_u64()") { return "${t[0u64..t.len() - 10u64]}.to_u64()" }
-    if t.ends_with("?)") { return "${t[0u64..t.len() - 2u64]})" }
-    if t.ends_with("?") { return t[0u64..t.len() - 1u64].clone() }
-    t.clone()
-}
-
 /// Whether a generated callback thunk references only argument indices `0..5`.
 priv fn thunk_fits_reg6(t: str) -> bool {
     let from = 0u64
@@ -824,8 +1539,6 @@ fn words_after(l: str, mark: str) -> Vec<str> {
     out
 }
 
-fn num(s: str) -> u32 { number_in(std.bytes.of_str(s)).to_u32() }
-
 fn Linker.take(mut k: Linker, name: str) {
     if k.take_seen.contains(name) { return }
     k.take_seen.insert(name.clone(), k.take_fn.len().to_u32())
@@ -838,14 +1551,19 @@ const MAX_STATIC: u64 = 67108864u64
 
 fn Linker.place(mut k: Linker) -> bool needs { std.sys.Stdio } {
     let at = DATA
+    let total_ro: u64 = 0u64
     let slot = (k.take_fn.len() + 16383u64) / 16384u64
     for i in 0u64..k.units.len() {
         let used = (at - DATA).to_u64() + k.units[i].ro_len.to_u64()
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
         k.units[i].ro = at
+        total_ro += k.units[i].ro_len.to_u64()
         at = round_up(at + k.units[i].ro_len, 16u32)
     }
-    at = round_up(at, 4096u32)
+    let rw_base = round_up(at, 4096u32)
+    k.ro_lo = DATA
+    k.ro_hi = if total_ro == 0u64 { DATA } else { rw_base }
+    at = rw_base
     for i in 0u64..k.units.len() {
         let used = (at - DATA).to_u64() + k.units[i].rw_len.to_u64()
         if used > MAX_STATIC { say("${k.units[i].name}: static image exceeds 64 MiB"); return false }
@@ -865,61 +1583,43 @@ fn Linker.lay(mut k: Linker, at: u32, data: [u8]) {
     for i in 0u64..data.len() { k.image[o + i] = data[i] }
 }
 
-fn Linker.relocate(mut k: Linker, me: u64, text: str, native_vars: Map<str, u32>) -> bool needs { std.sys.Stdio } {
+fn Linker.relocate_parsed(mut k: Linker, me: u64, relocs: Vec<LinkReloc>, native_vars: Map<str, u32>) -> bool needs { std.sys.Stdio } {
     let ro = k.units[me].ro
     let rw = k.units[me].rw
     let own = FN_BASE + k.units[me].slot * PER_SLOT
-    for l in text.lines() {
-        if !l.starts_with("reloc ") { continue }
-        let w = l.split(" ")
-        if w.len() < 5u64 || (w[1] != "ro" && w[1] != "rw") {
-            say("${k.units[me].name}: invalid relocation $l")
+    for rel in relocs {
+        let length = if rel.ro { k.units[me].ro_len } else { k.units[me].rw_len }
+        if rel.width != 4u8 || rel.off.to_u64() + 4u64 > length.to_u64() {
+            say("E_LINK_RELOC: ${k.units[me].name}: relocation outside static data at ${rel.off}")
             return false
         }
-        let off = num(w[2])
-        let length = if w[1] == "ro" { k.units[me].ro_len } else { k.units[me].rw_len }
-        if off.to_u64() + 4u64 > length.to_u64() {
-            say("${k.units[me].name}: relocation outside static data $l")
-            return false
-        }
-        let at = (if w[1] == "ro" { ro } else { rw }) + off
-        let add = num(w[4])
-        let v: u32 = match w[3] {
-            "1" => ro.wrapping_add(add)
-            "2" => rw.wrapping_add(add)
-            "3" => {
-                let name = w[5].clone()
+        let at = (if rel.ro { ro } else { rw }) + rel.off
+        let add = rel.add
+        let v: u32 = match rel.kind {
+            1u8 => ro.wrapping_add(add)
+            2u8 => rw.wrapping_add(add)
+            3u8 => {
+                let name = rel.sym.clone()
                 if k.vars.get_view(name) is .Some(y) {
                     let addr = (if y.ro { k.units[y.unit].ro } else { k.units[y.unit].rw }) + y.off
                     addr.wrapping_add(add)
                 } else if native_vars.lookup(name) is .Some(addr) { addr.wrapping_add(add) }
-                else { say("unresolved global $name in $l"); return false }
+                else { say("E_LINK_UNRESOLVED: unresolved global $name in relocation"); return false }
             }
-            "4" => {
-                if k.take_seen.lookup(w[5]) is .Some(index) { FN_BASE + index }
-                else { say("unresolved callback in $l"); return false }
+            4u8 => {
+                if add != 0u32 { say("E_LINK_RELOC: nonzero addend on function relocation ${rel.sym}"); return false }
+                if k.take_seen.lookup(rel.sym) is .Some(index) { FN_BASE + index }
+                else { say("E_LINK_UNRESOLVED: unresolved callback ${rel.sym} in relocation"); return false }
             }
-            "5" => {
-                if add >= k.units[me].taken { say("invalid callback index in $l"); return false }
+            5u8 => {
+                if add >= k.units[me].taken { say("E_LINK_RELOC: invalid local callback index $add"); return false }
                 own + add
             }
-            _ => { say("unknown relocation $l"); return false }
+            _ => { say("E_LINK_RELOC: unknown relocation kind ${rel.kind}"); return false }
         }
         let p = (at - DATA).to_u64()
         for i in 0u64..4u64 { k.image[p + i] = ((v >> (i * 8u64).to_u32()) & 255u32).to_u8() }
     }
     true
-}
-
-/// `0x1234u32` or `4660`.
-fn address_in(s: str) -> u32 {
-    if !s.starts_with("0x") { return num(s) }
-    let v: u32 = 0u32
-    for i in 2u64..s.len() {
-        let ch = s.byte(i)
-        if ch == '_' { continue }
-        if ch == '0' || hex_of(ch) != 0u32 { v = v * 16u32 + hex_of(ch) } else { break }
-    }
-    v
 }
 

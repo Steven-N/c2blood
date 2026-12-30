@@ -9,3 +9,85 @@ test "record only explicit licensing" {
     assert extract_spdx("/* SPDX-License-Identifier: MIT */") == "MIT"
     assert extract_spdx("/* unlabelled */") == ""
 }
+
+test "include/float.h defines explicit L-suffixed binary64 LDBL_* constants without DBL_* aliases" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let text = std.sys.Fs.read_text(path_join(root, "include/float.h"))?
+        assert text.contains("#define LDBL_MANT_DIG 53")
+        assert text.contains("#define LDBL_DIG 15")
+        assert text.contains("#define LDBL_MIN_EXP (-1021)")
+        assert text.contains("#define LDBL_MAX_EXP 1024")
+        assert text.contains("#define LDBL_MIN_10_EXP (-307)")
+        assert text.contains("#define LDBL_MAX_10_EXP 308")
+        assert text.contains("#define LDBL_DECIMAL_DIG 17")
+        assert text.contains("#define LDBL_MAX 1.7976931348623157e+308L")
+        assert text.contains("#define LDBL_MIN 2.2250738585072014e-308L")
+        assert text.contains("#define LDBL_EPSILON 2.2204460492503131e-16L")
+        assert text.contains("#define LDBL_TRUE_MIN 4.9406564584124654e-324L")
+        assert !text.contains("#define LDBL_MAX DBL_MAX")
+        assert !text.contains("#define LDBL_MIN DBL_MIN")
+        assert !text.contains("#define LDBL_EPSILON DBL_EPSILON")
+    }
+}
+
+priv fn parse_hex_u32_strict(s: str) -> Option<u32> {
+    if !s.starts_with("0x") || !s.ends_with("u32") || s.len() <= 5u64 { return .None }
+    let hex = s[2u64..s.len() - 3u64]
+    let v: u64 = 0u64
+    for b in std.bytes.of_str(hex) {
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10u64 }
+            else { return .None }
+        v = v * 16u64 + d
+        if v > 0xffffffffu64 { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+test "runtime/memmap.blood contiguously partitions [0x1000, 0x10000) with only RT_* u32 constants" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let text = std.sys.Fs.read_text(path_join(root, "runtime/memmap.blood"))?
+        let los = Map.new<str, u32>()
+        let his = Map.new<str, u32>()
+        let order: Vec<str> = []
+        let rt_lo = 0u32
+        let rt_hi = 0u32
+        for raw in text.lines() {
+            let line = raw.trim()
+            if line.is_empty() || line.starts_with("//") || line == "namespace rt" { continue }
+            assert !line.contains("pub fn ") && !line.contains("var_")
+            assert line.starts_with("pub const RT_")
+            let rest = line[10u64..line.len()]
+            let colon = rest.find(": u32 = ") catch { NotFound => { assert false; return } }
+            let name = rest[0u64..colon].clone()
+            let rhs = rest[colon + 8u64..rest.len()].trim()
+            let .Some(val) = parse_hex_u32_strict(rhs) else { assert false; return }
+            if name == "RT_LO" { rt_lo = val; continue }
+            if name == "RT_HI" { rt_hi = val; continue }
+            if name.ends_with("_LO") {
+                let zone = name[0u64..name.len() - 3u64].clone()
+                assert !los.contains(zone)
+                los.insert(zone.clone(), val)
+                order.push(zone)
+            } else if name.ends_with("_HI") {
+                let zone = name[0u64..name.len() - 3u64].clone()
+                assert !his.contains(zone)
+                his.insert(zone, val)
+            } else {
+                assert false
+            }
+        }
+        assert rt_lo == 0x1000u32 && rt_hi == 0x10000u32
+        assert order.len() == 32u64
+        let cursor = rt_lo
+        for z in order {
+            let .Some(lo) = los.lookup(z) else { assert false; return }
+            let .Some(hi) = his.lookup(z) else { assert false; return }
+            assert lo == cursor && lo < hi
+            cursor = hi
+        }
+        assert cursor == rt_hi
+    }
+}

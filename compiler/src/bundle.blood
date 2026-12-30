@@ -4,8 +4,15 @@
 namespace port
 
 // ============================================================================
-// Embedded runtime/include/notice asset bundling and drift verification
+// Five-file flat-package embedded asset bundling, budgets, and drift checks
 // ============================================================================
+
+/// §3.5 hard embedded asset budgets.
+pub const ASSET_ARM_MAX_BYTES: u64 = 131_072u64      // 128 KiB per match arm
+pub const ASSET_FN_MAX_BYTES: u64 = 262_144u64       // 256 KiB per generated helper function
+pub const ASSET_FILE_MAX_BYTES: u64 = 1_048_576u64   // 1 MiB per generated asset file
+pub const ASSET_TOTAL_MAX_BYTES: u64 = 4_194_304u64  // 4 MiB aggregate generated asset source
+priv const ASSET_CHUNK_TARGET: u64 = 120_000u64      // Safe chunk size < 128 KiB with raw-string delimiters
 
 priv fn raw_string_hashes(text: str) -> u64 {
     let n = 1u64
@@ -31,6 +38,7 @@ priv fn push_raw_str(mut out: std.bytes.Bytes, text: str) {
 }
 
 priv fn collect_asset_dir(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    if !is_dir_nofollow(dir) { return [] }
     let files = list_files_sorted(dir)?
     let out: Vec<(str, str)> = []
     for rel in files {
@@ -43,11 +51,69 @@ priv fn collect_asset_dir(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fail
     out
 }
 
-priv fn emit_asset_group(
+priv fn collect_runtime_assets(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let dir = path_join(root, "runtime")
+    let files = list_files_sorted(dir)?
+    let out: Vec<(str, str)> = []
+    for rel in files {
+        if rel.starts_with("musl/") || !rel.ends_with(".blood") { continue }
+        let text = std.sys.Fs.read_text(path_join(dir, rel)) catch {
+            std.sys.IoError { .. } => { fail CliError { msg: "cannot read asset $dir/$rel" } }
+            std.Malformed { .. } => { fail CliError { msg: "non-UTF-8 asset $dir/$rel" } }
+        }
+        out.push((rel.clone(), text))
+    }
+    out
+}
+
+priv fn collect_libc_assets(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    collect_asset_dir(path_join(root, "runtime/musl"))?
+}
+
+priv fn collect_wrapper_assets(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let names: Vec<str> = ["c2blood-ar", "c2blood-cc"]
+    let out: Vec<(str, str)> = []
+    for name in names {
+        let cand = path_join(root, "packaging/wrappers/$name")
+        if is_file_nofollow(cand) {
+            let text = std.sys.Fs.read_text(cand) catch {
+                std.sys.IoError { .. } => { fail CliError { msg: "cannot read wrapper asset $cand" } }
+                std.Malformed { .. } => { fail CliError { msg: "non-UTF-8 wrapper asset $cand" } }
+            }
+            out.push((name.clone(), text))
+        }
+    }
+    out
+}
+
+priv fn split_utf8_chunks(text: str, max_bytes: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = 0u64
+    let n = text.len()
+    while pos < n {
+        let want = if pos + max_bytes < n { pos + max_bytes } else { n }
+        let end = text.floor_char_boundary(want)
+        if end <= pos { end = n }
+        out.push(text[pos..end].clone())
+        pos = end
+    }
+    out
+}
+
+/// Emits `embedded_<group>_names()` and `embedded_<group>_file(name)` obeying §3.5 budgets:
+/// no match arm > 128 KiB (larger assets split into chunked helpers) and every generated
+/// function strictly <= 256 KiB source size.
+pub fn emit_asset_group(
     mut out: std.bytes.Bytes,
     group: str,
     entries: Vec<(str, str)>
 ) {
+    if entries.is_empty() {
+        out.push_str("pub fn embedded_${group}_names() -> Vec<str> {\n    []\n}\n\n")
+        out.push_str("pub fn embedded_${group}_file(name: str) -> Option<str> {\n    let _ = name\n    .None\n}\n\n")
+        return
+    }
+
     out.push_str("pub fn embedded_${group}_names() -> Vec<str> {\n    [\n")
     for i in 0u64..entries.len() {
         out.push_str("        \"${entries[i].0}\"")
@@ -56,13 +122,68 @@ priv fn emit_asset_group(
     }
     out.push_str("    ]\n}\n\n")
 
-    out.push_str("pub fn embedded_${group}_file(name: str) -> Option<str> {\n    match name {\n")
-    for (k, v) in entries {
-        out.push_str("        \"$k\" => .Some(")
-        push_raw_str(mut out, v)
-        out.push_str(")\n")
+    // Build each match arm, splitting any asset whose arm would exceed ASSET_ARM_MAX_BYTES (128 KiB).
+    let arms: Vec<str> = []
+    for idx in 0u64..entries.len() {
+        let (k, v) = entries[idx]
+        let arm_buf = std.bytes.Bytes.with_capacity(v.len() + k.len() + 32u64)
+        arm_buf.push_str("        \"$k\" => .Some(")
+        push_raw_str(mut arm_buf, v)
+        arm_buf.push_str(")\n")
+        let arm_str = arm_buf.into_str_lossy()
+        if arm_str.len() <= ASSET_ARM_MAX_BYTES {
+            arms.push(move arm_str)
+        } else {
+            let chunks = split_utf8_chunks(v, ASSET_CHUNK_TARGET)
+            for c_idx in 0u64..chunks.len() {
+                out.push_str("priv fn embedded_${group}_item_${idx}_c${c_idx}() -> str {\n    ")
+                push_raw_str(mut out, chunks[c_idx])
+                out.push_str("\n}\n\n")
+            }
+            out.push_str("priv fn embedded_${group}_item_${idx}() -> str {\n")
+            out.push_str("    let out = std.bytes.Bytes.with_capacity(${v.len()}u64)\n")
+            for c_idx in 0u64..chunks.len() {
+                out.push_str("    out.push_str(embedded_${group}_item_${idx}_c${c_idx}())\n")
+            }
+            out.push_str("    out.into_str_lossy()\n}\n\n")
+            arms.push("        \"$k\" => .Some(embedded_${group}_item_${idx}())\n")
+        }
     }
-    out.push_str("        _ => .None\n    }\n}\n\n")
+
+    // Partition arms across helper functions so EVERY function stays strictly <= ASSET_FN_MAX_BYTES (256 KiB).
+    let fn_overhead = 160u64
+    let parts: Vec<Vec<str>> = []
+    let cur_part: Vec<str> = []
+    let cur_bytes = fn_overhead
+    for arm in arms {
+        if !cur_part.is_empty() && cur_bytes + arm.len() > ASSET_FN_MAX_BYTES {
+            parts.push(move cur_part)
+            cur_part = []
+            cur_bytes = fn_overhead
+        }
+        cur_bytes += arm.len()
+        cur_part.push(arm.clone())
+    }
+    if !cur_part.is_empty() {
+        parts.push(move cur_part)
+    }
+
+    if parts.len() == 1u64 {
+        out.push_str("pub fn embedded_${group}_file(name: str) -> Option<str> {\n    match name {\n")
+        for arm in parts[0] { out.push_str(arm) }
+        out.push_str("        _ => .None\n    }\n}\n\n")
+    } else {
+        for p in 0u64..parts.len() {
+            out.push_str("priv fn embedded_${group}_part_${p}(name: str) -> Option<str> {\n    match name {\n")
+            for arm in parts[p] { out.push_str(arm) }
+            out.push_str("        _ => .None\n    }\n}\n\n")
+        }
+        out.push_str("pub fn embedded_${group}_file(name: str) -> Option<str> {\n")
+        for p in 0u64..parts.len() {
+            out.push_str("    if embedded_${group}_part_${p}(name) is .Some(v) { return .Some(v) }\n")
+        }
+        out.push_str("    .None\n}\n\n")
+    }
 }
 
 priv fn oracle_asset_sources() -> Vec<(str, str)> {
@@ -88,57 +209,97 @@ priv fn collect_oracle_assets(root: str) -> Vec<(str, str)> needs { std.sys.Fs }
     out
 }
 
-/// Renders the deterministic `compiler/src/assets.blood` source from a checkout's
-/// `runtime/`, `include/`, and `notices/` directories.
-pub fn render_assets_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let rt = collect_asset_dir(path_join(root, "runtime"))?
-    let inc = collect_asset_dir(path_join(root, "include"))?
-    let not = collect_asset_dir(path_join(root, "notices"))?
-
-    let out = std.bytes.Bytes.with_capacity(350_000u64)
+priv fn asset_file_header(cap: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("// c2blood\n")
     out.push_str("// SPDX-License-Identifier: MIT\n")
     out.push_str("// Generated by `c2blood bundle-assets`. Do not edit by hand.\n\n")
     out.push_str("namespace port\n\n")
+    out
+}
+
+/// Renders `compiler/src/assets_rt.blood` (`runtime/*.blood` excluding `runtime/musl/**`).
+pub fn render_assets_rt_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let rt = collect_runtime_assets(root)?
+    let out = asset_file_header(512_000u64)
     emit_asset_group(mut out, "runtime", rt)
+    out.into_str_lossy()
+}
+
+/// Renders `compiler/src/assets_inc.blood` (`include/**` and `notices/*`).
+pub fn render_assets_inc_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let inc = collect_asset_dir(path_join(root, "include"))?
+    let not = collect_asset_dir(path_join(root, "notices"))?
+    let out = asset_file_header(128_000u64)
     emit_asset_group(mut out, "include", inc)
     emit_asset_group(mut out, "notice", not)
     out.into_str_lossy()
 }
 
-/// Renders the deterministic `compiler/src/oracle_assets.blood` source from a checkout's
-/// minimal stdlib-only Python oracle harness and Blood harness entry point.
+/// Renders `compiler/src/assets_musl.blood` (`runtime/musl/**`; empty stub until v0.4).
+pub fn render_assets_musl_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let libc = collect_libc_assets(root)?
+    let out = asset_file_header(4_096u64)
+    emit_asset_group(mut out, "libc", libc)
+    out.into_str_lossy()
+}
+
+/// Renders `compiler/src/assets_wrappers.blood` (capture wrappers; empty stub until v0.3).
+pub fn render_assets_wrappers_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let wrappers = collect_wrapper_assets(root)?
+    let out = asset_file_header(4_096u64)
+    emit_asset_group(mut out, "wrapper", wrappers)
+    out.into_str_lossy()
+}
+
+/// Renders `compiler/src/oracle_assets.blood` from the stdlib-only Python oracle harness and Blood entry point.
 pub fn render_oracle_assets_source(root: str) -> str needs { std.sys.Fs } fails { CliError } {
     let oracle = collect_oracle_assets(root)?
-
-    let out = std.bytes.Bytes.with_capacity(40_000u64)
-    out.push_str("// c2blood\n")
-    out.push_str("// SPDX-License-Identifier: MIT\n")
-    out.push_str("// Generated by `c2blood bundle-assets`. Do not edit by hand.\n\n")
-    out.push_str("namespace port\n\n")
+    let out = asset_file_header(128_000u64)
     emit_asset_group(mut out, "oracle", oracle)
     out.into_str_lossy()
 }
 
-pub fn write_oracle_assets_bundle(root: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let dest = checked(root, root, "compiler/src/oracle_assets.blood")?
-    let src = render_oracle_assets_source(root)?
-    let digest = sha256_bytes(std.bytes.of_str(src))
-    std.sys.Fs.write_atomic(dest, std.bytes.of_str(src)) catch {
-        e => { fail io_err(e, "cannot write compiler/src/oracle_assets.blood") }
+/// Renders all five flat-package `assets_*.blood` / `oracle_assets.blood` files and enforces
+/// §3.5 per-file (<= 1 MiB) and aggregate (<= 4 MiB) source budgets before writing.
+pub fn render_all_asset_files(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let files: Vec<(str, str)> = [
+        ("compiler/src/assets_rt.blood", render_assets_rt_source(root)?),
+        ("compiler/src/assets_inc.blood", render_assets_inc_source(root)?),
+        ("compiler/src/assets_musl.blood", render_assets_musl_source(root)?),
+        ("compiler/src/assets_wrappers.blood", render_assets_wrappers_source(root)?),
+        ("compiler/src/oracle_assets.blood", render_oracle_assets_source(root)?)
+    ]
+    let total = 0u64
+    for (rel, content) in files {
+        require(content.len() <= ASSET_FILE_MAX_BYTES,
+                "embedded asset source $rel exceeds 1 MiB budget (${content.len()} > $ASSET_FILE_MAX_BYTES)")?
+        total += content.len()
     }
-    digest
+    require(total <= ASSET_TOTAL_MAX_BYTES,
+            "aggregate embedded asset sources exceed 4 MiB budget ($total > $ASSET_TOTAL_MAX_BYTES)")?
+    files
 }
 
 pub fn write_assets_bundle(root: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let dest = checked(root, root, "compiler/src/assets.blood")?
-    let src = render_assets_source(root)?
-    let digest = sha256_bytes(std.bytes.of_str(src))
-    std.sys.Fs.write_atomic(dest, std.bytes.of_str(src)) catch {
-        e => { fail io_err(e, "cannot write compiler/src/assets.blood") }
+    let files = render_all_asset_files(root)?
+    let digests: Vec<(str, str)> = []
+    for (rel, src) in files {
+        let dest = checked(root, root, rel)?
+        let digest = sha256_bytes(std.bytes.of_str(src))
+        std.sys.Fs.write_atomic(dest, std.bytes.of_str(src)) catch {
+            e => { fail io_err(e, "cannot write $rel") }
+        }
+        digests.push((rel.clone(), move digest))
     }
-    let _ = write_oracle_assets_bundle(root)?
-    digest
+    // Delete legacy monolithic `compiler/src/assets.blood` if still present.
+    let legacy = checked(root, root, "compiler/src/assets.blood")?
+    if is_file_nofollow(legacy) {
+        std.sys.Fs.remove(legacy) catch {
+            e => { fail io_err(e, "cannot remove legacy compiler/src/assets.blood") }
+        }
+    }
+    fingerprint(digests)
 }
 
 priv fn verify_asset_entries(
@@ -156,17 +317,9 @@ priv fn verify_asset_entries(
         let .Some(embedded) = lookup(rel) else {
             fail CliError { msg: "missing embedded asset $label/$rel; run ./c2blood bundle-assets" }
         }
-        require(embedded == text,
+        require(sha256_bytes(std.bytes.of_str(embedded)) == sha256_bytes(std.bytes.of_str(text)) && embedded == text,
                 "embedded asset content mismatch for $label/$rel; run ./c2blood bundle-assets")?
     }
-}
-
-priv fn verify_asset_group(
-    dir: str,
-    names: Vec<str>,
-    lookup: |str| -> Option<str>
-) needs { std.sys.Fs } fails { CliError } {
-    verify_asset_entries(dir, collect_asset_dir(dir)?, names, lookup)?
 }
 
 /// Confirms every embedded oracle harness file matches the checkout on disk.
@@ -174,11 +327,17 @@ pub fn verify_embedded_oracle_assets(root: str) needs { std.sys.Fs } fails { Cli
     verify_asset_entries("oracle", collect_oracle_assets(root)?, embedded_oracle_names(), |n| embedded_oracle_file(n))?
 }
 
-/// Confirms every embedded runtime, include, notice, and oracle file matches the checkout on disk.
+/// Confirms every embedded runtime, include, notice, libc, wrapper, and oracle file matches
+/// the checkout on disk and legacy `compiler/src/assets.blood` is absent.
 pub fn verify_embedded_assets(root: str) needs { std.sys.Fs } fails { CliError } {
-    verify_asset_group(path_join(root, "runtime"), embedded_runtime_names(), |n| embedded_runtime_file(n))?
-    verify_asset_group(path_join(root, "include"), embedded_include_names(), |n| embedded_include_file(n))?
-    verify_asset_group(path_join(root, "notices"), embedded_notice_names(), |n| embedded_notice_file(n))?
+    let legacy = checked(root, root, "compiler/src/assets.blood")?
+    require(!path_exists_nofollow(legacy),
+            "legacy compiler/src/assets.blood must be deleted; run ./c2blood bundle-assets")?
+    verify_asset_entries("runtime", collect_runtime_assets(root)?, embedded_runtime_names(), |n| embedded_runtime_file(n))?
+    verify_asset_entries("include", collect_asset_dir(path_join(root, "include"))?, embedded_include_names(), |n| embedded_include_file(n))?
+    verify_asset_entries("notices", collect_asset_dir(path_join(root, "notices"))?, embedded_notice_names(), |n| embedded_notice_file(n))?
+    verify_asset_entries("libc", collect_libc_assets(root)?, embedded_libc_names(), |n| embedded_libc_file(n))?
+    verify_asset_entries("wrappers", collect_wrapper_assets(root)?, embedded_wrapper_names(), |n| embedded_wrapper_file(n))?
     verify_embedded_oracle_assets(root)?
 }
 

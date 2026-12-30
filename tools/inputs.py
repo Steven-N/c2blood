@@ -19,14 +19,248 @@ SOURCE = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 FLAGS = {"-std=c99", "-std=c11", "-std=c17", "-std=gnu99", "-std=gnu11",
          "-std=gnu17", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno",
          "-Wno-deprecated-declarations", "-Wno-unknown-pragmas"}
-MODULES = {"core": ["alloc", "bytes", "calls", "cx", "errno", "marshal", "ops", "world"],
-           "text": ["strings", "ctype", "format", "number", "real_text"],
-           "scan": ["scan"], "math": ["math"], "sort": ["sort"], "control": ["control"],
-           "capture": ["capture"], "stdio": ["stdio"], "time": ["time"], "wchar": ["wchar"],
-           "st_pthread": ["st_pthread"],
-           "os_clock": ["os_clock"], "os_random": ["os_random"], "os_env": ["os_env"],
-           "os_fs": ["os_fd", "os_fs"], "os_net": ["os_fd", "os_net"],
-           "os_stdio": ["os_fd", "os_fs", "os_stdio"]}
+
+SUPPORTED_SCHEMAS = (1, 2)
+RECIPE_V1_KEYS = frozenset({
+    "schema", "package", "namespace", "source", "files", "units", "includes", "defines",
+    "flags", "exports", "runtime", "patches", "notices", "extra", "support", "layouts",
+    "oracle", "single_threaded_atomics", "compact_memory", "prune_unexported",
+    "step_budget", "debug_safety",
+})
+RECIPE_V2_KEYS = RECIPE_V1_KEYS | frozenset({"alloc_canary", "alloc_quarantine"})
+
+# Exact Blood 0.0.26 10 package capability tokens (docs/production-spec.md §3.3).
+PACKAGE_CAPS = (
+    ".Fs", ".Net", ".Process", ".Env", ".Stdio",
+    ".Tty", ".Clock", ".Random", ".Db", ".Scheduler",
+)
+
+# Verified Blood 0.0.26 service shareability registry (§3.3).
+SERVICE_REGISTRY = {
+    # Shareable service allowlist (10)
+    "std.sys.Clock": {"shareable": True, "cap": ".Clock"},
+    "std.sys.Process": {"shareable": True, "cap": ".Process"},
+    "std.sys.Dns": {"shareable": True, "cap": ".Net"},
+    "std.sys.Fs": {"shareable": True, "cap": ".Fs"},
+    "std.sys.Stdio": {"shareable": True, "cap": ".Stdio"},
+    "std.sys.Net": {"shareable": True, "cap": ".Net"},
+    "std.sys.Poll": {"shareable": True, "cap": ".Net"},
+    "std.sys.Random": {"shareable": True, "cap": ".Random"},
+    "std.sys.Threads": {"shareable": True, "cap": ".Scheduler"},
+    "std.sys.TlsRoots": {"shareable": True, "cap": ".Net"},
+    # Non-shareable services verified against Blood 0.0.26 std.sig (8)
+    "std.sys.Env": {"shareable": False, "cap": ".Env"},
+    "std.sys.Unix": {"shareable": False, "cap": ".Net"},
+    "std.sys.Signals": {"shareable": False, "cap": None},
+    "std.sys.Tty": {"shareable": False, "cap": ".Tty"},
+    "std.sys.Caps": {"shareable": False, "cap": None},
+    "std.sys.VolumeSwap": {"shareable": False, "cap": ".Fs"},
+    "std.sys.HostTelemetry": {"shareable": False, "cap": None},
+    "std.tasks.Tasks": {"shareable": False, "cap": ".Scheduler"},
+}
+
+# Single authoritative v0.2 RuntimeRegistry mirrored from compiler/src/recipe.blood (§3.3).
+RUNTIME_REGISTRY = {
+    "core": {
+        "mode": "pure",
+        "files": ["alloc", "bytes", "calls", "cx", "errno", "host_res", "marshal", "memmap", "ops", "world"],
+        "requires": [],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "text": {
+        "mode": "pure",
+        "files": ["strings", "ctype", "format", "number", "real_text"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "scan": {
+        "mode": "pure",
+        "files": ["scan"],
+        "requires": ["core", "text"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "math": {
+        "mode": "pure",
+        "files": ["math"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "sort": {
+        "mode": "pure",
+        "files": ["sort"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "control": {
+        "mode": "pure",
+        "files": ["control"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "capture": {
+        "mode": "pure",
+        "files": ["capture"],
+        "requires": ["core", "text"],
+        "conflicts": ["stdio", "os_stdio"],
+        "services": [],
+        "caps": [],
+    },
+    "stdio": {
+        "mode": "pure",
+        "files": ["stdio"],
+        "requires": ["core", "text"],
+        "conflicts": ["capture", "os_stdio"],
+        "services": [],
+        "caps": [],
+    },
+    "time": {
+        "mode": "pure",
+        "files": ["time"],
+        "requires": ["core"],
+        "conflicts": ["os_clock"],
+        "services": [],
+        "caps": [],
+    },
+    "wchar": {
+        "mode": "pure",
+        "files": ["wchar"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "st_pthread": {
+        "mode": "pure",
+        "files": ["st_pthread"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": [],
+        "caps": [],
+    },
+    "os_clock": {
+        "mode": "os",
+        "files": ["os_clock"],
+        "requires": ["core"],
+        "conflicts": ["time"],
+        "services": ["std.sys.Clock"],
+        "caps": [".Clock"],
+    },
+    "os_random": {
+        "mode": "os",
+        "files": ["os_random"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": ["std.sys.Random"],
+        "caps": [".Random"],
+    },
+    "os_env": {
+        "mode": "os",
+        "files": ["os_env"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": ["std.sys.Env"],
+        "caps": [".Env"],
+    },
+    "os_fs": {
+        "mode": "os",
+        "files": ["os_fd", "os_fs"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": ["std.sys.Fs"],
+        "caps": [".Fs"],
+    },
+    "os_net": {
+        "mode": "os",
+        "files": ["os_fd", "os_net"],
+        "requires": ["core"],
+        "conflicts": [],
+        "services": ["std.sys.Dns", "std.sys.Net", "std.sys.Poll", "std.sys.Unix"],
+        "caps": [".Net"],
+    },
+    "os_stdio": {
+        "mode": "os",
+        "files": ["os_fd", "os_fs", "os_stdio"],
+        "requires": ["core", "text"],
+        "conflicts": ["capture", "stdio"],
+        "services": ["std.sys.Fs", "std.sys.Stdio"],
+        "caps": [".Fs", ".Stdio"],
+    },
+}
+
+MODULES = {name: list(spec["files"]) for name, spec in RUNTIME_REGISTRY.items()}
+
+
+def service_is_shareable(service):
+    spec = SERVICE_REGISTRY.get(service)
+    return bool(spec and spec["shareable"])
+
+
+def services_require_calls_downgrade(services):
+    return any(not service_is_shareable(svc) for svc in services)
+
+
+def resolve_runtime_plan(modules):
+    present = set()
+    dedup = []
+    for mod in modules:
+        require(isinstance(mod, str) and mod in RUNTIME_REGISTRY, f"E_RECIPE: unknown runtime {mod!r}")
+        if mod not in present:
+            present.add(mod)
+            dedup.append(mod)
+    require("core" in present, "E_RECIPE: runtime must include core")
+    for mod in dedup:
+        spec = RUNTIME_REGISTRY[mod]
+        for req in spec["requires"]:
+            require(req in present, f"E_RECIPE: runtime module {mod} requires {req}")
+        for conf in spec["conflicts"]:
+            require(conf not in present, f"E_RECIPE: runtime cannot include both {mod} and {conf}")
+    files = []
+    seen_files = set()
+    services = set()
+    caps = set()
+    valid_caps = set(PACKAGE_CAPS)
+    for mod in dedup:
+        spec = RUNTIME_REGISTRY[mod]
+        for stem in spec["files"]:
+            if stem not in seen_files:
+                seen_files.add(stem)
+                files.append(stem)
+        services.update(spec["services"])
+        for cap in spec["caps"]:
+            require(cap in valid_caps, f"E_INTERNAL: unknown package capability token {cap!r}")
+            caps.add(cap)
+    stubs = []
+    has_fs = "os_fs" in seen_files
+    has_net = "os_net" in seen_files
+    if has_fs and not has_net:
+        stubs.append("os_net_stub.blood")
+    if has_net and not has_fs:
+        stubs.append("os_fs_stub.blood")
+    stubs.append("host_close_stub.blood")
+    if "control" not in seen_files:
+        stubs.append("control_fini_stub.blood")
+    sorted_svcs = sorted(services)
+    sorted_caps = sorted(caps)
+    return {
+        "modules": dedup,
+        "files": files,
+        "stubs": stubs,
+        "services": sorted_svcs,
+        "caps": sorted_caps,
+        "downgrade_calls": services_require_calls_downgrade(sorted_svcs),
+    }
 
 
 def require(ok, message):
@@ -88,9 +322,9 @@ def external_path(raw):
 
 
 def fields(node, keys, label):
-    require(isinstance(node, dict), f"expected object for {label}")
+    require(isinstance(node, dict), f"E_RECIPE: expected object for {label}")
     bad = set(node) - set(keys.split())
-    require(not bad, f"{label}: unknown keys {sorted(bad)}")
+    require(not bad, f"E_RECIPE: {label}: unknown keys {sorted(bad)}")
 
 
 def ident(val, regex=IDENT):
@@ -200,33 +434,44 @@ class Recipe(Source):
             lock_file = None
             label = key
         m = self.data = obj(self.file)
-        fields(m, "package namespace source files units includes defines flags exports runtime "
-               "patches notices extra support layouts oracle single_threaded_atomics compact_memory "
-               "prune_unexported step_budget debug_safety", label)
+        require(isinstance(m, dict), f"E_RECIPE: expected object for {label}")
+        raw_schema = m.get("schema", 1)
+        require(type(raw_schema) is int and raw_schema in SUPPORTED_SCHEMAS,
+                f"E_SCHEMA: {label}: unsupported recipe schema version {raw_schema!r} (supported: 1, 2)")
+        self.schema = raw_schema
+        allowed = RECIPE_V2_KEYS if self.schema == 2 else RECIPE_V1_KEYS
+        fields(m, " ".join(sorted(allowed)), label)
         require(type(m.get("single_threaded_atomics", False)) is bool,
-                "single_threaded_atomics must be boolean")
+                "E_RECIPE: single_threaded_atomics must be boolean")
         require(type(m.get("compact_memory", False)) is bool,
-                "compact_memory must be boolean")
+                "E_RECIPE: compact_memory must be boolean")
         require(type(m.get("prune_unexported", False)) is bool,
-                "prune_unexported must be boolean")
+                "E_RECIPE: prune_unexported must be boolean")
         require(type(m.get("step_budget", False)) is bool,
-                "step_budget must be boolean")
+                "E_RECIPE: step_budget must be boolean")
         require(type(m.get("debug_safety", False)) is bool,
-                "debug_safety must be boolean")
+                "E_RECIPE: debug_safety must be boolean")
+        require(type(m.get("alloc_canary", False)) is bool,
+                "E_RECIPE: alloc_canary must be boolean")
+        raw_quarantine = m.get("alloc_quarantine", 0)
+        require(type(raw_quarantine) is int and 0 <= raw_quarantine <= 4096,
+                "E_RECIPE: alloc_quarantine must be an integer in 0..=4096")
         self.single_threaded_atomics = m.get("single_threaded_atomics", False)
         self.compact_memory = m.get("compact_memory", False)
         self.prune_unexported = m.get("prune_unexported", False)
         self.step_budget = m.get("step_budget", False)
         self.debug_safety = m.get("debug_safety", False)
+        self.alloc_canary = m.get("alloc_canary", False)
+        self.alloc_quarantine = raw_quarantine
         self.oracle = None
         if "oracle" in m:
             raw_oracle = m["oracle"]
-            require(isinstance(raw_oracle, str), "oracle must be a relative .py path")
+            require(isinstance(raw_oracle, str), "E_RECIPE: oracle must be a relative .py path")
             rel_oracle = relative(raw_oracle)
-            require(Path(rel_oracle).suffix == ".py", f"oracle must be a .py file: {rel_oracle}")
+            require(Path(rel_oracle).suffix == ".py", f"E_RECIPE: oracle must be a .py file: {rel_oracle}")
             oracle_path = checked_in(self.path, rel_oracle)
             require(oracle_path.is_file() and not oracle_path.is_symlink(),
-                    f"missing oracle script {rel_oracle}")
+                    f"E_RECIPE: missing oracle script {rel_oracle}")
             self.oracle = rel_oracle
         self.package = ident(m.get("package"), NAME)
         self.namespace = ident(m.get("namespace", self.package), NAME)
@@ -244,29 +489,15 @@ class Recipe(Source):
             fields(unit, "name path flags includes defines isolate", "unit")
             path = relative(unit.get("path"))
             name = ident(unit.get("name", Path(path).stem), IDENT)
-            require(type(unit.get("isolate", False)) is bool, "isolate must be boolean")
-            require(name.lower() not in names, f"duplicate unit {name}")
+            require(type(unit.get("isolate", False)) is bool, "E_RECIPE: isolate must be boolean")
+            require(name.lower() not in names, f"E_RECIPE: duplicate unit {name}")
             names.add(name.lower())
             self.units.append(("unit_" + name, path, options(m) + options(unit),
                                unit.get("isolate", False)))
         for symbol in array(m, "exports", True):
             ident(symbol)
-        self.modules = array(m, "runtime", True)
-        require("core" in self.modules, "runtime must include core")
-        for module in self.modules:
-            require(isinstance(module, str) and module in MODULES, f"unknown runtime {module!r}")
-        require(not ("capture" in self.modules and "stdio" in self.modules),
-                "runtime cannot include both capture and stdio")
-        require(not ("capture" in self.modules and "os_stdio" in self.modules),
-                "runtime cannot include both capture and os_stdio")
-        require(not ("stdio" in self.modules and "os_stdio" in self.modules),
-                "runtime cannot include both stdio and os_stdio")
-        require(not ("time" in self.modules and "os_clock" in self.modules),
-                "runtime cannot include both time and os_clock")
-        require("stdio" not in self.modules or "text" in self.modules,
-                "runtime module stdio requires text")
-        require("os_stdio" not in self.modules or "text" in self.modules,
-                "runtime module os_stdio requires text")
+        self.runtime_plan = resolve_runtime_plan(array(m, "runtime", True))
+        self.modules = list(self.runtime_plan["modules"])
 
     def stage(self, dest, *, translated):
         """Copy a closed set of regular files. An oracle never sees patches or overlays."""

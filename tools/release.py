@@ -23,7 +23,16 @@ AREAS = {"catalog", "compiler", "docs", "evidence", "include", "notices", "packa
          "recipes", "runtime", "tests", "tools"}
 TOP = {"c2blood", "ci", "install.sh", "LICENSE", "README.md", "REPORT.md", "STATUS.md",
        "PROVENANCE.md", "sources.lock.json", ".gitignore"}
-TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml", ".sh", ".rb"}
+TEXT = {".md", ".json", ".txt", ".blood", ".c", ".h", ".py", ".yml", ".sh", ".rb",
+        ".cmake", ".ini", ".cmd", ".ps1"}
+CAPTURE_WRAPPERS = {"c2blood-cc", "c2blood-ar"}
+EXTENSIONLESS_NOTICES = {"COPYRIGHT", "LICENSE"}
+
+ASSET_FILE_MAX_BYTES = 1 * 1024 * 1024
+ASSET_TOTAL_MAX_BYTES = 4 * 1024 * 1024
+MEMBER_MAX_BYTES = 16 * 1024 * 1024
+ARCHIVE_MAX_BYTES = 64 * 1024 * 1024
+
 FIXTURE = "tests/fixtures/independent.lz4"
 FIXTURE_SHA = "18ea71b94828c6e4a873ac048fcfbac9993116ba7039345cca330d2ae372e06f"
 FORBIDDEN = re.compile(
@@ -37,6 +46,58 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def is_capture_wrapper(relative):
+    path = relative if isinstance(relative, PurePosixPath) else PurePosixPath(relative)
+    if path.name not in CAPTURE_WRAPPERS:
+        return False
+    if len(path.parts) == 1:
+        return True
+    return len(path.parts) <= 3 and path.parts[0] in ("tools", "packaging")
+
+
+def is_extensionless_notice(relative):
+    path = relative if isinstance(relative, PurePosixPath) else PurePosixPath(relative)
+    if path.name not in EXTENSIONLESS_NOTICES:
+        return False
+    if len(path.parts) == 1:
+        return True
+    return path.parts[0] in ("notices", "runtime", "catalog", "packaging", "docs")
+
+
+def is_embedded_asset_source(name):
+    if name in ("compiler/src/assets.blood", "compiler/src/oracle_assets.blood"):
+        return True
+    return name.startswith("compiler/src/assets_") and name.endswith(".blood")
+
+
+def audit_asset_layout(sizes_by_path, *, allow_legacy_only=True):
+    """Enforce §3.5 embedded asset file/total budgets and five-file split hygiene."""
+    asset_sizes = {p: sz for p, sz in sizes_by_path.items() if is_embedded_asset_source(p)}
+    has_split = any(p.startswith("compiler/src/assets_") and p.endswith(".blood") for p in asset_sizes)
+    has_legacy = "compiler/src/assets.blood" in asset_sizes
+    if has_legacy and (has_split or not allow_legacy_only):
+        raise Problem("legacy compiler/src/assets.blood is forbidden once five-file assets_*.blood split lands")
+    total = 0
+    for path, size in sorted(asset_sizes.items()):
+        require(0 <= size <= ASSET_FILE_MAX_BYTES,
+                f"embedded asset source {path} exceeds 1 MiB budget ({size} > {ASSET_FILE_MAX_BYTES})")
+        total += size
+    require(total <= ASSET_TOTAL_MAX_BYTES,
+            f"total embedded asset sources exceed 4 MiB budget ({total} > {ASSET_TOTAL_MAX_BYTES})")
+    return {"files": len(asset_sizes), "total_bytes": total, "split": has_split}
+
+
+def check_asset_budgets(root=ROOT, *, allow_legacy_only=True):
+    src_dir = Path(root) / "compiler" / "src"
+    require(src_dir.is_dir(), f"missing compiler/src directory under {root}")
+    sizes = {}
+    for p in sorted(src_dir.glob("*.blood")):
+        rel = f"compiler/src/{p.name}"
+        if is_embedded_asset_source(rel):
+            sizes[rel] = p.stat().st_size
+    return audit_asset_layout(sizes, allow_legacy_only=allow_legacy_only)
+
+
 def member_path(entry):
     path = PurePosixPath(entry.name)
     require((entry.isdir() or entry.isfile()) and not path.is_absolute() and path.parts
@@ -48,30 +109,42 @@ def member_path(entry):
                        relative.parts[1] == "workflows" and relative.parts[2].endswith(".yml") and
                        not relative.parts[2].startswith("."))
         is_workflow_dir = (entry.isdir() and relative.parts in ((".github",), (".github", "workflows")))
-        require(relative.parts[0] in AREAS or relative.as_posix() in TOP or is_workflow or is_workflow_dir,
+        require(relative.parts[0] in AREAS or relative.as_posix() in TOP
+                or is_capture_wrapper(relative) or is_workflow or is_workflow_dir,
                 f"unexpected top-level path {entry.name}")
         require(relative.as_posix() == ".gitignore" or is_workflow or is_workflow_dir or
                 all(not p.startswith(".") and p != "__pycache__" and not p.endswith(".dSYM")
                     for p in relative.parts), f"private path in archive {entry.name}")
     if not entry.isdir():
-        require(entry.size <= 16 * 1024 * 1024 and entry.size >= 0, f"oversize file {entry.name}")
-        require((relative.as_posix() in ("ci", "c2blood", "install.sh")) == bool(entry.mode & 0o111),
+        require(0 <= entry.size < MEMBER_MAX_BYTES, f"oversize file {entry.name}")
+        expected_exec = relative.as_posix() in ("ci", "c2blood", "install.sh") or is_capture_wrapper(relative)
+        require(expected_exec == bool(entry.mode & 0o111),
                 f"unexpected executable bit {entry.name}")
     return relative
 
 
-def audit_file(name, data):
+def audit_file(name, data, *, reject_legacy_assets=False):
     if name == FIXTURE:
         require(digest(data) == FIXTURE_SHA, "unexpected binary fixture")
         return
-    require(name in TOP or Path(name).suffix in TEXT, f"unrecognized artifact {name}")
+    require(len(data) < MEMBER_MAX_BYTES, f"oversize file {name}")
+    if name == "compiler/src/assets.blood" and (
+        reject_legacy_assets or (ROOT / "compiler/src/assets_rt.blood").exists()
+    ):
+        raise Problem("legacy compiler/src/assets.blood is forbidden after five-file assets_* split")
+    if is_embedded_asset_source(name):
+        require(len(data) <= ASSET_FILE_MAX_BYTES,
+                f"embedded asset source {name} exceeds 1 MiB budget ({len(data)} > {ASSET_FILE_MAX_BYTES})")
+    rel = PurePosixPath(name)
+    require(name in TOP or rel.suffix in TEXT or is_capture_wrapper(rel) or is_extensionless_notice(rel),
+            f"unrecognized artifact {name}")
     require(b"\0" not in data, f"binary content in {name}")
     text = data.decode("utf-8")
     require(str(ROOT) not in text and not FORBIDDEN.search(text),
             f"private data or host-dependent path in {name}")
     if name.startswith("catalog/") and name.endswith(".blood"):
         require(not any(mark in text for mark in ("allow_ffi", "extern service",
-                                                "std.sys.Process", "std.sys.Net")),
+                                                  "std.sys.Process", "std.sys.Net")),
                 f"unexpected host dependency in {name}")
         if not name.startswith(("catalog/packages/sqlite_fs/", "catalog/examples/sql_disk/")):
             require(not any(mark in text for mark in ("std.sys.Fs", "std.sys.Env")),
@@ -79,21 +152,26 @@ def audit_file(name, data):
 
 
 def inspect(archive, dest=None):
-    """Validate the entire member list before extracting any file."""
+    """Validate the entire member list and budgets before extracting any file."""
     manifest = {}
+    sizes = {}
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
         entries = tar.getmembers()
         paths = [(entry, member_path(entry)) for entry in entries]
         names = [str(path).casefold() for _, path in paths]
         require(len(names) == len(set(names)), "archive name collision")
-        require(sum(entry.size for entry, _ in paths) < 64 * 1024 * 1024, "oversized release")
+        require(sum(entry.size for entry, _ in paths) < ARCHIVE_MAX_BYTES, "oversized release")
+        reject_legacy = any(str(path) == "compiler/src/assets_rt.blood" for _, path in paths)
         for entry, path in paths:
             if entry.isdir():
                 continue
             with tar.extractfile(entry) as f:
                 data = f.read()
-            audit_file(str(path), data)
-            manifest[str(path)] = digest(data)
+            rel = str(path)
+            audit_file(rel, data, reject_legacy_assets=reject_legacy)
+            manifest[rel] = digest(data)
+            sizes[rel] = len(data)
+        audit_asset_layout(sizes)
         require(TOP <= set(manifest) and FIXTURE in manifest, "missing required release files")
         if dest is not None:
             dest.mkdir()
@@ -125,48 +203,121 @@ def check_version_sync():
 
 
 def self_test():
-    """Exercise refusals using synthetic paths, without opening those locations."""
+    """Exercise refusals and allowances using synthetic paths, without opening those locations."""
     check_version_sync()
+    check_asset_budgets(ROOT)
     cases = 0
-    wf = tarfile.TarInfo(NAME + "/.github/workflows/ci.yml")
-    wf.type = tarfile.REGTYPE
-    require(member_path(wf).as_posix() == ".github/workflows/ci.yml", "workflow path was rejected")
-    inst = tarfile.TarInfo(NAME + "/install.sh")
-    inst.type = tarfile.REGTYPE
-    inst.mode = 0o755
-    require(member_path(inst).as_posix() == "install.sh", "install.sh path was rejected")
-    brew = tarfile.TarInfo(NAME + "/packaging/homebrew/c2blood.rb")
-    brew.type = tarfile.REGTYPE
-    brew.mode = 0o644
-    require(member_path(brew).as_posix() == "packaging/homebrew/c2blood.rb", "formula path was rejected")
-    for path, kind in (("../escape", tarfile.REGTYPE), ("/outside", tarfile.REGTYPE),
-                       (NAME + "/recipes/../../x", tarfile.REGTYPE),
-                       (NAME + "/catalog/link", tarfile.SYMTYPE),
-                       (NAME + "/catalog/hard", tarfile.LNKTYPE),
-                       (NAME + "/tools/.local/root", tarfile.REGTYPE),
-                       (NAME + "/.github/secret.txt", tarfile.REGTYPE),
-                       (NAME + "/.hidden/x", tarfile.REGTYPE),
-                       (NAME + "/compiler/__pycache__/obj", tarfile.REGTYPE)):
+
+    # Positive path & content allowances
+    for rel, mode, sample in (
+        (".github/workflows/ci.yml", 0o644, b"name: ci\n"),
+        ("install.sh", 0o755, b"#!/bin/sh\n"),
+        ("packaging/homebrew/c2blood.rb", 0o644, b"class C2blood; end\n"),
+        ("packaging/toolchain.cmake", 0o644, b"set(FOO 1)\n"),
+        ("tests/sample.ini", 0o644, b"[section]\nk=v\n"),
+        ("packaging/build.cmd", 0o644, b"@echo off\n"),
+        ("packaging/install.ps1", 0o644, b"$ErrorActionPreference = 'Stop'\n"),
+        ("c2blood-cc", 0o755, b"#!/bin/sh\nexec clang \"$@\"\n"),
+        ("tools/c2blood-ar", 0o755, b"#!/bin/sh\nexec ar \"$@\"\n"),
+        ("runtime/musl/1.2.6/COPYRIGHT", 0o644, b"musl copyright notice\n"),
+        ("runtime/musl/1.2.6/src/regex/fnmatch.c", 0o644, b"int fnmatch(void);\n"),
+        ("notices/LICENSE", 0o644, b"MIT License\n"),
+    ):
+        ti = tarfile.TarInfo(NAME + "/" + rel)
+        ti.type = tarfile.REGTYPE
+        ti.mode = mode
+        ti.size = len(sample)
+        require(member_path(ti).as_posix() == rel, f"valid release path rejected: {rel}")
+        audit_file(rel, sample)
+
+    # Positive split five-file asset budget check
+    audit_asset_layout({
+        "compiler/src/assets_rt.blood": 600 * 1024,
+        "compiler/src/assets_inc.blood": 120 * 1024,
+        "compiler/src/assets_musl.blood": 256 * 1024,
+        "compiler/src/assets_wrappers.blood": 32 * 1024,
+        "compiler/src/oracle_assets.blood": 64 * 1024,
+    }, allow_legacy_only=False)
+
+    # Negative archive member path/type/mode/size checks
+    for path, kind, mode, size in (
+        ("../escape", tarfile.REGTYPE, 0o644, 1),
+        ("/outside", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/recipes/../../x", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/catalog/link", tarfile.SYMTYPE, 0o644, 0),
+        (NAME + "/catalog/hard", tarfile.LNKTYPE, 0o644, 0),
+        (NAME + "/tools/.local/root", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/.github/secret.txt", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/.hidden/x", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/compiler/__pycache__/obj", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/vendor/musl/fnmatch.c", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/tools/c2blood-cc", tarfile.REGTYPE, 0o644, 1),
+        (NAME + "/docs/too_big.txt", tarfile.REGTYPE, 0o644, MEMBER_MAX_BYTES),
+    ):
         entry = tarfile.TarInfo(path)
         entry.type = kind
+        entry.mode = mode
+        entry.size = size
         try:
             member_path(entry)
         except Problem:
             cases += 1
         else:
             raise Problem(f"failed to reject {path}")
-    for path, data in (("tools/test.md", b"/" + b"Users/example/x"),
-                       ("tools/link.md", b"file:" + b"///tmp/example"),
-                       ("catalog/examples/t.blood", b"allow_ffi"),
-                       ("tests/module.py", b"a\0"),
-                       ("tools/private.pem", b"value"),
-                       (FIXTURE, b"different")):
+
+    # Negative file content & single-file asset budget checks
+    for path, data, reject_legacy in (
+        ("tools/test.md", b"/" + b"Users/example/x", False),
+        ("tools/link.md", b"file:" + b"///tmp/example", False),
+        ("catalog/examples/t.blood", b"allow_ffi", False),
+        ("tests/module.py", b"a\0", False),
+        ("tools/private.pem", b"value", False),
+        (FIXTURE, b"different", False),
+        ("compiler/src/assets_rt.blood", b"a" * (ASSET_FILE_MAX_BYTES + 1), False),
+        ("compiler/src/oracle_assets.blood", b"a" * (ASSET_FILE_MAX_BYTES + 1), False),
+        ("compiler/src/assets.blood", b"namespace port\n", True),
+    ):
         try:
-            audit_file(path, data)
+            audit_file(path, data, reject_legacy_assets=reject_legacy)
         except Problem:
             cases += 1
         else:
             raise Problem(f"failed to reject {path}")
+
+    # Negative aggregate asset budget & legacy-coexistence checks
+    for bad_layout, allow_legacy, label in (
+        (
+            {
+                "compiler/src/assets.blood": 1024,
+                "compiler/src/assets_rt.blood": 1024,
+            },
+            True,
+            "legacy assets.blood coexisting with assets_rt.blood",
+        ),
+        (
+            {
+                "compiler/src/assets_rt.blood": 950 * 1024,
+                "compiler/src/assets_inc.blood": 950 * 1024,
+                "compiler/src/assets_musl.blood": 950 * 1024,
+                "compiler/src/assets_wrappers.blood": 950 * 1024,
+                "compiler/src/oracle_assets.blood": 950 * 1024,
+            },
+            False,
+            "aggregate embedded assets > 4 MiB",
+        ),
+        (
+            {"compiler/src/assets.blood": 1024},
+            False,
+            "legacy assets.blood forbidden when split required",
+        ),
+    ):
+        try:
+            audit_asset_layout(bad_layout, allow_legacy_only=allow_legacy)
+        except Problem:
+            cases += 1
+        else:
+            raise Problem(f"failed to reject {label}")
+
     return cases
 
 
@@ -257,6 +408,7 @@ def test_publish():
 
 def release(rehearse):
     check_version_sync()
+    check_asset_budgets(ROOT)
     require((ROOT / ".git").is_dir() and not (ROOT / ".git").is_symlink(),
             "assemble a release in the independent Git checkout")
     require(Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() == ROOT,
