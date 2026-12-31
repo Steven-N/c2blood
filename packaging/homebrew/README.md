@@ -9,7 +9,7 @@
 ## Publishing to a Homebrew tap
 
 1. Create a public GitHub repository named `Steven-N/homebrew-tap` with a `Formula/` directory.
-2. Push a release tag (for example `v0.1.0-rc.2`) to `Steven-N/c2blood` so `.github/workflows/release.yml` builds and publishes the release tarballs and `SHA256SUMS`.
+2. Push a release tag (for example `v0.1.0`) to `Steven-N/c2blood` so `.github/workflows/release.yml` builds and publishes the release tarballs and `SHA256SUMS`.
 3. Download `SHA256SUMS` from the GitHub Release and update `version` and the three `sha256` entries in `c2blood.rb`:
    - `c2blood-<version>-macos-arm64.tar.gz`
    - `c2blood-<version>-linux-arm64.tar.gz`

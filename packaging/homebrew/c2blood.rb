@@ -7,19 +7,19 @@ class C2blood < Formula
   on_macos do
     on_arm do
       url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-macos-arm64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_MACOS_ARM64"
+      sha256 "b4f673698aa05fb89a12276b23677de16778f4299cbc14e89cd0506282fee33e"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-linux-arm64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_LINUX_ARM64"
+      sha256 "b99573c13b4b3b0b85fc49fc2c19684c6dc237d5ad2a129769981409e9cc6be9"
     end
 
     on_intel do
       url "https://github.com/Steven-N/c2blood/releases/download/v#{version}/c2blood-#{version}-linux-x86_64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_LINUX_X86_64"
+      sha256 "23d3d5a894fdaa896f13a0d0fc8823ae59d52477cdde49637cd4bf24fdb2f224"
     end
   end
 
