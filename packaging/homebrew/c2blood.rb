@@ -1,7 +1,7 @@
 class C2blood < Formula
   desc "Compile C libraries into pure Blood packages with no FFI"
   homepage "https://github.com/Steven-N/c2blood"
-  version "0.1.0-rc.2"
+  version "0.1.0"
   license "MIT"
 
   on_macos do

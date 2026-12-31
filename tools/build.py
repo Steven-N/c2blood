@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from common import BUILD, ROOT, STATE, TOOLS, Problem, checked, run
 from inputs import relative, require
 
-VERSION = "0.1.0-rc.2"
+VERSION = "0.1.0"
 _LOCK_DEPTH = 0
 
 

@@ -2,7 +2,7 @@
 # Install a prebuilt standalone c2blood binary from GitHub Releases (or a local directory).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Steven-N/c2blood/main/install.sh | sh
-#   C2BLOOD_VERSION=0.1.0-rc.2 C2BLOOD_INSTALL="$HOME/.local/bin" ./install.sh
+#   C2BLOOD_VERSION=0.1.0 C2BLOOD_INSTALL="$HOME/.local/bin" ./install.sh
 #   ./install.sh --from-dir ./dist-release
 set -eu
 
@@ -26,7 +26,7 @@ Options:
   -h, --help       Show this help text
 
 Environment variables:
-  C2BLOOD_VERSION  Release version to install (e.g. 0.1.0-rc.2; default: latest)
+  C2BLOOD_VERSION  Release version to install (e.g. 0.1.0; default: latest)
   C2BLOOD_INSTALL  Destination directory (default: $HOME/.local/bin)
   C2BLOOD_REPO     GitHub repository owner/name (default: Steven-N/c2blood)
 EOF
