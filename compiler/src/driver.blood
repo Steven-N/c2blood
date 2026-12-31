@@ -454,6 +454,15 @@ pub fn embed_image_with_needs(image: [u8], ns: str, constructors: bool, world_se
     out.into_str_lossy()
 }
 
+priv fn wrapper_source_dir(
+    ws: Workspace,
+    recipe: Recipe,
+    dest: str,
+    external: bool
+) -> str needs { std.sys.Fs } fails { CliError } {
+    if external || recipe.external || is_dir_nofollow(dest) { dest } else { output_for(ws, recipe, .None)? }
+}
+
 priv fn make_candidate_package(
     ws: Workspace,
     recipe: Recipe,
@@ -461,7 +470,7 @@ priv fn make_candidate_package(
     package: str,
     external: bool
 ) -> str needs { std.sys.Fs } fails { CliError } {
-    let src = if external || is_dir_nofollow(dest) { dest } else { output_for(ws, recipe, .None)? }
+    let src = wrapper_source_dir(ws, recipe, dest, external)?
     std.sys.Fs.make_dir_all(package) catch { e => { fail io_err(e, "cannot create candidate package") } }
     if path_exists_nofollow(src) {
         reject_links(src)?
@@ -2556,7 +2565,10 @@ pub fn translate_recipe(
     let cache_misses = cu.cache_misses
 
     let pin_dir: Option<str> = match target {
-        .Some(t) => if is_dir_nofollow(t) { .Some(t.clone()) } else { .None }
+        .Some(t) => {
+            let src_dir = wrapper_source_dir(ws, recipe, t, external)?
+            if is_dir_nofollow(src_dir) { .Some(src_dir) } else { .None }
+        }
         .None => .None
     }
     let link_start = std.perf.now_ns()
