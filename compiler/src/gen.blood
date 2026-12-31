@@ -139,6 +139,7 @@ pub struct G {
     /// The namespace of the unit, `packet_dns`.
     unit: str
     path: str
+    pkg_ns: str = ""
     enums: Map<u64, i64>
     enum_names: Map<u64, str>
     enum_const_names: Set<str> = Set.new<str>()
@@ -524,6 +525,7 @@ pub fn G.fresh(mut g: G) -> str { g.temps += 1u64; "_${g.temps}" }
 
 pub fn G.local_name(mut g: G, name: str) -> str {
     let base = if name.is_empty() { "unnamed" } else { safe(name) }
+    if !g.pkg_ns.is_empty() && base == g.pkg_ns { base = "${base}_" }
     let out = base.clone()
     let k: u64 = 2u64
     while g.names.contains(out) { out = "${base}_$k"; k += 1u64 }
@@ -561,7 +563,7 @@ pub fn is_float_text(s: str) -> bool {
 pub fn G.lit(g: G, v: i64, ty: u32) -> E {
     let x = g.y.at(ty)
     if x.shape == .Bool { return atom(if v != 0i64 { "true" } else { "false" }, ty) }
-    if x.shape == .Float { return atom("$v.0", ty) }
+    if x.shape == .Float { return atom("$v.0${if x.size == 4u32 { "f32" } else { "f64" }}", ty) }
     let w = wrap_to(v, x.size, x.signed && x.shape == .Int)
     if !(x.signed && x.shape == .Int) {
         let u = w.to_u64()
@@ -611,6 +613,7 @@ pub fn G.constant(mut g: G, n: u32) -> Option<i64> {
         // clang writes down what it calculated
         .Const => if x.val.len > 0u32 && g.y.at(g.type_of(n)).shape == .Int { .Some(number_in(g.t.raw(x.val))) } else { g.constant(x.child) }
         .NullPtr | .ImplicitInit => .Some(0i64)
+        .InitList => if x.child == 0u32 { .Some(0i64) } else { g.constant(x.child) }
         .Ref => if x.to_kind == .EnumConst { g.enums.lookup(x.to) } else { .None }
         .Implicit | .Cast => {
             let kind = g.t.raw(x.val)

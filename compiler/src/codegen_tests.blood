@@ -1616,3 +1616,24 @@ test "explicit variable alignment up to 16 is honored and >16 fails closed" {
     let d_bad = g_bad.run_unit_with_roots("u.c", Set.new<str>())
     assert !d_bad.troubles.is_empty() && d_bad.troubles[0].contains("alignment")
 }
+
+test "enum constants skip FullComment and benign attributes, scalar brace init emits typed floats, and pkg_ns locals avoid shadowing" {
+    let json = "{\"id\":\"0x1\",\"kind\":\"TranslationUnitDecl\",\"inner\":["
+    json.push("{\"id\":\"0x10\",\"kind\":\"EnumDecl\",\"name\":\"E\",\"inner\":[")
+    json.push("{\"id\":\"0x11\",\"kind\":\"EnumConstantDecl\",\"name\":\"E_ZERO\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x12\",\"kind\":\"ConstantExpr\",\"value\":\"0\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x13\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"0\"}]},{\"id\":\"0x14\",\"kind\":\"FullComment\"}]},")
+    json.push("{\"id\":\"0x15\",\"kind\":\"EnumConstantDecl\",\"name\":\"E_ONE\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x16\",\"kind\":\"FullComment\"},{\"id\":\"0x17\",\"kind\":\"DeprecatedAttr\"}]}]},")
+    json.push("{\"id\":\"0x20\",\"kind\":\"FunctionDecl\",\"name\":\"fn_test\",\"type\":{\"qualType\":\"int (int)\"},\"inner\":[")
+    json.push("{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"mypkg\",\"type\":{\"qualType\":\"int\"}},")
+    json.push("{\"id\":\"0x22\",\"kind\":\"CompoundStmt\",\"inner\":[")
+    json.push("{\"id\":\"0x23\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x24\",\"kind\":\"VarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x25\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x26\",\"kind\":\"IntegerLiteral\",\"type\":{\"qualType\":\"int\"},\"value\":\"7\"}]}]}]},")
+    json.push("{\"id\":\"0x27\",\"kind\":\"DeclStmt\",\"inner\":[{\"id\":\"0x28\",\"kind\":\"VarDecl\",\"name\":\"f\",\"type\":{\"qualType\":\"float\"},\"init\":\"c\",\"inner\":[{\"id\":\"0x29\",\"kind\":\"InitListExpr\",\"type\":{\"qualType\":\"float\"}}]}]},")
+    json.push("{\"id\":\"0x2a\",\"kind\":\"ReturnStmt\",\"inner\":[{\"id\":\"0x2b\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x2c\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x2d\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x21\",\"kind\":\"ParmVarDecl\",\"name\":\"mypkg\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x2e\",\"kind\":\"BinaryOperator\",\"opcode\":\"+\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x2f\",\"kind\":\"ImplicitCastExpr\",\"castKind\":\"LValueToRValue\",\"type\":{\"qualType\":\"int\"},\"inner\":[{\"id\":\"0x30\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x24\",\"kind\":\"VarDecl\",\"name\":\"x\",\"type\":{\"qualType\":\"int\"}}}]},{\"id\":\"0x31\",\"kind\":\"DeclRefExpr\",\"type\":{\"qualType\":\"int\"},\"referencedDecl\":{\"id\":\"0x15\",\"kind\":\"EnumConstantDecl\",\"name\":\"E_ONE\",\"type\":{\"qualType\":\"int\"}}}]}]}]}]}]}]}")
+    let t = Tree.read(std.bytes.of_str(json))?
+    let g = G.new(move t, "u", "u.c", Map.new<str, Native>())
+    g.pkg_ns = "mypkg"
+    let done = g.run_unit_with_roots("u.c", Set.new<str>())
+    assert done.troubles.is_empty()
+    assert done.code.contains("mypkg_: i32")
+    assert done.code.contains("0.0f32")
+    assert !done.code.contains("= 0.0\n")
+}

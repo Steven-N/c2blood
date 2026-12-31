@@ -632,7 +632,7 @@ pub fn G.convert(mut g: G, e: E, to: u32) -> E {
         return atom(if to_name == "i32" { i } else { "$i.to_$to_name()" }, to)
     }
     if e.lit && a.shape != .Float && b.shape != .Float { return g.lit(number_in(std.bytes.of_str(e.s)), to) }
-    if e.lit && a.shape != .Float { return atom("${e.s}.0", to) }
+    if e.lit && a.shape != .Float { return atom("${e.s}.0$to_name", to) }
     let t = if e.lit { "${e.s}$from_name" } else if a.shape == .Float { with_type(e.s, from_name) } else { e.s.clone() }
     if e.rank > 0u8 { t = "($t)" }
     // C's way from floating to a small integer leads through one of 32 bits: what is too large is cut, not limited
@@ -889,6 +889,17 @@ pub fn G.value(mut g: G, n: u32) -> E {
             let q = g.y.at(ty)
             let slot = if q.shape == .Rec { g.emit_load("u32", v) } else if q.shape == .Float { if q.size == 4u32 { "${g.emit_load("f64", v)}.to_f32()" } else { g.emit_load("f64", v) } } else { g.emit_load(got, v) }
             atom("{ let $v = ${at.s}; $step; $slot }", ty)
+        }
+        .InitList => {
+            let q = g.y.at(ty)
+            if q.shape == .Arr || q.shape == .Rec {
+                g.trouble(n, "expression of kind initializer")
+                atom("0", ty)
+            } else if x.child == 0u32 {
+                if q.shape == .Float { atom(if q.size == 4u32 { "0.0f32" } else { "0.0f64" }, ty) } else if q.shape == .Bool { atom("false", ty) } else { g.lit(0i64, ty) }
+            } else {
+                g.convert(g.value(x.child), ty)
+            }
         }
         .NullPtr => atom("0", ty)
         .OffsetOf => { let v = g.offset_of(n); g.lit(v, ty) }
