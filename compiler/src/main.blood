@@ -134,42 +134,98 @@ fn unit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     let single_threaded_atomics = false
     let step_budget = false
     let debug_safety = false
+    let allow_abs_sources = false
+    let max_static = DEFAULT_MAX_STATIC
     let pkg_ns = ""
+    let gen_ns = "c2gen"
+    let rename_exact = Map.new<str, str>()
+    let rename_prefixes: Vec<(str, str)> = []
     let idx = 5u64
     while idx < args.len() {
-        if args[idx] == "alone" { alone = true }
-        else if args[idx] == "--single-threaded-atomics" { single_threaded_atomics = true }
-        else if args[idx] == "--step-budget" { step_budget = true }
-        else if args[idx] == "--debug-safety" { debug_safety = true }
-        else if args[idx] == "--ns" && idx + 1u64 < args.len() {
+        let a = args[idx]
+        if a == "alone" { alone = true }
+        else if a == "--single-threaded-atomics" { single_threaded_atomics = true }
+        else if a == "--step-budget" { step_budget = true }
+        else if a == "--debug-safety" { debug_safety = true }
+        else if a == "--allow-abs-sources" { allow_abs_sources = true }
+        else if a == "--max-static" && idx + 1u64 < args.len() {
+            idx += 1u64
+            let raw = args[idx]
+            let .Some(v) = parse_max_static_value(raw) else {
+                say("invalid --max-static '$raw' (expected byte size in 4096..=1073741824)")
+                return 1u8
+            }
+            max_static = v
+        } else if a.starts_with("--max-static=") {
+            let raw = a[13u64..a.len()]
+            let .Some(v) = parse_max_static_value(raw) else {
+                say("invalid --max-static '$raw' (expected byte size in 4096..=1073741824)")
+                return 1u8
+            }
+            max_static = v
+        }
+        else if a == "--ns" && idx + 1u64 < args.len() {
             idx += 1u64
             pkg_ns = args[idx].clone()
+        } else if a == "--gen-ns" && idx + 1u64 < args.len() {
+            idx += 1u64
+            gen_ns = args[idx].clone()
+        } else if a.starts_with("--gen-ns=") {
+            gen_ns = a[9u64..a.len()].clone()
+        } else if a == "--rename" && idx + 1u64 < args.len() {
+            idx += 1u64
+            let spec = args[idx]
+            if (try spec.find("=")) is .Ok(eq) && eq > 0u64 && eq + 1u64 < spec.len() {
+                rename_exact.insert(spec[0u64..eq].clone(), spec[eq + 1u64..spec.len()].clone())
+            }
+        } else if a == "--rename-prefix" && idx + 1u64 < args.len() {
+            idx += 1u64
+            let spec = args[idx]
+            if (try spec.find("=")) is .Ok(eq) && eq > 0u64 && eq + 1u64 < spec.len() {
+                rename_prefixes.push((spec[0u64..eq].clone(), spec[eq + 1u64..spec.len()].clone()))
+            }
         }
         idx += 1u64
     }
-    if alone { t.rename_all(args[2]) }
+    if alone { t.rename_all(args[2]) } else { t.rename_rules(rename_exact, rename_prefixes) }
     let files = t.files.clone()
     let g = G.new(move t, args[2], args[3], read_natives(dir)?)
     g.single_threaded_atomics = single_threaded_atomics
     g.step_budget = step_budget
     g.debug_safety = debug_safety
+    g.max_static = max_static
     g.pkg_ns = pkg_ns
+    g.gen_ns = gen_ns
     let main = ""
     for f in files {
-        if f.is_empty() || f.starts_with("<") || f.starts_with("/") || f.starts_with("../") || f.contains("/../") { continue }
+        if f.is_empty() || f.starts_with("<") { continue }
+        if !allow_abs_sources && (f.starts_with("/") || f.starts_with("../") || f.contains("/../")) { continue }
         if f == args[3] || f.ends_with("/${args[3]}") { main = f.clone() }
         let s = std.sys.Fs.read(f) catch { std.sys.IoError { .. } => { continue } }
         g.sources.insert(f.clone(), move s)
     }
     if main.is_empty() {
         let f = args[3].clone()
-        if !f.is_empty() && !f.starts_with("<") && !f.starts_with("/") && !f.starts_with("../") && !f.contains("/../") {
-            let s = std.sys.Fs.read(f) catch { std.sys.IoError { .. } => { say("missing source ${args[3]}"); return 1u8 } }
-            g.sources.insert(f.clone(), move s)
-            main = f
+        if !f.is_empty() && !f.starts_with("<") && (allow_abs_sources || (!f.starts_with("/") && !f.starts_with("../") && !f.contains("/../"))) {
+            if (try std.sys.Fs.read(f)) is .Ok(s) {
+                g.sources.insert(f.clone(), move s)
+                main = f
+            } else if !allow_abs_sources {
+                say("missing source ${args[3]}")
+                return 1u8
+            }
         }
     }
-    if main.is_empty() || !g.sources.contains(main) { say("missing source ${args[3]}"); return 1u8 }
+    if main.is_empty() || !g.sources.contains(main) {
+        if allow_abs_sources {
+            // Allow translating even when source comments cannot be read on disk (e.g. VFS-overlaid paths).
+            main = args[3].clone()
+            g.sources.insert(main.clone(), [])
+        } else {
+            say("missing source ${args[3]}")
+            return 1u8
+        }
+    }
     let src = g.sources.get_cloned(main) ?? []
     g.read_notes(src)
     let done = g.run_unit(main)

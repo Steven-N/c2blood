@@ -54,3 +54,63 @@ pub fn Tree.rename_all(mut t: Tree, unit: str) {
     }
 }
 
+priv fn match_rename_rule(name: str, exact: Map<str, str>, prefixes: Vec<(str, str)>) -> Option<str> {
+    if exact.lookup(name) is .Some(v) { return .Some(v) }
+    for (old_pre, new_pre) in prefixes {
+        if name.starts_with(old_pre) {
+            return .Some("${new_pre}${name[old_pre.len()..name.len()]}")
+        }
+    }
+    .None
+}
+
+/// Renames matching top-level functions and variables (and all aliases/references to them)
+/// according to caller-supplied exact (`OLD=NEW`) and prefix (`OLD_PRE=NEW_PRE`) rules.
+pub fn Tree.rename_rules(mut t: Tree, exact: Map<str, str>, prefixes: Vec<(str, str)>) {
+    if exact.is_empty() && prefixes.is_empty() { return }
+    let seen = Map.new<str, Span>()
+    let ids = Map.new<u64, Span>()
+    let fn_names = Map.new<str, Span>()
+    let all_names = Map.new<str, Span>()
+    let top = Set.new<u64>()
+    let k = t.nodes[1].child
+    while k != 0u32 {
+        let x = t.at(k)
+        if x.kind == .Var { top.insert(x.id) }
+        k = x.next
+    }
+    for i in 1u64..t.nodes.len() {
+        let x = t.nodes[i]
+        if x.kind != .Function && !(x.kind == .Var && (x.has(F_EXTERN) || top.contains(x.id))) { continue }
+        if x.has(F_STATIC) || x.name.len == 0u32 { continue }
+        let name = t.text(x.name)
+        if match_rename_rule(name, exact, prefixes) is .Some(new) {
+            let span = match seen.lookup(new) {
+                .Some(v) => v
+                .None => {
+                    let at = t.src.len().to_u32()
+                    t.src.push_bytes(std.bytes.of_str(new))
+                    let v = Span { at, len: new.len().to_u32() }
+                    seen.insert(new.clone(), v)
+                    v
+                }
+            }
+            t.nodes[i].name = span
+            ids.insert(x.id, span)
+            all_names.insert(name.clone(), span)
+            if x.kind == .Function { fn_names.insert(name, span) }
+        }
+    }
+    if ids.is_empty() { return }
+    for i in 0u64..t.nodes.len() {
+        let x = t.nodes[i]
+        if x.kind == .Alias {
+            if all_names.lookup(t.text(x.val)) is .Some(ns) { t.nodes[i].val = ns }
+            continue
+        }
+        if x.kind != .Ref || (x.to_kind != .Function && x.to_kind != .Var) { continue }
+        let at = ids.lookup(x.to) ?? (if x.to_kind == .Function { fn_names.lookup(t.text(x.name)) ?? NOWHERE } else { NOWHERE })
+        if at.len > 0u32 { t.nodes[i].name = at }
+    }
+}
+

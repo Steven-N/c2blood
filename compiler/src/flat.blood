@@ -67,9 +67,91 @@ fn G.see(g: G, n: u32, mut seen: Vec<u64>) {
     while k != 0u32 && g.t.at(k).kind == .LabelStmt { let x = g.t.at(k); seen.push(x.to); seen.push(x.id); k = g.last_child(k) }
 }
 
+/// Whether a function with `setjmp` has control flow (gotos/labels, switches, loops, nested
+/// `setjmp` inside a `setjmp` branch, or `setjmp` inside a nested block/branch with statements
+/// following it) that requires activation-wide flattened lowering.
+pub fn G.setjmp_needs_flatten(mut g: G, body: u32) -> bool {
+    if !g.has_leap { return false }
+    if g.node_has_goto_or_label(body) { return true }
+    g.setjmp_in_complex(body, false)
+}
+
+priv fn G.setjmp_in_complex(mut g: G, n: u32, has_after: bool) -> bool {
+    if n == 0u32 { return false }
+    let x = g.t.at(n)
+    match x.kind {
+        .While | .Do | .For => {
+            for k in g.children(n) {
+                if g.contains_setjmp(k) { return true }
+            }
+            false
+        }
+        .Switch => {
+            // `switch (setjmp(env))` is structured unless there are outer trailing statements or nested setjmps.
+            if has_after && g.contains_setjmp(n) { return true }
+            let body = g.last_child(n)
+            if g.contains_setjmp(body) { return true }
+            false
+        }
+        .If => {
+            match g.match_setjmp_stmt(n) {
+                .If { body, landing, .. } => {
+                    if has_after { return true }
+                    if body != 0u32 && g.contains_setjmp(body) { return true }
+                    if landing != 0u32 && g.contains_setjmp(landing) { return true }
+                    false
+                }
+                _ => {
+                    if has_after && g.contains_setjmp(n) { return true }
+                    for k in g.children(n) {
+                        if g.setjmp_in_complex(k, has_after) { return true }
+                    }
+                    false
+                }
+            }
+        }
+        .Compound => {
+            let kids = g.children(n)
+            for i in 0u64..kids.len() {
+                let k = kids[i]
+                let sj = g.match_setjmp_stmt(k)
+                if !(sj is .None) {
+                    if has_after { return true }
+                    match sj {
+                        .If { body, landing, .. } => {
+                            if body != 0u32 && g.contains_setjmp(body) { return true }
+                            if landing != 0u32 && g.contains_setjmp(landing) { return true }
+                        }
+                        .Switch { sw_node, .. } => {
+                            let sw_body = g.last_child(sw_node)
+                            if g.contains_setjmp(sw_body) { return true }
+                        }
+                        _ => {}
+                    }
+                    continue
+                }
+                let more = for j in (i + 1u64)..kids.len() {
+                    let nk = g.t.at(kids[j]).kind
+                    if nk != .Null && nk != .NullStmt { break true }
+                } else { false }
+                if g.setjmp_in_complex(k, has_after || more) { return true }
+            }
+            false
+        }
+        .Case | .Default | .LabelStmt | .Attributed => {
+            for k in g.children(n) {
+                if g.setjmp_in_complex(k, has_after) { return true }
+            }
+            false
+        }
+        _ => has_after && g.contains_setjmp(n)
+    }
+}
+
 /// Whether a statement has to be cut into pieces.
 fn G.cut(g: G, n: u32) -> bool {
     let x = g.t.at(n)
+    if g.has_leap && g.contains_setjmp(n) { return true }
     if x.kind == .Switch && g.cases_inside(n) { return true }
     if x.kind == .LabelStmt { return g.label_live(n) || g.cut(g.last_child(n)) }
     match x.kind {
@@ -88,7 +170,7 @@ fn G.cases_inside(g: G, n: u32) -> bool {
 }
 
 /// The pieces being written: where the loop is, the variable, and whether the last piece has ended.
-pub struct Flat { frame: u64, at: str, count: u32, ended: bool, open: u32 }
+pub struct Flat { frame: u64, at: str, count: u32, ended: bool, open: u32, sj_val: str = "", sj_marks: str = "" }
 
 fn G.piece(mut g: G) -> u32 { g.flat.count += 1u32; g.flat.count - 1u32 }
 
@@ -110,9 +192,6 @@ fn G.go(mut g: G, k: u32) {
 
 /// The whole body of a function, in pieces.
 pub fn G.flatten(mut g: G, body: u32) {
-    if g.has_leap {
-        g.trouble(body, "E_UNSUPPORTED: setjmp in flattened control flow")
-    }
     // Leading declarations dominate every label. Keep their initializers
     // and any dynamic stack storage outside the dispatcher loop.
     g.fn_body = body
@@ -126,12 +205,19 @@ pub fn G.flatten(mut g: G, body: u32) {
     for i in first..items.len() { g.hoist_cut(items[i]) }
     let k = g.frames.len()
     let at = g.fresh()
-    g.flat = Flat { frame: k, at: at.clone(), count: 1u32, ended: false, open: 0u32 }
+    let sj_val = if g.has_leap { g.fresh() } else { "" }
+    let sj_marks = if g.has_leap { g.fresh() } else { "" }
+    g.flat = Flat { frame: k, at: at.clone(), count: 1u32, ended: false, open: 0u32, sj_val: sj_val.clone(), sj_marks: sj_marks.clone() }
     g.label_at.insert(k, at.clone())
     g.number_labels(body, k)
     let end = g.piece()
     g.line("let $at: u32 = 0")
+    if g.has_leap {
+        g.line("let $sj_val: i32 = 0i32")
+        g.line("let $sj_marks: Vec<(u32, rt.Mark, u32)> = []")
+    }
     let before = g.open_loop("")
+    let catch_info: Option<(u32, std.bytes.Bytes)> = if g.has_leap { .Some(g.begin_catch()) } else { .None }
     g.line("match $at {")
     g.depth += 1u64
     g.line("0 => {")
@@ -144,6 +230,16 @@ pub fn G.flatten(mut g: G, body: u32) {
     let _ = end
     g.depth -= 1u64
     g.line("}")
+    if catch_info is .Some((rid, cb)) {
+        let hit = g.fresh()
+        let idx = g.fresh()
+        let p_var = g.fresh()
+        let m_var = g.fresh()
+        let e_var = g.fresh()
+        let v_var = g.fresh()
+        let handler = "let $hit = false; let $idx = $sj_marks.len(); while $idx > 0u64 { $idx -= 1u64; let ($p_var, $m_var, $e_var) = $sj_marks[$idx]; if c.try_land($m_var, $e_var) is .Some($v_var) { $sj_marks.truncate($idx + 1u64); $sj_val = $v_var; $at = $p_var; $hit = true; break } }; if !$hit { fail rt.Thrown {} }"
+        g.end_catch(rid, move cb, handler)
+    }
     g.close_loop(move before, "true")
 }
 
@@ -197,10 +293,16 @@ fn G.lower(mut g: G, n: u32) {
     if !g.cut(n) && !g.entered(n, true) {
         if g.flat.ended { return }
         if x.kind == .Null || x.kind == .NullStmt { return }
-        if x.kind == .If && g.leap_buffer(x.child) != 0u32 { g.trouble(n, "setjmp in a function that jumps into the middle of a statement") }
         g.run([n], 0u64, 1u64)
         if g.ends(n) { g.flat.ended = true }
         return
+    }
+    if g.has_leap {
+        let sj = g.match_setjmp_stmt(n)
+        if !(sj is .None) {
+            g.lower_flat_setjmp(n, sj)
+            return
+        }
     }
     let old = (g.brk, g.cont)
     match x.kind {
@@ -326,11 +428,139 @@ fn G.lower(mut g: G, n: u32) {
             g.go(e)
             g.begin_piece(e)
         }
-        _ => g.trouble(n, "statement that cannot be cut")
+        _ => {
+            if g.has_leap && g.contains_setjmp(n) {
+                if !g.flat.ended { g.run([n], 0u64, 1u64) }
+            } else {
+                g.trouble(n, "statement that cannot be cut")
+            }
+        }
     }
     let (b, c) = old
     g.brk = b
     g.cont = c
+}
+
+/// Lowers a structured `setjmp` statement inside a flattened state-machine function by arming
+/// the mark in the current piece and splitting the landing/re-entry dispatch into its own piece.
+priv fn G.lower_flat_setjmp(mut g: G, n: u32, sj: SetjmpStmt) {
+    let _ = n
+    let buf: u32 = match sj {
+        .If { buf, .. } => buf
+        .Switch { buf, .. } => buf
+        .Decl { buf, .. } => buf
+        .Assign { buf, .. } => buf
+        .Bare { buf } => buf
+        .None => return
+    }
+    let p_reenter = g.piece()
+    if !g.flat.ended {
+        let e = g.value(buf)
+        let env = g.fresh()
+        let mark = g.fresh()
+        let si = g.fresh()
+        let sj_dst = g.fresh()
+        let it = g.fresh()
+        g.note_direct_throw()
+        g.line("let $env = ${e.s}")
+        g.line("let $mark = c.mark($env)?")
+        g.line("let $si = 0u64")
+        g.line("let $sj_dst = 0u64")
+        g.line("while $si < ${g.flat.sj_marks}.len() { let $it = ${g.flat.sj_marks}[$si]; if $it.2 != $env { if $sj_dst != $si { ${g.flat.sj_marks}[$sj_dst] = $it }; $sj_dst += 1u64 }; $si += 1u64 }")
+        g.line("${g.flat.sj_marks}.truncate($sj_dst)")
+        g.line("${g.flat.sj_marks}.push((${p_reenter}u32, $mark, $env))")
+        g.line("${g.flat.sj_val} = 0i32")
+        g.go(p_reenter)
+    }
+    g.begin_piece(p_reenter)
+    match sj {
+        .If { assign_lhs, body, landing, .. } => {
+            if assign_lhs != 0u32 {
+                let lt = g.type_of(assign_lhs)
+                let p = g.place(assign_lhs)
+                let cv = g.convert(atom(g.flat.sj_val.clone(), T_I32), lt)
+                let st = g.store(p, cv)
+                g.line(st)
+            }
+            let p_after = g.piece()
+            let p_body = if body != 0u32 { g.piece() } else { p_after }
+            let p_land = if landing != 0u32 { g.piece() } else { p_after }
+            g.line("${g.flat.at} = if ${g.flat.sj_val} == 0i32 { $p_body } else { $p_land }")
+            g.line("continue")
+            g.flat.ended = true
+            if body != 0u32 {
+                g.begin_piece(p_body)
+                g.lower(body)
+                g.go(p_after)
+            }
+            if landing != 0u32 {
+                g.begin_piece(p_land)
+                g.lower(landing)
+                g.go(p_after)
+            }
+            g.begin_piece(p_after)
+        }
+        .Switch { assign_lhs, sw_node, .. } => {
+            let old_brk = g.brk
+            if assign_lhs != 0u32 {
+                let lt = g.type_of(assign_lhs)
+                let p = g.place(assign_lhs)
+                let cv = g.convert(atom(g.flat.sj_val.clone(), T_I32), lt)
+                let st = g.store(p, cv)
+                g.line(st)
+            }
+            let e = g.piece()
+            let cases: Vec<u32> = []
+            g.cases_of(g.last_child(sw_node), mut cases)
+            let ty = g.type_of(g.t.at(sw_node).child)
+            let v = g.convert(atom(g.flat.sj_val.clone(), T_I32), ty)
+            let other = e
+            g.line("${g.flat.at} = match ${head(v.typed(g.y))} {")
+            let i: u64 = 0u64
+            while i < cases.len() {
+                let labels: Vec<(u32, u32)> = []
+                let p = g.piece()
+                let k = cases[i]
+                g.case_at.insert(k, p)
+                while true {
+                    let y = g.t.at(k)
+                    if y.kind == .Default { other = p } else if y.kind == .Case { labels.push((y.child, if y.has(F_RANGE) { g.t.at(y.child).next } else { 0u32 })) } else { break }
+                    i += 1u64
+                    k = g.last_child(k)
+                    if k == 0u32 { break }
+                }
+                if !labels.is_empty() { let s = g.pattern(Arm { labels: move labels, other: false, items: Vec.new<u32>() }, ty); g.line("    $s => $p") }
+            }
+            g.line("    _ => $other")
+            g.line("}")
+            g.line("continue")
+            g.flat.ended = true
+            g.brk = .Piece { p: e }
+            g.lower(g.last_child(sw_node))
+            g.go(e)
+            g.begin_piece(e)
+            g.brk = old_brk
+        }
+        .Decl { var_node, .. } => {
+            let vx = g.t.at(var_node)
+            if !g.locals.contains(vx.id) { g.declare(var_node) }
+            let vty = g.type_of(var_node)
+            let cv = g.convert(atom(g.flat.sj_val.clone(), T_I32), vty)
+            if g.locals.get_view(vx.id) is .Some(l) {
+                let p: Place = if l.mem { .Mem { base: l.name.clone(), rank: 0u8, off: 0u32, ty: vty } } else { .Var { name: l.name.clone(), ty: vty } }
+                let st = g.store(p, cv)
+                g.line(st)
+            }
+        }
+        .Assign { lhs, .. } => {
+            let lt = g.type_of(lhs)
+            let p = g.place(lhs)
+            let cv = g.convert(atom(g.flat.sj_val.clone(), T_I32), lt)
+            let st = g.store(p, cv)
+            g.line(st)
+        }
+        .Bare { .. } | .None => {}
+    }
 }
 
 fn G.inside(mut g: G, brk: u32, cont: u32) {

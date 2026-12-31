@@ -140,6 +140,7 @@ pub struct G {
     unit: str
     path: str
     pkg_ns: str = ""
+    gen_ns: str = "c2gen"
     enums: Map<u64, i64>
     enum_names: Map<u64, str>
     enum_const_names: Set<str> = Set.new<str>()
@@ -286,6 +287,8 @@ pub struct G {
     step_budget: bool = false
     /// Opt-in debug safety mode: disables hoisted raw-slice fast paths so writes hit Cx barriers.
     pub debug_safety: bool = false
+    /// Maximum static RO+RW image bytes for this unit (configurable via `--max-static`).
+    pub max_static: u64 = DEFAULT_MAX_STATIC
     /// Active pruning roots for this compilation pass (empty when pruning is disabled).
     active_roots: Set<str> = Set.new<str>()
     /// Static globals targeted by a non-static alias in this TU (must emit qualified `var <unit>:<name>`).
@@ -526,6 +529,7 @@ pub fn G.fresh(mut g: G) -> str { g.temps += 1u64; "_${g.temps}" }
 pub fn G.local_name(mut g: G, name: str) -> str {
     let base = if name.is_empty() { "unnamed" } else { safe(name) }
     if !g.pkg_ns.is_empty() && base == g.pkg_ns { base = "${base}_" }
+    if !g.gen_ns.is_empty() && base == g.gen_ns { base = "${base}_" }
     let out = base.clone()
     let k: u64 = 2u64
     while g.names.contains(out) { out = "${base}_$k"; k += 1u64 }
@@ -588,7 +592,18 @@ pub fn wrap_to(v: i64, size: u32, signed: bool) -> i64 {
 
 pub fn G.type_of(mut g: G, n: u32) -> u32 {
     let x = g.t.at(n)
-    g.y.read_of(g.t, x.ty, x.dty)
+    let odd_n = g.y.odd.len()
+    let ty = g.y.read_of(g.t, x.ty, x.dty)
+    if (ty == T_BAD || (g.y.at(ty).shape == .Ptr && g.y.at(ty).of == T_BAD)) &&
+        x.kind == .Unary && g.t.raw(x.val) == b"&" && x.child != 0u32 {
+        let odd_mid = g.y.odd.len()
+        let inner = g.type_of(x.child)
+        if inner != T_BAD && g.y.odd.len() == odd_mid {
+            while g.y.odd.len() > odd_n { let _ = g.y.odd.pop() catch { NotFound => { break } } }
+            return g.y.ptr_to(inner)
+        }
+    }
+    ty
 }
 
 /// Past parentheses and constant wrappers.

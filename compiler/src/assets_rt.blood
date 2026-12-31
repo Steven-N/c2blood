@@ -1845,7 +1845,8 @@ priv const MAX_MARKS_PER_FRAME: u64 = 256u64
 
 /// Arms an activation-scoped `setjmp` site, storing a 16-byte header
 /// (`JMP_MAGIC`, 64-bit `seq` low/high, reserved `0`) in `env[0..16]`.
-/// Enforces `<= 256` active marks per activation (`FAULT_STACK` on overflow).
+/// Re-arming the same `env` within the current activation supersedes its prior mark in-place.
+/// Enforces `<= 256` distinct active marks per activation (`FAULT_STACK` on overflow).
 @overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark fails { Thrown } {
     if env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) || !c.write_ok(env, 16u32) {
         fail_bad_jmp(mut c, env)?
@@ -1857,21 +1858,47 @@ priv const MAX_MARKS_PER_FRAME: u64 = 256u64
             0u32
         }
     }
-    let active = if !c.frame_mark_bases.is_empty() {
-        let base = c.frame_mark_bases[c.frame_mark_bases.len() - 1u64]
-        if c.marks.len() >= base { c.marks.len() - base } else { 0u64 }
+    let base = if !c.frame_mark_bases.is_empty() {
+        let b = c.frame_mark_bases[c.frame_mark_bases.len() - 1u64]
+        if b <= c.marks.len() { b } else { c.marks.len() }
     } else {
-        let cnt = 0u64
-        let i = c.marks.len()
-        while i > 0u64 {
-            i -= 1u64
-            if c.marks[i].frame != top { break }
-            cnt += 1u64
+        let b = c.marks.len()
+        while b > 0u64 && c.marks[b - 1u64].frame == top { b -= 1u64 }
+        b
+    }
+    // Supersede any existing mark for the exact same `env` in this activation (re-arming in a loop),
+    // and count distinct live marks against `MAX_MARKS_PER_FRAME`.
+    let active = 0u64
+    let dead = 0u64
+    for mi in base..c.marks.len() {
+        let slot = c.marks[mi]
+        if slot.frame != top { continue }
+        if slot.seq == 0u64 {
+            dead += 1u64
+        } else if slot.env == env {
+            c.marks[mi].seq = 0u64
+            dead += 1u64
+        } else {
+            active += 1u64
         }
-        cnt
     }
     if active >= MAX_MARKS_PER_FRAME {
         let _ = c.stack_full()?
+    }
+    if dead > 0u64 && c.marks.len() - base >= MAX_MARKS_PER_FRAME {
+        let dst = base
+        for src in base..c.marks.len() {
+            let slot = c.marks[src]
+            if slot.seq != 0u64 {
+                if dst != src { c.marks[dst] = slot }
+                dst += 1u64
+            }
+        }
+        c.marks.truncate(dst)
+    } else {
+        while c.marks.len() > base && c.marks[c.marks.len() - 1u64].seq == 0u64 {
+            let _ = c.marks.pop() catch { NotFound => MarkSlot { env: 0u32, seq: 0u64, frame: 0u32, sp: 0u32, dyn_len: 0u64 } }
+        }
     }
     c.jump_seq = c.jump_seq + 1u64
     if c.jump_seq == 0u64 { c.jump_seq = 1u64 }
@@ -1891,25 +1918,32 @@ priv const MAX_MARKS_PER_FRAME: u64 = 256u64
     Mark { env, seq, frame: top, sp, dyn_len, idx }
 }
 
-/// Matches a `Thrown` exception against an active `setjmp` mark `k`, restoring stack and dynamic
-/// allocations while retaining `k` and truncating inner marks. Returns `longjmp`'s value (`0 -> 1`).
-pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
+/// Attempts to match a `Thrown` exception against an active `setjmp` mark `k`.
+/// On match, restores stack and dynamic allocations while retaining `k` and truncating inner marks,
+/// clears exception state, and returns `.Some(val)` (`0 -> 1`). Otherwise leaves state intact and returns `.None`.
+pub fn Cx.try_land(mut c: Cx, k: Mark, env: u32) -> Option<i32> {
     let top = match frame_top(c) {
         .Some(f) => f
-        .None => { fail Thrown {} }
+        .None => { return .None }
     }
     if c.exc_group != JUMP_GROUP || c.exc_data != env || c.jump_target_seq != k.seq
-        || k.env != env || k.frame != top {
-        fail Thrown {}
+        || k.env != env || k.frame != top || k.seq == 0u64 {
+        return .None
     }
-    let found_idx = k.idx.to_u64()
-    if found_idx >= c.marks.len() {
-        fail Thrown {}
+    let found = false
+    let found_idx = 0u64
+    let mi = c.marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let slot = c.marks[mi]
+        if slot.frame != top { break }
+        if slot.seq == k.seq && slot.env == env {
+            found = true
+            found_idx = mi
+            break
+        }
     }
-    let slot = c.marks[found_idx]
-    if slot.seq != k.seq || slot.env != env || slot.frame != top {
-        fail Thrown {}
-    }
+    if !found { return .None }
     let val = c.exc_code.to_i32()
     c.sp = k.sp
     if c.dyn.len() > k.dyn_len { c.dyn.truncate(k.dyn_len) }
@@ -1919,7 +1953,16 @@ pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
     c.exc_msg = 0u32
     c.exc_data = 0u32
     c.jump_target_seq = 0u64
-    if val == 0i32 { 1i32 } else { val }
+    .Some(if val == 0i32 { 1i32 } else { val })
+}
+
+/// Matches a `Thrown` exception against an active `setjmp` mark `k`, restoring stack and dynamic
+/// allocations while retaining `k` and truncating inner marks. Returns `longjmp`'s value (`0 -> 1`).
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
+    match c.try_land(k, env) {
+        .Some(v) => v
+        .None => { fail Thrown {} }
+    }
 }
 
 /// Type-level throw witness for `try` regions whose body may not syntactically throw.

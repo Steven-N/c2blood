@@ -435,7 +435,7 @@ priv fn G.list_impl(mut g: G, items: Vec<u32>, from: u64, top_void: bool) {
 // Code before the first non-declaration cannot be jumped into.
 pub fn G.declaration_prefix(mut g: G, items: Vec<u32>, from: u64) -> u64 {
     let i = from
-    while i < items.len() && g.t.at(items[i]).kind == .DeclStmt { i += 1u64 }
+    while i < items.len() && g.t.at(items[i]).kind == .DeclStmt && !g.contains_setjmp(items[i]) { i += 1u64 }
     g.run(items, from, i)
     i
 }
@@ -904,8 +904,10 @@ priv fn G.is_mem_lval(mut g: G, n: u32) -> bool {
         .Ref => {
             if x.to_kind == .Var || x.to_kind == .Parm {
                 if g.mem_ids.contains(x.to) || g.global_of.contains(x.to) { return true }
-                let sh = g.y.at(g.type_of(k)).shape
-                return sh == .Rec || sh == .Arr
+                if g.locals.lookup(x.to) is .Some(loc) { if loc.mem { return true } }
+                let ty = g.type_of(k)
+                let q = g.y.at(ty)
+                return q.shape == .Rec || q.shape == .Arr || (q.quals & Q_VOLATILE) != 0u8
             }
             true
         }
@@ -1071,7 +1073,8 @@ priv fn G.hoist_scan(mut g: G, n: u32, allow_labels: bool, mut s: HoistScan) -> 
                     if !g.hoist_scan(c, allow_labels, mut s) { return false }
                     c = g.t.at(c).next
                 }
-                if x.has(F_INIT) && !g.native_arrays.contains(x.id) && (q.shape == .Rec || q.shape == .Arr || g.mem_ids.contains(x.id)) {
+                let loc_mem = if g.locals.lookup(x.id) is .Some(loc) { loc.mem } else { false }
+                if x.has(F_INIT) && !g.native_arrays.contains(x.id) && (q.shape == .Rec || q.shape == .Arr || g.mem_ids.contains(x.id) || loc_mem || (q.quals & Q_VOLATILE) != 0u8) {
                     note_store(mut s)
                 }
                 return true
@@ -2216,7 +2219,7 @@ pub fn G.statement_value(mut g: G, n: u32, ty: u32) -> E {
 
 // ---------------------------------------------------------------------------
 /// Begins a protected `try` region tracking direct throws and callees structurally (`ef_catch`).
-priv fn G.begin_catch(mut g: G) -> (u32, std.bytes.Bytes) {
+pub fn G.begin_catch(mut g: G) -> (u32, std.bytes.Bytes) {
     let reg_id = g.next_catch_id
     g.next_catch_id += 1u32
     g.catch_stack.push(CatchRegion { id: reg_id, direct_throw: false, callees: [], callee_set: Set.new<str>() })
@@ -2227,7 +2230,7 @@ priv fn G.begin_catch(mut g: G) -> (u32, std.bytes.Bytes) {
 }
 
 /// Closes a protected `try` region opened by `begin_catch`, emitting `handler` iff anything inside may throw.
-priv fn G.end_catch(mut g: G, reg_id: u32, move before: std.bytes.Bytes, handler: str) {
+pub fn G.end_catch(mut g: G, reg_id: u32, move before: std.bytes.Bytes, handler: str) {
     g.depth -= 1u64
     let body = move g.out
     g.out = move before
@@ -2245,6 +2248,12 @@ priv fn G.end_catch(mut g: G, reg_id: u32, move before: std.bytes.Bytes, handler
         let tag = "${g.fn_key}#$reg_id"
         g.line("    \x0f$tag\x04")
         g.fn_catch_regions.push(move reg)
+    } else if !reg.callees.is_empty() {
+        // Direct throw already marks the enclosing scope throwing, but guarded callees must
+        // still propagate their transitive capability needs (`rt.Calls` / `rt.World`).
+        for ce in reg.callees {
+            g.note_callee(ce)
+        }
     }
     g.out.push_bytes(body.view_of())
     g.line("} catch { rt.Thrown { .. } => { $handler } }")
@@ -2256,7 +2265,7 @@ priv fn G.end_catch(mut g: G, reg_id: u32, move before: std.bytes.Bytes, handler
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-priv enum SetjmpStmt {
+pub enum SetjmpStmt {
     None
     If { buf: u32, assign_lhs: u32, body: u32, landing: u32 }
     Switch { buf: u32, assign_lhs: u32, sw_node: u32 }
@@ -2351,7 +2360,7 @@ priv fn G.match_setjmp_if_cond(g: G, cond: u32) -> (u32, u32, bool) {
     (buf, lhs, false)
 }
 
-priv fn G.match_setjmp_stmt(mut g: G, n: u32) -> SetjmpStmt {
+pub fn G.match_setjmp_stmt(mut g: G, n: u32) -> SetjmpStmt {
     let x = g.t.at(n)
     match x.kind {
         .If => {

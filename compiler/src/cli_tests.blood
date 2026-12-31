@@ -2698,9 +2698,51 @@ test "Wave 2 end-to-end: activation-scoped setjmp/longjmp, 64-bit seq, 256-mark 
         csrc.push("    return 99;\n")
         csrc.push("}\n")
 
+        // 9. Flattened-CFG setjmp/longjmp: goto into loop containing setjmp, switch arm -> outer longjmp,
+        //    and 500x loop re-arming same jmp_buf without hitting the 256 distinct-mark cap!
+        csrc.push("int test_flat_goto_setjmp(int jump_in, int do_throw) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int acc = 0;\n")
+        csrc.push("    if (jump_in) goto mid;\n")
+        csrc.push("    for (int i = 0; i < 2; i++) {\n")
+        csrc.push("        acc += 1;\n")
+        csrc.push("    mid:\n")
+        csrc.push("        if (setjmp(env) != 0) return 100 + acc;\n")
+        csrc.push("        acc += 10;\n")
+        csrc.push("        if (do_throw) longjmp(env, 7);\n")
+        csrc.push("    }\n")
+        csrc.push("    return acc;\n")
+        csrc.push("}\n")
+        csrc.push("int test_flat_switch_arm_setjmp(int op) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int fired = 0;\n")
+        csrc.push("    switch (op) {\n")
+        csrc.push("    case 1:\n")
+        csrc.push("        if (setjmp(env) != 0) return 500 + fired;\n")
+        csrc.push("        fired = 23;\n")
+        csrc.push("        break;\n")
+        csrc.push("    default:\n")
+        csrc.push("        return -1;\n")
+        csrc.push("    }\n")
+        csrc.push("    if (fired == 23) longjmp(env, 1);\n")
+        csrc.push("    return 0;\n")
+        csrc.push("}\n")
+        csrc.push("int test_loop_same_env_500(void) {\n")
+        csrc.push("    jmp_buf env;\n")
+        csrc.push("    volatile int hits = 0;\n")
+        csrc.push("    for (int i = 0; i < 500; i++) {\n")
+        csrc.push("        if (setjmp(env) == 0) {\n")
+        csrc.push("            if ((i & 31) == 0) longjmp(env, 1);\n")
+        csrc.push("        } else {\n")
+        csrc.push("            hits += 1;\n")
+        csrc.push("        }\n")
+        csrc.push("    }\n")
+        csrc.push("    return hits;\n")
+        csrc.push("}\n")
+
         std.sys.write_text(path_join(rdir, "src/sj.c"), csrc)?
         let rj = "{\"schema\":2,\"package\":\"w2sj\",\"namespace\":\"w2sj\",\"files\":[\"sj.c\"],\"units\":[{\"path\":\"sj.c\"}],"
-        rj.push("\"exports\":[\"test_switch_after\",\"test_nested_if_after\",\"test_reenter_and_dyn_rewind\",\"test_mark_overflow\",\"addr_stale\",\"test_stale_jmp\",\"addr_forged\",\"test_forged_jmp\",\"test_corrupt_hi_seq\",\"addr_teardown\",\"test_teardown_escape\"],")
+        rj.push("\"exports\":[\"test_switch_after\",\"test_nested_if_after\",\"test_reenter_and_dyn_rewind\",\"test_mark_overflow\",\"addr_stale\",\"test_stale_jmp\",\"addr_forged\",\"test_forged_jmp\",\"test_corrupt_hi_seq\",\"addr_teardown\",\"test_teardown_escape\",\"test_flat_goto_setjmp\",\"test_flat_switch_arm_setjmp\",\"test_loop_same_env_500\"],")
         rj.push("\"runtime\":[\"core\",\"control\"]}\n")
         std.sys.write_text(path_join(rdir, "recipe.json"), rj)?
 
@@ -2747,6 +2789,13 @@ test "Wave 2 end-to-end: activation-scoped setjmp/longjmp, 64-bit seq, 256-mark 
         api.push("        let td_p = m_td.addr_teardown()\n")
         api.push("        assert (try m_td.test_teardown_escape()) is .Err(_)\n")
         api.push("        assert m_td.fault && m_td.fault_code == w2sj.mem.FAULT_BAD_JMP && m_td.fault_addr == td_p && m_td.exc_group == w2sj.mem.FAULT_GROUP\n")
+        api.push("        // 9. Flattened-CFG setjmp/longjmp (goto into loop, switch arm -> outer longjmp, 500x same-env loop)!\n")
+        api.push("        assert vm.test_flat_goto_setjmp(1i32, 1i32)? == 110i32\n")
+        api.push("        assert vm.test_flat_goto_setjmp(0i32, 1i32)? == 111i32\n")
+        api.push("        assert vm.test_flat_goto_setjmp(0i32, 0i32)? == 22i32\n")
+        api.push("        assert vm.test_flat_switch_arm_setjmp(1i32)? == 523i32\n")
+        api.push("        assert vm.test_loop_same_env_500()? == 16i32\n")
+        api.push("        assert vm.sp == w2sj.mem.STACK_LO && vm.frames.is_empty() && vm.marks.is_empty() && vm.dyn.is_empty()\n")
         api.push("    }\n}\n")
         std.sys.write_text(path_join(pkg, "api.blood"), api)?
         let _ = run_cmd(ws, ["blood", "check", "--all-errors"], pkg, [], 180u64, .None)?
@@ -2758,7 +2807,6 @@ test "Wave 2 end-to-end: activation-scoped setjmp/longjmp, 64-bit seq, 256-mark 
             ("sj_or", "#include <setjmp.h>\nint f(int x){ jmp_buf b; if (setjmp(b) || x) return 1; return 0; }\n"),
             ("sj_cmp", "#include <setjmp.h>\nint f(void){ jmp_buf b; if (setjmp(b) == 2) return 1; return 0; }\n"),
             ("sj_arg", "#include <setjmp.h>\nint g(int x){ return x; } int f(void){ jmp_buf b; return g(setjmp(b)); }\n"),
-            ("sj_flat", "#include <setjmp.h>\nint f(int x){ jmp_buf b; if (x) goto mid; for (int i = 0; i < 2; i++) { mid: if (setjmp(b)) return 1; } return 0; }\n"),
             ("sj_sigset", "#include <setjmp.h>\nint f(void){ sigjmp_buf b; if (sigsetjmp(b, 1)) return 1; return 0; }\n"),
             ("sj_siglong", "#include <setjmp.h>\nvoid f(void){ sigjmp_buf b; siglongjmp(b, 1); }\n"),
         ]
@@ -5649,11 +5697,10 @@ test "E2.3 declaration-bearing cross-arm tails, shadowing/init order, goto clean
         let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
         assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
 
-        // Fail-closed E_UNSUPPORTED checks for VLA, cleanup, and setjmp in flattened CFGs.
+        // Fail-closed E_UNSUPPORTED checks for VLA and cleanup in flattened CFGs.
         let bad_cases: Vec<(str, str, str)> = [
             ("bad_vla", "int f(int n, int op) { for (;;) { switch (op) { case 1: goto l_v; case 2: l_v: { int a[n]; a[0] = 1; return a[0]; } default: return 0; } } }\n", "[\"core\"]"),
-            ("bad_cln", "static void cln(int *p) { *p = 0; }\nint f(int op) { for (;;) { switch (op) { case 1: goto l_c; case 2: l_c: { int x __attribute__((cleanup(cln))) = 1; return x; } default: return 0; } } }\n", "[\"core\"]"),
-            ("bad_sj", "#include <setjmp.h>\nint f(int op) { jmp_buf jb; if (setjmp(jb)) return 1; for (;;) { switch (op) { case 1: goto l_s; case 2: l_s: return 2; default: return 0; } } }\n", "[\"core\",\"control\"]")
+            ("bad_cln", "static void cln(int *p) { *p = 0; }\nint f(int op) { for (;;) { switch (op) { case 1: goto l_c; case 2: l_c: { int x __attribute__((cleanup(cln))) = 1; return x; } default: return 0; } } }\n", "[\"core\"]")
         ]
         for (tag, src, rt) in bad_cases {
             let rb = path_join(work, "r_$tag")
@@ -6200,5 +6247,115 @@ test "Wave 2B E2.6 end-to-end: direct compact image, O(1) setjmp, Context.reset 
         let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
         if rc_t != 0u8 { std.sys.Stdio.eprintln("E26 TEST FAIL out=$out_t err=$err_t") }
         assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+    }
+}
+
+test "large-project porting features: nested setjmp superseding, intptr fn-table init, typeof atomic, macro array param, extern ctor decl, layout --ns --unsigned-enums" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve("..")?
+        let base = std.sys.Fs.resolve(std.sys.temp_dir())?
+        let work = make_temp_dir(base, "c2blood-lp-")?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+
+        let ws = Workspace.init()?
+        let bin = path_join(root, ".local/bin/c2blood")
+        let cli_prog = if is_file_nofollow(bin) { bin } else { path_join(root, "c2blood") }
+        let state = path_join(work, "state")
+        let extra_env: Vec<str> = [
+            "C2BLOOD_STATE=$state",
+            "C2BLOOD_BLOOD=${ws.blood_bin}",
+            "C2BLOOD_CLANG=${ws.clang_bin}"
+        ]
+
+        let r_dir = path_join(work, "recipe")
+        let p_dir = path_join(work, "pkg")
+        std.sys.Fs.make_dir_all(path_join(r_dir, "src"))?
+        std.sys.Fs.make_dir_all(p_dir)?
+
+        let c_src = "#include <setjmp.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n"
+        c_src.push("// Prototype-only extern constructor must not be treated as a TU-defined constructor.\n")
+        c_src.push("extern void uncalled_ext_ctor(void) __attribute__((constructor));\n")
+        c_src.push("static int g_ctor_ran = 0;\n")
+        c_src.push("static void local_ctor(void) __attribute__((constructor));\n")
+        c_src.push("static void local_ctor(void) { g_ctor_ran = 17; }\n")
+        c_src.push("// Static initializer round-tripping a function pointer through uintptr_t.\n")
+        c_src.push("static int helper_add(int x) { return x + 3; }\n")
+        c_src.push("static const void *const fn_table[1] = { (const void *)(uintptr_t)helper_add };\n")
+        c_src.push("// Macro-erased array parameter bound (not a VLA).\n")
+        c_src.push("#define LP_ARRAY_PARAM(n)\n")
+        c_src.push("int sum_macro(int n, const int a[LP_ARRAY_PARAM(n)]) {\n")
+        c_src.push("    int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s;\n")
+        c_src.push("}\n")
+        c_src.push("// typeof(expr) pointer in atomic load under single_threaded_atomics.\n")
+        c_src.push("static void *g_slot = (void *)0;\n")
+        c_src.push("int atomic_typeof_roundtrip(int v) {\n")
+        c_src.push("    static int target = 0; target = v; g_slot = &target;\n")
+        c_src.push("    void *out = (__extension__ ({ __typeof__(*(&g_slot)) tmp; __typeof__(((void **)&g_slot)) ptr = ((void **)&g_slot); __atomic_load(ptr, &tmp, __ATOMIC_SEQ_CST); tmp; }));\n")
+        c_src.push("    return *(int *)out;\n")
+        c_src.push("}\n")
+        c_src.push("// Nested-branch setjmp reusing the same jmp_buf (re-arm superseding) + stdio call inside setjmp fn.\n")
+        c_src.push("static void do_throw(jmp_buf *b, int v) { longjmp(*b, v); }\n")
+        c_src.push("int nested_setjmp_rearm(int mode) {\n")
+        c_src.push("    jmp_buf env;\n")
+        c_src.push("    volatile int phase = 0;\n")
+        c_src.push("    if (setjmp(env) != 0) {\n")
+        c_src.push("        if (phase == 0) {\n")
+        c_src.push("            phase = 1;\n")
+        c_src.push("            if (setjmp(env) != 0) { phase = 2; }\n")
+        c_src.push("        } else {\n")
+        c_src.push("            phase = 3;\n")
+        c_src.push("        }\n")
+        c_src.push("    }\n")
+        c_src.push("    if (phase == 0 && mode >= 1) { do_throw(&env, 1); }\n")
+        c_src.push("    if (phase == 1 && mode >= 2) { printf(\"rearm\"); do_throw(&env, 2); }\n")
+        c_src.push("    int (*f)(int) = (int (*)(int))(uintptr_t)fn_table[0];\n")
+        c_src.push("    return phase * 100 + f(g_ctor_ran);\n")
+        c_src.push("}\n")
+        std.sys.write_text(path_join(r_dir, "src/lp.c"), c_src)?
+
+        let rj = "{\"schema\":2,\"package\":\"lpfeat\",\"namespace\":\"lpfeat\",\"files\":[\"lp.c\"],\"units\":[{\"path\":\"lp.c\"}],"
+        rj.push("\"exports\":[\"sum_macro\",\"atomic_typeof_roundtrip\",\"nested_setjmp_rearm\"],\"runtime\":[\"core\",\"control\",\"text\",\"capture\"],\"single_threaded_atomics\":true}\n")
+        std.sys.write_text(path_join(r_dir, "recipe.json"), rj)?
+
+        let (rc_b, _, err_b) = run_cli_raw(ws, [
+            cli_prog.clone(), "--no-lock", "build", r_dir.clone(), "--dest", p_dir.clone(), "--no-cache"
+        ], root, extra_env)?
+        if rc_b != 0u8 { std.sys.Stdio.eprintln("LP BUILD FAIL err=$err_b") }
+        assert rc_b == 0u8 && err_b.is_empty()
+
+        let t_src = "namespace lpfeat\n"
+        t_src.push("test \"large-project features runtime\" {\n")
+        t_src.push("    provide { lpfeat.code.call.All } {\n")
+        t_src.push("        let vm = machine()?\n")
+        t_src.push("        assert vm.nested_setjmp_rearm(0i32)? == 20i32\n")
+        t_src.push("        assert vm.nested_setjmp_rearm(1i32)? == 120i32\n")
+        t_src.push("        assert vm.nested_setjmp_rearm(2i32)? == 220i32\n")
+        t_src.push("        assert vm.atomic_typeof_roundtrip(42i32)? == 42i32\n")
+        t_src.push("        let arr = vm.malloc(12u32)\n")
+        t_src.push("        vm.set_i32(arr, 10i32); vm.set_i32(arr + 4u32, 20i32); vm.set_i32(arr + 8u32, 30i32)\n")
+        t_src.push("        assert vm.sum_macro(3i32, arr) == 60i32\n")
+        t_src.push("    }\n")
+        t_src.push("}\n")
+        std.sys.write_text(path_join(p_dir, "lp_test.blood"), t_src)?
+
+        let (rc_t, out_t, err_t) = run_cli_raw(ws, [cli_prog.clone(), "--no-lock", "test", r_dir, "--dest", p_dir], work, extra_env)?
+        if rc_t != 0u8 { std.sys.Stdio.eprintln("LP TEST FAIL out=$out_t err=$err_t") }
+        assert rc_t == 0u8 && err_t.is_empty() && out_t.contains("passed=2 failed=0")
+
+        // Verify `c2blood layout --ns ... --unsigned-enums` emits u32 for >=0 and i32 for <0.
+        let lyt_c = path_join(work, "lyt.c")
+        let lyt_json = path_join(work, "lyt.json")
+        let lyt_out = path_join(work, "lyt.blood")
+        std.sys.write_text(lyt_c, "struct Pair { int a; int b; };\nenum Kind { K_NEG = -1, K_ZERO = 0, K_HI = 0x80000000U };\n")?
+        let (rc_c, out_c, err_c) = run_cli_raw(ws, [ws.clang_bin.clone(), "-target", "wasm32-unknown-unknown", "-fsyntax-only", "-Xclang", "-ast-dump=json", lyt_c], work, [])?
+        assert rc_c == 0u8 && err_c.is_empty()
+        std.sys.write_text(lyt_json, out_c)?
+        let (rc_l, _, err_l) = run_cli_raw(ws, [cli_prog, "layout", lyt_json, lyt_out.clone(), "--ns", "custom.lyt", "--unsigned-enums"], work, extra_env)?
+        assert rc_l == 0u8 && err_l.is_empty()
+        let lyt_txt = std.sys.Fs.read_text(lyt_out)?
+        assert lyt_txt.contains("namespace custom.lyt")
+        assert lyt_txt.contains("pub const K_NEG: i32 = -1")
+        assert lyt_txt.contains("pub const K_ZERO: u32 = 0")
+        assert lyt_txt.contains("pub const K_HI: u32 = 2147483648")
     }
 }

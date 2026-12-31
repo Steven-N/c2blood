@@ -308,7 +308,8 @@ priv fn G.extract_ctor_dtor_priority(mut g: G, attr_node: u32, owner: str) -> u3
     if ax.at == ax.end && !ax.has(F_MACRO) {
         return 65535u32
     }
-    // Fallback for un-normalized direct unit JSON invocations: parse literal `(N)` from source if non-macro.
+    // Fallback for un-normalized direct unit JSON invocations: parse literal `(N)` from source,
+    // or inspect the macro spelling location for bare `constructor` / `destructor` vs `(N)`.
     if !ax.has(F_MACRO) && ax.file != 0u16 && ax.file.to_u64() < g.t.files.len() {
         let path = g.t.files[ax.file.to_u64()].clone()
         if g.sources.get_view(path) is .Some(s) {
@@ -320,6 +321,28 @@ priv fn G.extract_ctor_dtor_priority(mut g: G, attr_node: u32, owner: str) -> u3
                 let close = text.find(")") catch { NotFound => text.len() }
                 if open < close && close < text.len() {
                     let inner = text[open + 1u64..close].trim()
+                    if parse_strict_u32(inner) is .Some(v) && v <= 65535u32 {
+                        return v
+                    }
+                }
+            }
+        }
+    } else if ax.has(F_MACRO) && ax.sp_file != 0u16 && ax.sp_file.to_u64() < g.t.files.len() {
+        let path = g.t.files[ax.sp_file.to_u64()].clone()
+        if g.sources.get_view(path) is .Some(s) {
+            let view = s.view_of()
+            let i = ax.sp_at.to_u64()
+            while i < view.len() && is_word(view[i]) { i += 1u64 }
+            while i < view.len() && (view[i] == ' ' || view[i] == '\t' || view[i] == '\n' || view[i] == '\r') { i += 1u64 }
+            if i < view.len() && view[i] != '(' {
+                return 65535u32
+            }
+            if i < view.len() && view[i] == '(' {
+                let start = i + 1u64
+                let j = start
+                while j < view.len() && view[j] != ')' { j += 1u64 }
+                if j < view.len() && j > start {
+                    let inner = std.text.from_utf8_lossy(view[start..j]).trim()
                     if parse_strict_u32(inner) is .Some(v) && v <= 65535u32 {
                         return v
                     }
@@ -392,7 +415,7 @@ pub fn G.global_place(mut g: G, k: u32, ty: u32) -> Place {
         g.globals[i].used = true
     }
     if !g.wants.contains(name) { g.wants.push(name.clone()) }
-    .Mem { base: "c2gen.g.${safe(name)}", rank: 0u8, off: 0u32, ty }
+    .Mem { base: "${g.gen_ns}.g.${safe(name)}", rank: 0u8, off: 0u32, ty }
 }
 
 /// A name for the data that no function, constant or local has.
@@ -418,12 +441,14 @@ priv fn G.use_global(mut g: G, k: u32) {
     let align = g.y.alignment(g.t, ty)
     if g.globals[i].align > align { align = g.globals[i].align }
     let ro = g.y.is_readonly_object(ty)
-    if size == 0u32 || size > 16777216u32 || align == 0u32 || align > 16u32 {
+    let max_obj = if g.max_static > 16777216u64 { g.max_static } else { 16777216u64 }
+    if size == 0u32 || size.to_u64() > max_obj || align == 0u32 || align > 16u32 {
         g.trouble(init, "${g.globals[i].name}: invalid or oversized static layout")
         return
     }
-    if g.ro.len() + g.rw.len() + size.to_u64() > MAX_STATIC {
-        g.trouble(init, "${g.globals[i].name}: static image exceeds 64 MiB")
+    if g.ro.len() + g.rw.len() + size.to_u64() > g.max_static {
+        let limit_mib = (g.max_static + 1048575u64) / 1048576u64
+        g.trouble(init, "${g.globals[i].name}: static image exceeds $limit_mib MiB")
         return
     }
     if size >= 8u32 && align < 4u32 { align = 4u32 }
@@ -803,7 +828,9 @@ fn G.address_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
             let kind = g.t.raw(x.val)
             if kind == b"ArrayToPointerDecay" || kind == b"FunctionToPointerDecay" { return g.place_constant(x.child) }
             if kind == b"NoOp" || kind == b"BitCast" ||
-                (kind == b"PointerToIntegral" && g.y.at(g.type_of(n)).size == 4) {
+                (kind == b"PointerToIntegral" && g.y.at(g.type_of(n)).size >= 4u32) ||
+                (kind == b"IntegralToPointer" && g.y.at(g.type_of(x.child)).size >= 4u32) ||
+                (kind == b"IntegralCast" && g.y.at(g.type_of(n)).size >= 4u32 && g.y.at(g.type_of(x.child)).size >= 4u32) {
                 return g.address_constant(x.child)
             }
             .None
@@ -1841,7 +1868,7 @@ priv fn G.compute_ipa_sra(mut g: G, reach: Reach) {
 }
 
 /// True iff `n` contains any `Goto` or `LabelStmt`.
-priv fn G.node_has_goto_or_label(g: G, n: u32) -> bool {
+pub fn G.node_has_goto_or_label(g: G, n: u32) -> bool {
     if n == 0u32 { return false }
     let x = g.t.at(n)
     if x.kind == .Goto || x.kind == .LabelStmt { return true }
@@ -2974,14 +3001,15 @@ priv fn G.function_impl(mut g: G, k: u32, sra_mode: bool) -> str {
     g.prepare_fn_local_targets(k, body)
     g.allow_lazy_spill = !g.has_frame && !g.has_leap && !g.has_alloca && !g.has_vla && !g.has_cleanup &&
         !q.variadic && !g.body_needs_persistent_frame(body)
-    if g.tangled(body) {
+    let flattened = g.tangled(body) || (g.has_leap && g.setjmp_needs_flatten(body))
+    if flattened {
         g.flatten(body)
     } else {
         let kids = g.children(body)
         let top_void = g.y.at(g.ret).shape == .Void && !g.ret_struct && g.sra_active_names.is_empty()
         g.list_body(kids, top_void)
     }
-    g.validate_scoped_jumps(body)
+    g.validate_scoped_jumps(body, flattened)
     g.hoist_mem = false
     g.hoist_ro = false
     g.hoist_var = ""
@@ -4578,9 +4606,25 @@ priv fn G.validate_vla_param(mut g: G, fn_node: u32, owner: str) {
                             is_vla = true
                             break
                         }
-                        if j < ib.len() && ib[j] == '(' && w != "sizeof" && w != "_Alignof" && w != "__alignof" && w != "__alignof__" && w != "__builtin_offsetof" {
-                            is_vla = true
-                            break
+                        let k = j
+                        while k < ib.len() && (ib[k] == ' ' || ib[k] == '\t') { k += 1u64 }
+                        if k < ib.len() && ib[k] == '(' {
+                            if w == "sizeof" || w == "_Alignof" || w == "__alignof" || w == "__alignof__" || w == "__builtin_offsetof" {
+                                // compile-time operator
+                            } else if g.func_named.contains(w) {
+                                is_vla = true
+                                break
+                            } else {
+                                // Preprocessor function-like macro (e.g. `ARRAY_PARAM(n)` or `array_length(x)`):
+                                // Clang already preprocessed it before emitting the parameter type; skip its `(...)`.
+                                let pdepth: u32 = 1u32
+                                j = k + 1u64
+                                while j < ib.len() && pdepth > 0u32 {
+                                    if ib[j] == '(' { pdepth += 1u32 }
+                                    else if ib[j] == ')' { pdepth -= 1u32 }
+                                    j += 1u64
+                                }
+                            }
                         }
                         continue
                     }
@@ -4892,9 +4936,9 @@ priv fn G.walk_scoped(mut g: G, n: u32, mut chain: Vec<(u32, u64)>, mut sw: Scop
     }
 }
 
-/// Rejects cleanup variables, VLAs, and `setjmp` in flattened CFGs and rejects any `goto` or
+/// Rejects cleanup variables and VLAs in flattened CFGs and rejects any `goto` or
 /// `switch` that jumps into, out of, or across a cleanup or VLA scope.
-priv fn G.validate_scoped_jumps(mut g: G, body: u32) {
+priv fn G.validate_scoped_jumps(mut g: G, body: u32, flattened: bool) {
     if !g.has_cleanup && !g.has_vla && !g.has_leap { return }
     let sw = ScopedWalk {
         scope_decls: Map.new<u32, Vec<(u64, u32)>>(),
@@ -4906,7 +4950,7 @@ priv fn G.validate_scoped_jumps(mut g: G, body: u32) {
     }
     let chain: Vec<(u32, u64)> = []
     g.walk_scoped(body, mut chain, mut sw)
-    if g.tangled(body) {
+    if flattened {
         if sw.first_cleanup != 0u32 {
             g.trouble(sw.first_cleanup, "E_UNSUPPORTED: cleanup variable in flattened control flow")
         }
@@ -5182,16 +5226,17 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
         let x = g.t.at(n)
         if x.kind != .Function || (!x.has(F_STARTS) && !x.has(F_DTOR)) { continue }
         let name = g.t.text(x.name)
+        let k = g.func_named.lookup(name) ?? { g.trouble(n, "unknown constructor/destructor $name"); continue }
+        // Prototype-only extern declarations (e.g. header prototypes with __attribute__((constructor)))
+        // do not register init/fini entries in non-defining translation units.
+        if g.funcs[k.to_u64()].node == 0u32 && g.funcs[k.to_u64()].alias_target.is_empty() {
+            continue
+        }
         for ch in g.children(n) {
             let cx = g.t.at(ch)
             if cx.has(F_INHERITED) { continue }
             if cx.kind != .Constructor && cx.kind != .Destructor { continue }
             let prio = g.extract_ctor_dtor_priority(ch, name)
-            let k = g.func_named.lookup(name) ?? { g.trouble(n, "unknown constructor/destructor $name"); continue }
-            if g.funcs[k.to_u64()].node == 0u32 && g.funcs[k.to_u64()].alias_target.is_empty() {
-                g.trouble(n, "undefined constructor/destructor $name")
-                continue
-            }
             if g.funcs[k.to_u64()].node != 0u32 { g.use_function(k) }
             let _ = g.take_function(name)
             if cx.kind == .Constructor {
@@ -5277,7 +5322,7 @@ pub fn G.run_unit_with_roots(mut g: G, main: str, roots: Set<str>) -> Done {
     o.push_str("// Translated by c2blood from ${g.path}. Do not edit.\n")
     if !spdx.is_empty() { o.push_str("// SPDX-License-Identifier: $spdx\n") }
     if !g.notes.is_empty() { for l in note_lines(g.notes[0].text) { o.push_str(if l.is_empty() { "//\n" } else { "//   $l\n" }) } }
-    o.push_str("\nnamespace c2gen.${g.unit}\n\nconst S: u32 = c2gen.at.${g.unit}_ro\nconst D: u32 = c2gen.at.${g.unit}_rw\n")
+    o.push_str("\nnamespace ${g.gen_ns}.${g.unit}\n\nconst S: u32 = ${g.gen_ns}.at.${g.unit}_ro\nconst D: u32 = ${g.gen_ns}.at.${g.unit}_rw\n")
     g.emit_native_ro_tables(mut o)
     o.push_str("\n")
     for i in 0u64..g.globals.len() {

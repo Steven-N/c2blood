@@ -22,19 +22,47 @@ priv fn is_system_decl(g: G, x: Node) -> bool {
 }
 
 fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let src = std.sys.Fs.read(args[1])?
+    let ns = "c2gen.layout"
+    let unsigned_enums = false
+    let pos: Vec<str> = []
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--ns" && i + 1u64 < args.len() {
+            ns = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--ns=") {
+            ns = a[5u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--unsigned-enums" {
+            unsigned_enums = true
+            i += 1u64
+            continue
+        }
+        pos.push(a.clone())
+        i += 1u64
+    }
+    if pos.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: c2blood layout TREE.json OUT.blood [--ns NAMESPACE] [--unsigned-enums]")
+        return 2u8
+    }
+    let src = std.sys.Fs.read(pos[0])?
     let t = Tree.read(move src) catch { BadTree { at } => { std.sys.Stdio.eprintln("bad JSON at $at"); return 1u8 } }
-    let g = G.new(move t, "layout", args[1], Map.new<str, Native>())
+    let g = G.new(move t, "layout", pos[0], Map.new<str, Native>())
     for n in g.children(1u32) { g.collect(n) }
     let o = std.bytes.Bytes.new()
-    o.push_str("$NOTICE\n/// Target C record sizes, alignments, member offsets, and enum values.\nnamespace c2gen.layout\n")
+    o.push_str("$NOTICE\n/// Target C record sizes, alignments, member offsets, and enum values.\nnamespace $ns\n")
     let seen_records = Set.new<str>()
     let seen_consts = Set.new<str>()
     let seen_enums = Set.new<u64>()
     for n in g.children(1u32) {
         let x = g.t.at(n)
         if is_system_decl(g, x) { continue }
-        if x.kind == .Enum { g.name_enum(n, mut o, mut seen_consts, mut seen_enums) }
+        if x.kind == .Enum { g.name_enum(n, mut o, mut seen_consts, mut seen_enums, unsigned_enums) }
         if x.kind == .Typedef {
             let name = g.t.text(x.name)
             let ty = g.y.typedefs.lookup(name) ?? T_BAD
@@ -50,7 +78,7 @@ fn layout(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
         for why in g.y.odd { std.sys.Stdio.eprintln(why) }
         return 1u8
     }
-    write_scratch(args[2], o.view_of())?
+    write_scratch(pos[1], o.view_of())?
     0u8
 }
 
@@ -119,7 +147,7 @@ fn G.kind_of_type(mut g: G, ty: u32) -> str {
     }
 }
 
-fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>, mut seen_enums: Set<u64>) {
+fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<str>, mut seen_enums: Set<u64>, unsigned_enums: bool) {
     let x = g.t.at(n)
     let tag = g.t.text(x.name)
     let first = true
@@ -135,6 +163,16 @@ fn G.name_enum(mut g: G, n: u32, mut o: std.bytes.Bytes, mut seen_consts: Set<st
             o.push_str(if tag.is_empty() { "\n/// enum\n" } else { "\n/// enum $tag\n" })
         }
         let v = g.enums.lookup(c.id) ?? { g.trouble(k, "missing enumeration value $raw"); continue }
+        if unsigned_enums {
+            if v >= 0i64 && v <= 4294967295i64 {
+                o.push_str("pub const $name: u32 = $v\n")
+                continue
+            }
+            if v >= -2147483648i64 && v < 0i64 {
+                o.push_str("pub const $name: i32 = $v\n")
+                continue
+            }
+        }
         let ty = g.type_of(k)
         let value = g.lit(v, ty).s
         o.push_str("pub const $name: ${g.y.blood(ty)} = $value\n")

@@ -72,7 +72,17 @@ pub fn settled(
     out
 }
 
-/// Write only to a new staging directory. The driver validates the package before replacement.
+/// Writes `data` to `path` only when the existing file differs (preserving mtime for incremental builds).
+priv fn write_changed_scratch(path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.read(path)) is .Ok(old) {
+        if old.view_of() == data { return false }
+    }
+    write_scratch(path, data)?
+    true
+}
+
+/// Write linked units and generated support files into `to`.
+/// When `prune` is true, stale `.blood` files in `to` outside the current build (and `keep_files`) are removed.
 fn deliver(
     dir: str,
     to: str,
@@ -81,9 +91,13 @@ fn deliver(
     non_throwing: Set<str>,
     dropped_impls: Set<str>,
     need_may_throw: Set<str>,
-    fn_needs: Map<str, u8>
+    fn_needs: Map<str, u8>,
+    prune: bool = false,
+    keep_files: Set<str> = Set.new<str>()
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
+    let keep = Set.new<str>()
+    for k in keep_files.items_view() { keep.insert(k.clone()) }
     for u in units {
         let prefix = "$u:"
         let drop_fns = Set.new<str>()
@@ -93,12 +107,22 @@ fn deliver(
             }
         }
         let text = std.sys.Fs.read("$dir/$u.blood")?
-        write_scratch("$to/$u.blood", settled(text, natives, non_throwing, drop_fns, need_may_throw, fn_needs).view_of())?
+        let out_name = "$u.blood"
+        let _ = write_changed_scratch("$to/$out_name", settled(text, natives, non_throwing, drop_fns, need_may_throw, fn_needs).view_of())?
+        keep.insert(move out_name)
     }
     for e in std.sys.Fs.list("$dir/linked")? {
         if e.name.ends_with(".blood") {
             let text = std.sys.Fs.read("$dir/linked/${e.name}")?
-            write_scratch("$to/${e.name}", text.view_of())?
+            let _ = write_changed_scratch("$to/${e.name}", text.view_of())?
+            keep.insert(e.name.clone())
+        }
+    }
+    if prune {
+        for e in std.sys.Fs.list(to)? {
+            if e.name.ends_with(".blood") && !keep.contains(e.name) {
+                std.sys.Fs.remove("$to/${e.name}")?
+            }
         }
     }
 }
