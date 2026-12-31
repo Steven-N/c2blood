@@ -27,6 +27,18 @@ Several real-world C libraries are already ported and verified in [catalog/packa
 | [sqlite](catalog/packages/sqlite) | SQLite 3.55.0 (276K lines) | Zero-permission (`caps: []`) in-memory SQL engine (FTS5, R-Tree, JSON, windows) |
 | [sqlite_fs](catalog/packages/sqlite_fs) | SQLite 3.55.0 (276K lines) | Disk-backed SQL engine with real `.db` files and crash recovery (`caps: [.Clock, .Fs, .Random]`) |
 
+## Using with your coding agent
+
+`c2blood` pairs well with a coding agent (Claude Code, Codex, Cursor, etc.). `c2blood` handles the heavy mechanical translation of the C codebase—memory layout, bounds checks, pointer dispatch, and runtime support—while your agent handles the small human-facing parts around it: resolving any upstream build flags or feature macros that `c2blood import` flags, writing thin C shims if a library needs a custom hook or VFS, and turning the generated starter `api.blood` into a clean Blood API with tests.
+
+Because every `c2blood` command prints structured diagnostics (and supports `--json`), and `c2blood build` generates a tailored `README.md` and commented starter `api.blood` inside the output package, you can hand an entire port to your agent with a single prompt:
+
+> Port the C library in `./upstream/<lib>` into a Blood package at `./packages/<lib>` using `c2blood`.
+> 1. Run `c2blood import` (or `c2blood import --run "<build cmd>"` if it uses Make/CMake/Meson/configure) and inspect any reported blockers or `#if` guards. Do not add fake stubs or silently disable features—ask before opting into OS permissions (`--runtime os_*`).
+> 2. Run `c2blood build` and verify `blood check --all-errors` passes.
+> 3. Read the generated `packages/<lib>/README.md` and edit `packages/<lib>/api.blood` to expose a clean Blood API (taking `str`/`[u8]` and returning owned values and typed errors) with roundtrip tests.
+> 4. Verify everything passes with `c2blood test`.
+
 ## How to use it
 
 **Requirements:** [Blood](https://github.com/anomalyco/blood) `0.0.28`, Clang (tested with Apple Clang 17 on macOS arm64 and Linux x86_64/arm64), and `otool` (macOS) or `ldd` (Linux). Standard-library Python 3.9+ is only needed for recording build commands (`c2blood import --run`) and running native C comparison tests.
