@@ -261,6 +261,22 @@ pub fn inspect_link_files(
                 fn_types.insert(sym.clone(), ty.clone())
             }
         }
+        // `setjmp`/`_setjmp` lowers directly to `c.mark(...)` in `runtime/control.blood`
+        // without emitting a `want fn setjmp` symbol; detect it so `control` is suggested even
+        // when the library uses `setjmp` without `longjmp`.
+        if !natives.contains("longjmp") && !want_fn.contains("longjmp") {
+            let blood_path = path_join(objects_dir, "$uname.blood")
+            if is_file_nofollow(blood_path) {
+                let btxt = std.sys.Fs.read_text(blood_path) catch {
+                    std.Malformed { .. } => { fail CliError { msg: "invalid UTF-8 in $blood_path" } }
+                    e => { fail io_err(e, "cannot read translated unit $blood_path") }
+                }
+                if btxt.contains("c.mark(") {
+                    want_fn.insert("longjmp")
+                    if !sites.contains("longjmp") { sites.insert("longjmp", uname.clone()) }
+                }
+            }
+        }
     }
 
     let unresolved: Vec<UnresolvedSym> = []

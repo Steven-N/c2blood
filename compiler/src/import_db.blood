@@ -2189,13 +2189,143 @@ priv fn capture_generated_file(
 // Header Discovery & `files` Pattern Builder
 // ============================================================================
 
+priv fn dir_contains_header(dir: str, depth: u32) -> bool needs { std.sys.Fs } {
+    if depth > 4u32 { return false }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return false } }
+    for e in entries {
+        let full = path_join(dir, e.name)
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => { continue } }
+        if st.kind == .File {
+            let ext = std.text.ascii_lower_str(path_ext(e.name))
+            if ext == ".h" || ext == ".inc" { return true }
+        } else if st.kind == .Dir {
+            if !is_skipped_walk_dir(e.name) && dir_contains_header(full, depth + 1u32) { return true }
+        }
+    }
+    false
+}
+
 priv fn is_skipped_walk_dir(name: str) -> bool {
-    name.starts_with(".") ||
-        name == "build" ||
-        name == "CMakeFiles" ||
-        name == "node_modules" ||
-        name == "target" ||
-        name == "__pycache__"
+    if name.starts_with(".") { return true }
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "build" | "cmakefiles" | "node_modules" | "target" | "__pycache__"
+        | "test" | "tests" | "testes" | "unittest" | "unittests" | "testing"
+        | "regressions" | "build-tests" | "utest"
+        | "example" | "examples" | "minimal-examples" | "sample" | "samples"
+        | "demo" | "demos"
+        | "bench" | "benches" | "benchmark" | "benchmarks"
+        | "fuzz" | "fuzzing"
+        | "doc" | "docs"
+        | "contrib" | "deprecated" | "bindgen" | "bindings" | "builds"
+        | "tools" | "programs" | "apps" | "bin" | "compat"
+        | "third_party" | "3rdparty" | "vendor" | "deps" | "external"
+        | "android" | "ios" | "win32" | "windows" | "msvc" | "xcode" => true
+        _ => false
+    }
+}
+
+priv fn is_non_library_c_file(rel: str) -> bool {
+    let base = std.text.ascii_lower_str(path_name(rel))
+    if !base.ends_with(".c") { return false }
+    let stem = base[0u64..base.len() - 2u64]
+    if stem == "test" || stem == "tests" || stem == "unittest" || stem == "unittests" ||
+        stem == "testmain" || stem == "test_main" || stem == "main_test" ||
+        stem == "testaux" || stem == "test_aux" ||
+        stem == "example" || stem == "examples" || stem == "sample" || stem == "demo" ||
+        stem == "bench" || stem == "benchmark" || stem == "benchmarks" ||
+        stem == "fuzz" || stem == "fuzzer" || stem == "smoke" || stem == "repl" {
+        return true
+    }
+    if stem.starts_with("test_") || stem.starts_with("test-") || stem.starts_with("tests_") ||
+        stem.ends_with("_test") || stem.ends_with("-test") || stem.ends_with("_tests") || stem.ends_with("-tests") ||
+        stem.starts_with("example_") || stem.starts_with("example-") ||
+        stem.ends_with("_example") || stem.ends_with("-example") ||
+        stem.starts_with("bench_") || stem.starts_with("bench-") ||
+        stem.ends_with("_bench") || stem.ends_with("-bench") || stem.ends_with("_benchmark") ||
+        stem.starts_with("fuzz_") || stem.ends_with("_fuzz") || stem.ends_with("_fuzzer") ||
+        stem.ends_with("_sample") || stem.ends_with("_demo") {
+        return true
+    }
+    if stem.starts_with("example") && stem.len() > 7u64 {
+        let ch = stem.byte(7u64)
+        if ch >= '0' && ch <= '9' { return true }
+    }
+    false
+}
+
+priv fn is_upper_macro_ident(s: str) -> bool {
+    if s.len() < 16u64 { return false }
+    if !s.ends_with("_IMPLEMENTATION") { return false }
+    let b0 = s.byte(0u64)
+    if !(b0 >= 'A' && b0 <= 'Z') { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+priv fn detect_header_impl_macro(abs_header: str, rel_h: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(abs_header) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let found: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw_line in text.lines() {
+        let t = raw_line.trim()
+        if !t.starts_with("#") { continue }
+        let after_hash = t[1u64..t.len()].trim()
+        let rest = if after_hash.starts_with("ifdef ") || after_hash.starts_with("ifdef\t") {
+            after_hash[5u64..after_hash.len()].trim()
+        } else if after_hash.starts_with("if ") || after_hash.starts_with("if\t") {
+            let cond = after_hash[2u64..after_hash.len()].trim()
+            if cond.starts_with("defined(") {
+                let inner = cond[8u64..cond.len()]
+                let end = inner.find(")") catch { NotFound => inner.len() }
+                inner[0u64..end].trim()
+            } else if cond.starts_with("defined ") || cond.starts_with("defined\t") {
+                cond[7u64..cond.len()].trim()
+            } else {
+                continue
+            }
+        } else {
+            continue
+        }
+        let end = 0u64
+        while end < rest.len() {
+            let c = rest.byte(end)
+            if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                end += 1u64
+            } else {
+                break
+            }
+        }
+        if end == 0u64 { continue }
+        let cand = rest[0u64..end].clone()
+        if is_upper_macro_ident(cand) && seen.insert(cand.clone()) {
+            found.push(cand)
+        }
+    }
+    if found.is_empty() { return .None }
+    if found.len() == 1u64 { return .Some(found[0].clone()) }
+    // Prefer exact stem match (e.g. `foo_bar.h` -> `FOO_BAR_IMPLEMENTATION`).
+    let stem = std.text.ascii_upper_str(path_stem(rel_h))
+    let norm = std.bytes.Bytes.with_capacity(stem.len())
+    for i in 0u64..stem.len() {
+        let c = stem.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            norm.push_byte(c)
+        } else {
+            norm.push_byte('_')
+        }
+    }
+    let expected = "${norm.into_str_lossy()}_IMPLEMENTATION"
+    for f in found {
+        if f == expected { return .Some(f.clone()) }
+    }
+    .None
 }
 
 priv fn discover_headers_walk(
@@ -3935,6 +4065,13 @@ pub fn import_project(
             args.push("-I")
             args.push(h_parent)
         }
+        if extra_defines.is_empty() {
+            if detect_header_impl_macro(input_path, rel_h) is .Some(impl_mac) {
+                args.push("-D")
+                args.push(impl_mac.clone())
+                notes.push("auto-enabled header-only implementation macro $impl_mac")
+            }
+        }
         raw_actions.push(RawTuAction {
             dir: h_root.clone(),
             file: path_join(h_root, chosen_stub),
@@ -3983,12 +4120,40 @@ pub fn import_project(
         discover_c_sources_walk(d_root, "", skip_c, req.excludes, mut found_c)
         require(!found_c.is_empty(),
             "E_SOURCE: no .c files found in $d_root (for a header-only library, pass the .h file with -D <IMPL_MACRO>; for a Makefile/CMake project, pass --run \"<build command>\")")?
+        let lib_c: Vec<str> = []
+        for rel_c in found_c {
+            if !is_non_library_c_file(rel_c) { lib_c.push(rel_c.clone()) }
+        }
+        if !lib_c.is_empty() && lib_c.len() < found_c.len() {
+            let skipped_n = found_c.len() - lib_c.len()
+            notes.push("skipped $skipped_n non-library test/example/bench .c file(s) in $d_root")
+            found_c = move lib_c
+        }
+        let std_incs: Vec<str> = [d_root.clone()]
+        let root_entries = std.sys.Fs.list(d_root) catch { std.sys.IoError { .. } => [] }
+        let root_names: Vec<str> = []
+        for re_ent in root_entries { root_names.push(re_ent.name.clone()) }
+        root_names.sort()
+        for rname in root_names {
+            let low = std.text.ascii_lower_str(rname)
+            if low != "include" && low != "inc" && low != "src" && low != "lib" && low != "source" && low != "common" {
+                continue
+            }
+            let sub_abs = path_join(d_root, rname)
+            if is_dir_nofollow(sub_abs) && !is_symlink(sub_abs) && dir_contains_header(sub_abs, 0u32) {
+                std_incs.push(sub_abs)
+            }
+        }
         for ci in 0u64..found_c.len() {
             let rel_c = found_c[ci]
             let abs_c = path_join(d_root, rel_c)
-            let args: Vec<str> = ["-I", d_root.clone()]
+            let args: Vec<str> = []
+            for inc_d in std_incs {
+                args.push("-I")
+                args.push(inc_d.clone())
+            }
             let c_parent = path_parent(abs_c)
-            if c_parent != d_root {
+            if !std_incs.contains(c_parent) {
                 args.push("-I")
                 args.push(c_parent)
             }
