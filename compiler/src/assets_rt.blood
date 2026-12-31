@@ -42,6 +42,7 @@ pub fn embedded_runtime_names() -> Vec<str> {
         "sort.blood",
         "st_pthread.blood",
         "stdio.blood",
+        "stdio_rename_stub.blood",
         "strings.blood",
         "time.blood",
         "wchar.blood",
@@ -4836,6 +4837,19 @@ pub fn Cx.powl(mut c: Cx, x: f64, n: f64) -> f64 { c.pow(x, n) }
 pub fn Cx.hypotl(mut c: Cx, x: f64, y: f64) -> f64 { c.hypot(x, y) }
 @inline(always) pub fn Cx.copysignl(mut c: Cx, x: f64, y: f64) -> f64 { c.copysign(x, y) }
 pub fn Cx.nextafterl(mut c: Cx, x: f64, y: f64) -> f64 { c.nextafter(x, y) }
+pub fn Cx.nexttoward(mut c: Cx, x: f64, y: f64) -> f64 { c.nextafter(x, y) }
+pub fn Cx.nexttowardl(mut c: Cx, x: f64, y: f64) -> f64 { c.nextafter(x, y) }
+@overflow(wrap) pub fn Cx.nexttowardf(mut c: Cx, x: f32, y: f64) -> f32 {
+    if x != x || y != y { return x + y.to_f32() }
+    let xd = x.to_f64()
+    if xd == y { return y.to_f32() }
+    if x == 0.0f32 {
+        return std.f32.from_bits(if y < 0.0f64 { 0x80000001u32 } else { 1u32 })
+    }
+    let bx = x.to_bits()
+    let next = if (xd > 0.0f64 && y > xd) || (xd < 0.0f64 && y < xd) { bx + 1u32 } else { bx - 1u32 }
+    std.f32.from_bits(next)
+}
 pub fn Cx.erfl(mut c: Cx, x: f64) -> f64 { c.erf(x) }
 pub fn Cx.erfcl(mut c: Cx, x: f64) -> f64 { c.erfc(x) }
 pub fn Cx.fdiml(mut c: Cx, x: f64, y: f64) -> f64 { c.fdim(x, y) }
@@ -4894,17 +4908,17 @@ pub const RT_RES_1058_HI: u32 = 0x1194u32
 pub const RT_FP_LO: u32 = 0x1194u32
 pub const RT_FP_HI: u32 = 0x11a0u32
 
-// reserved (96 bytes)
-pub const RT_RES_11A0_LO: u32 = 0x11a0u32
-pub const RT_RES_11A0_HI: u32 = 0x1200u32
+// rand / srand / random state (96 bytes)
+pub const RT_RAND_LO: u32 = 0x11a0u32
+pub const RT_RAND_HI: u32 = 0x1200u32
 
 // ctype static struct lconv (128 bytes)
 pub const RT_LCONV_LO: u32 = 0x1200u32
 pub const RT_LCONV_HI: u32 = 0x1280u32
 
-// reserved (384 bytes)
-pub const RT_RES_1280_LO: u32 = 0x1280u32
-pub const RT_RES_1280_HI: u32 = 0x1400u32
+// strings static strerror buffer (384 bytes)
+pub const RT_STRERROR_LO: u32 = 0x1280u32
+pub const RT_STRERROR_HI: u32 = 0x1400u32
 
 // alloc heap bins and slab metadata (11,264 bytes)
 pub const RT_ALLOC_LO: u32 = 0x1400u32
@@ -5767,7 +5781,60 @@ priv struct Wide { neg: bool, hi: u64, lo: u64 }
 
 @inline pub fn rotate32(v: u32, by: u32) -> u32 { v.rotate_left(by & 31u32) }
 @inline pub fn rotate64(v: u64, by: u32) -> u64 { v.rotate_left((by & 63u32).to_u64()) }
+
+// ---------------------------------------------------------------------------
+// Deterministic ISO C89 / POSIX PRNG (`rand`, `srand`, `rand_r`, `random`, `srandom`)
+// ---------------------------------------------------------------------------
+
+const RAND_SEED: u32 = 0x11a0u32
+const RAND_INIT: u32 = 0x11a4u32
+const RANDOM_SEED: u32 = 0x11a8u32
+const RANDOM_INIT: u32 = 0x11acu32
+
+@overflow(wrap)
+pub fn Cx.srand(mut c: Cx, seed: u32) {
+    c.set_u32(RAND_SEED, seed)
+    c.set_u32(RAND_INIT, 1u32)
+}
+
+@overflow(wrap)
+pub fn Cx.rand(mut c: Cx) -> i32 {
+    let s = if c.u32(RAND_INIT) == 0u32 { 1u32 } else { c.u32(RAND_SEED) }
+    let next = s * 1103515245u32 + 12345u32
+    c.set_u32(RAND_SEED, next)
+    c.set_u32(RAND_INIT, 1u32)
+    (next & 0x7fffffffu32).to_i32()
+}
+
+@overflow(wrap)
+pub fn Cx.rand_r(mut c: Cx, seedp: u32) -> i32 {
+    if seedp == 0u32 { return 0i32 }
+    let next = c.u32(seedp) * 1103515245u32 + 12345u32
+    c.set_u32(seedp, next)
+    (next & 0x7fffffffu32).to_i32()
+}
+
+@overflow(wrap)
+pub fn Cx.srandom(mut c: Cx, seed: u32) {
+    c.set_u32(RANDOM_SEED, seed)
+    c.set_u32(RANDOM_INIT, 1u32)
+}
+
+@overflow(wrap)
+pub fn Cx.random(mut c: Cx) -> i32 {
+    let s = if c.u32(RANDOM_INIT) == 0u32 { 1u32 } else { c.u32(RANDOM_SEED) }
+    let next = s * 1103515245u32 + 12345u32
+    c.set_u32(RANDOM_SEED, next)
+    c.set_u32(RANDOM_INIT, 1u32)
+    (next & 0x7fffffffu32).to_i32()
+}
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_1(name: str) -> Option<str> {
+    match name {
         "os_clock.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -6429,12 +6496,6 @@ pub fn Cx.sleep(mut c: Cx, sec: u32) -> u32 needs { std.sys.Clock } {
     0u32
 }
 "#)
-        _ => .None
-    }
-}
-
-priv fn embedded_runtime_part_1(name: str) -> Option<str> {
-    match name {
         "os_env.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -12570,6 +12631,12 @@ priv fn pairs() -> [u16; 100] {
     if at > from { c.m[from] = 48u8 + (x % 10u64).to_u8() }
 }
 "#)
+        _ => .None
+    }
+}
+
+priv fn embedded_runtime_part_2(name: str) -> Option<str> {
+    match name {
         "scan.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT AND BSD-3-Clause
 //
@@ -13313,12 +13380,6 @@ pub fn Cx.bsearch(mut c: Cx, key: u32, from: u32, count: u32, size: u32, by: u32
     0u32
 }
 "#)
-        _ => .None
-    }
-}
-
-priv fn embedded_runtime_part_2(name: str) -> Option<str> {
-    match name {
         "st_pthread.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -14154,12 +14215,6 @@ pub fn Cx.remove(mut c: Cx, path: u32) -> i32 {
     c.set_errno(ENOENT)
     -1i32
 }
-pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 {
-    let _ = old_path
-    let _ = new_path
-    c.set_errno(ENOENT)
-    -1i32
-}
 
 // ---------------------------------------------------------------------------
 // Lifecycle and flushing
@@ -14522,6 +14577,19 @@ pub fn Cx.flockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 pub fn Cx.ftrylockfile(mut c: Cx, fp: u32) -> i32 { let _ = resolve_file(mut c, fp); 0i32 }
 pub fn Cx.funlockfile(mut c: Cx, fp: u32) { let _ = resolve_file(mut c, fp) }
 "#)
+        "stdio_rename_stub.blood" => .Some(r#"// c2blood
+// SPDX-License-Identifier: MIT
+
+namespace rt
+
+// Pure-stdio `rename` stub emitted only when `stdio` is enabled without `os_fs`.
+pub fn Cx.rename(mut c: Cx, old_path: u32, new_path: u32) -> i32 {
+    let _ = old_path
+    let _ = new_path
+    c.set_errno(ENOENT)
+    -1i32
+}
+"#)
         "strings.blood" => .Some(r#"// c2blood
 // SPDX-License-Identifier: MIT
 
@@ -14829,6 +14897,112 @@ pub fn Cx.strndup(mut c: Cx, s: u32, max: u32) -> u32 {
     copy(mut c, p, s, n)
     c.set_u8(p + n, 0u8)
     p
+}
+
+// ---------------------------------------------------------------------------
+// Error descriptions (`strerror`, `strerror_r`)
+// ---------------------------------------------------------------------------
+
+const STRERROR_BUF: u32 = 0x1280u32
+const STRERROR_CAP: u32 = 128u32
+
+priv fn errno_message(errnum: i32) -> (bool, str) {
+    match errnum {
+        0i32 => (true, "Undefined error: 0")
+        1i32 => (true, "Operation not permitted")
+        2i32 => (true, "No such file or directory")
+        3i32 => (true, "No such process")
+        4i32 => (true, "Interrupted system call")
+        5i32 => (true, "Input/output error")
+        6i32 => (true, "Device not configured")
+        7i32 => (true, "Argument list too long")
+        9i32 => (true, "Bad file descriptor")
+        10i32 => (true, "No child processes")
+        11i32 => (true, "Resource deadlock avoided")
+        12i32 => (true, "Cannot allocate memory")
+        13i32 => (true, "Permission denied")
+        14i32 => (true, "Bad address")
+        16i32 => (true, "Resource busy")
+        17i32 => (true, "File exists")
+        18i32 => (true, "Cross-device link")
+        19i32 => (true, "Operation not supported by device")
+        20i32 => (true, "Not a directory")
+        21i32 => (true, "Is a directory")
+        22i32 => (true, "Invalid argument")
+        23i32 => (true, "Too many open files in system")
+        24i32 => (true, "Too many open files")
+        25i32 => (true, "Inappropriate ioctl for device")
+        27i32 => (true, "File too large")
+        28i32 => (true, "No space left on device")
+        29i32 => (true, "Illegal seek")
+        30i32 => (true, "Read-only file system")
+        31i32 => (true, "Too many links")
+        32i32 => (true, "Broken pipe")
+        33i32 => (true, "Numerical argument out of domain")
+        34i32 => (true, "Result too large")
+        35i32 => (true, "Resource temporarily unavailable")
+        36i32 => (true, "Operation now in progress")
+        37i32 => (true, "Operation already in progress")
+        38i32 => (true, "Socket operation on non-socket")
+        39i32 => (true, "Destination address required")
+        40i32 => (true, "Message too long")
+        41i32 => (true, "Protocol wrong type for socket")
+        42i32 => (true, "Protocol not available")
+        43i32 => (true, "Protocol not supported")
+        44i32 => (true, "Socket type not supported")
+        45i32 => (true, "Operation not supported")
+        46i32 => (true, "Protocol family not supported")
+        47i32 => (true, "Address family not supported by protocol family")
+        48i32 => (true, "Address already in use")
+        49i32 => (true, "Can't assign requested address")
+        50i32 => (true, "Network is down")
+        51i32 => (true, "Network is unreachable")
+        52i32 => (true, "Network dropped connection on reset")
+        53i32 => (true, "Software caused connection abort")
+        54i32 => (true, "Connection reset by peer")
+        55i32 => (true, "No buffer space available")
+        56i32 => (true, "Socket is already connected")
+        57i32 => (true, "Socket is not connected")
+        58i32 => (true, "Can't send after socket shutdown")
+        60i32 => (true, "Operation timed out")
+        61i32 => (true, "Connection refused")
+        62i32 => (true, "Too many levels of symbolic links")
+        63i32 => (true, "File name too long")
+        64i32 => (true, "Host is down")
+        65i32 => (true, "No route to host")
+        66i32 => (true, "Directory not empty")
+        77i32 => (true, "No locks available")
+        78i32 => (true, "Function not implemented")
+        84i32 => (true, "Value too large to be stored in data type")
+        89i32 => (true, "Operation canceled")
+        92i32 => (true, "Illegal byte sequence")
+        100i32 => (true, "Protocol error")
+        102i32 => (true, "Operation not supported on socket")
+        _ => (false, "Unknown error: $errnum")
+    }
+}
+
+@overflow(wrap)
+pub fn Cx.strerror(mut c: Cx, errnum: i32) -> u32 {
+    let (_, msg) = errno_message(errnum)
+    let raw = std.bytes.of_str(msg)
+    let n = if raw.len() >= STRERROR_CAP.to_u64() { STRERROR_CAP.to_u64() - 1u64 } else { raw.len() }
+    for i in 0u64..n { c.set_u8(STRERROR_BUF + i.to_u32(), raw[i]) }
+    c.set_u8(STRERROR_BUF + n.to_u32(), 0u8)
+    STRERROR_BUF
+}
+
+@overflow(wrap)
+pub fn Cx.strerror_r(mut c: Cx, errnum: i32, buf: u32, buflen: u32) -> i32 {
+    let (known, msg) = errno_message(errnum)
+    let raw = std.bytes.of_str(msg)
+    if buflen == 0u32 || buf == 0u32 { return 34i32 }
+    let cap = buflen.to_u64() - 1u64
+    let n = if raw.len() > cap { cap } else { raw.len() }
+    for i in 0u64..n { c.set_u8(buf + i.to_u32(), raw[i]) }
+    c.set_u8(buf + n.to_u32(), 0u8)
+    if raw.len() > cap { return 34i32 }
+    if known { 0i32 } else { 22i32 }
 }
 "#)
         "time.blood" => .Some(r#"// c2blood

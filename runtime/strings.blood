@@ -306,3 +306,109 @@ pub fn Cx.strndup(mut c: Cx, s: u32, max: u32) -> u32 {
     c.set_u8(p + n, 0u8)
     p
 }
+
+// ---------------------------------------------------------------------------
+// Error descriptions (`strerror`, `strerror_r`)
+// ---------------------------------------------------------------------------
+
+const STRERROR_BUF: u32 = 0x1280u32
+const STRERROR_CAP: u32 = 128u32
+
+priv fn errno_message(errnum: i32) -> (bool, str) {
+    match errnum {
+        0i32 => (true, "Undefined error: 0")
+        1i32 => (true, "Operation not permitted")
+        2i32 => (true, "No such file or directory")
+        3i32 => (true, "No such process")
+        4i32 => (true, "Interrupted system call")
+        5i32 => (true, "Input/output error")
+        6i32 => (true, "Device not configured")
+        7i32 => (true, "Argument list too long")
+        9i32 => (true, "Bad file descriptor")
+        10i32 => (true, "No child processes")
+        11i32 => (true, "Resource deadlock avoided")
+        12i32 => (true, "Cannot allocate memory")
+        13i32 => (true, "Permission denied")
+        14i32 => (true, "Bad address")
+        16i32 => (true, "Resource busy")
+        17i32 => (true, "File exists")
+        18i32 => (true, "Cross-device link")
+        19i32 => (true, "Operation not supported by device")
+        20i32 => (true, "Not a directory")
+        21i32 => (true, "Is a directory")
+        22i32 => (true, "Invalid argument")
+        23i32 => (true, "Too many open files in system")
+        24i32 => (true, "Too many open files")
+        25i32 => (true, "Inappropriate ioctl for device")
+        27i32 => (true, "File too large")
+        28i32 => (true, "No space left on device")
+        29i32 => (true, "Illegal seek")
+        30i32 => (true, "Read-only file system")
+        31i32 => (true, "Too many links")
+        32i32 => (true, "Broken pipe")
+        33i32 => (true, "Numerical argument out of domain")
+        34i32 => (true, "Result too large")
+        35i32 => (true, "Resource temporarily unavailable")
+        36i32 => (true, "Operation now in progress")
+        37i32 => (true, "Operation already in progress")
+        38i32 => (true, "Socket operation on non-socket")
+        39i32 => (true, "Destination address required")
+        40i32 => (true, "Message too long")
+        41i32 => (true, "Protocol wrong type for socket")
+        42i32 => (true, "Protocol not available")
+        43i32 => (true, "Protocol not supported")
+        44i32 => (true, "Socket type not supported")
+        45i32 => (true, "Operation not supported")
+        46i32 => (true, "Protocol family not supported")
+        47i32 => (true, "Address family not supported by protocol family")
+        48i32 => (true, "Address already in use")
+        49i32 => (true, "Can't assign requested address")
+        50i32 => (true, "Network is down")
+        51i32 => (true, "Network is unreachable")
+        52i32 => (true, "Network dropped connection on reset")
+        53i32 => (true, "Software caused connection abort")
+        54i32 => (true, "Connection reset by peer")
+        55i32 => (true, "No buffer space available")
+        56i32 => (true, "Socket is already connected")
+        57i32 => (true, "Socket is not connected")
+        58i32 => (true, "Can't send after socket shutdown")
+        60i32 => (true, "Operation timed out")
+        61i32 => (true, "Connection refused")
+        62i32 => (true, "Too many levels of symbolic links")
+        63i32 => (true, "File name too long")
+        64i32 => (true, "Host is down")
+        65i32 => (true, "No route to host")
+        66i32 => (true, "Directory not empty")
+        77i32 => (true, "No locks available")
+        78i32 => (true, "Function not implemented")
+        84i32 => (true, "Value too large to be stored in data type")
+        89i32 => (true, "Operation canceled")
+        92i32 => (true, "Illegal byte sequence")
+        100i32 => (true, "Protocol error")
+        102i32 => (true, "Operation not supported on socket")
+        _ => (false, "Unknown error: $errnum")
+    }
+}
+
+@overflow(wrap)
+pub fn Cx.strerror(mut c: Cx, errnum: i32) -> u32 {
+    let (_, msg) = errno_message(errnum)
+    let raw = std.bytes.of_str(msg)
+    let n = if raw.len() >= STRERROR_CAP.to_u64() { STRERROR_CAP.to_u64() - 1u64 } else { raw.len() }
+    for i in 0u64..n { c.set_u8(STRERROR_BUF + i.to_u32(), raw[i]) }
+    c.set_u8(STRERROR_BUF + n.to_u32(), 0u8)
+    STRERROR_BUF
+}
+
+@overflow(wrap)
+pub fn Cx.strerror_r(mut c: Cx, errnum: i32, buf: u32, buflen: u32) -> i32 {
+    let (known, msg) = errno_message(errnum)
+    let raw = std.bytes.of_str(msg)
+    if buflen == 0u32 || buf == 0u32 { return 34i32 }
+    let cap = buflen.to_u64() - 1u64
+    let n = if raw.len() > cap { cap } else { raw.len() }
+    for i in 0u64..n { c.set_u8(buf + i.to_u32(), raw[i]) }
+    c.set_u8(buf + n.to_u32(), 0u8)
+    if raw.len() > cap { return 34i32 }
+    if known { 0i32 } else { 22i32 }
+}

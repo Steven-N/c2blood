@@ -2,6 +2,7 @@
 #pragma once
 #include <_types.h>
 #include <sys/types.h>
+#include <time.h>
 struct timezone {
     int tz_minuteswest;
     int tz_dsttime;
