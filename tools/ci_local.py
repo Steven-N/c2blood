@@ -176,8 +176,7 @@ export C2BLOOD_CLANG="$(command -v clang)"
 "$blood_bin" --version
 clang --version
 python3 --version
-cp -a /repo/. /tmp/repo/
-rm -rf /tmp/repo/.local /tmp/repo/.git
+tar -C /repo --exclude=./.local --exclude=./.git -cf - . | tar -C /tmp/repo -xf -
 mkdir -p /tmp/repo/.local/inputs
 cp -a /repo/.local/inputs/. /tmp/repo/.local/inputs/
 cd /tmp/repo
