@@ -33,11 +33,12 @@ Several real-world C libraries are already ported and verified in [catalog/packa
 
 Because every `c2blood` command prints structured diagnostics (and supports `--json`), and `c2blood build` generates a tailored `README.md` and commented starter `api.blood` inside the output package, you can hand an entire port to your agent with a single prompt:
 
-> Port the C library in `./upstream/<lib>` into a Blood package at `./packages/<lib>` using `c2blood`.
-> 1. Run `c2blood import` (or `c2blood import --run "<build cmd>"` if it uses Make/CMake/Meson/configure) and inspect any reported blockers or `#if` guards. Do not add fake stubs or silently disable features—ask before opting into OS permissions (`--runtime os_*`).
-> 2. Run `c2blood build` and verify `blood check --all-errors` passes.
-> 3. Read the generated `packages/<lib>/README.md` and edit `packages/<lib>/api.blood` to expose a clean Blood API (taking `str`/`[u8]` and returning owned values and typed errors) with roundtrip tests.
-> 4. Verify everything passes with `c2blood test`.
+> Port the C library in `./upstream/<lib>` into a Blood package at `./packages/<lib>` using `c2blood` (https://github.com/Steven-N/c2blood).
+> 1. If `c2blood` is not installed yet, install it using the instructions in that repo and verify `c2blood doctor` passes.
+> 2. Run `c2blood import` (or `c2blood import --run "<build cmd>"` if it uses Make/CMake/Meson/configure) and inspect any reported blockers or `#if` guards. Do not add fake stubs or silently disable features—ask before opting into OS permissions (`--runtime os_*`).
+> 3. Run `c2blood build` and verify `blood check --all-errors` passes.
+> 4. Read the generated `packages/<lib>/README.md` and edit `packages/<lib>/api.blood` to expose a clean Blood API (taking `str`/`[u8]` and returning owned values and typed errors) with roundtrip tests.
+> 5. Verify everything passes with `c2blood test`.
 
 ## How to use it
 
