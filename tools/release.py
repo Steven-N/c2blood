@@ -206,6 +206,13 @@ def self_test():
     """Exercise refusals and allowances using synthetic paths, without opening those locations."""
     check_version_sync()
     check_asset_budgets(ROOT)
+    if (ROOT / ".git").exists():
+        reject_legacy = (ROOT / "compiler/src/assets_rt.blood").exists()
+        tracked = git("ls-files", "-z").decode().split("\0")[:-1]
+        for rel in tracked:
+            p = checked(ROOT, rel)
+            if p.is_file():
+                audit_file(rel, p.read_bytes(), reject_legacy_assets=reject_legacy)
     cases = 0
 
     # Positive path & content allowances
