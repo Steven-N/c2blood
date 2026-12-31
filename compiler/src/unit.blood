@@ -78,12 +78,14 @@ pub fn G.collect(mut g: G, n: u32) {
             let alias_tgt = g.extract_alias_target(n)
             let is_weak = x.has(F_WEAK)
             let is_hidden = x.has(F_HIDDEN)
+            let expl_align = g.explicit_var_align(n) ?? 0u32
             if k is .Some(i) {
                 g.global_of.insert(x.id, i)
                 let v = i.to_u64()
                 if init != 0u32 { g.globals[v].init = init }
                 if is_weak { g.globals[v].is_weak = true }
                 if is_hidden { g.globals[v].is_hidden = true }
+                if expl_align > g.globals[v].align { g.globals[v].align = expl_align }
                 if !alias_tgt.is_empty() {
                     g.globals[v].alias_target = alias_tgt
                     g.globals[v].defined = false
@@ -101,7 +103,7 @@ pub fn G.collect(mut g: G, n: u32) {
             let i = g.globals.len().to_u32()
             let ro_obj = g.y.is_readonly_object(ty)
             let defined = (!x.has(F_EXTERN) || init != 0u32) && alias_tgt.is_empty()
-            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: ro_obj, is_weak, is_hidden, alias_target: alias_tgt, defined, used: false, placed: false, ro: false, off: 0u32 })
+            g.globals.push(Global { name: name.clone(), ty, text, init, is_static: x.has(F_STATIC), is_const: ro_obj, is_weak, is_hidden, alias_target: alias_tgt, defined, used: false, placed: false, ro: false, off: 0u32, align: expl_align })
             g.global_named.insert(name, i)
             g.global_of.insert(x.id, i)
         }
@@ -322,6 +324,27 @@ priv fn G.extract_ctor_dtor_priority(mut g: G, attr_node: u32, owner: str) -> u3
     65535u32
 }
 
+/// Resolves explicit `__attribute__((aligned(N)))` / `_Alignas(N)` on a `VarDecl`.
+/// Returns `.Some(0)` if unaligned, `.Some(1|2|4|8|16)` if honorably aligned within the
+/// 16-byte section/frame alignment guarantee, or `.None` if over-aligned (>16) or unresolved.
+pub fn G.explicit_var_align(mut g: G, n: u32) -> Option<u32> {
+    let best: u32 = 0u32
+    for a in g.children(n) {
+        let ax = g.t.at(a)
+        if ax.kind != .Aligned { continue }
+        if ax.child == 0u32 { return .None }
+        let val: u32 = if g.t.at(ax.child).kind == .Null {
+            16u32
+        } else {
+            let .Some(v) = g.constant(ax.child) else { return .None }
+            if v != 1i64 && v != 2i64 && v != 4i64 && v != 8i64 && v != 16i64 { return .None }
+            v.to_u32()
+        }
+        if val > best { best = val }
+    }
+    .Some(best)
+}
+
 /// Resolves TU-local `static` variable alias chains without bypassing non-static or weak aliases.
 pub fn G.resolve_local_var_alias(mut g: G, k: u32) -> u32 {
     let cur = k
@@ -386,6 +409,7 @@ priv fn G.use_global(mut g: G, k: u32) {
     let size = g.y.size(g.t, ty)
     if size == 0u32 { size = g.size_from(ty, init) } else { size = std.num.max(size, g.open_end(ty, init)) }
     let align = g.y.alignment(g.t, ty)
+    if g.globals[i].align > align { align = g.globals[i].align }
     let ro = g.y.is_readonly_object(ty)
     if size == 0u32 || size > 16777216u32 || align == 0u32 || align > 16u32 {
         g.trouble(init, "${g.globals[i].name}: invalid or oversized static layout")
@@ -447,7 +471,8 @@ pub fn G.static_local(mut g: G, n: u32) {
     let i = g.globals.len().to_u32()
     let init = g.initializer(n)
     let ro_obj = g.y.is_readonly_object(ty)
-    g.globals.push(Global { name: own.clone(), ty, text: g.t.text(x.ty), init, is_static: true, is_const: ro_obj, defined: true, used: false, placed: false, ro: false, off: 0u32 })
+    let expl_align = g.explicit_var_align(n) ?? 0u32
+    g.globals.push(Global { name: own.clone(), ty, text: g.t.text(x.ty), init, is_static: true, is_const: ro_obj, defined: true, used: false, placed: false, ro: false, off: 0u32, align: expl_align })
     g.global_named.insert(own, i)
     g.global_of.insert(x.id, i)
 }
@@ -4329,9 +4354,13 @@ priv fn G.validate_node(mut g: G, n: u32, x: Node, owner: str) {
             (x.kind == .SizeOf && unsupported_type_with(g.y, g.t.text(x.ty2), g.single_threaded_atomics)) {
             g.trouble(n, "$owner: unsupported type $ty $raw")
         }
-        if x.kind == .Var || x.kind == .Parm {
+        if x.kind == .Parm {
             for a in g.children(n) {
                 if g.t.at(a).kind == .Aligned { g.trouble(n, "unsupported explicit variable alignment") }
+            }
+        } else if x.kind == .Var {
+            if g.explicit_var_align(n).is_none() {
+                g.trouble(n, "unsupported explicit variable alignment")
             }
         }
     }
