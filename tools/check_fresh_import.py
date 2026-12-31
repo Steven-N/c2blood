@@ -8,6 +8,7 @@ structured, actionable diagnostics.
 """
 from __future__ import annotations
 
+import argparse
 import fnmatch
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -85,7 +87,42 @@ def _recipe_files(name: str) -> list[str]:
     return json.loads((ROOT / "recipes" / name / "recipe.json").read_text())["files"]
 
 
-def main() -> int:
+def _print_case(entry: dict, json_mode: bool) -> None:
+    if json_mode:
+        return
+    name = entry["case"]
+    elapsed = entry["seconds"]
+    status = entry["status"]
+    if status == "AUTO_PASS":
+        rt = ", ".join(entry["runtime"])
+        print(
+            f"[PASS] {name:<44} {elapsed:4.1f}s  "
+            f"auto-built ({entry['units']} C files, {entry['exports']} exports, runtime: [{rt}], blood check ok)",
+            flush=True,
+        )
+    elif status == "DIAGNOSED_FAIL_CLOSED":
+        blockers = ", ".join(entry["blockers"])
+        print(
+            f"[PASS] {name:<44} {elapsed:4.1f}s  "
+            f"fail-closed ({entry['units']} C files, {entry['exports']} exports, blocker: {blockers})",
+            flush=True,
+        )
+        if entry.get("guard"):
+            print(f"       guard: {entry['guard']}", flush=True)
+    else:
+        detected = ", ".join(entry.get("detected", []))
+        print(
+            f"[PASS] {name:<44} {elapsed:4.1f}s  "
+            f"detected {entry['hints']} build-config hint(s) ({detected})",
+            flush=True,
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Wave 4 fresh-import behavior on pinned upstream C libraries.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output only.")
+    args = parser.parse_args(argv)
+
     inputs = ROOT / ".local" / "inputs"
     required_archives = {
         "lz4": inputs / "lz4-1.10.0.tar.gz",
@@ -98,15 +135,18 @@ def main() -> int:
         print(f"FAIL: missing pinned upstream archive(s): {', '.join(missing)}", file=sys.stderr)
         return 1
 
+    t_all = time.monotonic()
     results: list[dict] = []
+
+    if not args.json:
+        print("Running fresh-import checks on unmodified upstream archives (no prewritten recipes):", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="c2blood_fresh_import_") as td:
         tmp = Path(td)
 
         # 1. LZ4 1.10.0 (unmodified, zero flags) -> automatic end-to-end build + blood check
-        src = tmp / "lz4_src"
-        rec = tmp / "lz4_rec"
-        pkg = tmp / "lz4_pkg"
+        t0 = time.monotonic()
+        src, rec, pkg = tmp / "lz4_src", tmp / "lz4_rec", tmp / "lz4_pkg"
         _extract_flat(required_archives["lz4"], _recipe_files("lz4"), src)
         res = _import_json(src, "lz4_fresh", rec, pkg)
         assert res["exports_placeholder"] is False, f"lz4 left TODO_SET_EXPORTS: {res}"
@@ -115,12 +155,20 @@ def main() -> int:
         assert res["blockers"] == [], f"lz4 unexpected blockers: {res['blockers']}"
         brc, crc, detail = _build_and_check(rec, pkg)
         assert brc == 0 and crc == 0, f"lz4 build/check failed: brc={brc} crc={crc} {detail}"
-        results.append({"case": "lz4-1.10.0 (zero flags)", "status": "AUTO_PASS", "exports": len(res["exports"]), "runtime": res["runtime_modules"]})
+        entry = {
+            "case": "lz4-1.10.0 (zero flags)",
+            "status": "AUTO_PASS",
+            "units": len(res["units"]),
+            "exports": len(res["exports"]),
+            "runtime": res["runtime_modules"],
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
         # 2. cJSON 1.7.19 (unmodified, zero flags) -> automatic end-to-end build + blood check
-        src = tmp / "cjson_src"
-        rec = tmp / "cjson_rec"
-        pkg = tmp / "cjson_pkg"
+        t0 = time.monotonic()
+        src, rec, pkg = tmp / "cjson_src", tmp / "cjson_rec", tmp / "cjson_pkg"
         _extract_flat(required_archives["cjson"], _recipe_files("cjson"), src)
         res = _import_json(src, "cjson_fresh", rec, pkg)
         assert res["exports_placeholder"] is False, f"cjson left TODO_SET_EXPORTS: {res}"
@@ -128,12 +176,20 @@ def main() -> int:
         assert res["blockers"] == [], f"cjson unexpected blockers: {res['blockers']}"
         brc, crc, detail = _build_and_check(rec, pkg)
         assert brc == 0 and crc == 0, f"cjson build/check failed: brc={brc} crc={crc} {detail}"
-        results.append({"case": "cjson-1.7.19 (zero flags)", "status": "AUTO_PASS", "exports": len(res["exports"]), "runtime": res["runtime_modules"]})
+        entry = {
+            "case": "cjson-1.7.19 (zero flags)",
+            "status": "AUTO_PASS",
+            "units": len(res["units"]),
+            "exports": len(res["exports"]),
+            "runtime": res["runtime_modules"],
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
         # 3. Lua 5.5.1 core (unmodified, zero flags) -> real exports + actionable computed-goto blocker + fail-closed build
-        src = tmp / "lua_src"
-        rec = tmp / "lua_rec"
-        pkg = tmp / "lua_pkg"
+        t0 = time.monotonic()
+        src, rec, pkg = tmp / "lua_src", tmp / "lua_rec", tmp / "lua_pkg"
         _extract_flat(required_archives["lua"], _recipe_files("lua"), src)
         res = _import_json(src, "lua_fresh", rec, pkg)
         assert res["exports_placeholder"] is False, f"lua left TODO_SET_EXPORTS: {res}"
@@ -144,11 +200,21 @@ def main() -> int:
         assert "LUA_USE_JUMPTABLE" in guards, f"lua expected LUA_USE_JUMPTABLE guard, got: {res['blockers']}"
         brc, _, _ = _build_and_check(rec, pkg)
         assert brc != 0, "lua without LUA_USE_JUMPTABLE=0 must fail closed on computed goto"
-        results.append({"case": "lua-5.5.1 core (zero flags)", "status": "DIAGNOSED_FAIL_CLOSED", "exports": len(res["exports"]), "blockers": kinds, "guard": guards})
+        entry = {
+            "case": "lua-5.5.1 core (zero flags)",
+            "status": "DIAGNOSED_FAIL_CLOSED",
+            "units": len(res["units"]),
+            "exports": len(res["exports"]),
+            "blockers": kinds,
+            "guard": guards,
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
         # 4. Lua 5.5.1 core + explicit --define LUA_USE_JUMPTABLE=0 (from diagnostic) -> automatic build + blood check!
-        rec2 = tmp / "lua_nojt_rec"
-        pkg2 = tmp / "lua_nojt_pkg"
+        t0 = time.monotonic()
+        rec2, pkg2 = tmp / "lua_nojt_rec", tmp / "lua_nojt_pkg"
         res2 = _import_json(src, "lua_nojt", rec2, pkg2, ["--define", "LUA_USE_JUMPTABLE=0"])
         assert res2["exports_placeholder"] is False
         assert res2["blockers"] == [], f"lua_nojt unexpected blockers: {res2['blockers']}"
@@ -156,12 +222,20 @@ def main() -> int:
             assert mod in res2["runtime_modules"], f"lua_nojt missing auto runtime {mod}: {res2['runtime_modules']}"
         brc2, crc2, detail2 = _build_and_check(rec2, pkg2)
         assert brc2 == 0 and crc2 == 0, f"lua_nojt build/check failed: brc={brc2} crc={crc2} {detail2}"
-        results.append({"case": "lua-5.5.1 core (--define LUA_USE_JUMPTABLE=0)", "status": "AUTO_PASS", "exports": len(res2["exports"]), "runtime": res2["runtime_modules"]})
+        entry = {
+            "case": "lua-5.5.1 core (--define LUA_USE_JUMPTABLE=0)",
+            "status": "AUTO_PASS",
+            "units": len(res2["units"]),
+            "exports": len(res2["exports"]),
+            "runtime": res2["runtime_modules"],
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
         # 5. SQLite 3.55.0 amalgamation (unmodified, zero flags) -> clean public sqlite3_* exports + sys/mman.h guard + fail-closed build
-        src = tmp / "sqlite_src"
-        rec = tmp / "sqlite_rec"
-        pkg = tmp / "sqlite_pkg"
+        t0 = time.monotonic()
+        src, rec, pkg = tmp / "sqlite_src", tmp / "sqlite_rec", tmp / "sqlite_pkg"
         _extract_flat(required_archives["sqlite"], _recipe_files("sqlite"), src)
         res = _import_json(src, "sqlite_fresh", rec, pkg)
         assert res["exports_placeholder"] is False, f"sqlite left TODO_SET_EXPORTS: {res}"
@@ -175,9 +249,20 @@ def main() -> int:
         assert "SQLITE_OMIT_WAL" in guards, f"sqlite expected SQLITE_OMIT_WAL guard, got: {res['blockers']}"
         brc, _, _ = _build_and_check(rec, pkg)
         assert brc != 0, "sqlite unmodified must fail closed on missing sys/mman.h"
-        results.append({"case": "sqlite-3.55.0 amalgamation (zero flags)", "status": "DIAGNOSED_FAIL_CLOSED", "exports": len(res["exports"]), "blockers": kinds, "guard": guards})
+        entry = {
+            "case": "sqlite-3.55.0 amalgamation (zero flags)",
+            "status": "DIAGNOSED_FAIL_CLOSED",
+            "units": len(res["units"]),
+            "exports": len(res["exports"]),
+            "blockers": kinds,
+            "guard": guards,
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
-        # 6. Build-configuration file discovery (Makefile + configure + CMakeLists.txt)
+        # 6. Build-configuration file discovery (Makefile + CMakeLists.txt)
+        t0 = time.monotonic()
         cfg_src = tmp / "cfg_src"
         cfg_src.mkdir()
         (cfg_src / "lib.h").write_text("int add_one(int x);\n")
@@ -187,10 +272,26 @@ def main() -> int:
         res_cfg = _import_json(cfg_src, "cfg_probe", tmp / "cfg_rec", tmp / "cfg_pkg")
         hints_joined = " ".join(res_cfg.get("build_config_hints", []))
         assert "Makefile" in hints_joined and "CMakeLists.txt" in hints_joined, f"missing build config hints: {res_cfg.get('build_config_hints')}"
-        results.append({"case": "build-config hint discovery", "status": "PASS", "hints": len(res_cfg["build_config_hints"])})
+        entry = {
+            "case": "build-config hint discovery",
+            "status": "PASS",
+            "hints": len(res_cfg["build_config_hints"]),
+            "detected": ["Makefile", "CMakeLists.txt"],
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        results.append(entry)
+        _print_case(entry, args.json)
 
-    print(json.dumps({"ok": True, "cases": results}, indent=2))
-    print(f"PASS fresh-import ({len(results)}/{len(results)} cases verified)")
+    total_s = round(time.monotonic() - t_all, 2)
+    if args.json:
+        print(json.dumps({"ok": True, "seconds": total_s, "cases": results}, indent=2))
+    else:
+        auto_n = sum(1 for r in results if r["status"] == "AUTO_PASS")
+        diag_n = sum(1 for r in results if r["status"] == "DIAGNOSED_FAIL_CLOSED")
+        print(
+            f"PASS fresh-import ({len(results)}/{len(results)} verified: "
+            f"{auto_n} auto-built, {diag_n} diagnosed fail-closed, {len(results) - auto_n - diag_n} config check) in {total_s:.1f}s"
+        )
     return 0
 
 
